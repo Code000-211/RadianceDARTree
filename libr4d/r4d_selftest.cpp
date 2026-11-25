@@ -20387,10 +20387,12 @@ static void mla_project_check(const Plugin& pl, int64_t rows, int64_t heads, con
 
 /* mla_attn_paged against libref: several sequences with deeper contexts than their queries, an
  * unmapped page, the rotary query as a column view of a wider projection, an optional head gate,
- * pitched rows and poisoned margins. */
+ * pitched rows and poisoned margins. `what` also takes the op's prefill row
+ * (mla_attn_paged_tile_bf16) at the same operands, `bs` another block size, and `refusal` expects
+ * the row to refuse the launch instead of matching it. */
 static void mla_paged_check(const Plugin& pl, std::vector<int64_t> qlen, std::vector<int64_t> ctx,
-                            int64_t heads, bool gated) {
-    const char* what = "mla_attn_paged_bf16";
+                            int64_t heads, bool gated, const char* what = "mla_attn_paged_bf16",
+                            int64_t bs = 16, bool refusal = false) {
     const auto* row = find(pl, what);
     if (!row || !g_plugin) {
         ok(what, false, "kernel missing");
@@ -20414,7 +20416,7 @@ static void mla_paged_check(const Plugin& pl, std::vector<int64_t> qlen, std::ve
         dlclose(ref);
         return;
     }
-    const int64_t L = 512, R = 64, bs = 16, S = (int64_t)qlen.size();
+    const int64_t L = 512, R = 64, S = (int64_t)qlen.size();
     int64_t M = 0, bmax = 0, pages = 0;
     for (int64_t s = 0; s < S; ++s) {
         M += qlen[(size_t)s];
@@ -20494,7 +20496,7 @@ static void mla_paged_check(const Plugin& pl, std::vector<int64_t> qlen, std::ve
         device[(size_t)i] = t;
         device[(size_t)i].data = (char*)allocations[(size_t)i] + 128;
     }
-    std::string label = fmt("mla_attn_paged S=%lld M=%lld H=%lld%s", (long long)S, (long long)M,
+    std::string label = fmt("%s S=%lld M=%lld H=%lld%s", what, (long long)S, (long long)M,
                             (long long)heads, gated ? " gated" : "");
     if (!allocated) {
         ok(label.c_str(), false, "allocation failed");
@@ -20509,6 +20511,13 @@ static void mla_paged_check(const Plugin& pl, std::vector<int64_t> qlen, std::ve
     args.world_size = 1;
     const int rc = oracle->launch(&args, nullptr);
     ok(fmt("%s host oracle", label.c_str()).c_str(), rc == RAD_OK);
+    if (rc == RAD_OK && refusal) {
+        /* A refusal names the row itself; the registry would route the launch to the row this
+         * one refuses it for. */
+        run_case(row, device, ps, RAD_E_SHAPE);
+        dlclose(ref);
+        return;
+    }
     if (rc == RAD_OK) {
         run_case(row, device, ps);
         std::vector<uint8_t> got(bytes[7].size());
@@ -37403,6 +37412,21 @@ static void device_phase(const Plugin& pl) {
                 mla_paged_check(pl, { 33, 5 }, { 33, 900 }, heads, gated);
                 mla_paged_check(pl, { 130 }, { 130 }, heads, gated);
             }
+    }
+    /* The op's prefill row on the same family: prefill shapes, rows past tables their holes name,
+     * tile cuts that gather several sequences, a cache block a chunk does not align to (24), and
+     * the M floor below which the registry routes a launch to the decode row. */
+    if (sel("mla_attn_paged_tile_bf16")) {
+        for (int64_t heads : { 8, 32 })
+            for (bool gated : { false, true }) {
+                mla_paged_check(pl, { 64 }, { 64 }, heads, gated, "mla_attn_paged_tile_bf16");
+                mla_paged_check(pl, { 512 }, { 565 }, heads, gated, "mla_attn_paged_tile_bf16");
+                mla_paged_check(pl, { 100, 60, 352 }, { 80, 0, 400 }, heads, gated,
+                               "mla_attn_paged_tile_bf16");
+                mla_paged_check(pl, { 64, 3, 9, 80 }, { 9, 600, 240, 80 }, heads, gated,
+                               "mla_attn_paged_tile_bf16", 24);
+            }
+        mla_paged_check(pl, { 17, 31 }, { 33, 90 }, 8, false, "mla_attn_paged_tile_bf16", 16, true);
     }
     if (sel("mla_attn_rows_bf16")) {
         /* A rank's run of rows with all 64 heads (GLM's prefill split by rows), against the matrix
