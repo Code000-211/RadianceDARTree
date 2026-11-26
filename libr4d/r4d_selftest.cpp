@@ -21189,6 +21189,83 @@ static void mla_paged_bench(const Plugin& pl, int64_t M, const std::vector<int64
             const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
             std::printf("  %-34s %10.2f us  %7.2f TFLOP/s\n", name, us, flops / (us * 1e6));
         }
+        /* The stock matrix row as a bar: mla_attn's own stack - a 512-wide cache, no rope
+         * term and no gate (r4d_shape_mla_attn) - over the same causal wedge, filled as
+         * --perfmla's fresh chunk fills it (mla_perf), so the share of the card the two
+         * paged rows reach reads off one table. The bar scores and serves the latent only,
+         * q.k and P.v; its FLOP count leaves the rope and the gate out on purpose. */
+        if (heads % 8)
+            std::printf("  mla_attn_matrix_bf16 (bar)     serves heads a multiple of 8 only\n");
+        else if (const RadKernelInfo* bar = find(pl, "mla_attn_matrix_bf16")) {
+            const int64_t b4 = 4, blk = (hist + b4 - 1) / b4, pools = 2 * blk;
+            std::vector<uint16_t> kv4((size_t)(pools * b4 * L));
+            for (size_t i = 0; i < kv4.size(); ++i)
+                kv4[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)i + 0x9e3779b9u) % 2001) -
+                                           1000) / 1000);
+            std::vector<int32_t> bth4((size_t)(M * blk)), lh4((size_t)M);
+            for (int64_t r = 0; r < M; ++r) {
+                for (int64_t b = 0; b < blk; ++b) bth4[(size_t)(r * blk + b)] = (int32_t)b;
+                lh4[(size_t)r] = (int32_t)(hist - M + r + 1);
+            }
+            void* dkv4 = dalloc(kv4.size() * 2);
+            void* dbt4 = dalloc(bth4.size() * 4);
+            void* dlh4 = dalloc(lh4.size() * 4);
+            void* dot4 = dalloc(qh.size() * 2);
+            if (!dkv4 || !dbt4 || !dlh4 || !dot4) {
+                std::printf("  mla_attn_matrix_bf16 (bar)     alloc failed\n");
+                continue;
+            }
+            st_memcpy(dkv4, kv4.data(), kv4.size() * 2, hipMemcpyHostToDevice);
+            st_memcpy(dbt4, bth4.data(), bth4.size() * 4, hipMemcpyHostToDevice);
+            st_memcpy(dlh4, lh4.data(), lh4.size() * 4, hipMemcpyHostToDevice);
+            std::vector<RadTensor> t4 = { T(dq, RAD_BF16, { M, heads, L }),
+                                          T(dkv4, RAD_BF16, { pools, 1, b4, L }),
+                                          T(dbt4, RAD_I32, { M, blk }), T(dlh4, RAD_I32, { M }),
+                                          T(dot4, RAD_BF16, { M, heads, L }) };
+            std::vector<RadParam> p4 = { PI("M", M),           PI("latent_dim", L),
+                                         PI("heads", heads),   PI("blocks", blk),
+                                         PI("block_size", b4), PF("scale", 0.0625),
+                                         PS("dtype", "bf16") };
+            RadArgs a4;
+            std::memset(&a4, 0, sizeof(a4));
+            a4.t = t4.data();
+            a4.n_t = (int)t4.size();
+            a4.p = p4.data();
+            a4.n_p = (int)p4.size();
+            a4.world_size = 1;
+            const int64_t need4 = bar->scratch ? bar->scratch(&a4) : 0;
+            if (need4 > 0 && !(a4.scratch = dalloc((size_t)need4))) {
+                std::printf("  mla_attn_matrix_bf16 (bar)     scratch alloc failed\n");
+                continue;
+            }
+            a4.scratch_bytes = need4;
+            const int rc4 = bar->launch(&a4, nullptr);
+            if (rc4 != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+                std::printf("  %-34s rc=%d (shape not served)\n",
+                            "mla_attn_matrix_bf16 (bar)", rc4);
+                continue;
+            }
+            { /* Clocks to deployment speed first, as the paged rows above. */
+                hipEvent_t w0, w1;
+                st_ev_create(&w0);
+                st_ev_create(&w1);
+                st_ev_record(w0, nullptr);
+                float wms = 0;
+                for (int guard = 0; guard < 100000 && wms < 500.0f; ++guard) {
+                    for (int i = 0; i < 8; ++i) bar->launch(&a4, nullptr);
+                    st_ev_record(w1, nullptr);
+                    st_ev_sync(w1);
+                    st_ev_elapsed(&wms, w0, w1);
+                }
+                st_ev_destroy(w0);
+                st_ev_destroy(w1);
+            }
+            const double us4 = st_time_us([&](int) { bar->launch(&a4, nullptr); }, iters, nullptr);
+            std::printf("  %-34s %10.2f us  %7.2f TFLOP/s  (its own stack, no rope, no gate)\n",
+                        "mla_attn_matrix_bf16 (bar)", us4,
+                        visible * (double)L * (double)heads * 4 / (us4 * 1e6));
+        } else
+            std::printf("  mla_attn_matrix_bf16 (bar)     row absent\n");
     }
 }
 
@@ -38428,6 +38505,9 @@ static void usage(void) {
                 "             same operands at each history depth: us a launch and TFLOP/s over\n"
                 "             the visible positions. The history is the cache depth the chunk\n"
                 "             ends at, so it is at least M, which is the tile row's floor, 64.\n"
+                "             The stock mla_attn_matrix_bf16 follows as a bar on its own\n"
+                "             512-wide stack over the same wedge (heads a multiple of 8), and\n"
+                "             heads is the per-rank count the arch serves, 8 by default.\n"
                 "  --perfdsa CTX [M] [iters]:  GLM's DSA indexer (dsa_score, qsa_select) at a\n"
                 "             real context length and M rows, whole and as one rank's run of a\n"
                 "             step split over 2, 4 and 8 ranks by rows.\n"
