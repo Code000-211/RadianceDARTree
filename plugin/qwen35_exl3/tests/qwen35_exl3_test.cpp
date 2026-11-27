@@ -13,25 +13,75 @@
 /* The fakes' rad_weight_encoding answers an encoding by name but no checkpoint shape, and declare reads the GDN's
  * plain a/b extents from it (48 rows of n_embd at 27B): the plugin's calls go through this wrapper, which answers
  * V3_WEIGHTS' exact names as exl3i, a/b as plain bf16 [48, 5120] (a container of plain a / b, as every container
- * before the ssm_ab form) and everything else as the fakes do. The GDN's fused a | b (ssm_ab) is absent unless
- * listed. r16: the rows are stored in R16 order (exl3i_encoding_make_r16; the head). */
-struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; int r16 = 0; };
+ * before the ssm_ab form), the routed build's plain bf16 shared expert (the block's dense arm over the same
+ * normed input: the shared gate [1, n_embd], the stacked gate_up [2 n_ff, n_embd], down [n_embd, n_ff]) and
+ * everything else as the fakes do. The GDN's fused a | b (ssm_ab) is absent unless listed. r16: the rows are
+ * stored in R16 order (exl3i_encoding_make_r16; the head). bad_cb: a transform the read refuses, to drive the
+ * codebook class of the routed refusals. */
+struct V3Weight { const char* name; int m, cb, stacked; int64_t rows, cols; int r16 = 0; int bad_cb = 0; };
 static const V3Weight* V3_WEIGHTS = nullptr;
 static int N_V3 = 0;
+static int EXPERTS_PLAIN = 0;   /* the routed build's refusal class: the experts' encoding answers plain bf16 */
 static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape, uint32_t* rank) {
     for (int i = 0; source && i < N_V3; ++i)
         if (!std::strcmp(source, V3_WEIGHTS[i].name)) {
             if (shape) { shape[0] = V3_WEIGHTS[i].rows; shape[1] = V3_WEIGHTS[i].cols; }
             if (rank) *rank = 2;
-            return V3_WEIGHTS[i].r16 ? exl3i_encoding_make_r16(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
-                                                               V3_WEIGHTS[i].rows, V3_WEIGHTS[i].cols, out)
-                                     : exl3i_encoding_make(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
-                                                            V3_WEIGHTS[i].rows, V3_WEIGHTS[i].cols, out);
+            const int s = V3_WEIGHTS[i].r16 ? exl3i_encoding_make_r16(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
+                                                                     V3_WEIGHTS[i].rows, V3_WEIGHTS[i].cols, out)
+                                           : exl3i_encoding_make(V3_WEIGHTS[i].m, V3_WEIGHTS[i].cb, V3_WEIGHTS[i].stacked,
+                                                                  V3_WEIGHTS[i].rows, V3_WEIGHTS[i].cols, out);
+            if (s == RAD_OK && V3_WEIGHTS[i].bad_cb)
+                rad_enc_copy_str(out->transform, "fake/h128/k2.625");
+            return s;
         }
     if (source && std::strstr(source, ".ssm_ab.")) return RAD_E_NOTFOUND;
     if (source && (std::strstr(source, ".ssm_a.") || std::strstr(source, ".ssm_b."))) {
         *out = rad_enc_plain(RAD_BF16);
         if (shape) { shape[0] = 48; shape[1] = 5120; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    }
+    /* the routed build's shared expert: plain bf16, the block's own dense arm over the same
+     * normed input (a small weight stays dense; the exl3i routed experts read the bf16 input) */
+    if (source && std::strstr(source, ".ffn_gate_up_shexp")) {
+        *out = rad_enc_plain(RAD_BF16);
+        if (shape) { shape[0] = 1024; shape[1] = 5120; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    }
+    if (source && std::strstr(source, ".ffn_down_shexp")) {
+        *out = rad_enc_plain(RAD_BF16);
+        if (shape) { shape[0] = 5120; shape[1] = 512; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    }
+    if (source && std::strstr(source, ".ffn_gate_shexp")) {
+        *out = rad_enc_plain(RAD_BF16);
+        if (shape) { shape[0] = 1; shape[1] = 5120; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    }
+    /* the routed experts: exl3i records whole on the rank (the block's declare_exl3i answers the
+     * encoding by the plugin name, the shape never asked; [2 n_ff, n_embd] gate_up stacked,
+     * [n_embd, n_ff] down), plain bf16 where the refusal test wants it */
+    if (source && std::strstr(source, ".ffn_gate_up_exps.")) {
+        if (EXPERTS_PLAIN) {
+            *out = rad_enc_plain(RAD_BF16);
+        } else {
+            exl3i_encoding_make(64, EXL3I_CB_MAD, 1, 2048, 5120, out);
+        }
+        if (shape) { shape[0] = 2048; shape[1] = 5120; }
+        if (rank) *rank = 2;
+        return RAD_OK;
+    }
+    if (source && std::strstr(source, ".ffn_down_exps.")) {
+        if (EXPERTS_PLAIN) {
+            *out = rad_enc_plain(RAD_BF16);
+        } else {
+            exl3i_encoding_make(64, EXL3I_CB_MAD, 0, 5120, 1024, out);
+        }
+        if (shape) { shape[0] = 5120; shape[1] = 1024; }
         if (rank) *rank = 2;
         return RAD_OK;
     }
@@ -41,10 +91,25 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
 #include "../qwen35_exl3.cpp"
 #undef rad_weight_encoding
 
+/* The routed build of the same source, the engine's own two-CU shape (qwen35moe_exl3.cpp in the
+ * real build): the wrappers and the fake builder shared, the namespaces apart so both builds'
+ * statics sit in the one test mirror. The MoE block comes from the radiance install the plugin
+ * pins (arch/common/rad_block_moe_q.h). */
+#undef QWEN35_EXL3_MOE
+#undef QWEN35_EXL3_NS
+#define rad_weight_encoding test_weight_encoding
+#define QWEN35_EXL3_MOE 1
+#define QWEN35_EXL3_NS qwen35moe_exl3
+#include "../qwen35_exl3.cpp"
+#undef QWEN35_EXL3_NS
+#undef QWEN35_EXL3_MOE
+#undef rad_weight_encoding
+
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -1385,6 +1450,137 @@ void test_tp() {
     V3_WEIGHTS = nullptr; N_V3 = 0;
 }
 
+/* ---- the routed build (qwen35moe_exl3, the second translation unit of the same source): the
+ * container and the experts' form by their refusal classes, then the full 64-layer declaration
+ * and a step. The experts are exl3i records whole on the rank (the wrapper's name fallback);
+ * the shared expert plain bf16; the trunk (attention, GDN, the head) this plugin's own. */
+RadModelMeta make_qwen35moe_meta() {
+    RadModelMeta m = make_qwen35_meta(64);
+    m.name = "test-qwen35moe-mini";
+    m.n_expert = 8;
+    m.n_expert_used = 4;
+    m.n_expert_shared = 1;
+    m.n_ff = 1024;   /* the routed expert's intermediate width */
+    m.n_vocab = 512;
+    static const char* keys[] = { "shared_expert_intermediate_size" };
+    static const char* vals[] = { "512" };
+    m.n_kv = 1;
+    m.kv_key = keys;
+    m.kv_val = vals;
+    return m;
+}
+
+void test_moe_exl3i() {
+    printf("[TEST] Checking the routed build (qwen35moe, the second CU of the same source)...\n");
+    /* the aq_xb_off pin main set applies to both builds: one static in the shared qwen35_exl3 namespace */
+
+    {   /* the dense build refuses a routed container by name */
+        RadModelMeta m = make_qwen35moe_meta();
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        reg_all_exl3i(m);
+        RadBuilder b{};
+        assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_E_UNSUPPORTED);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        printf("  -> OK (the dense build refuses a routed container by name)\n");
+    }
+    {   /* the routed build refuses a dense container by name */
+        RadModelMeta m = make_qwen35_meta(4);
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        RadBuilder b{};
+        assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_E_UNSUPPORTED);
+        printf("  -> OK (the routed build refuses a dense container by name)\n");
+    }
+    {   /* plain bf16 experts: the form the exl3i build does not read */
+        RadModelMeta m = make_qwen35moe_meta();
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        reg_all_exl3i(m);
+        EXPERTS_PLAIN = 1;
+        RadBuilder b{};
+        int r = qwen35moe_exl3::declare(&b, &m, &ctx);
+        EXPERTS_PLAIN = 0;
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(r == RAD_E_UNSUPPORTED);
+        printf("  -> OK (plain bf16 experts refused)\n");
+    }
+    {   /* a codebook the exl3i read refuses, on one expert */
+        RadModelMeta m = make_qwen35moe_meta();
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        reg_all_exl3i(m);
+        V3_ALL_NAMES.push_back("blk.3.ffn_gate_up_exps.0.weight");
+        V3_ALL.push_back({ V3_ALL_NAMES.back().c_str(), 64, EXL3I_CB_MAD, 1, 2048, 5120 });
+        V3_ALL.back().bad_cb = 1;
+        V3_WEIGHTS = V3_ALL.data(); N_V3 = (int)V3_ALL.size();
+        RadBuilder b{};
+        int r = qwen35moe_exl3::declare(&b, &m, &ctx);
+        V3_ALL.pop_back(); V3_ALL_NAMES.pop_back();
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(r == RAD_E_DTYPE);
+        printf("  -> OK (a codebook the read refuses is refused by name)\n");
+    }
+    {   /* the full 64-layer declaration: the routed arm, the shared one, the trunk */
+        RadModelMeta m = make_qwen35moe_meta();
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        reg_all_exl3i(m);
+        RadBuilder b{};
+        int r = qwen35moe_exl3::declare(&b, &m, &ctx);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        assert(r == RAD_OK);
+        int n_gu = 0, n_dn = 0, n_gdn = 0, n_attn = 0;
+        for (const auto& op : b.ops) {
+            if (op.op == "moe_exl3_gate_up") ++n_gu;
+            else if (op.op == "moe_exl3_down") ++n_dn;
+            else if (op.op == "gdn_conv_prep") ++n_gdn;
+            else if (op.op == "attn_paged") ++n_attn;
+        }
+        assert(n_gu == 64 && n_dn == 64);
+        assert(n_gdn == 48 && n_attn == 16);
+        printf("  -> OK (64 layers: 64 routed expert pairs, 48 GDN, 16 full attention)\n");
+    }
+    {   /* the step: the plugin's norm leg, the routed ops, the shared arm */
+        RadModelMeta m = make_qwen35moe_meta();
+        RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+        reg_all_exl3i(m);
+        RadBuilder b{};
+        assert(qwen35moe_exl3::declare(&b, &m, &ctx) == RAD_OK);
+        RadCtx c{};
+        c.rank = 0;
+        int32_t toks[16] = {0};
+        int32_t out[1] = {0};
+        int32_t cu[3] = {0, 16, 16};
+        RadBatch batch{};
+        batch.n_tok = 16;
+        batch.n_seq = 1;
+        batch.n_out = 1;
+        batch.token_ids = toks;
+        batch.out_ids = out;
+        batch.cu_seqlens = cu;
+        qwen35moe_exl3::step(&c, &batch);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        bool saw_norm = false, saw_gu = false, saw_dn = false, saw_shexp = false;
+        for (const auto& issue : c.issues) {
+            const RecOp* d = b.op_of(issue.op);
+            if (!d) continue;
+            if (d->op == "rmsnorm") saw_norm = true;
+            else if (d->op == "moe_exl3_gate_up") saw_gu = true;
+            else if (d->op == "moe_exl3_down") saw_dn = true;
+            else if (d->op == "gemm_nt") {
+                for (const auto& p : d->p)
+                    if (p.key == "N" && p.ival == 1) saw_shexp = true;   /* the separate shared gate */
+            }
+        }
+        /* The fused router of 2.3.0 writes the shared gate itself (its second weight) and the separate
+         * N=1 gemm stays unissued: the gate is there when the fused op carries it. */
+        if (!saw_shexp)
+            for (const auto& op : b.ops) {
+                if (op.op != "router_gemm_topk_scatter" || op.w.size() != 2) continue;
+                if (b.weights[op.w[1] - 1].name.find("ffn_gate_shexp") != std::string::npos)
+                    saw_shexp = true;
+            }
+        assert(saw_norm && saw_gu && saw_dn && saw_shexp);
+        printf("  -> OK (the step issues the norm leg, the routed ops and the shared gate)\n");
+    }
+}
+
 int main() {
     /* the decode band's xb sites (AQ version 4) are on for mad consumers; the tests below were written for the graph without
      * them (before the trunk was all mad), so they run with the aq_xb_off pin. test_aq's mad-consumer block turns it on. */
@@ -1397,6 +1593,7 @@ int main() {
     test_fuse();
     test_ab();
     test_tp();
+    test_moe_exl3i();
     test_media_and_dflash2();
     printf("ALL TESTS PASSED.\n");
     return 0;

@@ -1,4 +1,4 @@
-/* qwen35_exl3.cpp -- Qwen3.5 / 3.6 / 3.8 dense architecture plugin with EXL3 weights.
+/* qwen35_exl3.cpp -- Qwen3.5 / 3.6 / 3.8 architecture plugin with EXL3 weights.
  *
  * Implements out-of-tree architecture plugin for plugin ABI 44.
  * GDN, Attention, and MLP blocks derived directly from Radiance's BF16 blocks
@@ -11,13 +11,36 @@
  * declared as qwen35_fp8 declares it: only when the container carries a `draft.` DFlash2 and the deployment
  * speculates; its linears block fp8 / MXFP4 and its 2-bit head as the recipe made them, the trunk's residual
  * stream tapped at the layers it names). The trunk's exl3 weights are not touched by either.
+ *
+ * One source builds two translation units, the engine's own way (arch/qwen35moe_fp8's; the
+ * selection key is the (arch_id, quant) pair, matched exactly with no fallback, and one .so
+ * cannot claim both ids): the dense build is qwen35_exl3 (arch qwen35, quant exl3), and with
+ * QWEN35_EXL3_MOE the same source serves Ornith-1.5-35B-A3B and the family -- arch qwen35moe,
+ * the routed feed-forward the installed MoE block (arch/common/rad_block_moe_q.h, MoeQ) reads
+ * at expert_exl3i, format 15: the experts arrive as exl3i records on mad, the rule of
+ * exl3quant writes them (blk.<L>.ffn_{gate_up,down}_exps.<E>.weight), and the block runs them
+ * whole on their rank through its two ops moe_exl3_gate_up / moe_exl3_down (plugin/exl3i, the
+ * ABI of exl3import/include/exl3i_moe_abi.h). The routed build serves one rank, a text-only
+ * container without a drafter, the plain softmax router over the model's experts, and a shared
+ * expert of plain bf16 weights, the block's own arm -- every linear of that build is an exl3i
+ * expert or a plain bf16 weight, so its Geom reads w_bf16 (the block's bf16 rails: no fused
+ * norm-and-quantiser, no activation code pair), the plugin declares the routed norm itself
+ * (ext_in: Src::norm null, the block reads h already normed).
  */
 
 #include "qwen35_exl3.h"
-
+#ifndef QWEN35_EXL3_MOE
+#define QWEN35_EXL3_MOE 0
+#endif
+#ifndef QWEN35_EXL3_NS
+#define QWEN35_EXL3_NS qwen35_exl3
+#endif
 #include <arch/rad_arch.h>
 #include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_vit.h>
+#if QWEN35_EXL3_MOE
+#include <arch/rad_block_moe_q.h>
+#endif
 #include "exl3_dense_op.h"
 #include "exl3i_rerank.h"
 #include "rad_block_attn_gated_exl3.h"
@@ -31,7 +54,10 @@
 #include <cstring>
 #include <vector>
 
-namespace qwen35_exl3 {
+namespace QWEN35_EXL3_NS {
+
+/* the block headers and the trunk helpers live in the dense plugin's namespace */
+using namespace qwen35_exl3;
 
 using namespace rad::arch;
 
@@ -39,8 +65,23 @@ struct Layer {
     int           full = 0;
     AttnGatedEXL3 attn;
     GdnEXL3       gdn;
+#if QWEN35_EXL3_MOE
+    MoeQ          moe;
+#else
     MlpEXL3       mlp;
+#endif
 };
+
+#if QWEN35_EXL3_MOE
+/* the routed layer's own norm leg, the block's ext_in contract (Src::norm null: the
+ * architecture prepared the input): the ffn weight, the plain rmsnorm into h, the exl3_fuse
+ * addnorm that folds the previous block's residual add (pend), the plain add when the fuse is
+ * off -- the same arm MlpEXL3 declares for its dense twin. */
+struct MoeNorm {
+    rad_weight w = 0;
+    rad_op     op_norm = 0, op_addnorm = 0, op_add = 0;
+};
+#endif
 
 struct Model {
     Names           nm{""};
@@ -53,6 +94,20 @@ struct Model {
 
     /* Residual stream & activations */
     rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
+#if QWEN35_EXL3_MOE
+    /* the routed arm's buffers (qwen35_fp8.cpp's names, the block's wire): the routing is
+     * step-tall, the routed planes a pass tall (the block's rule), the shared expert's
+     * step-tall -- shared by every layer, so the buffer plan reuses them. The routed logits and
+     * the kept weights ride the bf16 activation (the plain softmax router, no sigmoid arm);
+     * egu / eff / moe are absent: the exl3i branch of the block's pass reads none of them, it
+     * gathers into h directly. */
+    rad_buf b_rlogits = 0, b_eids = 0, b_ew = 0, b_sorted = 0, b_eoff = 0, b_ecnt = 0;
+    rad_buf b_edn = 0;
+    rad_buf b_sgu = 0, b_sout = 0, b_sgate = 0;
+    rad_buf b_sff = 0;   /* the shared arm's activation, bf16: the exl3i build declares no code pair */
+    MoeQ::Config moecfg{};
+    std::vector<MoeNorm> norms;
+#endif
     /* Full attention */
     rad_buf b_qg = 0, b_k = 0, b_v = 0, b_q = 0, b_gate = 0, b_attn = 0;
     /* exl3_fuse.h qk: the rope cos / sin table every attention layer reads ([exl3_rope_rows, n_rot] f32, PERSIST: its
@@ -352,15 +407,109 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Exl3ActScope act_scope(meta);   /* the weights' activation modes (exl3_act.h keys) for decl_exl3_weight */
     m.nm = Names(ctx->scope);
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
+    Geom&  g  = m.g;
+    Names& nm = m.nm;
 
+#if QWEN35_EXL3_MOE
+    /* ---- the routed build: a qwen35moe container whose experts the block reads at
+     * expert_exl3i, format 15. The dense trunk above it (attention, GDN, embeddings, the
+     * head) is this plugin's own; the dense MLP is not served. */
+    if (meta->n_expert <= 0) {
+        fprintf(stderr, "qwen35moe_exl3: needs a routed checkpoint and this one declares no "
+                        "experts (num_experts %lld); that is qwen35\n", (long long)meta->n_expert);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (ctx->world_size > 1) {
+        fprintf(stderr, "qwen35moe_exl3: the routed experts are served whole on one rank "
+                        "(slice 1); this engine runs tensor parallelism %d\n", ctx->world_size);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (VisionTower::present(meta)) {
+        fprintf(stderr, "qwen35moe_exl3: this container carries a vision tower; the routed "
+                        "build serves text only\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    if (std::strstr(rad_meta_gets(meta, "draft.architectures", ""), "DFlash2")) {
+        fprintf(stderr, "qwen35moe_exl3: this container carries a %s drafter; the routed build "
+                        "serves the trunk only\n", "DFlash2");
+        return RAD_E_UNSUPPORTED;
+    }
+    /* Every linear of this build is an exl3i routed expert or a plain bf16 weight (the shared
+     * expert's dense arm over the same normed input, the block's bf16 rails), so the block's
+     * geometry rides its bf16 lines: no fused norm-and-quantiser (ext_in instead, the plugin
+     * declares the norm), no activation code pair anywhere. */
+    m.g.w_bf16 = true;
+    {
+        /* The routing geometry, read here so a refusal names the container's key
+         * (qwen35_fp8.cpp's reads, the block's Config): `n_ff` is the expert's intermediate
+         * width, moe_intermediate_size. */
+        MoeQ::Config& mc = m.moecfg;
+        mc.n_expert     = meta->n_expert;
+        mc.n_expert_all = meta->n_expert;   /* slice 1: every rank holds every expert */
+        mc.top_k = meta->n_expert_used > 0 ? meta->n_expert_used
+                                           : meta_int2(meta, "qwen35.expert_used_count",
+                                                       "num_experts_per_tok", 0, nullptr);
+        mc.n_ff_exp = g.n_ff;
+        mc.norm_topk = (int)meta_int2(meta, "qwen35.expert_weights_norm", "norm_topk_prob", 1,
+                                      nullptr);
+        mc.n_ff_shared = meta_int2(meta, "qwen35.expert_shared_feed_forward_length",
+                                   "shared_expert_intermediate_size", 0, nullptr);
+        /* The pass height (qwen35_fp8.cpp's): one pass at the shipped prefill chunk, sliced above. */
+        const int64_t moe_rows = 2048;
+        mc.rows = g.max_tok < moe_rows ? g.max_tok : moe_rows;
+        if (mc.top_k <= 0 || mc.top_k > mc.n_expert) {
+            fprintf(stderr, "qwen35moe_exl3: num_experts_per_tok %lld is not in [1, %lld] "
+                            "(num_experts); the container must give num_experts_per_tok\n",
+                    (long long)mc.top_k, (long long)mc.n_expert);
+            return RAD_E_INVAL;
+        }
+        if (mc.n_expert < 2 || mc.n_expert % 2) {
+            fprintf(stderr, "qwen35moe_exl3: num_experts %lld; the routed ops take an even "
+                            "count, the two parity tables of a class each (the block's "
+                            "declare_exl3i, rad_block_moe_q.h:2138-2142)\n",
+                    (long long)mc.n_expert);
+            return RAD_E_INVAL;
+        }
+        if (g.n_embd % 128 != 0 || g.n_ff % 128 != 0) {
+            fprintf(stderr, "qwen35moe_exl3: hidden_size %lld and moe_intermediate_size %lld; "
+                            "the routed ops read both in 128s (the exl3i MoE ABI's geometry)\n",
+                    (long long)g.n_embd, (long long)g.n_ff);
+            return RAD_E_INVAL;
+        }
+        if (mc.n_ff_shared % 128 != 0) {
+            fprintf(stderr, "qwen35moe_exl3: shared_expert_intermediate_size %lld is not a "
+                            "whole number of 128s; the shared expert's rows read it so\n",
+                    (long long)mc.n_ff_shared);
+            return RAD_E_INVAL;
+        }
+        /* The experts' stored form, read from layer 0's first expert as qwen35moe_fp8 does, and
+         * refused by name when it is not an exl3i record on mad: this build serves exl3i
+         * experts only (the plain bf16 or fp8 families are their own builds). */
+        {
+            MoeQ::Src ps{};
+            RAD_ARCH_TRY(moe_expert_sources(b, nm, "format",
+                                            "model.language_model.layers.0.mlp.experts", &ps));
+            RAD_ARCH_TRY(MoeQ::probe(b, nm, 0, ps, &mc));
+        }
+        if (mc.expert_bf16) {
+            fprintf(stderr, "qwen35moe_exl3: the experts are stored plain bf16; convert with "
+                            "the exl3quant rule for the exl3i form\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (mc.expert_exl3i == 0) {
+            fprintf(stderr, "qwen35moe_exl3: the experts are stored in a form this build does "
+                            "not read; it serves the EXL3-V3 exl3i records the exl3quant rule "
+                            "writes\n");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+#else
     if (meta->n_expert > 0) {
         fprintf(stderr, "qwen35_exl3: refuses checkpoint with %lld experts (MoE)\n",
                 (long long)meta->n_expert);
         return RAD_E_UNSUPPORTED;
     }
-
-    Geom&  g  = m.g;
-    Names& nm = m.nm;
+#endif
 
     bool have_interval = false;
     const int64_t interval = meta_int2(meta, "qwen35.full_attention_interval",
@@ -576,17 +725,54 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_beta    = decl_b(b, nm.f("gdn_beta"), RAD_F32,     {g.max_tok, gc.n_head_v});
     m.b_kkt     = decl_b(b, nm.f("gdn_kkt"),  RAD_BF16,    {g.max_tok, gc.n_head_v, gc.chunk});
     m.b_go      = decl_b(b, nm.f("gdn_o"),    g.act_dtype, {g.max_tok, gc.n_head_v, gc.head_v});
+#if QWEN35_EXL3_MOE
+    /* the routed arm's planes (qwen35_fp8.cpp's names; the block's wire): the routing
+     * step-tall, the routed planes a pass tall, the shared expert's step-tall; the histogram
+     * PERSIST (its only reader is rad_route_report, not a declared op, so liveness would see it
+     * dead the moment moe_scatter wrote it). No egu / eff / moe planes: the exl3i branch of the
+     * block's pass reads none (it gathers the routed delta into h), and the shared arm rides the
+     * bf16 rails. */
+    {
+        const MoeQ::Config& mc = m.moecfg;
+        const int64_t R = g.max_tok, K = mc.rows * mc.top_k;
+        m.b_rlogits = decl_b(b, nm.f("moe_logits"), g.act_dtype, {R, mc.n_expert_all});
+        m.b_eids    = decl_b(b, nm.f("moe_ids"),    RAD_I32,     {R, mc.top_k});
+        m.b_ew      = decl_b(b, nm.f("moe_w"),      g.act_dtype, {R, mc.top_k});
+        m.b_sorted  = decl_b(b, nm.f("moe_sorted"), RAD_I32,     {K});
+        m.b_eoff    = decl_b(b, nm.f("moe_off"),    RAD_I32,     {mc.n_expert + 1});
+        m.b_ecnt    = decl_b(b, nm.f("moe_cnt"),    RAD_I32,     {mc.n_expert},
+                             RAD_BUF_PERSIST);
+        m.b_edn     = decl_b(b, nm.f("moe_down"),   g.act_dtype, {K, g.n_embd});
+        if (mc.n_ff_shared > 0) {
+            m.b_sgu   = decl_b(b, nm.f("shexp_gate_up"), g.act_dtype, {R, 2 * mc.n_ff_shared});
+            m.b_sff   = decl_b(b, nm.f("shexp_ffn"),     g.act_dtype, {R, mc.n_ff_shared});
+            m.b_sout  = decl_b(b, nm.f("shexp_out"),     g.act_dtype, {R, g.n_embd});
+            m.b_sgate = decl_b(b, nm.f("shexp_gate"),    g.act_dtype, {R, 1});
+        }
+    }
+#else
 
     m.b_mlp_gate_up = decl_b(b, nm.f("mlp_gate_up"), g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.b_ffn      = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
+#endif
 
-    /* AQ's widest row: the attention norm's three planes, down's (K n_ff), o's (K q_dim), GDN's / gate_up's two */
+    /* AQ's widest row: the routed build has no dense MLP site -- the attention norm's three
+     * planes, o's, and the GDN's / gate_up's two measure the row (the routed experts read the
+     * bf16 input directly, no AQ site; the shared expert's dense arm is plain bf16 too) */
     m.aq.name  = nm.f("aq");
     m.aq.rows  = g.max_tok;
+#if QWEN35_EXL3_MOE
+    m.aq.width = exl3_aq_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { q_dim, 1 } });
+#else
     m.aq.width = exl3_aq_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { g.n_ff, 1 }, { q_dim, 1 } });
+#endif
     m.aq.name_xb  = nm.f("aq_xb");   /* the decode band's (mad, form xb) */
     m.aq.rows_xb  = std::min<int64_t>(g.max_tok, EXL3I_AQ_XB_ISSUE_ROWS);
+#if QWEN35_EXL3_MOE
+    m.aq.width_xb = exl3_aq_xb_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { q_dim, 1 } });
+#else
     m.aq.width_xb = exl3_aq_xb_row_width({ { g.n_embd, 3 }, { g.n_embd, 2 }, { g.n_ff, 1 }, { q_dim, 1 } });
+#endif
 
     m.b_hout    = decl_b(b, nm.f("h_out"),    g.act_dtype, {g.max_logit_rows, g.n_embd});
 
@@ -733,10 +919,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     gw.q = m.b_gq; gw.k = m.b_gk; gw.v = m.b_gv;
     gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.b_go; gw.aq = &m.aq;
 
+#if QWEN35_EXL3_MOE
+    /* the routed arm's wire (the block's field set the exl3i build serves): the bf16 h carries
+     * the block's normed input in x alone -- this build declares no activation code pair -- and
+     * the block gathers the routed delta into it, the residual add its own op (add_out). x is
+     * the stream; the shared expert rides the block's dense arm; the PERSIST histogram above. */
+    MoeQ::Wire mow{};
+    mow.x = m.b_x; mow.h.x = m.b_h;
+    mow.logits = m.b_rlogits; mow.ids = m.b_eids; mow.ew = m.b_ew;
+    mow.sorted = m.b_sorted; mow.eoff = m.b_eoff; mow.ecnt = m.b_ecnt;
+    mow.edn = m.b_edn;
+    mow.sgu = m.b_sgu; mow.sff.x = m.b_sff; mow.sout = m.b_sout; mow.sgate = m.b_sgate;
+#else
     MlpEXL3::Wire mw{};
     mw.x = m.b_x; mw.h = m.b_h; mw.gate_up = m.b_mlp_gate_up; mw.ffn = m.b_ffn; mw.aq = &m.aq;
+#endif
 
     m.layers.resize((size_t)m.n_main);
+#if QWEN35_EXL3_MOE
+    m.norms.resize((size_t)m.n_main);
+#endif
     for (int64_t l = 0; l < m.n_main; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
@@ -770,12 +972,49 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, lc, (int)l, m.kv_state, m.kv_conv, gw, gs));
         }
 
+#if QWEN35_EXL3_MOE
+        /* the routed layer: the plugin's norm leg (ext_in, Src::norm null -- the block reads h
+         * already normed), then the block over the routed experts and the shared arm */
+        MoeNorm& mn = m.norms[(size_t)l];
+        {
+            RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.ffn_norm.weight", (int)l),
+                                  nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l)));
+            mn.w = decl_w(b, nm.f("blk.%d.ffn_norm.weight", (int)l), RAD_F32, {g.n_embd},
+                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer((int)l));
+            mn.op_norm = rw(b, RAD_OP(b, "rmsnorm",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                         RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
+                                         RAD_STR("dtype", g.dtype)),
+                              RAD_WEIGHTS(mn.w)),
+                           {m.b_x}, {m.b_h});
+            mn.op_addnorm = decl_addnorm(b, g, g.wadd, mn.w, m.b_x, m.b_h);
+            mn.op_add = rw(b, RAD_OP(b, "add",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                        RAD_STR("dtype", g.dtype)),
+                             RAD_NOWEIGHTS),
+                          {m.b_x, m.b_h}, {m.b_x});
+        }
+        MoeQ::Src ms{};
+        ms.cfg    = m.moecfg;
+        ms.router = nm.ckpt("%s.%lld.mlp.gate.weight",                    pre, (long long)l);
+        RAD_ARCH_TRY(moe_expert_sources(b, nm, "layer",
+                                        nm.ckpt("%s.%lld.mlp.experts", pre, (long long)l), &ms));
+        if (m.moecfg.n_ff_shared > 0) {
+            ms.shared      = nm.ckpt("%s.%lld.mlp.shared_expert",             pre, (long long)l);
+            ms.shared_gate = nm.ckpt("%s.%lld.mlp.shared_expert_gate.weight", pre, (long long)l);
+        }
+        {
+            const bool fold = false;   /* ext_in: the plugin's norm owns the fold */
+            RAD_ARCH_TRY(lay.moe.declare(b, nm, g, (int)l, mow, ms, fold, /*add_out*/ true));
+        }
+#else
         MlpEXL3::Src ms{};
         ms.norm = nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l);
         ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight",            pre, (long long)l);
         ms.up   = nm.ckpt("%s.%lld.mlp.up_proj.weight",              pre, (long long)l);
         ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms));
+#endif
     }
     /* exl3_fuse.h qk: no fill when no attention layer's prologue resolved */
     bool qk_any = false;
@@ -890,8 +1129,28 @@ static void step(RadCtx* c, const RadBatch* batch) {
         /* a tapped layer finishes x itself: the tap reads it */
         bool tap = false;
         for (int t = 0; t < m.n_taps; ++t) tap = tap || m.tap_layer[t] == (int)li;
+#if QWEN35_EXL3_MOE
+        /* the routed layer: the plugin's norm leg first, then the block over the normed h.
+         * The leg's pend is m.defer_add, not the step loop's flag (which is always false in this
+         * build): the trunk above was issued with defer = m.defer_add, so with the fuse on its
+         * o / out projection delta sits parked in b_h (the block's tail add skips when `defer`)
+         * and the loop's flag cannot say so -- the trunk's step takes pend by value. This leg is
+         * where that parked delta must fold: add_rmsnorm when the fuse serves it, a plain add
+         * then the rmsnorm otherwise (issue_in_norm's pend branch). The block then owns its own
+         * delta's add (add_out, op_add after the gather), so x is absolute leaving the layer and
+         * the loop's pend goes dark -- the next block's norm reads x directly. */
+        {
+            const MoeNorm& mn = m.norms[(size_t)li];
+            const Exl3Aq no_aq{};   /* the routed build's norm has no AQ site */
+            issue_in_norm(c, batch->n_tok, m.defer_add, mn.op_add, mn.op_addnorm, mn.op_norm,
+                          no_aq, m.b_x, m.b_h, mn.w);
+            l.moe.step(c, batch);
+        }
+        pend = false;
+#else
         l.mlp.step(c, batch, m.defer_add, m.defer_add && !tap);
         pend = m.defer_add && !tap;
+#endif
         /* The tap, after the layer: the drafter conditions on this layer's output, which the next layer overwrites */
         for (int t = 0; t < m.n_taps; ++t) {
             if (m.tap_layer[t] != (int)li) continue;
@@ -919,14 +1178,27 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
 }
 
-} /* namespace qwen35_exl3 */
+} /* namespace QWEN35_EXL3_NS */
+
+#ifndef QWEN35_EXL3_PLUGIN_NAME
+#define QWEN35_EXL3_PLUGIN_NAME "qwen35_exl3"
+#endif
+#ifndef QWEN35_EXL3_ARCH_ID
+#define QWEN35_EXL3_ARCH_ID "qwen35"
+#endif
+#ifndef QWEN35_EXL3_VERSION
+#define QWEN35_EXL3_VERSION "1.13.0"
+#endif
+#ifndef QWEN35_EXL3_DESC
+#define QWEN35_EXL3_DESC "Qwen3.5 / 3.6 / 3.8 architecture plugin with EXL3 block code"
+#endif
 
 #ifndef RAD_ARCH_NO_EXPORTS
 static const RadPluginInfo kPluginInfo = {
     RAD_PLUGIN_ARCH,
-    "qwen35_exl3",
-    "1.12.0",
-    "Qwen3.5 / 3.6 / 3.8 dense architecture plugin with EXL3 block code",
+    QWEN35_EXL3_PLUGIN_NAME,
+    QWEN35_EXL3_VERSION,
+    QWEN35_EXL3_DESC,
     ""
 };
 
@@ -944,7 +1216,7 @@ const RadPluginInfo* rad_plugin_info(void) {
 }
 
 const char* rad_arch_id(void) {
-    return "qwen35";
+    return QWEN35_EXL3_ARCH_ID;
 }
 
 const char* rad_arch_quant(void) {
@@ -959,15 +1231,15 @@ int rad_arch_serves_imports(void) {
 }
 
 int rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    return qwen35_exl3::declare(b, meta, ctx);
+    return QWEN35_EXL3_NS::declare(b, meta, ctx);
 }
 
 void rad_arch_step(RadCtx* c, const RadBatch* batch) {
-    qwen35_exl3::step(c, batch);
+    QWEN35_EXL3_NS::step(c, batch);
 }
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out) {
-    return qwen35_exl3::probe(meta, out);
+    return QWEN35_EXL3_NS::probe(meta, out);
 }
 
 } /* extern "C" */
