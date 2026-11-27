@@ -103,7 +103,9 @@ struct Model {
     std::vector<Layer> layers;
 };
 
-static Model g_model[MAX_RANKS];
+/* One Model per instance slot (rad_build_slot at declare, rad_slot in step), so several engines in one
+ * process may serve this plugin at once (rad_arch_multi_instance, below). */
+static Model g_model[MAX_SLOTS];
 
 /* The DFlash2 drafter: qwen35_fp8.cpp's declare_dflash2, unchanged but for what this trunk does not
  * have: no prefetch beside all-reduces (the trunk's exl3i weights are sharded by the loader's plane slices), and
@@ -345,9 +347,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS) return RAD_E_INVAL;
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+        return RAD_E_INVAL;
 
-    Model& m = g_model[ctx->rank];
+    Model& m = g_model[rad_build_slot(ctx)];
     m = Model{};
     Exl3ActScope act_scope(meta);   /* the weights' activation modes (exl3_act.h keys) for decl_exl3_weight */
     m.nm = Names(ctx->scope);
@@ -837,7 +840,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (!c || !batch) return;
     const int rank = rad_rank(c);
     if (rank < 0 || rank >= MAX_RANKS) return;
-    const Model& m = g_model[rank];
+    const Model& m = g_model[rad_slot(c)];
 
     /* An encoder pass runs only the vision tower (RadBatch::enc). */
     if (batch->enc) {
@@ -956,6 +959,14 @@ const char* rad_arch_quant(void) {
  * (rad_arch_serves_imports, rad_builder.h). */
 int rad_arch_serves_imports(void) {
     return 0;
+}
+
+/* Multi-instance, as gemma4_exl3: every per-instance state is in Model, indexed by slot (g_model,
+ * above). The one piece outside it, exl3_act_meta (exl3_dense_op.h), is thread_local and held only
+ * while a declare runs; exl3_test_pins is a test-only switch set before any engine starts. So
+ * several engines may serve this plugin at once. */
+int rad_arch_multi_instance(void) {
+    return 1;
 }
 
 int rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
