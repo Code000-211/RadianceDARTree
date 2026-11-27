@@ -118,6 +118,13 @@ static void test_refusals() {
     { HostOp q = o; q.p[5] = RAD_STR("rate", "2.3"); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_DTYPE) fail("C: rate 2.3 -> DTYPE"); }
     { HostOp q = o; q.p.push_back(RAD_STR("act", "a8g128")); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_DTYPE) fail("C: act a8g128 -> DTYPE"); }
     { HostOp q = o; q.p.push_back(RAD_INT("N_odd", 128)); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_UNSUPPORTED) fail("C: N_odd != N -> UNSUPPORTED"); }
+    { HostOp q = o; q.p[1] = RAD_INT("N", (int64_t)0x100000100);
+      /* 2^32 + 256: N and its half keep the 128s. The parse is asked alone, past every
+       * table check, so nothing but the int32 bound can refuse. */
+      RadArgs a = args_of(q);
+      Exl3iMoeGeom g;
+      if (exl3i_moe_geom_parse(EXL3I_MOE_GATE_UP, a.p, a.n_p, &g) != RAD_E_SHAPE)
+          fail("C: N past int32 -> SHAPE"); }
     { HostOp q = o; q.p.push_back(RAD_STR("glu", "relu")); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_DTYPE) fail("C: glu relu -> DTYPE"); }
     { HostOp q = o; q.p.push_back(RAD_STR("glu", "gelu_tanh")); if (run(q, EXL3I_MOE_GATE_UP) != RAD_OK) fail("C: glu gelu_tanh -> OK"); }
     { HostOp q = o; q.p.push_back(RAD_F64("limit", 10.0));
@@ -419,7 +426,7 @@ int main() {
     std::printf("B invariants: %zu rates (stacked == pointer, one class == two, the h_rot pair, the zero rule)\n",
                 sizeof rates / sizeof rates[0]);
     test_refusals();
-    std::printf("C refusals: 26\n");
+    std::printf("C refusals: 27\n");
     test_glu();
     std::printf("E glu: 2 pinned version 1 calls, silu == absent, gelu_tanh moves h\n");
     for (int m : {64, 40}) { test_limit(m, nullptr); test_limit(m, "gelu_tanh"); }

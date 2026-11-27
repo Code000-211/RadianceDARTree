@@ -320,7 +320,8 @@ static __device__ __forceinline__ void splitk_reduce(v8f (&acc)[NPW], float* lds
 // matrix: WV = 8 MATS / NPW waves of NPW tiles, wave = col_local * SK + ksplit; this lane's row `row` (in the run or
 // not; live = sorted_tok >= 0). The 16-point transform in-lane and over the lane pair, the 8-point over tiles through
 // LDS (8 MATS tiles of 256 floats at `lds`), x 1/sqrt(128), x svh, then
-//   MATS 2 (EPI 1): h = f16(silu(gate) * up), gate rows [0, width), up rows [width, 2 width), f16 [T][y_pitch];
+//   MATS 2 (EPI 1): h = f16(silu(gate) * up), gelu_tanh with p.glu, both sides clipped to p.limit with p.limit > 0,
+//   gate rows [0, width), up rows [width, 2 width), f16 [T][y_pitch];
 //   MATS 1 (EPI 2): y = bf16(...), bf16 [T][y_pitch];
 // a dropped row in the run is written as zeros, rows past the run are not written. Workgroup-wide (two barriers).
 // (epilogue_block follows svh_early below.)
@@ -450,7 +451,7 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
     for (int o = 0; o < OPW; o++) {
       const int t = col_local * OPW + o;
       const int n0 = cb * 128 + 16 * t + 8 * h;
-      if constexpr (MATS == 2) {  // EPI 1: h = f16(silu(gate) * up), gate rows [0, width), up rows [width, 2 width)
+      if constexpr (MATS == 2) {  // EPI 1: h = f16(act(gate) * up), gate rows [0, width), up rows [width, 2 width)
         float g[8], u[8], sg[8], su[8];
         had_tiles(xs, t, lane, g);
         had_tiles(xs + 8 * 256, t, lane, u);
@@ -464,8 +465,17 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
         union { _Float16 hv[8]; v4u u; } out;
 #pragma unroll
         for (int e = 0; e < 8; e++) {
-          const float gv = (g[e] * RS) * sg[e], uv = (u[e] * RS) * su[e];
-          out.hv[e] = live ? (_Float16)((gv * (1.0f / (1.0f + expf(-gv)))) * uv) : (_Float16)0.f;
+          float gv = (g[e] * RS) * sg[e], uv = (u[e] * RS) * su[e];
+          /* swiglu_clamped's clip, before the activation: the gate above only, the up side on both sides. A limit of
+           * 0 skips it, so the bits version 1 and version 2 wrote stand. */
+          if (p.limit > 0.0f) {
+            gv = fminf(gv, p.limit);
+            uv = fminf(fmaxf(uv, -p.limit), p.limit);
+          }
+          /* silu as version 1 wrote it, bit for bit; gelu_tanh as libref's act_gelu_tanh and libr4d's encoder */
+          const float av = p.glu ? 0.5f * gv * (1.0f + tanhf(0.7978845608028654f * (gv + 0.044715f * gv * gv * gv)))
+                                 : gv * (1.0f / (1.0f + expf(-gv)));
+          out.hv[e] = live ? (_Float16)(av * uv) : (_Float16)0.f;
         }
         if (p.h_rot)  // v3 EPI 1: staged, rotated below with down's suh before it is stored
           *(v4u*)((_Float16*)((unsigned char*)lds + kHrotStage) + (lane & 15) * 128 + 16 * t + 8 * h) = out.u;

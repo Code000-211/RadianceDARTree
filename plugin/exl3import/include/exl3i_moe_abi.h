@@ -183,7 +183,8 @@ typedef struct Exl3iMoeGeom {
 /* RAD_OK, or: RAD_E_SCHEMA a required parameter absent; RAD_E_DTYPE a rate, codebook, act or
  * glu this interface does not serve; RAD_E_INVAL h_rot not 0 or 1, glu or limit on down, a limit
  * that is not positive, finite and inside f32; RAD_E_SHAPE
- * K or the output width not a positive multiple of 128, n_expert or top_k < 1, M < 1;
+ * K or the output width not a positive multiple of 128, n_expert or top_k < 1, M < 1, or N, K,
+ * n_expert, top_k or y_cols past int32 (moe.c writes them into int32 launch fields);
  * RAD_E_UNSUPPORTED N_odd / K_odd that differ from N / K. Every implementation parses through
  * this. */
 static inline int exl3i_moe_geom_parse(int op, const RadParam* p, int n_p, Exl3iMoeGeom* g) {
@@ -223,6 +224,8 @@ static inline int exl3i_moe_geom_parse(int op, const RadParam* p, int n_p, Exl3i
     if (g->h_rot != 0 && g->h_rot != 1) return RAD_E_INVAL;
     g->y_cols = op == EXL3I_MOE_GATE_UP ? g->N / 2 : g->N;
     if (g->K < 128 || g->K % 128 || g->N < 128 || g->y_cols % 128 || g->n_expert < 1 || g->top_k < 1) return RAD_E_SHAPE;
+    if (g->N > 0x7FFFFFFF || g->K > 0x7FFFFFFF || g->n_expert > 0x7FFFFFFF || g->top_k > 0x7FFFFFFF ||
+        g->y_cols > 0x7FFFFFFF) return RAD_E_SHAPE;   /* the launch block's fields are int32: refuse, never narrow */
     if (rad_param_geti(p, n_p, "N_odd", g->N) != g->N || rad_param_geti(p, n_p, "K_odd", g->K) != g->K)
         return RAD_E_UNSUPPORTED;
     g->M = rad_param_getdim(p, n_p, "M", 0);

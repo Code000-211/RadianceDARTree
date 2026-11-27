@@ -63,7 +63,7 @@ if(EXL3I_TESTS)
   # The two-pass prefill's host test (tests/exl3i_twopass_host_test.c): the planes' layout, the passes' lane arithmetic, the
   # arena, nt.c / rows.c's dispatch with the device launchers stubbed. No device. With libr4d in the tree it also checks
   # the int8 plane against radiance's own r4d_fp8_frag.h.
-  set(EXL3I_TP_SRC tests/exl3i_twopass_host_test.c tests/exl3i_twopass_ref.c nt.c rows.c rerank.c pin.c
+  set(EXL3I_TP_SRC tests/exl3i_twopass_host_test.c tests/exl3i_twopass_ref.c nt.c rows.c rerank.c pin.c moe.c moe_ref.c
       embed_exl3i.cpp embed_tq.cpp  # rows.c's table lists the two embedding gathers, so their objects link here too
       ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c)
   set(EXL3I_TP_DEFS "")
@@ -146,8 +146,8 @@ if(EXL3I_HIP)
     enable_language(HIP)
   endif()
   rad_add_plugin(exl3i kernels
-    SOURCES rows.c nt.c rerank.c pin.c embed_exl3i.cpp embed_tq.cpp ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
-    HIP_SOURCES exl3i_nt_mad.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
+    SOURCES rows.c nt.c rerank.c pin.c moe.c moe_ref.c embed_exl3i.cpp embed_tq.cpp ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c
+    HIP_SOURCES exl3i_nt_mad.hip exl3i_moe_mad.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip
                 exl3i_rerank.hip embed_exl3i.hip embed_tq.hip
     INCLUDES ${EXL3I_INCLUDES}
     GPU_TARGETS ${EXL3I_TARGETS})
@@ -215,13 +215,19 @@ if(EXL3I_HIP AND EXL3I_TESTS)
   set_source_files_properties(tests/test_rerank.hip PROPERTIES LANGUAGE HIP)
   set_source_files_properties(rerank_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   target_include_directories(test_rerank PRIVATE ${EXL3I_INCLUDES} ${RADIANCE_INCLUDE_DIR})
+  # The routed-expert rows (tests/test_moe.hip): device vs the host reference (moe_ref.c) over synthetic experts, the
+  # bit-exact device invariants, refusals; --bench times them beside exl3i_dense (not a test).
+  add_executable(test_moe tests/test_moe.hip moe_ref.c ${EXL3I_COMMON}/exl3i_decode.c ${EXL3I_COMMON}/exl3_decode.c)
+  set_source_files_properties(tests/test_moe.hip PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(moe_ref.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  target_include_directories(test_moe PRIVATE ${EXL3I_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/tests ${RADIANCE_INCLUDE_DIR})
   add_executable(bench_twopass tests/bench_twopass.hip exl3i_a8_prep.hip exl3i_a8_gemm.hip pin.c)
   set_source_files_properties(tests/bench_twopass.hip PROPERTIES LANGUAGE HIP)
   target_include_directories(bench_twopass PRIVATE ${EXL3I_INCLUDES} ${RADIANCE_INCLUDE_DIR})
   # its copies of the A8 passes (the phases rows) compiled as the plugin's are: the device level, -ffp-contract=off,
   # the VOPD setting (without, CMake's default HIP flags: -O2 and the compiler's VOPD pairing)
   rad_hipify(bench_twopass ${EXL3I_TARGETS})
-  foreach(t test_twopass test_ks test_r16 test_aq test_rerank bench_twopass)
+  foreach(t test_twopass test_ks test_r16 test_aq test_rerank test_moe bench_twopass)
     target_link_libraries(${t} PRIVATE radiance::abi)
     if(EXL3I_DL)
       target_link_libraries(${t} PRIVATE ${EXL3I_DL})
@@ -245,6 +251,8 @@ if(EXL3I_HIP AND EXL3I_TESTS)
   set_tests_properties(exl3i_aq PROPERTIES LABELS "gpu" RESOURCE_LOCK card)
   add_test(NAME exl3i_rerank COMMAND test_rerank $<TARGET_FILE:exl3i> --quick)
   set_tests_properties(exl3i_rerank PROPERTIES LABELS "gpu" RESOURCE_LOCK card TIMEOUT 900)
+  add_test(NAME exl3i_moe COMMAND test_moe $<TARGET_FILE:exl3i>)
+  set_tests_properties(exl3i_moe PROPERTIES LABELS "gpu" RESOURCE_LOCK card TIMEOUT 900)
   # The embedding gathers' device rows against their host rows, bit for bit, and their time at the 27B's table beside
   # embed_tq's (tests/embed_exl3i_gpu_test.hip; label gpu, needs the card).
   add_executable(embed_exl3i_gpu_test tests/embed_exl3i_gpu_test.hip embed_exl3i.hip embed_exl3i.cpp embed_tq.hip
