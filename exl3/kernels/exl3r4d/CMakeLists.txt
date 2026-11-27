@@ -1,11 +1,12 @@
-# exl3r4d -- the gfx1201 kernel library for the EXL3 routed-expert ops (moe_exl3_gate_up, moe_exl3_down and the
+# exl3r4d -- the RDNA4 (gfx12) kernel library for the EXL3 routed-expert ops (moe_exl3_gate_up, moe_exl3_down and the
 # ops in docs/OPS-exl3.md), decode and prefill bands. Built from the repository's top level, or on its own against
 # an installed radiance:
 #
 #   cmake -S kernels/exl3r4d -B build-exl3r4d -DCMAKE_PREFIX_PATH=<radiance install prefix>
 #
 # DEVICE ONLY. The library exists when the radiance found has a device build (RAD_HIP_FOUND), -DRAD_WITH_HIP is
-# not OFF, and the build targets include gfx1201 (rad_plugin_gpu_targets); otherwise it is left out and said so --
+# not OFF, and the build targets include gfx1201, gfx1200 or gfx12-generic (rad_plugin_gpu_targets: the sources
+# compile unchanged for the family target, one object for both chips); otherwise it is left out and said so --
 # a host-only build has nothing for it to serve (its host twin is kernels/exl3ref).
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
@@ -33,11 +34,12 @@ set(EXL3R4D_C_FLAGS -ffp-contract=off -Wall -Wextra)
 
 set(EXL3R4D_HIP OFF)
 if(RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
-  rad_plugin_gpu_targets(EXL3R4D_TARGETS "^gfx1201$")
+  rad_plugin_gpu_targets(EXL3R4D_TARGETS "^gfx12")
   if(EXL3R4D_TARGETS)
     set(EXL3R4D_HIP ON)
   else()
-    message(STATUS "exl3r4d: left out -- this build targets '${RAD_GPU_TARGETS}', and the library is gfx1201 code")
+    message(STATUS "exl3r4d: left out -- this build targets '${RAD_GPU_TARGETS}', and the library is gfx12 code "
+                   "(gfx1200, gfx1201 or gfx12-generic)")
   endif()
 else()
   message(STATUS "exl3r4d: left out -- no device build (RAD_HIP_FOUND=${RAD_HIP_FOUND}, RAD_WITH_HIP=${RAD_WITH_HIP})")
@@ -77,7 +79,7 @@ endif()
 
 # ------------------------------------------------------------------ tests (label gpu)
 # The device rows through the same harness and NumPy transcription as the reference (kernels/exl3ref's
-# exl3ref_run, built with HIP: `--domain device`), within the suite's relative-L2 tolerance. They need a gfx1201
+# exl3ref_run, built with HIP: `--domain device`), within the suite's relative-L2 tolerance. They need a gfx12
 # card; without python3 and numpy the suite exits 77 and ctest reports it skipped. Registered where kernels/exl3ref
 # is part of the same build, which provides the harness.
 if(EXL3R4D_HIP AND TARGET exl3ref_run)

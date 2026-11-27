@@ -1,14 +1,16 @@
-# exl3i -- the gfx1201 kernel library for EXL3-V3's dense linear (exl3i_dense). Built from the repository's top level,
+# exl3i -- the gfx12 kernel library for EXL3-V3's dense linear (exl3i_dense). Built from the repository's top level,
 # or on its own against an installed radiance:
 #
 #   cmake -S plugin/exl3i -B build-exl3i -DCMAKE_PREFIX_PATH=<radiance install prefix>
 #
-# DEVICE ONLY (a device build targeting gfx1201). The kernel is the dense GEMM over the device headers kept in this
-# directory (exl3r4d_common.hip.h, exl3r4d_dev.h, exl3r4d_gemm_fields.h) with the decode a rate policy; the one codebook
-# (mad, the byte-sum GEMV in exl3i_mad.hip.h) compiles as one translation unit (exl3i_nt_mad.hip). The A8 path
-# (exl3i_a8.h: mad with an int8 activation mode, from 512 rows) is one more: its producer passes (exl3i_a8_prep.hip) and
-# its GEMM (exl3i_a8_gemm.hip, radiance's i8a8 prefill tile carried as exl3i_8a8.hip.h), apart because the two device
-# libraries share helper names.
+# DEVICE ONLY (a device build targeting a gfx12 chip: gfx1201, gfx1200 or gfx12-generic; the sources compile unchanged
+# for the family target, so one gfx12-generic object serves the RX 9060 / 9060 XT as well as the RX 9070 / R9700, and
+# the loader takes an exact-chip object first; the measured numbers are gfx1201's). The kernel is the dense GEMM over
+# the device headers kept in this directory (exl3r4d_common.hip.h, exl3r4d_dev.h, exl3r4d_gemm_fields.h) with the decode
+# a rate policy; the one codebook (mad, the byte-sum GEMV in exl3i_mad.hip.h) compiles as one translation unit
+# (exl3i_nt_mad.hip). The A8 path (exl3i_a8.h: mad with an int8 activation mode, from 512 rows) is one more: its
+# producer passes (exl3i_a8_prep.hip) and its GEMM (exl3i_a8_gemm.hip, radiance's i8a8 prefill tile carried as
+# exl3i_8a8.hip.h), apart because the two device libraries share helper names.
 # The token-embedding gathers (embed_exl3i.*, embed_tq.*) are in this
 # library too: their device rows in the HIP build (with their host rows, the references), their host test without a device.
 if(NOT COMMAND rad_add_plugin)
@@ -113,11 +115,12 @@ endif()
 
 set(EXL3I_HIP OFF)
 if(RAD_HIP_FOUND AND NOT (DEFINED RAD_WITH_HIP AND RAD_WITH_HIP STREQUAL "OFF"))
-  rad_plugin_gpu_targets(EXL3I_TARGETS "^gfx1201$")
+  rad_plugin_gpu_targets(EXL3I_TARGETS "^gfx12")
   if(EXL3I_TARGETS)
     set(EXL3I_HIP ON)
   else()
-    message(STATUS "exl3i: left out -- this build targets '${RAD_GPU_TARGETS}', and the library is gfx1201 code")
+    message(STATUS "exl3i: left out -- this build targets '${RAD_GPU_TARGETS}', and the library is gfx12 code "
+                   "(gfx1200, gfx1201 or gfx12-generic)")
   endif()
 else()
   message(STATUS "exl3i: left out -- no device build (RAD_HIP_FOUND=${RAD_HIP_FOUND}, RAD_WITH_HIP=${RAD_WITH_HIP})")
@@ -245,7 +248,7 @@ if(EXL3I_HIP AND EXL3I_TESTS)
   endif()
   add_test(NAME embed_exl3i_gpu_test COMMAND embed_exl3i_gpu_test)
   set_tests_properties(embed_exl3i_gpu_test PROPERTIES LABELS "gpu" RESOURCE_LOCK card)
-  # The device tests are gfx1201 code like the library (the mad GEMV's sudot4 has no form on most
+  # The device tests are gfx12 code like the library (the mad GEMV's sudot4 has no form on most
   # other targets), so they are compiled for the library's targets, not for every target of a tree
   # that also builds for other cards.
   set_target_properties(exl3i_gpu_test test_twopass test_ks test_r16 test_aq test_rerank embed_exl3i_gpu_test
