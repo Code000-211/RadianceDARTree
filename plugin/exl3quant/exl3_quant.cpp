@@ -41,9 +41,11 @@
  *                            ->  mlp.experts.<E>.down_proj   (one expert, K at the expert's width; the
  *                                 qwen4exp architecture's declared MoE containers, the row rule of design
  *                                 3.1: per expert exl3i planes, imported whole like the dense twin)
- * The MTP layer is refused by name, both arms that once read it: the dense mtp.mlp_gate_up /
- * mtp.mlp_down names, and an expert twin at layer = n_layers (blk.<n>.ffn_gate_up_exps.<E> /
- * ffn_down_exps.<E>, once mtp.layers.0.mlp.experts.<E>) -- the routed build serves no drafter.
+ * The MTP layer is imported at both arms that read it: the dense mtp.mlp_gate_up /
+ * mtp.mlp_down names under the head's scope, and an expert twin at layer = n_layers (blk.<n>.
+ * ffn_gate_up_exps.<E> / ffn_down_exps.<E>, the head's own routed experts, once
+ * mtp.layers.0.mlp.experts.<E>) -- the routed build's serial drafter. A layer past the head
+ * stays E_NOTFOUND.
  * The visual tower is skipped: model.visual.* has no mapped recipe weight, nothing asks for it.
  * A routed expert is never rows=r16: the R16 row order is the output head's.
  */
@@ -105,6 +107,7 @@ const DenseRule kDense[] = {
 const DenseRule kMtpRules[] = {
     { "mlp_gate_up", { "mlp.gate_proj", "mlp.up_proj" }, true },
     { "mlp_down", { "mlp.down_proj", nullptr }, false },
+    { "fc", { "fc", nullptr }, false },
 };
 
 void take(Name* out, Name::Kind kind, const DenseRule& r) {
@@ -156,7 +159,7 @@ bool parse_name(const char* s, Name* out) {
         std::strcmp(s + at, ".weight") == 0)
         for (const auto& r : kMtpRules) {
             if (std::strcmp(part, r.name)) continue;
-            take(out, Name::kMtp, r);   /* recognised, refused by name in front_i: the routed build serves no drafter */
+            take(out, Name::kMtp, r);   /* the head's dense feed-forward, under the mtp.layers.0 scope */
             return true;
         }
     return false;
@@ -166,16 +169,18 @@ bool parse_name(const char* s, Name* out) {
 int prefix_for(const char* weight, const Name& nm, exl3::Source* s, char* prefix, size_t n) {
     if (nm.kind == Name::kHead || nm.kind == Name::kEmbed)
         prefix[0] = 0;   /* top-level tensors: lm_head and the full embed_tokens name */
-    else if (nm.kind == Name::kMtp) std::snprintf(prefix, n, "mtp.layers.0");
+    else if (nm.kind == Name::kMtp)
+        std::snprintf(prefix, n,
+                      std::strncmp(nm.part[0], "mlp.", 4) == 0 ? "mtp.layers.0" : "mtp");
     else if (nm.kind == Name::kMoE) {   /* one expert's projections, at the checkpoint's MoE path (design 3.1) */
         if (nm.layer < s->n_layers())
             std::snprintf(prefix, n, "model.language_model.layers.%d.mlp.experts.%lld", nm.layer,
                           nm.expert);
         else if (nm.layer == s->n_layers()) {
-            say(weight, "is the MTP twin of expert " + std::to_string(nm.expert) + " (layer " +
-                        std::to_string(nm.layer) + " = the source's layer count): the MTP layer is not "
-                        "imported, the routed build serves no drafter");
-            return RAD_E_UNSUPPORTED;
+            /* The MTP twin: the head's own routed experts ride the ordinary layer-parallel naming
+             * at the source's layer count. The selection key stays the name, so a
+             * container without an mtp.* block in it simply never carries the row. */
+            std::snprintf(prefix, n, "mtp.layers.0.mlp.experts.%lld", nm.expert);
         }
         else {
             say(weight, "layer " + std::to_string(nm.layer) + " is past the source's " +
@@ -187,9 +192,15 @@ int prefix_for(const char* weight, const Name& nm, exl3::Source* s, char* prefix
     }
     else if (nm.layer < s->n_layers())
         std::snprintf(prefix, n, "model.language_model.layers.%d", nm.layer);
+    else if (nm.layer == s->n_layers())
+        /* The MTP virtual layer: the head's attention and feed-forward names ride the ordinary
+         * naming at the source's layer count, under the head's scope (the twin's
+         * convention). A container without an mtp.* block simply never carries the row. */
+        std::snprintf(prefix, n, "mtp.layers.0");
     else {
         say(weight, "layer " + std::to_string(nm.layer) + " is past the source's " +
-                    std::to_string(s->n_layers()) + " layers");
+                    std::to_string(s->n_layers()) + " layers and its MTP head (layer " +
+                    std::to_string(s->n_layers()) + ")");
         return RAD_E_NOTFOUND;
     }
     return RAD_OK;
@@ -527,10 +538,6 @@ int front_i(const RadParam* o, int n_o, const RadQuantWeight* w, Name* nm, OptsI
     if (!parse_name(w->name, nm)) return RAD_E_UNSUPPORTED;
     if (nm->fused) {
         say(w->name, "ssm_in is served as ssm_qkv beside plain a/b");
-        return RAD_E_UNSUPPORTED;
-    }
-    if (nm->kind == Name::kMtp) {
-        say(w->name, "the MTP layer is not imported: the routed build serves no drafter");
         return RAD_E_UNSUPPORTED;
     }
     if (!read_opts_i(o, n_o, op, &why)) { say(w->name, why); return RAD_E_INVAL; }

@@ -410,6 +410,9 @@ void test_exl3i_mad() {
 
 std::string DIRMOE;
 std::vector<char> TRM_GU[2][4][2], TRM_DN[2][4];   /* [layer][expert] gate | up / down trellises */
+std::vector<char> TRM_MTP_GU[2], TRM_MTP_DN;        /* the MTP twin expert's gate | up / down */
+std::vector<char> TRM_MTP_MLP[3];                   /* the head's dense gate | up | down */
+std::vector<char> TRM_MTP_FC, TRM_MTP_QG;           /* the head's fused fc, and its attention */
 
 /* A routed level in exllamav3's OUTPUT layout (gate and up separate per expert, never
  * stacked, architecture/qwen3_5.py:402-404 at v1.6.3 a3bfbfd): 2 layers, 4 experts, one integer rate K4
@@ -440,9 +443,16 @@ void build_level_moe(std::string* dir) {
     proj_i("model.language_model.layers.0.mlp.shared_expert.up_proj",   256, 128, 64, seed++);
     proj_i("model.language_model.layers.0.mlp.shared_expert.down_proj",  128, 256, 64, seed++);
     /* the MTP twin's experts, present in the level */
-    proj_i("mtp.layers.0.mlp.experts.0.gate_proj", 256, 128, 64, seed++);
-    proj_i("mtp.layers.0.mlp.experts.0.up_proj",   256, 128, 64, seed++);
-    proj_i("mtp.layers.0.mlp.experts.0.down_proj", 128, 256, 64, seed++);
+    TRM_MTP_GU[0] = proj_i("mtp.layers.0.mlp.experts.0.gate_proj", 256, 128, 64, seed++);
+    TRM_MTP_GU[1] = proj_i("mtp.layers.0.mlp.experts.0.up_proj",   256, 128, 64, seed++);
+    TRM_MTP_DN    = proj_i("mtp.layers.0.mlp.experts.0.down_proj", 128, 256, 64, seed++);
+    /* the MTP head's dense feed-forward, under the head's scope (the mtp.mlp_* names) */
+    TRM_MTP_MLP[0] = proj_i("mtp.layers.0.mlp.gate_proj", 256, 128, 64, seed++);
+    TRM_MTP_MLP[1] = proj_i("mtp.layers.0.mlp.up_proj",   256, 128, 64, seed++);
+    TRM_MTP_MLP[2] = proj_i("mtp.layers.0.mlp.down_proj", 128, 256, 64, seed++);
+    /* the head's own attention projection and its fused fc (the virtual layer and the mtp.fc name) */
+    TRM_MTP_QG = proj_i("mtp.layers.0.self_attn.q_proj", 128, 128, 64, seed++);
+    TRM_MTP_FC = proj_i("mtp.fc",                        128, 128, 64, seed++);
     /* the visual tower's tensor, present in the level */
     proj_i("model.visual.blocks.0.mlp.up_proj", 256, 128, 64, seed);
     std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
@@ -544,15 +554,93 @@ void test_exl3i_moe() {
               std::vector<float>(got.begin() + 128 * 256, got.end()) == u,
               "exl3i moe: layer 1 expert 2's own source tiles, not another expert's");
     }
-    /* the refused classes, by name (the twin's tensors are present in the level) */
-    check(enc_i("blk.2.ffn_gate_up_exps.0.weight", 256, 256, o, &e) == RAD_E_UNSUPPORTED,
-          "exl3i moe: the MTP twin at layer 2 (the source's layer count) is refused by name");
-    check(enc_i("blk.2.ffn_down_exps.0.weight", 256, 128, o, &e) == RAD_E_UNSUPPORTED,
-          "exl3i moe: the twin's down is refused by name");
-    check(enc_i("mtp.mlp_gate_up.weight", 256, 256, o, &e) == RAD_E_UNSUPPORTED,
-          "exl3i moe: the dense mtp.mlp_gate_up name is refused (no drafter)");
-    check(enc_i("mtp.mlp_down.weight", 256, 128, o, &e) == RAD_E_UNSUPPORTED,
-          "exl3i moe: the dense mtp.mlp_down name is refused (no drafter)");
+    /* the MTP head imports, both arms. The twin first: layer 2 = the source's layer
+     * count, its experts the head's own routed ones -- the same classes as a trunk expert. */
+    check(enc_i("blk.2.ffn_gate_up_exps.0.weight", 256, 256, o, &e) == RAD_OK &&
+          exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+          m == 64 && cb == EXL3I_CB_MAD && stk == 1 && r == 256 && c == 256,
+          "exl3i moe: the twin at layer = n_layers encodes like a trunk expert (stacked K4)");
+    check(enc_i("blk.2.ffn_down_exps.0.weight", 256, 128, o, &e) == RAD_OK &&
+          exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+          m == 64 && !stk && r == 256 && c == 128,
+          "exl3i moe: the twin's down encodes (plain, K4)");
+    {   /* the twin's own tiles: the resolve lands on the head's expert, not a trunk expert's */
+        std::vector<std::vector<char>> pt;
+        check(quant_i(e, "blk.2.ffn_down_exps.0.weight", 256, 128, o, &pt) == RAD_OK,
+              "exl3i moe: the twin's down imports");
+        Exl3iView v{};
+        v.rows = 256; v.cols = 128; v.m = 64; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pt[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)256 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 256, got.data()) == 0 &&
+              got == what_from_source(TRM_MTP_DN, 128, 256, 64, EXL3I_CB_MAD),
+              "exl3i moe: the twin's down W_hat = the head's expert 0's tiles (mtp.experts.0)");
+    }
+    {   /* the head's dense names, under the head's scope: mtp.mlp_gate_up stacked like the trunk's */
+        check(enc_i("mtp.mlp_gate_up.weight", 256, 256, o, &e) == RAD_OK &&
+              exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+              m == 64 && cb == EXL3I_CB_MAD && stk == 1 && r == 256 && c == 256,
+              "exl3i moe: the head's dense mlp_gate_up encodes (stacked K4)");
+        std::vector<std::vector<char>> pm;
+        check(quant_i(e, "mtp.mlp_gate_up.weight", 256, 256, o, &pm) == RAD_OK,
+              "exl3i moe: the head's dense mlp_gate_up imports");
+        const auto g = what_from_source(TRM_MTP_MLP[0], 256, 128, 64, EXL3I_CB_MAD);
+        const auto u = what_from_source(TRM_MTP_MLP[1], 256, 128, 64, EXL3I_CB_MAD);
+        Exl3iView v{};
+        v.rows = 256; v.cols = 256; v.m = 64; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pm[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)256 * 256);
+        check(exl3i_decode_what_rows(&v, 0, 256, got.data()) == 0 &&
+              std::vector<float>(got.begin(), got.begin() + 128 * 256) == g &&
+              std::vector<float>(got.begin() + 128 * 256, got.end()) == u,
+              "exl3i moe: the head's own gate rows then up rows, the head's dense tiles");
+        check(enc_i("mtp.mlp_down.weight", 256, 128, o, &e) == RAD_OK &&
+              exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+              m == 64 && !stk && r == 256 && c == 128,
+              "exl3i moe: the head's dense mlp_down encodes (plain, K4)");
+        std::vector<std::vector<char>> pn;
+        check(quant_i(e, "mtp.mlp_down.weight", 256, 128, o, &pn) == RAD_OK,
+              "exl3i moe: the head's dense mlp_down imports");
+        Exl3iView w{};
+        w.rows = 256; w.cols = 128; w.m = 64; w.cb = EXL3I_CB_MAD;
+        w.record = reinterpret_cast<const uint32_t*>(pn[EXL3I_PLANE_RECORD].data());
+        std::vector<float> gotn((size_t)256 * 128);
+        check(exl3i_decode_what_rows(&w, 0, 256, gotn.data()) == 0 &&
+              gotn == what_from_source(TRM_MTP_MLP[2], 128, 256, 64, EXL3I_CB_MAD),
+              "exl3i moe: the head's dense down W_hat = the head's own tiles");
+    }
+    {   /* the head's attention rides the ordinary naming at the virtual layer */
+        check(enc_i("blk.2.attn_qg.weight", 128, 128, o, &e) == RAD_OK &&
+              exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+              m == 64 && cb == EXL3I_CB_MAD && !stk && r == 128 && c == 128,
+              "exl3i moe: the head's attn_qg at layer = n_layers encodes (the virtual layer)");
+        std::vector<std::vector<char>> pq;
+        check(quant_i(e, "blk.2.attn_qg.weight", 128, 128, o, &pq) == RAD_OK,
+              "exl3i moe: the head's attn_qg imports");
+        Exl3iView v{};
+        v.rows = 128; v.cols = 128; v.m = 64; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pq[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)128 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 &&
+              got == what_from_source(TRM_MTP_QG, 128, 128, 64, EXL3I_CB_MAD),
+              "exl3i moe: the head's q_proj tiles, under the head's scope");
+    }
+    {   /* the head's fused fc, at the head's root, on the mtp.fc name */
+        check(enc_i("mtp.fc.weight", 128, 128, o, &e) == RAD_OK &&
+              exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+              m == 64 && cb == EXL3I_CB_MAD && !stk && r == 128 && c == 128,
+              "exl3i moe: the head's fc encodes (the mtp.fc name, the head's root)");
+        std::vector<std::vector<char>> pf;
+        check(quant_i(e, "mtp.fc.weight", 128, 128, o, &pf) == RAD_OK,
+              "exl3i moe: the head's fc imports");
+        Exl3iView v{};
+        v.rows = 128; v.cols = 128; v.m = 64; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pf[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)128 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 128, got.data()) == 0 &&
+              got == what_from_source(TRM_MTP_FC, 128, 128, 64, EXL3I_CB_MAD),
+              "exl3i moe: the head's fc W_hat = its own tiles (mtp.fc, not the scope of layers.0)");
+    }
     check(enc_i("blk.3.ffn_gate_up_exps.0.weight", 256, 256, o, &e) == RAD_E_NOTFOUND,
           "exl3i moe: layer 3 is past the source and its head (E_NOTFOUND, unchanged)");
     check(enc_i("blk.0.visual_proj.weight", 256, 128, o, &e) == RAD_E_UNSUPPORTED,
