@@ -376,6 +376,10 @@ public:
     RadBuildCtx  ctx{};
     RadModelMeta meta{};
 
+    /* --control-vector-slots: hc_project's switch carries direction offsets, which the op oracle
+     * cannot follow (Ctx::oracle_before). Set by the engine after declare. */
+    bool cvec_slots = false;
+
     /* The step's logits buffer (rad_declare_logits). Zero when the plugin declared none, as an
      * encoder-only or embedding-only plugin does; the engine refuses to serve such a program at
      * startup. */
@@ -757,6 +761,14 @@ struct Request {
      * keys on the uid, so a reload under the same name starts cold. */
     int32_t              lora_slot = -1;
     uint64_t             lora_uid = 0;
+    /* With --control-vector-slots, which slot's directions a projected request
+     * (SamplingParams::use_control_vector) takes (core/cvec.h, CvecSlots::Lease): the first
+     * element of its block in the table, the hash of the block's bytes, which keys its
+     * prefix-cache blocks, and the claim that keeps the block from being written. The scheduler
+     * drops the claim when it closes the request; the salt stays. All zero without slots. */
+    int32_t              cvec_offset = 0;
+    uint64_t             cvec_salt = 0;
+    std::shared_ptr<void> cvec_hold;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;
@@ -1012,6 +1024,12 @@ struct Config {
      * default on. The graph is declared once, so this flag is the deployment's only decision about
      * whether the op exists at all; the value names the startup switch. */
     std::string control_vector = "disabled";
+    /* --control-vector was given: without it, --control-vector-slots turns the feature on with
+     * the default off. */
+    bool control_vector_given = false;
+    /* --control-vector-slots: 0 is the one vector found at startup; N holds N vectors on each
+     * card, uploaded and replaced while serving (core/cvec.h, CvecSlots). */
+    int control_vector_slots = 0;
     /* --control-vector-variant NAME: a second name for this model, listed as MODEL:NAME the way an
      * adapter is, whose requests run with the vector on whatever the default; the model's own name
      * keeps the default. Empty -- the default -- lists nothing, so a deployment that does not pick

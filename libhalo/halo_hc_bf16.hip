@@ -314,16 +314,22 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
  * row whose `on` flag is 1 -- llama.cpp's `--cvec-mode project`, issued after a layer's write into
  * the stream. ONE direction for every stream: the dot is per stream, against the same v. One
  * workgroup per (row, stream), and a zero flag is not read and not written, so an unprojected
- * request's stream is the stock model's. */
+ * request's stream is the stock model's.
+ *
+ * A nonzero flag also names the row's direction, the n floats at v + (flag - 1): 1 is `v` itself,
+ * and with control-vector slots each row of one launch reads its own slot's block of the table. */
 __global__ __launch_bounds__(kThreads)
 void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
                        const int32_t* __restrict__ on, long rows, long n, long hrow, float scale) {
     const long r = blockIdx.y;
-    if (r >= rows || on[r] == 0) return;   /* a row's switch: the whole workgroup takes it */
+    if (r >= rows) return;
+    const int32_t sw = on[r];
+    if (sw == 0) return;                   /* a row's switch: the whole workgroup takes it */
     unsigned short* hp = h + r * hrow + (long)blockIdx.x * n;
+    const float* __restrict__ d = v + (sw - 1);      /* this row's direction */
 
     float acc = 0.0f;
-    for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * v[i];
+    for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
     /* A wave sums itself and the waves meet in LDS, at kWave 32: the shuttle is the wave's own
      * width here, not the 64 a 64-wide __shfl_down would assume but gfx12 does not run. */
     __shared__ float s_g[kWaves];
@@ -338,7 +344,7 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
     __syncthreads();
 
     const float g = s_g[0];
-    for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * v[i]);
+    for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
 }
 
 /* A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but

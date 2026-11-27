@@ -228,6 +228,19 @@ public:
     bool cvec_loaded() const { return cvec_.loaded(); }
     bool cvec_default_on() const { return cvec_default_.load(); }
     void set_cvec_default(bool on) { cvec_default_.store(on); }
+    /* --control-vector-slots (core/cvec.h, CvecSlots). With slots a request resolves the name it
+     * wants to a claim before it is submitted; the admin calls change what a name holds, from any
+     * thread but the step loop's, and return what CvecSlots returns (RAD_E_STATE also for a
+     * parked or stopping engine, nothing written). */
+    bool cvec_slotted() const { return cvec_slots_ != nullptr; }
+    int  cvec_acquire(const std::string& name, CvecSlots::Lease* out, std::string* err);
+    std::string cvec_list_json() const;
+    int  cvec_upload_bytes(const std::string& name, std::vector<uint8_t> bytes,
+                           const CvecTune& tune, std::string* err);
+    int  cvec_upload_path(const std::string& name, const std::string& path, const CvecTune& tune,
+                          std::string* err);
+    int  cvec_retune(const std::string& name, const CvecTune& tune, std::string* err);
+    int  cvec_remove(const std::string& name, std::string* err);
     /* {available, default, mode, first, last, n_embd, n_layers, scale, file} for /stats, the
      * admin route and the dashboard. */
     std::string cvec_json() const;
@@ -1001,6 +1014,17 @@ private:
      * reused by a step that would compute different hidden states from the same tokens. */
     ControlVector                  cvec_;
     std::vector<RadControlVector>  cvec_views_;
+    /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
+     * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
+    std::unique_ptr<CvecSlots>     cvec_slots_;
+    int  cvec_slots_bringup(const std::string& file, const std::string& tried);
+    int  cvec_write(int slot, const std::vector<float>& rows, std::string* err);
+    int  cvec_copy(int slot, const std::vector<float>& rows, std::string* err);
+    CvecSlots::Writer cvec_writer() {
+        return [this](int slot, const std::vector<float>& rows, std::string* err) {
+            return cvec_write(slot, rows, err);
+        };
+    }
     uint64_t                       cvec_salt_ = 0;
     /* Runtime default for requests that name no choice (flippable through
      * POST /admin/control-vector). Atomic: the server's admin thread writes it while

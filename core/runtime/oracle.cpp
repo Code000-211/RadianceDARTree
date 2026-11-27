@@ -90,6 +90,7 @@ struct Ctx::OracleState {
     double  tol = 2e-2;
     int64_t checked = 0, skipped_nohost = 0;
     bool    said_nohost = false;
+    bool    said_cvec = false;
     /* Reference host plans resolved for bands another library's host row won, keyed by
      * (op << 16) | band, -1 for a band the reference library does not serve. Deques: an
      * IssuePlan's parameters point into its Resolved's geometry. */
@@ -814,6 +815,18 @@ const IssuePlan* Ctx::oracle_reference(rad_op h, int band) {
 /* The entry point issue() calls. Returns the host plan to check against, or null. */
 const IssuePlan* Ctx::oracle_before(rad_op h, int band, int n_opd) {
     if (!oracle_ || !oracle_arm(h)) return nullptr;
+    /* With control-vector slots hc_project's switch names a direction past the [n] `v` operand
+     * (RAD_KERNEL_CAP_CVEC_ROW_OFFSET), which a copy of the declared extents does not hold: the
+     * host kernel would read outside it. Repeat mode runs the device kernel on the device
+     * operands and is unaffected. */
+    if (!oracle_->repeat && program_ && program_->cvec_slots && plans_[h].info->op == "hc_project") {
+        if (!oracle_->said_cvec) {
+            oracle_->said_cvec = true;
+            RAD_WARN("oracle: op 'hc_project' is NOT CHECKED with --control-vector-slots: a row "
+                     "reads its direction past the operand the oracle copies.");
+        }
+        return nullptr;
+    }
     oracle_size(h, n_opd);
     if (oracle_->repeat) {
         for (int i = 0; i < n_opd; ++i)

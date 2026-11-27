@@ -101,7 +101,9 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
     std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
     for (int64_t i = 0; i < in.n_seq; ++i) {
         const StepEntry& e = in.plan->e[(size_t) i];
-        const int32_t on = (e.req && e.req->sp.use_control_vector) ? 1 : 0;
+        /* 1 + the request's slot offset (RAD_KERNEL_CAP_CVEC_ROW_OFFSET); 1 without slots. */
+        const int32_t on =
+            (e.req && e.req->sp.use_control_vector) ? 1 + e.req->cvec_offset : 0;
         const int64_t b = in.cu_seqlens[i], end = in.cu_seqlens[i + 1];
         for (int64_t k = b; k < end && k < in.n_tok; ++k) out[k] = on;
     }
@@ -120,8 +122,8 @@ static const DeriveRow g_rows[] = {
     { "state_chunk_seq",    d_state_chunk_seq,
       "[n_chunks] the sequence each chunk belongs to" },
     { "projection_on_rows", d_projection_on_rows,
-      "[n_tok] 1 where this token's request applies the loaded control vector, 0 for the stock "
-      "model" },
+      "[n_tok] 0 for the stock model; else this token's request applies a control vector, and the "
+      "value is 1 plus the element offset of its slot's directions (1 without slots)" },
 };
 
 int derive_index(const char* name) {

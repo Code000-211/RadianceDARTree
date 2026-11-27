@@ -489,6 +489,12 @@ typedef struct RadKernelInfo {
 
 /* This row's launch grid can depend on live seqused during prefill. */
 #define RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT (1ull << 0)
+/* An `hc_project` row that reads its switch as a direction offset: a row with `on` != 0 projects
+ * along the n elements at `v + (on - 1)`, `v` being contiguous f32, so one launch serves rows that
+ * each name a direction of a table (control-vector slots). `on` == 1 is the plain switch. The core
+ * refuses --control-vector-slots over a row without this flag, which would project every such row
+ * along `v` itself. */
+#define RAD_KERNEL_CAP_CVEC_ROW_OFFSET (1ull << 1)
 
 /* ================================================================== kernel plugin exports */
 /* Every kernel plugin exports the whole set. The first plugin in hierarchy order to declare an op

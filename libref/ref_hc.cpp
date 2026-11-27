@@ -270,7 +270,10 @@ int ref_hc_write(const RadArgs* a, RadStream) {
  * one without it -- the table's VRAM moves the expert/KV plan -- but that is placement, not this
  * op.)
  *
- * `on` is an int32 per row (core derive.cpp's `projection_on_rows`); the direction is f32. */
+ * `on` is an int32 per row (core derive.cpp's `projection_on_rows`); the direction is f32. A
+ * nonzero `on` also names the row's direction: the n elements at `v + (on - 1)`, so 1 is `v`
+ * itself and, with control-vector slots, each row reads its own slot's block of the table `v`
+ * points into (contiguous f32 then). */
 int ref_hc_project(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor* h  = &a->t[0];
@@ -293,9 +296,11 @@ int ref_hc_project(const RadArgs* a, RadStream) {
     REF_PAR_FOR(rows * hc)
     for (int64_t k = 0; k < rows * hc; ++k) {
         const int64_t r = k / hc, c = k % hc;
-        if (ld_int(on->dtype, on->data, offlin(on, r)) == 0) continue;
+        const int64_t sw = ld_int(on->dtype, on->data, offlin(on, r));
+        if (sw == 0) continue;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
-        const int64_t vb = rowoff(v, 0, n), vl = laststride(v);
+        const int64_t vl = laststride(v);
+        const int64_t vb = rowoff(v, 0, n) + (sw - 1);   /* this row's direction */
         double acc = 0.0;
         for (int64_t i = 0; i < n; ++i)
             acc += (double) ldt(h, hb + (c * n + i) * hs) * (double) ldt(v, vb + i * vl);

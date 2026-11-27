@@ -99,6 +99,9 @@ struct OaiRequest {
     /* `control_vector`, tri-state: -1 not sent (the deployment's runtime default applies), 0 the
      * stock model, 1 the loaded control vector. A deployment with no vector refuses 1. */
     int             control_vector = -1;
+    /* With control-vector slots, the slot a string `control_vector` named (then the field above
+     * is 1); "" for the booleans. */
+    std::string     control_vector_name;
     int32_t         max_tokens = 0;
     std::vector<std::string> stop;
     /* How many of `stop` the client sent; the rest are the chat format's end-of-turn markers.
@@ -203,6 +206,8 @@ struct OaiLimits {
     bool        allow_video = false;
     bool        allow_audio = false;
     bool        supports_logprobs = false;
+    /* --control-vector-slots: `control_vector` may also be a slot's name. */
+    bool        control_vector_names = false;
 
     /* The deployment's default reasoning effort; empty uses the template's own default. Needed
      * because a template's default is not always servable: Qwen3.8's is `xhigh`, which on a
@@ -343,8 +348,11 @@ int parse_completion_request(const std::string& body, const OaiDeps& d, const Oa
  * fields are served (vet_keys), and the sampling and stream fields parse. A fleet runs it before it
  * waits for a parked or cold model to load, so a request the model would refuse is answered with
  * the same 4xx whether or not the model is resident, and does not wake it. The model's own limits
- * (n, stops, the context) are not applied here; its server applies them when it parses. */
-int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError* err);
+ * (n, stops, the context) are not applied here; its server applies them when it parses.
+ * `control_vector_names`: the model is configured with control-vector slots, so a string
+ * `control_vector` is for its server to judge. */
+int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError* err,
+                     bool control_vector_names = false);
 /* A media part's bytes out of a data: URL; any other URL is refused, never fetched. */
 int decode_media_url(const std::string& url, const std::string& field,
                      std::vector<uint8_t>* out, ApiError* err);

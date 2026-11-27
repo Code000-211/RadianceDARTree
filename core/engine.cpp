@@ -1470,6 +1470,7 @@ int Engine::fail_loop(int st) {
     wake_hold();
     if (barrier_) barrier_->abort();
     sched_.shutdown("the engine stopped on an error and is not serving", st < 0 ? st : RAD_E_STATE);
+    if (cvec_slots_) cvec_slots_->close();
     loop_status_.store(st < 0 ? st : RAD_E_STATE, std::memory_order_release);
     return st;
 }
@@ -3180,6 +3181,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     stopping_.store(true, std::memory_order_release);
     wake_hold();
     barrier_->abort();
+    if (cvec_slots_) cvec_slots_->close();
     /* A step loop that does not come back holds its cards and every model waiting for them, and
      * only a restart can free them, so past five minutes the process exits as for a GPU fault. */
     for (int t = 0; !stepped.load(std::memory_order_acquire); ++t) {
@@ -3218,6 +3220,118 @@ bool Engine::state_slots_of(uint64_t seq, std::vector<int32_t>* out) const {
 }
 
 /* ------------------------------------------------------------------ the HTTP frontend */
+int Engine::cvec_acquire(const std::string& name, CvecSlots::Lease* out, std::string* err) {
+    if (!cvec_slots_) {
+        if (err) *err = "this deployment has no control-vector slots";
+        return RAD_E_UNSUPPORTED;
+    }
+    return cvec_slots_->acquire(name, out, err);
+}
+
+/* One rank at a time, each on a stream of its own, as lora_copy. The host copies a park keeps of
+ * the table no longer describe it once it is written, so they are dropped on both sides of the
+ * write. Only RAD_OK or RAD_E_DEVICE: a failure may leave the block part written. */
+int Engine::cvec_copy(int slot, const std::vector<float>& rows, std::string* err) {
+    const int64_t bytes = (int64_t)rows.size() * (int64_t)sizeof(float);
+    for (const auto& r : ranks_) {
+        const size_t ri = (size_t)r->index;
+        const float* dir = ri < cvec_views_.size() ? cvec_views_[ri].dir : nullptr;
+        if (!dir || rad_dev_set(r->device) < 0) {
+            *err = fmt("rank %zu: no control-vector table to write", ri);
+            return RAD_E_DEVICE;
+        }
+        float* dst = const_cast<float*>(dir) + (size_t)slot * rows.size();
+        RadStream st{};
+        if (rad_stream_create(&st, 0) < 0) {
+            *err = fmt("rank %zu: no copy stream", ri);
+            return RAD_E_DEVICE;
+        }
+        dev_page_invalidate(dst, bytes);
+        int rc = rad_memcpy_async(dst, rows.data(), bytes, st);
+        const int sy = rad_stream_sync(st);
+        rad_stream_destroy(st);
+        dev_page_invalidate(dst, bytes);
+        if (rc < 0 || sy < 0) {
+            *err = fmt("rank %zu: the copy into control-vector slot %d failed: %s", ri, slot,
+                       rad_dev_last_error());
+            return RAD_E_DEVICE;
+        }
+    }
+    std::copy(rows.begin(), rows.end(), cvec_.dir.begin() + (size_t)slot * rows.size());
+    return RAD_OK;
+}
+
+int Engine::cvec_write(int slot, const std::vector<float>& rows, std::string* err) {
+    /* A step loop that is parked, or resting for a park, sleeps and would never run the copy; a
+     * parked model's memory is off the card too. One that is stopping may not pass another step. */
+    if (parked() || hold_req_.load(std::memory_order_acquire)) {
+        *err = "the model is parked or parking; retry once a request has woken it";
+        return RAD_E_STATE;
+    }
+    if (stopping() || !serving()) {
+        *err = "the engine is not serving; nothing was written";
+        return RAD_E_STATE;
+    }
+    bool touched = false;
+    const int rc = run_quiet([&]() -> int {
+        touched = true;
+        return cvec_copy(slot, rows, err);
+    });
+    if (rc < 0 && !touched) {
+        *err = "the engine is stopping or its device fence failed; nothing was written";
+        return RAD_E_STATE;
+    }
+    return rc;
+}
+
+std::string Engine::cvec_list_json() const {
+    if (!cvec_slots_) return "{}";
+    Json o = Json::parse(cvec_slots_->json());
+    o["default"] = cvec_default_.load();
+    return o.dump();
+}
+
+int Engine::cvec_upload_bytes(const std::string& name, std::vector<uint8_t> bytes,
+                              const CvecTune& tune, std::string* err) {
+    if (!cvec_slots_) { *err = "this deployment has no control-vector slots"; return RAD_E_UNSUPPORTED; }
+    ControlVector cv;
+    RAD_TRY(control_vector_load_bytes(std::move(bytes), "upload '" + name + "'",
+                                      cvec_slots_->arch(), cvec_slots_->n_embd(),
+                                      cvec_slots_->n_layers(), &cv, err, tune));
+    const int rc = cvec_slots_->install(name, cv, cvec_writer(), err);
+    if (rc == RAD_OK)
+        RAD_INFO("control vectors: '%s' uploaded: layers %d..%d, strength %.3f", name.c_str(),
+                 cv.first, cv.last, (double)cv.user_scale);
+    return rc;
+}
+
+int Engine::cvec_upload_path(const std::string& name, const std::string& path,
+                             const CvecTune& tune, std::string* err) {
+    if (!cvec_slots_) { *err = "this deployment has no control-vector slots"; return RAD_E_UNSUPPORTED; }
+    ControlVector cv;
+    RAD_TRY(control_vector_load_upload(path, cvec_slots_->arch(), cvec_slots_->n_embd(),
+                                       cvec_slots_->n_layers(), &cv, err, tune));
+    const int rc = cvec_slots_->install(name, cv, cvec_writer(), err);
+    if (rc == RAD_OK)
+        RAD_INFO("control vectors: '%s' loaded from %s: layers %d..%d, strength %.3f",
+                 name.c_str(), path.c_str(), cv.first, cv.last, (double)cv.user_scale);
+    return rc;
+}
+
+int Engine::cvec_retune(const std::string& name, const CvecTune& tune, std::string* err) {
+    if (!cvec_slots_) { *err = "this deployment has no control-vector slots"; return RAD_E_UNSUPPORTED; }
+    const int rc = cvec_slots_->retune(name, tune, cvec_writer(), err);
+    if (rc == RAD_OK) RAD_INFO("control vectors: '%s' re-tuned", name.c_str());
+    return rc;
+}
+
+int Engine::cvec_remove(const std::string& name, std::string* err) {
+    if (!cvec_slots_) { *err = "this deployment has no control-vector slots"; return RAD_E_UNSUPPORTED; }
+    const int rc = cvec_slots_->remove(name, err, &cvec_default_);
+    if (rc == RAD_OK) RAD_INFO("control vectors: '%s' deleted", name.c_str());
+    return rc;
+}
+
 /* The control vector, for /stats and /server_info. `available` is
  * what a client should test before sending the field: without a loaded vector a request that asks
  * for it is refused, so a UI can hide the control rather than offer a switch that fails. */
@@ -3235,6 +3349,25 @@ std::string Engine::cvec_json() const {
         o["n_layers"] = cvec_.n_layers;
         o["scale"]   = cvec_.user_scale;
         o["file"]    = cvec_.path;
+        if (cvec_slots_) {
+            /* The range, strength and file are the default slot's; zero and "" while it holds
+             * nothing, so the keys a client reads are always there. */
+            o["first"] = 0;
+            o["last"] = 0;
+            o["scale"] = 0.0;
+            o["file"] = "";
+            o["slots"] = cvec_slots_->size();
+            o["default_name"] = kCvecDefaultSlot;
+            int first = 0, last = 0;
+            float strength = 0.0f;
+            std::string source;
+            if (cvec_slots_->info(kCvecDefaultSlot, &first, &last, &strength, &source)) {
+                o["first"] = first;
+                o["last"] = last;
+                o["scale"] = strength;
+                o["file"] = source;
+            }
+        }
         o["mode"]    = "project";
     }
     return o.dump();
@@ -3727,6 +3860,27 @@ int Engine::run_server() {
         d.control_vector.get_default = [this] { return cvec_default_on(); };
         d.control_vector.set_default = [this](bool on) { set_cvec_default(on); };
         d.control_vector.json        = [this] { return cvec_json(); };
+        if (cvec_slotted()) {
+            d.control_vector.acquire = [this](const std::string& n, CvecSlots::Lease* l,
+                                              std::string* e) { return cvec_acquire(n, l, e); };
+            d.control_vector.enable_default = [this](std::string* e) {
+                return cvec_slots_->enable_default(&cvec_default_, e);
+            };
+            d.control_vector.list    = [this] { return cvec_list_json(); };
+            d.control_vector.upload  = [this](const std::string& n, std::vector<uint8_t> b,
+                                              const CvecTune& t, std::string* e) {
+                return cvec_upload_bytes(n, std::move(b), t, e);
+            };
+            d.control_vector.upload_path = [this](const std::string& n, const std::string& p,
+                                                  const CvecTune& t, std::string* e) {
+                return cvec_upload_path(n, p, t, e);
+            };
+            d.control_vector.retune  = [this](const std::string& n, const CvecTune& t,
+                                              std::string* e) { return cvec_retune(n, t, e); };
+            d.control_vector.remove  = [this](const std::string& n, std::string* e) {
+                return cvec_remove(n, e);
+            };
+        }
     }
 
     /* An embedding model serves /v1/embeddings and no chat. Its named prompts are the checkpoint's
@@ -4660,6 +4814,9 @@ int Engine::run_server() {
     /* Startup ends here; a quiet server from now on is an idle one. */
     startup_watch_.reset();
     srv.note_ready(startup_begin_ns_);
+    /* With slots the upload that woke this model runs as soon as the front opens, and writes only
+     * while the engine is serving. */
+    if (cvec_slots_) serving_.store(true, std::memory_order_release);
     front_->attach(cfg_.served_model_name, front_aliases_, &srv);
     serving_.store(true, std::memory_order_release);
     RAD_INFO("model %s: ready", cfg_.served_model_name.c_str());

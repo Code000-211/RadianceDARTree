@@ -6,6 +6,7 @@
 #include "rad_core.h"
 #include "sched/draft_depth.h"   /* the --draft-depth-load lists */
 #include "kld.h"
+#include "cvec.h"
 #include "format/rope_override.h"
 #include "sample/host_ref.h"
 #include "server/oai.h"
@@ -168,6 +169,12 @@ static const Flag g_flags[] = {
     "                                    disabled -- the default, also with no flag at all -- loads\n"
     "                                    nothing: no projection op is declared, and a request that\n"
     "                                    asks for the vector is refused" },
+    { "--control-vector-slots", "N",    "hold N control vectors (1..64; 0, the default: one, found\n"
+    "                                    at startup), uploaded, re-tuned and deleted while serving\n"
+    "                                    (/admin/control-vectors); a request's `control_vector` names\n"
+    "                                    one. A file found at startup fills the slot `default`.\n"
+    "                                    Implies --control-vector off. Uploads are not kept across\n"
+    "                                    a restart or an unload" },
     { "--control-vector-variant", "NAME", "list MODEL:NAME, a name of this model whose\n"
     "                                    requests run with the control vector on; the model's\n"
     "                                    own name keeps --control-vector's default. Needs\n"
@@ -951,7 +958,9 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
             c->control_vector = v;
+            c->control_vector_given = true;
         }
+        else if (S("--control-vector-slots")) { if (!num(0, kCvecMaxSlots, &c->control_vector_slots)) return RAD_E_INVAL; }
         else if (S("--control-vector-variant")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (!fleet::valid_name(v)) {
@@ -1588,6 +1597,15 @@ int config_parse(int argc, char** argv, Config* c) {
         RAD_ERR("--calib-corpus records into --calib-dir; give one");
         return RAD_E_INVAL;
     }
+    if (c->control_vector_slots > 0 && c->control_vector == "disabled") {
+        if (c->control_vector_given) {
+            RAD_ERR("--control-vector-slots %d with --control-vector disabled: disabled loads "
+                    "nothing, so there would be no slots; say off or on, or leave the flag out",
+                    c->control_vector_slots);
+            return RAD_E_INVAL;
+        }
+        c->control_vector = "off";
+    }
     if (!c->control_vector_variant.empty()) {
         if (c->control_vector == "disabled") {
             RAD_ERR("--control-vector-variant needs --control-vector off or on: with no vector "
@@ -1884,6 +1902,9 @@ const ShowRow kShow[] = {
     { "--control-vector",     [](const Config& c) { return c.control_vector; } },
     { "--control-vector-variant", [](const Config& c) {
           return or_none(c.control_vector_variant, "none: no variant listed"); } },
+    { "--control-vector-slots", [](const Config& c) {
+          return c.control_vector_slots > 0 ? num(c.control_vector_slots)
+                                            : std::string("0 (one vector, found at startup)"); } },
     { "--deterministic",      [](const Config& c) { return onoff(c.deterministic); } },
     { "--checkpoint-interval", [](const Config& c) { return num(c.checkpoint_interval); } },
     { "--prefill-span",       [](const Config& c) { return num(c.prefill_span); } },

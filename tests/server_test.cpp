@@ -5,6 +5,7 @@
  * streaming wire format deterministic. No port is bound; transport_test.cpp covers the socket.
  */
 #include "server_fakes.h"
+#include "cpp-httplib/httplib.h"
 #include "rad_plugin.h"
 
 #include "lora/slots.h"
@@ -7069,6 +7070,296 @@ TEST(rerank_pair_context_includes_prefixes_and_accepts_the_exact_boundary) {
         f.sched.join_all();
     }
     CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+/* ------------------------------------------------------------------ control-vector slots */
+namespace {
+
+HttpResponse cvec_chat(Fixture& f, const std::string& field) {
+    HttpResponse r = f.post("/v1/chat/completions",
+                            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4)" +
+                                (field.empty() ? field : "," + field) + "}");
+    if (r.streaming()) drain(r);
+    f.sched.join_all();
+    return r;
+}
+
+HttpRequest cvec_admin(const char* method, const std::string& path, const std::string& body = "",
+                       const char* type = "application/json") {
+    HttpRequest q;
+    q.method = method;
+    q.path = path;
+    q.body = body;
+    if (type) q.headers["Content-Type"] = type;
+    return q;
+}
+
+}  /* namespace */
+
+TEST(without_slots_the_control_vector_field_takes_no_name) {
+    Fixture f(Fixture::Tweak{ [](ServerOptions&, Deps& d) {
+        d.control_vector.available   = [] { return true; };
+        d.control_vector.get_default = [] { return false; };
+    } });
+    const HttpResponse r = cvec_chat(f, R"("control_vector":"default")");
+    CHECK_EQ(r.status, 400);
+    CHECK(r.body.find("expected a boolean") != std::string::npos);
+    CHECK_EQ(f.get("/admin/control-vectors").status, 404);
+    CHECK(f.sched.seen.empty());
+}
+
+TEST(a_request_runs_with_the_slot_it_names_and_holds_it) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+        o.control_vector_variant = "uncensored";
+        cv.wire(d);
+    } });
+    const auto last = [&f] { return f.sched.seen.back(); };
+
+    CHECK_EQ(cvec_chat(f, "").status, 200);                          /* default off */
+    CHECK(!last().sp.use_control_vector);
+    CHECK(!last().cvec_hold);
+    CHECK_EQ(cvec_chat(f, R"("control_vector":false)").status, 200);
+    CHECK_EQ(cv.claims, 0);
+
+    CHECK_EQ(cvec_chat(f, R"("control_vector":true)").status, 200);
+    const Request def = last();
+    CHECK(def.sp.use_control_vector);
+    CHECK_EQ(def.cvec_offset, 0);
+    CHECK(def.cvec_salt != 0);
+    CHECK(def.cvec_hold != nullptr);
+
+    CHECK_EQ(cvec_chat(f, R"("control_vector":"b")").status, 200);
+    CHECK(last().sp.use_control_vector);
+    CHECK_EQ(last().cvec_offset, 32);
+    CHECK(last().cvec_salt != 0 && last().cvec_salt != def.cvec_salt);
+
+    CHECK_EQ(cvec_chat(f, R"("model":"uncensored")").status, 200);   /* the variant: default */
+    CHECK_EQ(last().cvec_offset, 0);
+    CHECK_EQ(last().cvec_salt, def.cvec_salt);
+    cv.def = true;
+    CHECK_EQ(cvec_chat(f, "").status, 200);                          /* the runtime default */
+    CHECK_EQ(last().cvec_salt, def.cvec_salt);
+
+    /* `n` choices share one claim, given back when the requests are gone. */
+    f.sched.seen.clear();
+    CHECK_EQ(cvec_chat(f, R"("control_vector":"b","n":3)").status, 200);
+    CHECK_EQ(f.sched.seen.size(), (size_t)3);
+    CHECK_EQ(cv.slots.in_use("b"), 1);
+    f.sched.seen.clear();
+    CHECK_EQ(cv.slots.in_use("b"), 0);
+}
+
+TEST(a_slot_that_cannot_be_claimed_refuses_the_request_and_holds_nothing) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    for (const char* field : { R"("control_vector":"none")", R"("control_vector":"")",
+                               R"("control_vector":"true")", R"("control_vector":7)" }) {
+        const HttpResponse r = cvec_chat(f, field);
+        CHECK_EQ(r.status, 400);
+        CHECK(r.body.find("control_vector") != std::string::npos);
+    }
+    CHECK(f.sched.seen.empty());
+
+    /* Being changed for longer than a request waits: 409. */
+    std::atomic<bool> writing{ false }, release{ false };
+    std::thread admin([&] {
+        std::string why;
+        cv.slots.install("b", FakeCvecSlots::vector(2),
+                         [&](int, const std::vector<float>&, std::string*) {
+                             writing = true;
+                             while (!release)
+                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                             return (int)RAD_OK;
+                         }, &why);
+    });
+    CHECK(eventually([&] { return writing.load(); }));
+    const HttpResponse busy = cvec_chat(f, R"("control_vector":"b")");
+    CHECK_EQ(busy.status, 409);
+    CHECK(busy.body.find("conflict_error") != std::string::npos);
+    CHECK_EQ(cvec_chat(f, R"("control_vector":true)").status, 200);   /* another slot */
+    release = true;
+    admin.join();
+
+    /* A submission the scheduler refuses leaves no claim behind. */
+    f.sched.seen.clear();
+    f.sched.refuse = true;
+    CHECK(cvec_chat(f, R"("control_vector":"b")").status >= 400);
+    CHECK_EQ(cv.slots.in_use("b"), 0);
+}
+
+TEST(the_slot_routes_pass_what_they_read_and_report_what_the_table_says) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    const auto send = [&f](HttpRequest q) { return f.srv->router().dispatch(std::move(q)); };
+
+    const HttpResponse list = f.get("/admin/control-vectors");
+    CHECK_EQ(list.status, 200);
+    const json l = json::parse(list.body);
+    CHECK_EQ(l["slots"].get<int>(), 2);
+    CHECK_EQ(l["vectors"].size(), (size_t)2);
+
+    /* A raw upload: the bytes as sent, name and range from the query. */
+    const std::string blob("GGUF\0\x01&name=evil", 17);
+    HttpRequest raw = cvec_admin("POST", "/admin/control-vectors", blob,
+                                 "application/octet-stream");
+    raw.query = { { "name", "x" }, { "first", "1" }, { "last", "3" }, { "strength", "2.5" } };
+    CHECK_EQ(send(raw).status, 200);
+    CHECK_EQ(cv.called, std::string("upload"));
+    CHECK_EQ(cv.name, std::string("x"));
+    CHECK(std::string(cv.bytes.begin(), cv.bytes.end()) == blob);
+    CHECK(cv.tune.first && *cv.tune.first == 1);
+    CHECK(cv.tune.last && *cv.tune.last == 3);
+    CHECK(cv.tune.strength && *cv.tune.strength == 2.5f);
+
+    cv.called.clear();
+    for (const std::map<std::string, std::string>& query :
+         { std::map<std::string, std::string>{ { "first", "1" }, { "last", "3" } },
+           std::map<std::string, std::string>{ { "name", "x" } },
+           std::map<std::string, std::string>{ { "name", "x" }, { "first", "1" } },
+           std::map<std::string, std::string>{ { "name", "x" }, { "last", "3" } },
+           std::map<std::string, std::string>{ { "name", "x" }, { "first", "a" }, { "last", "3" } },
+           std::map<std::string, std::string>{ { "name", "true" }, { "first", "1" },
+                                               { "last", "3" } },
+           std::map<std::string, std::string>{ { "name", "a/b" }, { "first", "1" },
+                                               { "last", "3" } },
+           std::map<std::string, std::string>{ { "name", "x" }, { "first", "1" }, { "last", "3" },
+                                               { "strength", "17" } },
+           std::map<std::string, std::string>{ { "name", "x" }, { "first", "1" }, { "last", "3" },
+                                               { "strength", "nan" } } }) {
+        HttpRequest q = raw;
+        q.query = query;
+        CHECK_EQ(send(q).status, 400);
+    }
+    for (const char* type : { "text/plain", "application/x-www-form-urlencoded",
+                              (const char*)nullptr }) {
+        HttpRequest q = cvec_admin("POST", "/admin/control-vectors", blob, type);
+        q.query = raw.query;
+        CHECK_EQ(send(q).status, 415);
+    }
+    HttpRequest big = raw;
+    big.body.assign((size_t)kCvecUploadMaxBytes + 1, 'x');
+    CHECK_EQ(send(big).status, 413);
+    CHECK(cv.called.empty());
+
+    CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors",
+                             R"({"model":"test-model","name":"p","path":"/v/p.gguf",
+                                 "strength":0.5})")).status, 200);
+    CHECK_EQ(cv.called, std::string("upload_path"));
+    CHECK_EQ(cv.name, std::string("p"));
+    CHECK_EQ(cv.path, std::string("/v/p.gguf"));
+    CHECK(!cv.tune.first && !cv.tune.last);
+    CHECK(cv.tune.strength && *cv.tune.strength == 0.5f);
+
+    CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors/b",
+                             R"({"first":2,"last":3})")).status, 200);
+    CHECK_EQ(cv.called, std::string("retune"));
+    CHECK_EQ(cv.name, std::string("b"));
+    CHECK(cv.tune.first && *cv.tune.first == 2 && !cv.tune.strength);
+    CHECK_EQ(send(cvec_admin("DELETE", "/admin/control-vectors/b", "", nullptr)).status, 200);
+    CHECK_EQ(cv.called, std::string("remove"));
+
+    cv.called.clear();
+    for (const char* body : { "{}", "[]", "nope", R"({"strength":"1"})", R"({"strength":0})",
+                              R"({"first":1.5})", R"({"first":-1})", R"({"scale":1})",
+                              R"({"name":"b","strength":1})" })
+        CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors/b", body)).status, 400);
+    for (const char* body : { "{}", R"({"name":"p"})", R"({"path":"/p"})",
+                              R"({"name":"p","path":""})", R"({"name":1,"path":"/p"})",
+                              R"({"name":"p","path":"/p","extra":1})",
+                              R"({"name":"off","path":"/p"})", R"({"name":"a b","path":"/p"})" })
+        CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors", body)).status, 400);
+    CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors",
+                             std::string(20000, '[') + std::string(20000, ']'))).status, 400);
+    CHECK(cv.called.empty());
+
+    const std::pair<int, int> statuses[] = {
+        { RAD_E_INVAL, 400 }, { RAD_E_NOTFOUND, 404 }, { RAD_E_UNSUPPORTED, 404 },
+        { RAD_E_STATE, 409 }, { RAD_E_FULL, 409 }, { RAD_E_DEVICE, 500 } };
+    for (const auto& [rc, status] : statuses) {
+        cv.rc = rc;
+        const HttpResponse r = send(cvec_admin("DELETE", "/admin/control-vectors/b", "", nullptr));
+        CHECK_EQ(r.status, status);
+        CHECK(r.body.find("injected reason") != std::string::npos);
+        CHECK_EQ(send(raw).status, status);
+    }
+}
+
+TEST(the_slot_routes_are_the_local_operators) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    const std::pair<const char*, const char*> routes[] = {
+        { "GET", "/admin/control-vectors" }, { "POST", "/admin/control-vectors" },
+        { "POST", "/admin/control-vectors/b" }, { "DELETE", "/admin/control-vectors/b" } };
+    for (const auto& [method, path] : routes) {
+        HttpRequest q = cvec_admin(method, path, R"({"strength":1})");
+        q.peer = "192.168.1.20:50122";
+        q.raw_peer = q.peer;
+        q.headers["Host"] = "box.example:8000";
+        CHECK_EQ(f.srv->router().dispatch(q).status, 403);
+        q.peer = "127.0.0.1:50122";
+        q.raw_peer = q.peer;
+        q.headers["Host"] = "127.0.0.1:8000";
+        q.headers["Origin"] = "http://evil.test";
+        CHECK_EQ(f.srv->router().dispatch(q).status, 403);
+    }
+    CHECK(cv.called.empty());
+}
+
+TEST(the_default_cannot_be_turned_on_over_an_empty_default_slot) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    CHECK_EQ(f.post("/admin/control-vector", R"({"enabled":true})").status, 200);
+    CHECK_EQ(f.post("/admin/control-vector", R"({"enabled":false})").status, 200);
+    std::string why;
+    CHECK_OK(cv.slots.remove("default", &why));
+    CHECK_EQ(f.post("/admin/control-vector", R"({"enabled":true})").status, 409);
+    CHECK(!cv.def);
+    CHECK_EQ(f.post("/admin/control-vector", R"({"enabled":false})").status, 200);
+    CHECK_EQ(cvec_chat(f, R"("control_vector":true)").status, 400);
+    CHECK_EQ(cvec_chat(f, R"("control_vector":"b")").status, 200);
+}
+
+/* Over a socket: a raw upload's body reaches the handler as bytes, and nothing in it becomes a
+ * query parameter; the type httplib would parse into parameters is refused. */
+TEST(a_raw_upload_over_a_socket_takes_its_parameters_from_the_query_alone) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    HttpTransport transport;
+    TransportOptions to;
+    to.host = "127.0.0.1";
+    to.port = 0;
+    std::thread serving([&] { transport.serve(f.srv->router(), to); });
+    CHECK(eventually([&] { return transport.port() != 0; }));
+    {
+        httplib::Client client("127.0.0.1", transport.port());
+        client.set_read_timeout(5, 0);
+        const std::string body = "GGUF&first=2&last=2&name=evil&strength=9";
+        auto r = client.Post("/admin/control-vectors?name=x&first=1&last=3", body,
+                             "application/octet-stream");
+        CHECK(r && r->status == 200);
+        CHECK_EQ(cv.name, std::string("x"));
+        CHECK(cv.tune.first && *cv.tune.first == 1);
+        CHECK(cv.tune.last && *cv.tune.last == 3);
+        CHECK(!cv.tune.strength);
+        CHECK(std::string(cv.bytes.begin(), cv.bytes.end()) == body);
+        cv.called.clear();
+        r = client.Post("/admin/control-vectors", "name=evil&first=1&last=3",
+                        "application/x-www-form-urlencoded");
+        CHECK(r && r->status == 415);
+        CHECK(cv.called.empty());
+        /* A body of the largest vector's size passes the transport. */
+        const std::string most((size_t)kCvecUploadMaxBytes, '\0');
+        r = client.Post("/admin/control-vectors?name=x&first=1&last=3", most,
+                        "application/octet-stream");
+        CHECK(r && r->status == 200);
+        CHECK_EQ(cv.bytes.size(), most.size());
+        r = client.Delete("/admin/control-vectors/b");
+        CHECK(r && r->status == 200);
+        CHECK_EQ(cv.called, std::string("remove"));
+    }
+    transport.stop();
+    serving.join();
 }
 
 RAD_TEST_MAIN()

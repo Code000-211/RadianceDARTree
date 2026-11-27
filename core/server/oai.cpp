@@ -936,11 +936,20 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
     if (!get_bool(b, "ignore_eos", &r->ignore_eos, err)) return RAD_E_INVAL;
 
     /* The control vector (core/cvec.h), per request: absent or null takes the deployment's
-     * default. */
+     * default. With slots, a string names the one to run with. */
     if (const auto it = b.find("control_vector"); it != b.end() && !it->is_null()) {
-        bool on = false;
-        if (!get_bool(b, "control_vector", &on, err)) return RAD_E_INVAL;
-        r->control_vector = on ? 1 : 0;
+        if (lim.control_vector_names && it->is_string()) {
+            r->control_vector_name = it->get<std::string>();
+            if (r->control_vector_name.empty()) {
+                *err = err_bad("control_vector", "an empty name; send true, false or a name");
+                return RAD_E_INVAL;
+            }
+            r->control_vector = 1;
+        } else {
+            bool on = false;
+            if (!get_bool(b, "control_vector", &on, err)) return RAD_E_INVAL;
+            r->control_vector = on ? 1 : 0;
+        }
     }
 
     /* stop: a string or an array of strings. Bounded in count and length because every stop
@@ -2494,11 +2503,13 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
 /* ================================================================== completions */
 
-int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError* err) {
+int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError* err,
+                     bool control_vector_names) {
     OaiLimits lim;
     lim.max_n = INT_MAX;
     lim.max_stops = INT64_MAX;
     lim.max_stop_bytes = INT64_MAX;
+    lim.control_vector_names = control_vector_names;
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
     RAD_TRY(vet_keys(b, ep, err, native));

@@ -3751,7 +3751,8 @@ static const RadOpSchema kSchemas[] = {
            "hc streams of a row whose `on` flag is 1, h[s] -= scale * (h[s] . v) * v, v that "
            "layer's unit direction -- the same v for every stream -- and scale its stored norm. A "
            "row whose flag is 0 is neither read nor written, so an unprojected request's stream is "
-           "the stock model's."),
+           "the stock model's. A nonzero flag is 1 plus the element offset, from `v`, of the row's "
+           "direction (contiguous f32): 1 is `v` itself."),
     SCHEMA("hc_write", pHcPlain, oHcWrite,
            "the write half: h[s] += inj[s] * y, into the UNNORMED stream."),
     SCHEMA("mtp_enter", pMtpEnter, oMtpEnter,
@@ -9177,7 +9178,7 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
   ROW(cHcProject), NOTUNE,
   nullptr, nullptr, halo_rad_hc_project, nullptr, nullptr, nullptr,
-  halo_shape_hc_project },
+  halo_shape_hc_project, nullptr, nullptr, RAD_KERNEL_CAP_CVEC_ROW_OFFSET },
 
 { "mtp_enter_bf16", "mtp_enter", "norm",
   "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",

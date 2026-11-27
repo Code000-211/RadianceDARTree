@@ -1146,6 +1146,64 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     return bc;
 }
 
+int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried) {
+    const std::string arch = meta_.arch_id ? meta_.arch_id : "";
+    const int n = cfg_.control_vector_slots;
+    if (!CvecSlots::fits(n, meta_.n_layers, meta_.n_embd)) {
+        RAD_ERR("--control-vector-slots %d: a table of %d x %lld x %lld elements is past what a "
+                "row's int32 switch can address", n, n, (long long)meta_.n_layers,
+                (long long)meta_.n_embd);
+        return RAD_E_INVAL;
+    }
+    /* No file is required unless the default is to start on; one that is found must load, and
+     * fills slot 0. */
+    if (file.empty() && cfg_.control_vector == "on") {
+        RAD_ERR("--control-vector on with --control-vector-slots: no control vector found for the "
+                "slot '%s' (looked at %s); provide the file, or start with --control-vector off and "
+                "turn the default on after uploading '%s'", kCvecDefaultSlot, tried.c_str(),
+                kCvecDefaultSlot);
+        return RAD_E_NOTFOUND;
+    }
+    ControlVector cv;
+    std::string why;
+    if (!file.empty() &&
+        control_vector_load(file, arch, meta_.n_embd, meta_.n_layers, &cv, &why) != RAD_OK) {
+        RAD_ERR("--control-vector-slots: %s", why.c_str());
+        return RAD_E_INVAL;
+    }
+    /* The whole table, each layer above 0 declared with the found file's scale where it steers and
+     * 1 elsewhere: what a slot holds is folded into its rows against these
+     * (control_vector_fold), and an empty slot's rows are zero. */
+    std::vector<float> base = control_vector_base_scales(cv);
+    if (base.empty()) {
+        base.assign((size_t)meta_.n_layers, 1.0f);
+        base[0] = 0.0f;
+    }
+    auto slots = std::make_unique<CvecSlots>(n, arch, meta_.n_embd, meta_.n_layers, base);
+    ControlVector table;
+    table.n_embd = meta_.n_embd;
+    table.n_layers = meta_.n_layers;
+    table.first = 1;
+    table.last = (int)meta_.n_layers - 1;
+    table.scales = base;
+    table.dir.assign((size_t)n * (size_t)slots->block_elems(), 0.0f);
+    if (!file.empty()) {
+        std::vector<float> rows;
+        int rc = control_vector_fold(cv, &rows, &why, &base);
+        if (rc == RAD_OK) rc = slots->seed(kCvecDefaultSlot, cv, &why);
+        if (rc != RAD_OK) {
+            RAD_ERR("--control-vector-slots: %s: %s", file.c_str(), why.c_str());
+            return RAD_E_INVAL;
+        }
+        std::copy(rows.begin(), rows.end(), table.dir.begin());
+        table.n_dirs = cv.n_dirs;
+        table.path = file;
+    }
+    cvec_ = std::move(table);
+    cvec_slots_ = std::move(slots);
+    return RAD_OK;
+}
+
 int Engine::declare() {
     /* An architecture that declares no streamed ops cannot stream, so with --kv-resident set on one
      * the flag is turned off here, with the decision named, before anything is planned for it. */
@@ -1557,14 +1615,16 @@ int Engine::declare() {
         const std::string arch = meta_.arch_id ? meta_.arch_id : "";
         std::string proj_path, tried;
         (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried);
-        if (proj_path.empty()) {
+        std::string why;
+        if (cfg_.control_vector_slots > 0) {
+            /* A table of slots, uploaded to while serving. */
+            RAD_TRY(cvec_slots_bringup(proj_path, tried));
+        } else if (proj_path.empty()) {
             RAD_ERR("--control-vector %s: no control vector found for this model (looked at %s)",
                     cfg_.control_vector.c_str(), tried.c_str());
             return RAD_E_NOTFOUND;
-        }
-        std::string why;
-        if (control_vector_load(proj_path, arch, meta_.n_embd, meta_.n_layers, &cvec_, &why) !=
-            RAD_OK) {
+        } else if (control_vector_load(proj_path, arch, meta_.n_embd, meta_.n_layers, &cvec_,
+                                       &why) != RAD_OK) {
             RAD_ERR("--control-vector %s: %s", cfg_.control_vector.c_str(), why.c_str());
             cvec_ = ControlVector{};
             return RAD_E_INVAL;
@@ -1572,22 +1632,34 @@ int Engine::declare() {
     }
     if (cvec_.loaded()) {
         cvec_views_.assign(ranks_.size(), RadControlVector{});
-        cvec_salt_ = control_vector_salt(cvec_);
+        /* With slots each request carries its slot's salt (Request::cvec_salt). */
+        cvec_salt_ = cvec_slots_ ? 0 : control_vector_salt(cvec_);
         /* The request default; --kld-record / --kld-ref score documents with it, as they serve no
          * request that could carry the field. */
         const bool default_on = cfg_.control_vector == "on";
         cvec_default_.store(default_on);
-        RAD_INFO("control vectors: %s: %lld directions of %lld, layers %d..%d, scale %.3f -- "
-                 "default %s%s",
-                 cvec_.path.c_str(), (long long) cvec_.n_dirs,
-                 (long long) cvec_.n_embd, cvec_.first, cvec_.last, (double) cvec_.user_scale,
-                 default_on ? "ON" : "off",
-                 default_on ? " (--control-vector on; a request can still say false)"
-                            : " until a request asks for it (the dashboard's switch, or a request's "
-                              "`control_vector` field)");
-        decide("control vectors", cvec_.path,
-               "found beside the container, in its directory, or in $RADIANCE_HOME/vectors; "
-               "requests opt in");
+        if (cvec_slots_) {
+            const bool filled = cvec_slots_->has(kCvecDefaultSlot);
+            RAD_INFO("control vectors: %d slots of %lld x %lld; slot '%s' %s%s -- default %s",
+                     cvec_slots_->size(), (long long) cvec_.n_layers, (long long) cvec_.n_embd,
+                     kCvecDefaultSlot, filled ? "holds " : "is empty",
+                     filled ? cvec_.path.c_str() : " (upload one: POST /admin/control-vectors)",
+                     default_on ? "ON" : "off");
+            decide("control vectors", std::to_string(cvec_slots_->size()) + " slots",
+                   "--control-vector-slots; uploads last until the model is unloaded");
+        } else {
+            RAD_INFO("control vectors: %s: %lld directions of %lld, layers %d..%d, scale %.3f -- "
+                     "default %s%s",
+                     cvec_.path.c_str(), (long long) cvec_.n_dirs,
+                     (long long) cvec_.n_embd, cvec_.first, cvec_.last, (double) cvec_.user_scale,
+                     default_on ? "ON" : "off",
+                     default_on ? " (--control-vector on; a request can still say false)"
+                                : " until a request asks for it (the dashboard's switch, or a request's "
+                                  "`control_vector` field)");
+            decide("control vectors", cvec_.path,
+                   "found beside the container, in its directory, or in $RADIANCE_HOME/vectors; "
+                   "requests opt in");
+        }
     } else {
         cvec_default_.store(false);
     }
@@ -1690,6 +1762,18 @@ int Engine::declare() {
                 return RAD_E_UNSUPPORTED;
             }
     }
+    /* With control-vector slots one launch projects rows along different directions, which a
+     * kernel has to say it does. */
+    if (cvec_slots_)
+        for (auto& r : ranks_) {
+            r->program.cvec_slots = true;
+            std::string why;
+            if (control_vector_check_kernels(r->program, &why) != RAD_OK) {
+                RAD_ERR("--control-vector-slots %d: rank %d: %s", cfg_.control_vector_slots,
+                        r->index, why.c_str());
+                return RAD_E_UNSUPPORTED;
+            }
+        }
     /* Checkpoint weights that cannot be served as stored cannot be loaded; name them all with the
      * remedy. */
     if (ckpt_src_) {

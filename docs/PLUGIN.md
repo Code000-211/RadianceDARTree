@@ -115,6 +115,17 @@ machine, measured at launch`). Every libr4d collective carries it and has a `_ho
 machine. A machine fact changes no tuning key. A tool selecting without an engine has measured
 nothing, so such a kernel is not selected there.
 
+**Capabilities.** `capabilities` is a bit set of things the engine may rely on beyond the op's
+contract; 0, the default of a zeroed row, claims none.
+`RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT`: the row's launch grid can depend on live seqused during
+prefill. `RAD_KERNEL_CAP_CVEC_ROW_OFFSET`, for an `hc_project` row: a nonzero row switch names that
+row's direction, the `n` floats at `v + (on - 1)` ([OPS.md](OPS.md)). Every `hc_project` row a
+model resolves to must set it for `control-vector-slots` ([GUIDE.md](GUIDE.md) §4.10); a row
+without it reads `on` as a flag and would project every slot along slot 0, so startup is refused
+naming the row. Slot mode also assumes that an architecture consumes `RadBuildCtx::cvec` only
+through `hc_project`: the row's switch is the one thing that names a slot, so another op reading
+the table would read slot 0's block for every request, and nothing checks for that.
+
 **Priority.** `priority` breaks ties within one plugin, highest first, then declaration order.
 Between plugins the hierarchy is absolute: the first plugin in `server.kernels` order with any matching
 kernel supplies it, however specialised a later plugin's kernel is. That makes a user's library an

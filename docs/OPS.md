@@ -418,8 +418,14 @@ below 0, and a table whose rows are not `S_h * S_w`. The vision tower of Inkling
 ### Hyper-connections
 
 `hc_project` is the control vector's projection (core/cvec.h): `h[s] -= scale * (h[s] . v) * v`
-for each of the `hc` streams of a row whose `on` flag (an int32 per row) is 1, `v` being that
-layer's unit f32 direction and `scale` the norm the file stored. It is llama.cpp's
+for each of the `hc` streams of a row whose `on` flag (an int32 per row) is nonzero, `v` being
+that layer's unit f32 direction and `scale` the norm the file stored. A nonzero flag also names
+the row's direction: the `n` floats at `v + (on - 1)`. 1 is `v` itself; with
+control-vector slots `v` points into slot 0's block of a [slots, layers, n] table and a row
+carries 1 + its slot's element offset, so rows of one launch project along different directions
+(each folded to length `sqrt(norm * strength / scale)`). `v` is contiguous for a nonzero flag
+other than 1. A row of a library that serves this
+sets `RAD_KERNEL_CAP_CVEC_ROW_OFFSET`. It is llama.cpp's
 `--cvec-mode project`, applied after a layer's write into the stream. A row whose flag is 0 is
 neither read nor written. It is declared only by an architecture given a vector
 (`RadBuildCtx::cvec`), and not issued on a pass where no row takes it (`RadBatch::control_vector`).

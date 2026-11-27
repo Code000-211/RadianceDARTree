@@ -14996,6 +14996,27 @@ TEST(qwen3asr_refuses_a_tower_it_does_not_serve) {
     CHECK_EQ(count_op(bt, "conv2d"), 0);
 }
 
+/* The slot table's scales (--control-vector-slots): 1 on every layer the format can steer, so
+ * each is declared and a slot's own range lives in its rows. */
+TEST(a_control_vector_slot_table_declares_every_layer_above_the_first) {
+    using namespace rad::arch;
+    RadBuilder b;
+    Geom g{};
+    g.n_layer = 4; g.n_embd = 64; g.max_tok = 16;
+    std::vector<float> dir((size_t)(2 * 4 * 64), 0.0f);
+    float scales[4] = { 0.0f, 1.0f, 1.0f, 1.0f };
+    const RadControlVector cv{ dir.data(), scales, 64, 4 };
+    RadBufDecl hd{};
+    hd.dtype = RAD_BF16; hd.rank = 2; hd.shape[0] = 16; hd.shape[1] = 4 * 64;
+    const rad_buf h = rad_decl_buffer(&b, "h", &hd);
+    const rad_buf mask = HcProject::declare_mask(&b, "on", g, &cv);
+    HcProject p[4];
+    for (int l = 0; l < 4; ++l) CHECK_OK(p[l].declare(&b, "proj", g, l, &cv, mask, h, 4));
+    CHECK(!p[0].steered());
+    for (int l = 1; l < 4; ++l) CHECK(p[l].steered());
+    CHECK_EQ(count_op(b, "hc_project"), 3);
+}
+
 /* A control vector's projection is declared for the layers whose scale is nonzero, and issued only
  * on a pass where some row takes the vector (RadBatch::control_vector): with no such row every
  * row would be skipped, so the pass is the one a deployment without a vector runs. */

@@ -13,11 +13,18 @@
 #include "rad_test.h"
 
 #include "cvec.h"
+#include "rad_core.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <sys/stat.h>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -309,6 +316,553 @@ TEST(a_layer_at_the_models_own_count_is_refused) {
                           R"({"mode":"project","scale":1.0,"layer_range":[4,48]})");
     CHECK(b.rc < 0);
     CHECK(b.err.find("runs past") != std::string::npos);
+}
+
+/* ------------------------------------------------------------------ uploads and loader hardening */
+namespace {
+
+std::vector<uint8_t> bytes_of(const GgufWriter& w, const std::string& leaf) {
+    const std::string path = radtest::tmp_path(leaf);
+    w.write(path);
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+int load_bytes(std::vector<uint8_t> b, int64_t n, int64_t layers, rad::ControlVector* cv,
+               std::string* why, const rad::CvecTune& t = {}) {
+    return rad::control_vector_load_bytes(std::move(b), "upload", "qwen4exp", n, layers, cv, why, t);
+}
+
+rad::CvecTune tune(int first, int last, float strength) {
+    rad::CvecTune t;
+    t.first = first;
+    t.last = last;
+    t.strength = strength;
+    return t;
+}
+
+/* A loaded vector of 8-wide directions for a 4-layer model, direction l the basis vector
+ * l - 1 + shift, of length `len`. */
+rad::ControlVector small_vector(int shift, float len = 1.0f, float strength = 1.0f) {
+    GgufWriter w = make_vector(8, 3);
+    for (size_t t = 0; t < w.tensors.size(); ++t) {
+        std::vector<float>& d = w.tensors[t].data;
+        d.assign(8, 0.0f);
+        d[(t + (size_t) shift) % 8] = len;
+    }
+    rad::ControlVector cv;
+    std::string why;
+    CHECK_OK(load_bytes(bytes_of(w, "small.gguf"), 8, 4, &cv, &why, tune(1, 3, strength)));
+    return cv;
+}
+
+}  // namespace
+
+TEST(bytes_load_as_the_file_does_and_the_request_states_the_range) {
+    const GgufWriter w = make_vector(64, 7);
+    const Loaded file = load(w, 64, 8, "as-bytes.gguf",
+                             R"({"mode":"project","scale":0.5,"layer_range":[2,5]})");
+    CHECK_OK(file.rc);
+    rad::ControlVector cv;
+    std::string why;
+    CHECK_OK(load_bytes(bytes_of(w, "as-bytes-2.gguf"), 64, 8, &cv, &why, tune(2, 5, 0.5f)));
+    CHECK(cv.dir == file.cv.dir);
+    CHECK(cv.scales == file.cv.scales);
+    CHECK(cv.norms == file.cv.norms);
+    CHECK_EQ(rad::control_vector_salt(cv), rad::control_vector_salt(file.cv));
+    /* The caller's range and strength stand in place of the package JSON's. */
+    rad::ControlVector over;
+    const std::string path = radtest::tmp_path("as-bytes.gguf");
+    CHECK_OK(rad::control_vector_load_upload(path, "qwen4exp", 64, 8, &over, &why, tune(3, 4, 2.0f)));
+    CHECK_EQ(over.first, 3);
+    CHECK_EQ(over.last, 4);
+    CHECK_EQ(over.user_scale, 2.0f);
+    CHECK_OK(rad::control_vector_load_upload(path, "qwen4exp", 64, 8, &over, &why));
+    CHECK_EQ(over.first, 2);
+    CHECK_EQ(over.user_scale, 0.5f);
+}
+
+TEST(hostile_uploads_are_refused) {
+    rad::ControlVector cv;
+    std::string why;
+    const std::vector<uint8_t> good = bytes_of(make_vector(8, 3), "hostile.gguf");
+    CHECK_OK(load_bytes(good, 8, 4, &cv, &why));
+    CHECK(load_bytes({}, 8, 4, &cv, &why) < 0);
+    CHECK(load_bytes(std::vector<uint8_t>(64, 'x'), 8, 4, &cv, &why) < 0);
+    for (size_t cut : { (size_t) 3, (size_t) 10, (size_t) 24, good.size() / 2, good.size() - 40 })
+        CHECK(load_bytes(std::vector<uint8_t>(good.begin(), good.begin() + (std::ptrdiff_t) cut), 8, 4,
+                         &cv, &why) < 0);
+    std::vector<uint8_t> counts = good;               /* an absurd tensor count */
+    std::memset(counts.data() + 8, 0xff, 8);
+    CHECK(load_bytes(counts, 8, 4, &cv, &why) < 0);
+    std::vector<uint8_t> big = good;
+    big.resize((size_t) rad::kCvecUploadMaxBytes + 1);
+    CHECK(load_bytes(big, 8, 4, &cv, &why) < 0);
+    CHECK(why.find("MiB") != std::string::npos);
+    CHECK(load_bytes(good, 16, 4, &cv, &why) < 0);    /* width */
+    CHECK(load_bytes(good, 8, 3, &cv, &why) < 0);     /* more layers than the model */
+    for (const char* name : { "direction.01", "direction.1x", "direction.+1", "direction. 1",
+                              "direction.", "direction.0", "direction.4", "direction.9999999999",
+                              "weights.1" }) {
+        GgufWriter w = make_vector(8, 3);
+        w.tensors[0].name = name;
+        CHECK(load_bytes(bytes_of(w, "name.gguf"), 8, 4, &cv, &why, tune(2, 3, 1.0f)) < 0);
+    }
+    const float inf = std::numeric_limits<float>::infinity();
+    for (const float bad : { std::numeric_limits<float>::quiet_NaN(), inf, -inf }) {
+        GgufWriter w = make_vector(8, 3);
+        w.tensors[2].data[5] = bad;                   /* refused outside the range too */
+        CHECK(load_bytes(bytes_of(w, "nan.gguf"), 8, 4, &cv, &why, tune(1, 2, 1.0f)) < 0);
+    }
+    for (const float len : { 0.0f, 1e-44f }) {        /* no direction, and none f32 can normalise */
+        GgufWriter w = make_vector(8, 3);
+        w.tensors[0].data.assign(8, 0.0f);
+        w.tensors[0].data[0] = len;
+        CHECK(load_bytes(bytes_of(w, "zero.gguf"), 8, 4, &cv, &why) < 0);
+    }
+    for (const float s : { 0.0f, -1.0f, rad::kCvecMaxStrength + 0.5f, inf,
+                           std::numeric_limits<float>::quiet_NaN() })
+        CHECK(load_bytes(good, 8, 4, &cv, &why, tune(1, 3, s)) < 0);
+    CHECK(load_bytes(good, 8, 4, &cv, &why, tune(3, 2, 1.0f)) < 0);
+    CHECK(load_bytes(good, 8, 4, &cv, &why, tune(0, 3, 1.0f)) < 0);
+    CHECK(load_bytes(good, 8, 4, &cv, &why, tune(1, 4, 1.0f)) < 0);
+}
+
+TEST(a_path_upload_takes_only_a_small_regular_file) {
+    rad::ControlVector cv;
+    std::string why;
+    const std::string dir = radtest::tmpdir();
+    CHECK(rad::control_vector_load_upload(dir + "/none.gguf", "qwen4exp", 8, 4, &cv, &why) < 0);
+    CHECK(rad::control_vector_load_upload(dir, "qwen4exp", 8, 4, &cv, &why) < 0);
+    CHECK(why.find("regular file") != std::string::npos);
+    const std::string fifo = radtest::tmp_path("cvec.fifo");
+    std::filesystem::remove(fifo);
+    REQUIRE_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+    CHECK(rad::control_vector_load_upload(fifo, "qwen4exp", 8, 4, &cv, &why) < 0);   /* no hang */
+    std::filesystem::remove(fifo);
+    const std::string big = radtest::tmp_path("big.gguf");
+    std::ofstream(big, std::ios::binary) << std::string((size_t) rad::kCvecUploadMaxBytes + 1, 'x');
+    CHECK(rad::control_vector_load_upload(big, "qwen4exp", 8, 4, &cv, &why) < 0);
+    CHECK(why.find("MiB") != std::string::npos);
+    const std::string blocked = radtest::tmp_path("blocked.gguf");
+    make_vector(8, 3).write(blocked);
+    const std::string side = radtest::tmp_path("blocked.json");
+    std::filesystem::remove(side);
+    REQUIRE_EQ(::mkfifo(side.c_str(), 0600), 0);
+    CHECK(rad::control_vector_load_upload(blocked, "qwen4exp", 8, 4, &cv, &why) < 0);
+    std::filesystem::remove(side);
+    CHECK_OK(rad::control_vector_load_upload(blocked, "qwen4exp", 8, 4, &cv, &why));
+}
+
+/* A folded row is the unit direction at length sqrt(|d| * strength), so a kernel at scale 1
+ * removes what the single vector's scale |d| * strength removes; rows outside the range are zero. */
+TEST(folding_carries_the_strength_and_range_in_the_rows) {
+    for (const float len : { 1.0f, 0.25f, 3.0f })
+        for (const float strength : { 1.0f, 0.5f, 7.0f }) {
+            const rad::ControlVector base = small_vector(0, len, strength);
+            rad::ControlVector cv = base;
+            cv.first = 2;
+            cv.last = 2;
+            std::vector<float> rows;
+            std::string why;
+            CHECK_OK(rad::control_vector_fold(cv, &rows, &why));
+            REQUIRE_EQ(rows.size(), (size_t) 32);
+            for (int64_t l = 0; l < 4; ++l) {
+                double ss = 0.0;
+                for (int64_t i = 0; i < 8; ++i) ss += (double) rows[(size_t) (l * 8 + i)] *
+                                                      rows[(size_t) (l * 8 + i)];
+                CHECK_NEAR(ss, l == 2 ? (double) base.scales[(size_t) l] : 0.0, 1e-5);
+            }
+        }
+    std::vector<float> rows;
+    std::string why;
+    rad::ControlVector cv = small_vector(0);
+    cv.user_scale = rad::kCvecMaxStrength + 0.5f;     /* the cap is the admin routes', below */
+    CHECK_OK(rad::control_vector_fold(cv, &rows, &why));
+    cv.user_scale = std::numeric_limits<float>::infinity();
+    CHECK(rad::control_vector_fold(cv, &rows, &why) < 0);
+    cv.user_scale = 0.0f;
+    CHECK(rad::control_vector_fold(cv, &rows, &why) < 0);
+    cv.user_scale = 1.0f;
+    cv.norms[2] = 0.0f;
+    CHECK(rad::control_vector_fold(cv, &rows, &why) < 0);
+}
+
+/* A file the deployment found keeps what it always accepted; the same bytes brought by an admin
+ * request are held to more. */
+TEST(a_found_file_loads_as_before_and_an_upload_is_stricter) {
+    GgufWriter odd = make_vector(8, 3);
+    odd.tensors.push_back({ "direction.2x", std::vector<float>(8, 1.0f) });
+    const Loaded found = load(odd, 8, 4, "odd-name.gguf");
+    CHECK_OK(found.rc);
+    CHECK_EQ(found.cv.last, 3);
+    rad::ControlVector cv;
+    std::string why;
+    const std::string path = radtest::tmp_path("odd-name.gguf");
+    CHECK(rad::control_vector_load_upload(path, "qwen4exp", 8, 4, &cv, &why) < 0);
+    CHECK(why.find("direction.2x") != std::string::npos);
+
+    const Loaded strong = load(make_vector(8, 3), 8, 4, "strong.gguf",
+                               R"({"mode":"project","scale":40.0})");
+    CHECK_OK(strong.rc);
+    const std::string spath = radtest::tmp_path("strong.gguf");
+    CHECK(rad::control_vector_load_upload(spath, "qwen4exp", 8, 4, &cv, &why) < 0);
+    CHECK(why.find("at most 16") != std::string::npos);
+    CHECK_OK(rad::control_vector_load_upload(spath, "qwen4exp", 8, 4, &cv, &why,
+                                             tune(1, 3, 2.0f)));
+    /* Seeded from that file, the slot re-tunes its range at the file's strength, and a re-tune
+     * that states a strength is held to the cap. */
+    rad::CvecSlots slots(1, "qwen4exp", 8, 4, rad::control_vector_base_scales(strong.cv));
+    CHECK_OK(slots.seed("default", strong.cv, &why));
+    const auto write = [](int, const std::vector<float>&, std::string*) { return (int) RAD_OK; };
+    rad::CvecTune range;
+    range.first = 2;
+    CHECK_OK(slots.retune("default", range, write, &why));
+    CHECK_EQ(slots.retune("default", tune(1, 3, 40.0f), write, &why), (int) RAD_E_INVAL);
+}
+
+TEST(slot_names_are_plain_and_never_the_booleans_words) {
+    for (const char* ok : { "default", "a", "refusal-v2.1_x", "True", "0" })
+        CHECK(rad::control_vector_name_ok(ok));
+    for (const char* bad : { "", "true", "false", "on", "off", "a b", "a/b", "a:b", "\xc3\xa9" })
+        CHECK(!rad::control_vector_name_ok(bad));
+    CHECK(rad::control_vector_name_ok(std::string(64, 'a')));
+    CHECK(!rad::control_vector_name_ok(std::string(65, 'a')));
+}
+
+/* The single vector's salt is the hash it was before slots existed (the value upstream d8af833a
+ * computes for this file). */
+static constexpr uint64_t GOLDEN_SALT = 0xc9366479b9e25373ull;
+TEST(the_single_vector_salt_is_unchanged) {
+    const uint64_t salt = rad::control_vector_salt(small_vector(0));
+    fprintf(stderr, "    golden salt %016llx\n", (unsigned long long) salt);
+    CHECK_EQ(salt, GOLDEN_SALT);
+}
+
+/* ------------------------------------------------------------------ the slot table */
+namespace {
+
+using Slots = rad::CvecSlots;
+constexpr std::chrono::milliseconds kNoWait{0};
+
+/* A table of `n` slots over a host copy, written as the engine writes the cards. */
+struct Table {
+    Slots              slots;
+    std::vector<float> card;
+    int                writes = 0, answer = RAD_OK;
+    explicit Table(int n) : slots(n, "qwen4exp", 8, 4), card((size_t) n * 32, 0.0f) {}
+    Slots::Writer writer() {
+        return [this](int slot, const std::vector<float>& rows, std::string* err) {
+            ++writes;
+            if (answer != RAD_OK) {
+                if (err) *err = "injected";
+                return answer;
+            }
+            std::copy(rows.begin(), rows.end(), card.begin() + (std::ptrdiff_t) slot * 32);
+            return (int) RAD_OK;
+        };
+    }
+    int put(const std::string& name, const rad::ControlVector& cv) {
+        std::string why;
+        return slots.install(name, cv, writer(), &why);
+    }
+    uint64_t salt(const std::string& name) {
+        Slots::Lease l;
+        std::string why;
+        return slots.acquire(name, &l, &why, kNoWait) == RAD_OK ? l.salt : 0;
+    }
+};
+
+}  // namespace
+
+TEST(a_slot_table_must_fit_a_rows_int32_switch) {
+    CHECK(Slots::fits(4, 48, 2560));
+    CHECK(Slots::fits(64, 48, 2560));
+    CHECK(!Slots::fits(65, 48, 2560));
+    CHECK(!Slots::fits(0, 48, 2560));
+    CHECK(!Slots::fits(2, 1 << 15, 1 << 15));          /* 2^31 elements */
+    CHECK(!Slots::fits(64, INT64_MAX / 2, 8));
+    CHECK(Slots::fits(1, 1, (int64_t) INT32_MAX - 1));
+    CHECK(!Slots::fits(1, 1, (int64_t) INT32_MAX));
+}
+
+TEST(a_request_claims_a_slot_by_name_and_its_block_offset) {
+    Table t(3);
+    CHECK_OK(t.put("default", small_vector(0)));
+    CHECK_OK(t.put("b", small_vector(1)));
+    CHECK_OK(t.put("c", small_vector(2)));
+    CHECK_EQ(t.put("d", small_vector(3)), (int) RAD_E_FULL);
+    Slots::Lease a, b, c, none;
+    std::string why;
+    CHECK_OK(t.slots.acquire("default", &a, &why));
+    CHECK_OK(t.slots.acquire("b", &b, &why));
+    CHECK_OK(t.slots.acquire("c", &c, &why));
+    CHECK_EQ(a.offset, 0);
+    CHECK_EQ(b.offset, 32);
+    CHECK_EQ(c.offset, 64);
+    CHECK(a.salt && b.salt && a.salt != b.salt);
+    CHECK(a.hold != nullptr && b.hold != nullptr && c.hold != nullptr);
+    CHECK_EQ(t.slots.acquire("d", &none, &why), (int) RAD_E_NOTFOUND);
+    CHECK(!none.hold);
+    CHECK_EQ(t.slots.in_use("b"), 1);
+    std::shared_ptr<void> copy = b.hold;
+    b.hold.reset();
+    CHECK_EQ(t.slots.in_use("b"), 1);                  /* the n choices share one claim */
+    copy.reset();
+    CHECK_EQ(t.slots.in_use("b"), 0);
+}
+
+TEST(a_slot_in_use_is_neither_written_retuned_nor_removed) {
+    Table t(2);
+    CHECK_OK(t.put("default", small_vector(0)));
+    Slots::Lease l;
+    std::string why;
+    CHECK_OK(t.slots.acquire("default", &l, &why));
+    const std::vector<float> before = t.card;
+    const int writes = t.writes;
+    CHECK_EQ(t.put("default", small_vector(1)), (int) RAD_E_STATE);
+    CHECK_EQ(t.slots.retune("default", tune(1, 2, 2.0f), t.writer(), &why), (int) RAD_E_STATE);
+    CHECK_EQ(t.slots.remove("default", &why), (int) RAD_E_STATE);
+    CHECK_EQ(t.writes, writes);
+    CHECK(t.card == before);
+    CHECK_OK(t.put("other", small_vector(1)));         /* another slot is free to change */
+    l.hold.reset();
+    CHECK_OK(t.put("default", small_vector(1)));
+    CHECK(t.salt("default") != l.salt);
+}
+
+TEST(the_salt_follows_the_slots_bytes) {
+    Table t(2);
+    CHECK_OK(t.put("default", small_vector(0)));
+    const uint64_t first = t.salt("default");
+    std::string why;
+    CHECK_OK(t.slots.retune("default", tune(1, 3, 2.0f), t.writer(), &why));
+    CHECK(t.salt("default") != first);
+    CHECK_OK(t.slots.retune("default", tune(2, 3, 1.0f), t.writer(), &why));
+    CHECK(t.salt("default") != first);
+    CHECK_EQ(t.card[0 * 32 + 1 * 8 + 0], 0.0f);        /* layer 1 now outside the range */
+    CHECK_OK(t.slots.retune("default", tune(1, 3, 1.0f), t.writer(), &why));
+    CHECK_EQ(t.salt("default"), first);                /* the same bytes find their cache */
+    CHECK_OK(t.put("same", small_vector(0)));
+    CHECK_EQ(t.salt("same"), first);
+}
+
+TEST(a_bad_change_leaves_the_slot_as_it_was) {
+    Table t(1);
+    CHECK_OK(t.put("default", small_vector(0)));
+    const std::vector<float> before = t.card;
+    const uint64_t salt = t.salt("default");
+    const int writes = t.writes;
+    std::string why;
+    CHECK_EQ(t.slots.retune("default", tune(3, 1, 1.0f), t.writer(), &why), (int) RAD_E_INVAL);
+    CHECK_EQ(t.slots.retune("default", tune(1, 3, 99.0f), t.writer(), &why), (int) RAD_E_INVAL);
+    CHECK_EQ(t.slots.retune("none", tune(1, 3, 1.0f), t.writer(), &why), (int) RAD_E_NOTFOUND);
+    CHECK_EQ(t.put("true", small_vector(1)), (int) RAD_E_INVAL);
+    rad::ControlVector wide = small_vector(1);
+    wide.n_embd = 16;
+    CHECK_EQ(t.put("default", wide), (int) RAD_E_INVAL);
+    CHECK_EQ(t.writes, writes);
+    /* A writer that declines (a parked or stopping engine) wrote nothing. */
+    t.answer = RAD_E_STATE;
+    CHECK_EQ(t.put("default", small_vector(1)), (int) RAD_E_STATE);
+    CHECK_EQ(t.salt("default"), salt);
+    CHECK(t.card == before);
+    CHECK_OK(t.slots.remove("default", &why));
+    CHECK_EQ(t.put("new", small_vector(1)), (int) RAD_E_STATE);
+    CHECK(!t.slots.has("new"));                        /* and took no slot */
+    CHECK_EQ(t.slots.remove("default", &why), (int) RAD_E_NOTFOUND);
+}
+
+TEST(the_default_goes_on_only_over_a_ready_slot_and_keeps_it) {
+    Table t(2);
+    std::atomic<bool> on{false};
+    std::string why;
+    CHECK_EQ(t.slots.enable_default(&on, &why), (int) RAD_E_STATE);     /* empty */
+    CHECK_OK(t.put("b", small_vector(1)));
+    CHECK_EQ(t.slots.enable_default(&on, &why), (int) RAD_E_STATE);
+    int during = RAD_OK;
+    CHECK_OK(t.slots.install("default", small_vector(0),
+                             [&](int, const std::vector<float>&, std::string*) {
+                                 std::string e;
+                                 during = t.slots.enable_default(&on, &e);
+                                 return (int) RAD_OK;
+                             }, &why));
+    CHECK_EQ(during, (int) RAD_E_STATE);                                /* being written */
+    CHECK(!on);
+    CHECK_OK(t.slots.enable_default(&on, &why));
+    CHECK(on);
+    CHECK_EQ(t.slots.remove("default", &why, &on), (int) RAD_E_STATE);
+    CHECK(t.slots.has("default"));
+    CHECK_OK(t.slots.remove("b", &why, &on));
+    /* A failed write leaves the default on; it cannot be turned on again, nor the slot deleted,
+     * until the default is off. */
+    t.answer = RAD_E_DEVICE;
+    CHECK_EQ(t.put("default", small_vector(2)), (int) RAD_E_DEVICE);
+    CHECK(on);
+    CHECK_EQ(t.slots.remove("default", &why, &on), (int) RAD_E_STATE);
+    on = false;
+    CHECK_EQ(t.slots.enable_default(&on, &why), (int) RAD_E_STATE);
+    CHECK(!on);
+    CHECK_OK(t.slots.remove("default", &why, &on));
+}
+
+TEST(a_failed_copy_leaves_the_slot_unusable_until_uploaded_again) {
+    Table t(1);
+    CHECK_OK(t.put("default", small_vector(0)));
+    t.answer = RAD_E_DEVICE;
+    CHECK_EQ(t.put("default", small_vector(1)), (int) RAD_E_DEVICE);
+    Slots::Lease l;
+    std::string why;
+    CHECK_EQ(t.slots.acquire("default", &l, &why, kNoWait), (int) RAD_E_STATE);
+    CHECK(why.find("failed") != std::string::npos);
+    CHECK(t.slots.json().find("\"failed\"") != std::string::npos);
+    /* Not the parameters of the version the failed write replaced. */
+    CHECK(t.slots.json().find("\"first\"") == std::string::npos);
+    CHECK(t.slots.json().find("\"strength\"") == std::string::npos);
+    t.answer = RAD_OK;
+    CHECK_EQ(t.slots.retune("default", tune(1, 3, 2.0f), t.writer(), &why), (int) RAD_E_STATE);
+    CHECK_OK(t.put("default", small_vector(1)));
+    CHECK_OK(t.slots.acquire("default", &l, &why, kNoWait));
+    l.hold.reset();
+    t.answer = RAD_E_DEVICE;
+    CHECK_EQ(t.put("default", small_vector(2)), (int) RAD_E_DEVICE);
+    CHECK_OK(t.slots.remove("default", &why));         /* or deleted */
+}
+
+/* A request naming a slot being written waits for it, bounded, and then sees the new version
+ * whole. Closing the table wakes it. */
+TEST(a_request_waits_for_a_slot_being_written) {
+    Table t(2);
+    CHECK_OK(t.put("default", small_vector(0)));
+    CHECK_OK(t.put("idle", small_vector(2)));
+    const uint64_t old = t.salt("default");
+    for (const bool existing : { true, false }) {
+        const std::string name = existing ? "default" : "fresh";
+        if (!existing) { std::string why; CHECK_OK(t.slots.remove("idle", &why)); }
+        std::atomic<bool> writing{false}, release{false};
+        std::thread admin([&] {
+            std::string why;
+            CHECK_OK(t.slots.install(name, small_vector(1), [&](int, const std::vector<float>&,
+                                                                 std::string*) {
+                writing = true;
+                while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return (int) RAD_OK;
+            }, &why));
+        });
+        while (!writing) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Slots::Lease l;
+        std::string why;
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK_EQ(t.slots.acquire(name, &l, &why, std::chrono::milliseconds(60)), (int) RAD_E_STATE);
+        CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(60));
+        std::atomic<int> got{1};
+        Slots::Lease waited;
+        std::thread request([&] {
+            std::string w;
+            got = t.slots.acquire(name, &waited, &w, std::chrono::milliseconds(20000));
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        CHECK_EQ(got.load(), 1);
+        release = true;
+        admin.join();
+        request.join();
+        CHECK_EQ(got.load(), (int) RAD_OK);
+        if (existing) CHECK(waited.salt != old);
+    }
+}
+
+TEST(a_closed_table_refuses_and_a_claim_may_outlive_the_table) {
+    Slots::Lease kept;
+    {
+        Table t(1);
+        CHECK_OK(t.put("default", small_vector(0)));
+        std::string why;
+        CHECK_OK(t.slots.acquire("default", &kept, &why));
+        t.slots.close();
+        Slots::Lease l;
+        CHECK_EQ(t.slots.acquire("default", &l, &why), (int) RAD_E_STATE);
+        CHECK_EQ(t.put("default", small_vector(1)), (int) RAD_E_STATE);
+        CHECK_EQ(t.slots.remove("default", &why), (int) RAD_E_STATE);
+    }
+    kept.hold.reset();                                 /* releases into live memory */
+}
+
+/* Claims racing installs: a claim's salt is always that of the bytes on the card, for as long as
+ * it is held. */
+TEST(no_claim_ever_sees_a_slot_change_under_it) {
+    Table t(1);
+    const rad::ControlVector v[2] = { small_vector(0), small_vector(1) };
+    CHECK_OK(t.put("default", v[0]));
+    const uint64_t s0 = t.salt("default");
+    CHECK_OK(t.put("default", v[1]));
+    const uint64_t s1 = t.salt("default");
+    std::atomic<bool> stop{false};
+    std::atomic<int> torn{0}, claims{0}, installs{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i)
+        readers.emplace_back([&] {
+            while (!stop) {
+                Slots::Lease l;
+                std::string why;
+                if (t.slots.acquire("default", &l, &why, std::chrono::milliseconds(1000)) != RAD_OK)
+                    continue;
+                ++claims;
+                /* Basis vector 0 or 1 in layer 1 says which version the card holds. */
+                for (int k = 0; k < 50; ++k) {
+                    const uint64_t want = t.card[8] != 0.0f ? s0 : s1;
+                    if (want != l.salt) ++torn;
+                }
+                l.hold.reset();
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        });
+    for (int i = 0; i < 400000 && (installs < 100 || claims < 100) ; ++i) {
+        if (t.put("default", v[i & 1]) == RAD_OK) ++installs;
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+    stop = true;
+    for (std::thread& r : readers) r.join();
+    CHECK_EQ(torn.load(), 0);
+    CHECK(installs.load() > 0);
+    CHECK(claims.load() > 0);
+}
+
+/* ------------------------------------------------------------------ the kernel check */
+TEST(slots_need_every_hc_project_row_to_take_an_offset) {
+    RadKernelInfo with{}, without{};
+    with.name = "new_hc_project";
+    with.capabilities = RAD_KERNEL_CAP_CVEC_ROW_OFFSET;
+    without.name = "old_hc_project";
+    without.capabilities = RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT;
+    rad::KernelRow good{ &with, "libnew", 0, 0 }, old{ &without, "libold", 0, 0 };
+    rad::Program p;
+    p.ops.emplace_back();
+    rad::OpInfo other;
+    other.op = "hc_write";
+    other.bands.emplace_back();
+    other.bands[0].dom[RAD_DOMAIN_DEVICE].row = &old;
+    p.ops.push_back(other);
+    rad::OpInfo op;
+    op.op = "hc_project";
+    op.bands.resize(2);
+    for (rad::Band& b : op.bands) {
+        b.dom[RAD_DOMAIN_DEVICE].row = &good;
+        b.dom[RAD_DOMAIN_HOST].row = &good;
+    }
+    p.ops.push_back(op);
+    p.ops.push_back(op);
+    std::string why;
+    CHECK_OK(rad::control_vector_check_kernels(p, &why));
+    for (size_t o : { (size_t) 2, (size_t) 3 })
+        for (int band = 0; band < 2; ++band)
+            for (int dom = 0; dom < RAD_N_DOMAINS; ++dom) {
+                rad::Program q = p;
+                q.ops[o].bands[(size_t) band].dom[dom].row = &old;
+                why.clear();
+                CHECK_EQ(rad::control_vector_check_kernels(q, &why), (int) RAD_E_UNSUPPORTED);
+                CHECK(why.find("old_hc_project") != std::string::npos);
+                CHECK(why.find("libold") != std::string::npos);
+            }
 }
 
 RAD_TEST_MAIN()

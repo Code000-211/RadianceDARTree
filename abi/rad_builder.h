@@ -341,7 +341,13 @@ static inline int rad_ctx_draft_head(const RadBuildCtx* ctx) {
  * `n_layers` is the model's layer count, which may be longer than the file's (the published
  * Flash-Next vector carries 47 of 48 rows). The steered range is not a separate field: a layer is
  * steered exactly when its `scales` entry is nonzero, so a plugin asks that and cannot disagree
- * with the loader. */
+ * with the loader.
+ *
+ * With control-vector slots (--control-vector-slots N) `dir` is [N, n_layers, n_embd] and the
+ * fields describe one slot's [n_layers, n_embd] block: a row's switch carries 1 + the element
+ * offset of its slot's block (RAD_KERNEL_CAP_CVEC_ROW_OFFSET), every layer above 0 has scale 1,
+ * and a row's strength and layer range are folded into the slot's directions (length
+ * sqrt(|d_l| * strength), zero outside the range). A plugin declares the same ops either way. */
 typedef struct RadControlVector {
     const float* dir;        /* device, [n_layers, n_embd] f32, unit rows */
     const float* scales;     /* host,    [n_layers]     f32, |d_l| * user scale; 0 = not steered */

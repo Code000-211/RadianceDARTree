@@ -21,6 +21,7 @@
 #include "rad_test.h"
 
 #include "rad_core.h"
+#include "cvec.h"
 #include "sched/derive.h"
 
 #include "../arch/common/rad_arch.h"
@@ -28,6 +29,7 @@
 #include <cmath>
 #include <cstring>
 #include <dlfcn.h>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -95,7 +97,241 @@ const RadKernelInfo* libref_kernel(const char* op) {
     return nullptr;
 }
 
+/* A kernel row of a host library, by the library's file name; null when it was not built. */
+const RadKernelInfo* host_kernel(const char* lib, const char* op) {
+    void* h = dlopen((::home() + "/kernels/" + lib).c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) return nullptr;
+    auto count = (int (*)(void)) dlsym(h, "rad_kernel_count");
+    auto at = (const RadKernelInfo* (*)(int)) dlsym(h, "rad_kernel_at");
+    if (!count || !at) return nullptr;
+    for (int i = 0; i < count(); ++i) {
+        const RadKernelInfo* k = at(i);
+        if (k && k->op && std::strcmp(k->op, op) == 0) return k;
+    }
+    return nullptr;
+}
+
+/* One hc_project launch as an arch issues it: `v` is one layer's direction in the table, the
+ * block's start plus layer * n. */
+int launch_project(const RadKernelInfo* k, std::vector<float>& h, const float* v,
+                   const std::vector<int32_t>& on, int64_t n, int64_t hc, double scale,
+                   int64_t v_stride = 1) {
+    const int64_t rows = (int64_t) on.size();
+    RadTensor t[3]{};
+    t[0].data = h.data(); t[0].dtype = RAD_F32; t[0].rank = 2;
+    t[0].shape[0] = rows; t[0].shape[1] = hc * n;
+    t[0].stride[0] = hc * n; t[0].stride[1] = 1;
+    t[1].data = const_cast<float*>(v); t[1].dtype = RAD_F32; t[1].rank = 1;
+    t[1].shape[0] = n; t[1].stride[0] = v_stride;
+    t[2].data = const_cast<int32_t*>(on.data()); t[2].dtype = RAD_I32; t[2].rank = 1;
+    t[2].shape[0] = rows; t[2].stride[0] = 1;
+    const RadParam ps[] = {
+        RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_INT("hc", hc),
+        RAD_F64("scale", scale), RAD_STR("dtype", "f32"),
+    };
+    RadArgs a{};
+    a.t = t; a.n_t = 3;
+    a.p = ps; a.n_p = (int)(sizeof(ps) / sizeof(ps[0]));
+    return k->launch(&a, nullptr);
+}
+
+std::vector<float> some_values(size_t count, double seed) {
+    std::vector<float> x(count);
+    for (size_t i = 0; i < count; ++i)
+        x[i] = (float) (0.3 * std::sin(seed + 0.37 * (double) i) + 0.01);
+    return x;
+}
+
+void normalise(float* v, int64_t n) {
+    double ss = 0.0;
+    for (int64_t i = 0; i < n; ++i) ss += (double) v[i] * v[i];
+    for (int64_t i = 0; i < n; ++i) v[i] = (float) (v[i] / std::sqrt(ss));
+}
+
+/* A batch of unprojected, first-slot and last-slot rows over a table of N blocks, at every layer
+ * up to the table's last, against f64. The elements past the table are NaN: an offset applied
+ * twice or to the wrong block reaches them or another slot's direction. `rows * hc * n` is over
+ * libavx's parallel threshold, where a direction shared between threads would show. */
+void check_slots(const RadKernelInfo* k) {
+    const int64_t N = 3, L = 3, n = 64, hc = 2, rows = 600, block = L * n;
+    std::vector<float> table = some_values((size_t) (N * block), 1.0);
+    for (int64_t s = 0; s < N; ++s)
+        for (int64_t l = 0; l < L; ++l) normalise(table.data() + s * block + l * n, n);
+    table.resize((size_t) (N * block + block), std::numeric_limits<float>::quiet_NaN());
+
+    std::vector<int32_t> on((size_t) rows);
+    for (int64_t r = 0; r < rows; ++r) {
+        const int slot = (int) ((r * 7) % (N + 1)) - 1;          /* -1: off */
+        on[(size_t) r] = slot < 0 ? 0 : (int32_t) (1 + slot * block);
+    }
+    for (int64_t l = 0; l < L; ++l) {
+        const std::vector<float> before = some_values((size_t) (rows * hc * n), 2.0 + (double) l);
+        std::vector<float> h = before;
+        CHECK_OK(launch_project(k, h, table.data() + l * n, on, n, hc, 1.0));
+        int wrong = 0;
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t c = 0; c < hc; ++c) {
+                const size_t at = (size_t) ((r * hc + c) * n);
+                if (!on[(size_t) r]) {
+                    wrong += std::memcmp(&h[at], &before[at], (size_t) n * sizeof(float)) != 0;
+                    continue;
+                }
+                const float* v = table.data() + (on[(size_t) r] - 1) + l * n;
+                double dot = 0.0;
+                for (int64_t i = 0; i < n; ++i) dot += (double) before[at + (size_t) i] * v[i];
+                for (int64_t i = 0; i < n; ++i) {
+                    const double want = (double) before[at + (size_t) i] - dot * (double) v[i];
+                    wrong += !(std::fabs((double) h[at + (size_t) i] - want) <= 1e-5);
+                }
+            }
+        CHECK_EQ(wrong, 0);
+
+        /* A first-slot row computes, bit for bit, what a single vector's launch computes. */
+        std::vector<float> alone = before;
+        const std::vector<float> one(table.begin() + (std::ptrdiff_t) (l * n),
+                                     table.begin() + (std::ptrdiff_t) ((l + 1) * n));
+        CHECK_OK(launch_project(k, alone, one.data(), std::vector<int32_t>((size_t) rows, 1), n,
+                                hc, 1.0));
+        for (int64_t r = 0; r < rows; ++r)
+            if (on[(size_t) r] == 1)
+                CHECK_EQ(std::memcmp(&h[(size_t) (r * hc * n)], &alone[(size_t) (r * hc * n)],
+                                     (size_t) (hc * n) * sizeof(float)), 0);
+    }
+}
+
 }  // namespace
+
+TEST(the_mask_names_each_requests_slot) {
+    Step s(3, 2);
+    for (rad::Request& r : s.reqs) r.sp.use_control_vector = true;
+    s.reqs[0].cvec_offset = 0;
+    s.reqs[1].cvec_offset = 3 * 48 * 2560;
+    s.reqs[2].cvec_offset = 48 * 2560;
+    s.reqs[2].sp.use_control_vector = false;       /* an offset alone projects nothing */
+    int32_t mask[6] = {};
+    int64_t n = 0;
+    CHECK_OK(run_derive(s, mask, 6, &n));
+    const int32_t want[6] = { 1, 1, 1 + 3 * 48 * 2560, 1 + 3 * 48 * 2560, 0, 0 };
+    for (int i = 0; i < 6; ++i) CHECK_EQ(mask[i], want[i]);
+}
+
+TEST(libref_projects_each_row_along_its_own_slot) {
+    const RadKernelInfo* k = host_kernel("libref.so", "hc_project");
+    if (!k || !k->launch) ARTIFACT_MISSING("libref.so with an hc_project kernel");
+    CHECK(k->capabilities & RAD_KERNEL_CAP_CVEC_ROW_OFFSET);
+    check_slots(k);
+}
+
+TEST(libavx_projects_each_row_along_its_own_slot) {
+    const RadKernelInfo* k = host_kernel("libavx.so", "hc_project");
+    if (!k || !k->launch) ARTIFACT_MISSING("libavx.so with an hc_project kernel");
+    CHECK(k->capabilities & RAD_KERNEL_CAP_CVEC_ROW_OFFSET);
+    check_slots(k);
+}
+
+/* A slot's folded rows at scale 1 against the single vector's unit direction at its scale. */
+TEST(a_folded_slot_removes_what_the_single_vector_removes) {
+    const RadKernelInfo* k = host_kernel("libref.so", "hc_project");
+    if (!k || !k->launch) ARTIFACT_MISSING("libref.so with an hc_project kernel");
+    const int64_t n = 32, L = 3, hc = 2, rows = 4;
+    for (const float strength : { 0.5f, 1.0f, 3.0f }) {
+        rad::ControlVector cv;
+        cv.n_embd = n;
+        cv.n_layers = L;
+        cv.first = 1;
+        cv.last = 2;
+        cv.user_scale = strength;
+        cv.dir = some_values((size_t) (L * n), 5.0);
+        for (int64_t l = 0; l < L; ++l) normalise(cv.dir.data() + l * n, n);
+        cv.norms = { 0.0f, 0.8f, 1.7f };
+        cv.scales = { 0.0f, 0.8f * strength, 1.7f * strength };
+        /* Against a table another vector declared, so the rows carry a quotient. */
+        const std::vector<float> base = { 0.0f, 0.3f, 2.5f };
+        std::vector<float> folded;
+        std::string why;
+        CHECK_OK(rad::control_vector_fold(cv, &folded, &why, &base));
+        for (int64_t l = 1; l < L; ++l) {
+            std::vector<float> single = some_values((size_t) (rows * hc * n), 9.0);
+            std::vector<float> slot = single;
+            const std::vector<int32_t> on((size_t) rows, 1);
+            CHECK_OK(launch_project(k, single, cv.dir.data() + l * n, on, n, hc,
+                                    (double) cv.scales[(size_t) l]));
+            CHECK_OK(launch_project(k, slot, folded.data() + l * n, on, n, hc,
+                                    (double) base[(size_t) l]));
+            for (size_t i = 0; i < slot.size(); ++i) CHECK_NEAR(slot[i], single[i], 1e-5);
+        }
+    }
+}
+
+/* The default slot against the single vector it was loaded from, bit for bit: the table declares
+ * that vector's scales, so its rows are the unit directions themselves, and a layer outside its
+ * range, which the single vector issues no projection for, is left exactly as it was. */
+static void check_default_slot_is_the_single_vector(const RadKernelInfo* k) {
+    const int64_t n = 96, L = 5, hc = 3, rows = 128;
+    rad::ControlVector cv;
+    cv.n_embd = n;
+    cv.n_layers = L;
+    cv.first = 2;
+    cv.last = 3;
+    cv.user_scale = 0.7f;
+    cv.dir = some_values((size_t) (L * n), 5.0);
+    for (int64_t l = 0; l < L; ++l) normalise(cv.dir.data() + l * n, n);
+    cv.norms = { 0.0f, 1.3f, 0.8137f, 1.7093f, 2.1f };
+    cv.scales.assign((size_t) L, 0.0f);
+    for (int l = cv.first; l <= cv.last; ++l)
+        cv.scales[(size_t) l] = cv.norms[(size_t) l] * cv.user_scale;
+    const std::vector<float> base = rad::control_vector_base_scales(cv);
+    CHECK_EQ(base[0], 0.0f);
+    CHECK_EQ(base[1], 1.0f);
+    std::vector<float> folded;
+    std::string why;
+    CHECK_OK(rad::control_vector_fold(cv, &folded, &why, &base));
+    const std::vector<int32_t> on((size_t) rows, 1);
+    for (int64_t l = 1; l < L; ++l) {
+        std::vector<float> single = some_values((size_t) (rows * hc * n), 9.0 + (double) l);
+        std::vector<float> slot = single;
+        if (cv.covers(l)) {
+            CHECK_EQ(std::memcmp(folded.data() + l * n, cv.dir.data() + l * n,
+                                 (size_t) n * sizeof(float)), 0);
+            CHECK_OK(launch_project(k, single, cv.dir.data() + l * n, on, n, hc,
+                                    (double) cv.scales[(size_t) l]));
+        }
+        CHECK_OK(launch_project(k, slot, folded.data() + l * n, on, n, hc,
+                                (double) base[(size_t) l]));
+        CHECK_EQ(std::memcmp(slot.data(), single.data(), slot.size() * sizeof(float)), 0);
+    }
+}
+
+TEST(libref_runs_the_default_slot_as_the_single_vector) {
+    const RadKernelInfo* k = host_kernel("libref.so", "hc_project");
+    if (!k || !k->launch) ARTIFACT_MISSING("libref.so with an hc_project kernel");
+    check_default_slot_is_the_single_vector(k);
+}
+
+TEST(libavx_runs_the_default_slot_as_the_single_vector) {
+    const RadKernelInfo* k = host_kernel("libavx.so", "hc_project");
+    if (!k || !k->launch) ARTIFACT_MISSING("libavx.so with an hc_project kernel");
+    check_default_slot_is_the_single_vector(k);
+}
+
+/* A direction that is not contiguous is still taken for the switch 1, as before offsets; a row
+ * that names another block of it is refused. */
+TEST(libavx_takes_a_strided_direction_only_without_an_offset) {
+    const RadKernelInfo* k = host_kernel("libavx.so", "hc_project");
+    if (!k || !k->launch) ARTIFACT_MISSING("libavx.so with an hc_project kernel");
+    const int64_t n = 32, hc = 2, rows = 3;
+    std::vector<float> v = some_values((size_t) n, 4.0);
+    normalise(v.data(), n);
+    std::vector<float> wide((size_t) (2 * n), std::numeric_limits<float>::quiet_NaN());
+    for (int64_t i = 0; i < n; ++i) wide[(size_t) (2 * i)] = v[(size_t) i];
+    std::vector<float> h = some_values((size_t) (rows * hc * n), 9.0);
+    std::vector<float> strided = h;
+    CHECK_OK(launch_project(k, h, v.data(), { 1, 0, 1 }, n, hc, 1.0));
+    CHECK_OK(launch_project(k, strided, wide.data(), { 1, 0, 1 }, n, hc, 1.0, 2));
+    CHECK_EQ(std::memcmp(h.data(), strided.data(), h.size() * sizeof(float)), 0);
+    CHECK_EQ(launch_project(k, strided, wide.data(), { 1, 0, 1 + (int32_t) n }, n, hc, 1.0, 2),
+             (int) RAD_E_UNSUPPORTED);
+}
 
 TEST(the_mask_follows_each_requests_own_choice) {
     Step s(2, 3);

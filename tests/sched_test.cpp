@@ -10059,6 +10059,204 @@ TEST(a_draft_of_another_depth_than_the_step_issued_ahead_was_planned_with_is_ref
     CHECK_OK(f.sch.set_draft(ids[0], d, 2));
 }
 
+/* ================================================================== control-vector slots */
+namespace {
+
+/* A fixture with two control-vector slots of a 4-layer, 8-wide model: a block is 32 elements. */
+void with_cvec_slots(Fixture& f) {
+    f.prog.meta.n_layers = 4;
+    f.prog.meta.n_embd = 8;
+    f.cfg.control_vector_slots = 2;
+}
+
+/* A request holding slot `slot`, and the test's own reference on the claim: released once the
+ * scheduler has dropped the request's. */
+std::unique_ptr<Request> cvec_request(Fixture& f, int n_prompt, int max_tokens,
+                                      std::shared_ptr<void>* claim, int slot = 1,
+                                      server::Sink* sink = nullptr) {
+    auto r = f.request(n_prompt, max_tokens);
+    if (!*claim) *claim = std::make_shared<int>(0);
+    r->sp.use_control_vector = true;
+    r->cvec_offset = slot * 32;
+    r->cvec_salt = 0x1234567 + (uint64_t)slot;
+    r->cvec_hold = *claim;
+    r->sink = sink;
+    return r;
+}
+
+}  /* namespace */
+
+/* A request without a claim would hash as the stock model's and read whatever its offset names, so
+ * the scheduler refuses it whichever route built it. */
+TEST(a_control_vector_slot_request_is_admitted_only_with_a_claim_on_a_real_slot) {
+    Fixture f;
+    f.build();
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    std::shared_ptr<void> c;
+    CHECK(f.add(cvec_request(f, 16, 8, &c, 0)) != 0);
+    CHECK(f.add(cvec_request(f, 16, 8, &c, 1)) != 0);
+    CHECK(f.add(f.request(16, 8)) != 0);                      /* the stock model's */
+    const long held = c.use_count();
+    {
+        auto r = cvec_request(f, 16, 8, &c);
+        r->cvec_hold.reset();
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    {
+        auto r = cvec_request(f, 16, 8, &c);
+        r->cvec_salt = 0;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    for (int32_t off : { 1, 31, 33, 64, 96, -32 }) {
+        auto r = cvec_request(f, 16, 8, &c);
+        r->cvec_offset = off;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    {
+        auto r = f.request(16, 8);                            /* an offset nobody asked for */
+        r->cvec_offset = 32;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    CHECK_EQ(c.use_count(), held);                            /* a refused request keeps nothing */
+}
+
+TEST(without_slots_a_projected_request_takes_no_offset) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    auto r = f.request(16, 8);
+    r->sp.use_control_vector = true;
+    CHECK(f.add(std::move(r)) != 0);
+    auto bad = f.request(16, 8);
+    bad->sp.use_control_vector = true;
+    bad->cvec_offset = 32;
+    CHECK_EQ(f.add(std::move(bad)), (uint64_t)0);
+}
+
+/* The claim goes as the scheduler closes a request, by every route a request can end, so a slot is
+ * never held by one that cannot reach another step; the salt stays for what is still hashed. */
+TEST(a_finished_or_cancelled_request_drops_its_slot_claim) {
+    Fixture f;
+    f.build();
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    std::shared_ptr<void> done, running, waiting;
+    const uint64_t a = f.add(cvec_request(f, 16, 1, &done));
+    const uint64_t b = f.add(cvec_request(f, 16, 8, &running));
+    REQUIRE(f.sch.step() != nullptr);
+    const uint64_t w = f.add(cvec_request(f, 16, 8, &waiting));
+    CHECK(done.use_count() > 1);
+    CHECK(waiting.use_count() > 1);
+    CHECK_OK(f.sch.cancel(w));                       /* never admitted */
+    CHECK_EQ(waiting.use_count(), 1L);
+    CHECK_OK(f.sch.cancel(b));                       /* cancelled with its step in flight */
+    CHECK_EQ(running.use_count(), 1L);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK_EQ(done.use_count(), 1L);
+    CHECK(f.sch.find(a)->cvec_salt != 0);
+}
+
+TEST(a_preempted_request_keeps_its_slot_claim_until_cancelled) {
+    server::Sink sink;
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    for (int i = 0; i < 3; ++i) f.submit(70, 2);
+    std::shared_ptr<void> c;
+    const uint64_t last = f.add(cvec_request(f, 80, 4, &c, 1, &sink));
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(last)->state, (int)ReqState::Preempted);
+    CHECK(c.use_count() > 1);
+    CHECK_OK(f.sch.cancel(last));
+    CHECK_EQ(c.use_count(), 1L);
+}
+
+TEST(a_request_no_pool_can_hold_drops_its_slot_claim) {
+    server::Sink sink;
+    Fixture f;
+    f.build(/*blocks=*/10, /*states=*/64);
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    std::shared_ptr<void> c;
+    const uint64_t a = f.add(cvec_request(f, 150, 64, &c, 1, &sink));
+    for (int t = 0; t < 20 && !sink.done(); ++t) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ(f.sch.find(a)->finish_reason, std::string("kv_exhausted"));
+    CHECK_EQ(c.use_count(), 1L);
+}
+
+TEST(admission_failures_drop_the_slot_claim) {
+    {   /* no room in the context */
+        Fixture f;
+        f.build();
+        with_cvec_slots(f);
+        CHECK_OK(f.start());
+        std::shared_ptr<void> c;
+        const uint64_t a = f.add(cvec_request(f, 4096, 8, &c));
+        REQUIRE(a != 0);
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ(f.sch.find(a)->finish_reason, std::string("context_length_exceeded"));
+        CHECK_EQ(c.use_count(), 1L);
+    }
+    {   /* the allocator refuses an idle engine's admission */
+        Fixture f;
+        f.build();
+        with_cvec_slots(f);
+        CHECK_OK(f.start());
+        std::shared_ptr<void> c;
+        const uint64_t a = f.add(cvec_request(f, 16, 8, &c));
+        f.kv.ensure_fail_id = a;
+        f.kv.ensure_error = RAD_E_STATE;
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Failed);
+        CHECK_EQ(c.use_count(), 1L);
+    }
+    {   /* an idle engine that still cannot fit it after reclaiming */
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/64);
+        with_cvec_slots(f);
+        CHECK_OK(f.start());
+        f.pc.seed(240);
+        f.pc.attn = 0;
+        f.pc.evict_grant = 256 * 256 + 1;
+        std::shared_ptr<void> c;
+        const uint64_t a = f.add(cvec_request(f, 160, 8, &c));
+        CHECK(f.sch.step() == nullptr);
+        CHECK(c.use_count() > 1);                    /* still waiting for the reclaim */
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Failed);
+        CHECK_EQ(c.use_count(), 1L);
+    }
+}
+
+TEST(a_failed_prefill_and_a_shutdown_drop_slot_claims) {
+    Fixture f;
+    f.build();
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    std::shared_ptr<void> prefill, queued, late;
+    const uint64_t a = f.add(cvec_request(f, 1024, 8, &prefill));
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();                                /* a middle chunk: still prefilling */
+    CHECK(prefill.use_count() > 1);
+    CHECK_EQ(f.sch.fail_prefilling("test overflow"), 1);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Failed);
+    CHECK_EQ(prefill.use_count(), 1L);
+
+    f.add(cvec_request(f, 64, 8, &queued));
+    f.sch.shutdown("stopped");
+    CHECK_EQ(queued.use_count(), 1L);
+    CHECK_EQ(f.add(cvec_request(f, 16, 8, &late)), (uint64_t)0);
+    CHECK_EQ(late.use_count(), 1L);
+}
+
 RAD_TEST_MAIN()
 
 /* ================================================================== the plan without a span */

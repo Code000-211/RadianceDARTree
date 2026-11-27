@@ -338,7 +338,9 @@ AVX_KERNEL(hc_write) {
 /* The control vector's projection (core/cvec.h): h[s] -= scale * (h[s] . v) * v for each of the
  * hc streams of a row whose switch is on. v is f32, the stream may be bf16/f16/f32; a row with a
  * zero switch is skipped without a read, so an unprojected request is byte-identical to one on a
- * deployment with no vector. */
+ * deployment with no vector. A nonzero switch also names the row's direction, the n elements at
+ * v + (switch - 1): contiguous f32 is read in place, row by row; a v of another form is converted
+ * once and takes only the switch 1. */
 AVX_KERNEL(hc_project) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor* h  = &a->t[0];
@@ -355,13 +357,23 @@ AVX_KERNEL(hc_project) {
     if (rows <= 0 || numel(on) < rows) return RAD_E_SHAPE;
 
     const int64_t vb = rowoff(v, 0, n);
-    float* vbuf = scratch_f32_c((size_t) n);
-    const float* vec = in_row(v, vb, n, vbuf);
+    const float* table = nullptr;
+    if (v->dtype == RAD_F32 && laststride(v) == 1) {
+        table = (const float*) v->data + vb;
+    } else {
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t sw = ldi(on, offlin(on, r));
+            if (sw != 0 && sw != 1) return RAD_E_UNSUPPORTED;
+        }
+        table = in_row(v, vb, n, scratch_f32_c((size_t) n));
+    }
 
     AVX_PARALLEL_FOR_IF(rows * hn >= AVX_PAR_MIN)
     for (int64_t k = 0; k < rows * hc; ++k) {
         const int64_t r = k / hc, c = k % hc;
-        if (ldi(on, offlin(on, r)) == 0) continue;
+        const int64_t sw = ldi(on, offlin(on, r));
+        if (sw == 0) continue;
+        const float* vec = table + (sw - 1);   /* this row's direction */
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         const int64_t base = hb + c * n;
         float* hv = scratch_f32((size_t) n);
