@@ -68,4 +68,23 @@ if(QWEN35_EXL3_TESTS)
   target_link_libraries(qwen35_exl3_test PRIVATE stdc++)
   add_test(NAME qwen35_exl3_test COMMAND qwen35_exl3_test)
   set_tests_properties(qwen35_exl3_test PROPERTIES LABELS "host;unit;fast")
+
+  # The claim test: the (arch_id, quant) key each .so serves under, the pair the recipes'
+  # --set quantization_config.quant_method=exl3 selects at convert and at serve. The .so's
+  # undefined rad_* symbols resolve against the loading process, the way the engine's do, so the
+  # test links rad_core with --whole-archive (a bare static link pulls in nothing the test does
+  # not call); a standalone build installs no core to link, so it skips the test.
+  if(TARGET rad_core)
+    add_executable(qwen35_exl3_claim_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen35_exl3_claim_test.cpp
+    )
+    # The test is the loading process: the .so binds its declare-phase C ABI back to it, the way
+    # the engine's do (core/CMakeLists.txt's ENABLE_EXPORTS).
+    set_target_properties(qwen35_exl3_claim_test PROPERTIES ENABLE_EXPORTS ON)
+    target_link_libraries(qwen35_exl3_claim_test PRIVATE
+                          -Wl,--whole-archive rad_core -Wl,--no-whole-archive)
+    add_test(NAME qwen35_exl3_claim_test COMMAND qwen35_exl3_claim_test
+             $<TARGET_FILE:qwen35_exl3> $<TARGET_FILE:qwen35moe_exl3>)
+    set_tests_properties(qwen35_exl3_claim_test PROPERTIES LABELS "host;unit;fast")
+  endif()
 endif()

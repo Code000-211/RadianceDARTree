@@ -18,9 +18,13 @@
 #   data/exl3_level_stamp.py <level>        # once, before converting
 #   data/exl3_recipe_check.py <level> <checkpoint> \
 #       --recipe plugin/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4v.recipe
-#   rad-convert <checkpoint> \
-#       --recipe plugin/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4v.recipe -o ornith-15-35b-a3b-exl3-k4v.rad
+#   rad-convert <checkpoint> --recipe plugin/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4v.recipe \
+#       --set quantization_config.quant_method=exl3 \
+#       -o ornith-15-35b-a3b-exl3-k4v.rad
 #       (no --set vision_config.depth=0: this container carries the tower)
+#
+# The --set key makes the container's descriptor `exl3`, which selects qwen35moe_exl3: without it the
+# convert is refused, the container would be (unquantised) and no plugin claims that for this architecture.
 #
 # What each exl3i line reads, per container weight, through the rule of PR #9 / #19 / #32: the trunk arm
 # (plugin/exl3quant/exl3_quant.cpp:77-92, kDense), the expert arms, the layer prefixes
