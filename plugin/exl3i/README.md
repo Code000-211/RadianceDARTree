@@ -63,10 +63,12 @@ make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down 
   expert. Declared and stepped under the test fakes at TP1 and TP2 (`arch_test`); TP4 is the same split (32 of 128 a
   rank) and has not been run. An architecture that slices every expert
   (qwen4exp's parity split) is refused for exl3i experts until the two-width / `_mod4` forms exist.
-- **Architecture.** `arch/common/rad_block_moe_fp8.h` reads an expert in the `exl3i` scheme as format 14
+- **Architecture.** `arch/common/rad_block_moe_q.h` (the MoeQ block) reads an expert in the `exl3i` scheme as format 15
   (`Config::expert_exl3i`) and declares / issues these ops (`declare_exl3i`, `issue_exl3i`): two parity tables a plane,
-  `h_rot = 1`, each projection at its own rate. Any plugin on that block with bf16 activations takes it; `tests/arch_test`
-  runs the HYV3 bf16 plugin (dense layer + routed layer with a shared expert) with exl3i experts at one and two ranks.
+  `h_rot = 1`, each projection at its own rate, the block's `swiglu_limit` as the op's `limit`. The op names are the
+  core-EXL3 family's; the rows apart by their constraints (rate and codebook mad, no dtype). Any plugin on that block
+  with bf16 activations takes it; `tests/arch_test` runs the HYV3 bf16 plugin (dense layer + routed layer with a shared
+  expert) with exl3i experts at one and two ranks.
 
 ### The codebook hook
 
