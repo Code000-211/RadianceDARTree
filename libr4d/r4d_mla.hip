@@ -446,6 +446,261 @@ int paged_body(const RadArgs* a, RadStream stream) {
                       (const float*)a->scratch, gp, (uint16_t*)o.data, m);
     return rc;
 }
+/* The paged op's prefill row: a workgroup takes sixteen query rows and one head, stages the
+ * history a sixteen-token chunk at a time into LDS, and closes each chunk exactly as the matrix
+ * row's kernel does (attend_matrix below): wave 0 of four builds the score in LDS, tid under
+ * sixteen runs the FP32 softmax's rehearsal there, and the four waves split the output's latent
+ * columns, eight value tiles a wave, over P held as bf16 high and low halves. The rotary term
+ * shares the staged chunk: a cache row is [latent 512 | rotary 64], and the query tiles sit in
+ * LDS as [rows x 520] and [rows x 72] for the k-contiguous fragments the renderer's rules want.
+ * The decode row re-reads the history once a row, one wave a (row, head); here a key load serves
+ * the tile's sixteen rows. A row keeps the decode row's view of its history: used and cu give
+ * each row its own causal live span, and the store rounds through the per-head gate as
+ * paged_store does. Tiles cut the row space at sixteen whatever the sequences inside it, so a
+ * tile can hold rows of several sequences; the chunk loop then runs one pass a distinct
+ * sequence among the rows, masked to those rows, and a row's math is its own sequence's chunks
+ * in order, never what its neighbours chose. WIDE takes the cache row as nine 16-byte loads a
+ * token, else the element loop serves the same tile. */
+template <bool WIDE>
+__global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
+                                                         const uint16_t* qrot,
+                                                         const uint16_t* kv, const int* bt,
+                                                         const int* used, const int* cu,
+                                                         const uint16_t* gate, uint16_t* out,
+                                                         PagedMeta m) {
+    __shared__ __align__(16) uint16_t query[16 * 520], rope[16 * 72], keys[16 * 584],
+        prob_hi[16 * 24], prob_lo[16 * 24];
+    __shared__ float score[16 * 16], maximum[16], denominator[16], alpha[16];
+    __shared__ int live[16], seq_of[16], pass_seq[16], passes;
+    __shared__ long source[16];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int t0 = blockIdx.x * 16, head = blockIdx.y;
+    for (int j = tid; j < 16 * 512; j += 128) {
+        const int row = j / 512, col = j % 512, at = t0 + row;
+        query[row * 520 + col] = at < m.rows ? q[(long)at * m.qr + (long)head * m.qh + col] : 0;
+    }
+    for (int j = tid; j < 16 * 64; j += 128) {
+        const int row = j / 64, col = j % 64, at = t0 + row;
+        rope[row * 72 + col] = at < m.rows ? qrot[(long)at * m.rr + (long)head * m.rh + col] : 0;
+    }
+    if (tid < 16) {
+        maximum[tid] = -INFINITY;
+        denominator[tid] = 0;
+        /* The scan and the causal span are the decode row's (attend_paged above): the row's
+         * live tokens are the used span through its own query position. */
+        const int at = t0 + tid;
+        int s = 0;
+        while (s + 1 < m.seqs && cu[s + 1] <= at) ++s;
+        const int qlen = cu[s + 1] - cu[s];
+        live[tid] = min(max(used[s] - qlen + (at - cu[s]) + 1, 0), m.blocks * m.bs);
+        seq_of[tid] = s;
+    }
+    v8f value[8];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) value[nt] = (v8f){ 0 };
+    __syncthreads();
+    if (!tid) {
+        passes = 0;
+        for (int r = 0; r < 16; ++r) {
+            int seen = 0;
+            for (int p = 0; p < passes; ++p) seen |= pass_seq[p] == seq_of[r];
+            if (!seen) pass_seq[passes++] = seq_of[r];
+        }
+    }
+    __syncthreads();
+    for (int p = 0; p < passes; ++p) {
+        const int s = pass_seq[p];
+        int span = 0;
+        for (int r = 0; r < 16; ++r)
+            if (seq_of[r] == s) span = max(span, live[r]);
+        for (int base = 0; base < span; base += 16) {
+            /* The table slot each token names; an absent page reads as zero and scores minus
+             * infinity, as the decode row skips it. */
+            if (tid < 16) {
+                const int token = base + tid, page = bt[(long)s * m.bp + (token / m.bs) * m.bc];
+                source[tid] = page >= 0 && page < m.pages
+                                  ? (long)page * m.kp + (token % m.bs) * m.kt
+                                  : -1;
+            }
+            __syncthreads();
+            /* Unconditional loads (an absent row reads row 0 and is zeroed after) so all nine
+             * are in flight before the first wait. */
+            if constexpr (WIDE) {
+                uint4 part[9];
+#pragma unroll
+                for (int j = 0; j < 9; ++j) {
+                    const int flat = tid + j * 128;
+                    const long at = source[flat / 72];
+                    part[j] = load8(kv + (at >= 0 ? at : 0) + (flat % 72) * 8);
+                    if (at < 0) part[j] = make_uint4(0, 0, 0, 0);
+                }
+#pragma unroll
+                for (int j = 0; j < 9; ++j) {
+                    const int flat = tid + j * 128;
+                    *(uint4*)(keys + (flat / 72) * 584 + (flat % 72) * 8) = part[j];
+                }
+            } else {
+                for (int j = tid; j < 16 * 576; j += 128) {
+                    const int token = j / 576, col = j % 576;
+                    keys[token * 584 + col] = source[token] >= 0 ? *(kv + source[token] + col) : 0;
+                }
+            }
+            __syncthreads();
+            if (!wave) {
+                v8f dot = { 0 };
+#pragma unroll
+                for (int d = 0; d < 512; d += 16)
+                    dot = mma(frag(query, 520, 0, d, lane), frag(keys, 584, 0, d, lane), dot);
+#pragma unroll
+                for (int d = 0; d < 64; d += 16)
+                    dot = mma(frag(rope, 72, 0, d, lane), frag(keys, 584, 0, 512 + d, lane), dot);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int row = (lane >> 4) * 8 + j, col = lane & 15;
+                    const bool visible = source[col] >= 0 && seq_of[row] == s &&
+                                         base + col < live[row];
+                    score[row * 16 + col] = visible ? dot[j] * m.scale : -INFINITY;
+                }
+            }
+            __syncthreads();
+            if (tid < 16) {
+                float mx = maximum[tid];
+                for (int j = 0; j < 16; ++j) mx = fmaxf(mx, score[tid * 16 + j]);
+                const float a = isfinite(mx) ? expf(maximum[tid] - mx) : 1;
+                float den = denominator[tid] * a;
+                for (int j = 0; j < 16; ++j) {
+                    const float p =
+                        isfinite(score[tid * 16 + j]) ? expf(score[tid * 16 + j] - mx) : 0;
+                    const uint16_t hi = f32_to_bf16(p);
+                    prob_hi[tid * 24 + j] = hi;
+                    prob_lo[tid * 24 + j] = f32_to_bf16(p - bf16_to_f32(hi));
+                    den += p;
+                }
+                maximum[tid] = mx;
+                denominator[tid] = den;
+                alpha[tid] = a;
+            }
+            // Read before the in-place transpose overwrites keys. Query remains resident.
+            uint16_t held[64];
+#pragma unroll
+            for (int j = 0; j < 64; ++j) {
+                const int flat = tid + j * 128;
+                held[j] = keys[(flat / 512) * 584 + flat % 512];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < 64; ++j) {
+                const int flat = tid + j * 128;
+                keys[(flat % 512) * 16 + flat / 512] = held[j];
+            }
+            __syncthreads();
+            const auto hi = frag(prob_hi, 24, 0, 0, lane), lo = frag(prob_lo, 24, 0, 0, lane);
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) value[nt][j] *= alpha[(lane >> 4) * 8 + j];
+                const auto v = frag(keys, 16, wave * 128 + nt * 16, 0, lane);
+                value[nt] = mma(hi, v, value[nt]);
+                value[nt] = mma(lo, v, value[nt]);
+            }
+            __syncthreads();
+        }
+    }
+
+    /* The store rounds through the gate as paged_store does, the per-row sigmoid and the two
+     * bf16 roundings in the same order, so a row's bytes read the same whichever row serves it. */
+    float g[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+    if (gate) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int at = t0 + (lane >> 4) * 8 + j;
+            g[j] = at < m.rows
+                       ? bf16_to_f32(f32_to_bf16(
+                             1.0f / (1.0f + expf(-bf16_to_f32(gate[(long)at * m.gr + head])))))
+                       : 1;
+        }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int col = wave * 128 + nt * 16 + (lane & 15);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int at = t0 + (lane >> 4) * 8 + j;
+            if (at >= m.rows) continue;
+            float v = denominator[(lane >> 4) * 8 + j] > 0
+                          ? value[nt][j] / denominator[(lane >> 4) * 8 + j]
+                          : 0;
+            if (gate) v = bf16_to_f32(f32_to_bf16(v)) * g[j];
+            out[(long)at * m.orr + (long)head * m.oh + col] = f32_to_bf16(v);
+        }
+    }
+}
+/* The decode row serves every launch whose rows the speculative verifier holds to the single-row
+ * decodes bit for bit, so the tile refuses M under this floor: a verify at depth kPagedRows - 1
+ * (31 rows) clears it with room. */
+constexpr long kTileFloor = 64;
+/* The tile row's launcher: the operand contract is the decode row's whole contract (paged_body
+ * above), one page table a sequence and the gate optional, plus the M floor. The cache goes out
+ * as 16-byte loads only where the tensor is aligned for it, the matrix row's rule. */
+int tile_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 8) return RAD_E_INVAL;
+    RadTensor q = a->t[0], qr = a->t[1], o = a->t[7];
+    const auto &kv = a->t[2], &bt = a->t[3], &su = a->t[4], &cu = a->t[5];
+    const RadTensor* gate = r4d_opt(a, 6);
+    const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0);
+    const float scale = (float)r4d_getf(a, "scale", 0);
+    auto heads_view = [&](RadTensor& t, long width) {
+        if (heads > 0 && t.rank == 2 && t.shape[1] == heads * width) {
+            t.rank = 3;
+            t.shape[1] = heads;
+            t.shape[2] = width;
+            t.stride[2] = t.stride[1];
+            t.stride[1] *= width;
+        }
+    };
+    heads_view(q, D);
+    heads_view(qr, RD);
+    heads_view(o, D);
+    if (q.dtype != RAD_BF16 || qr.dtype != RAD_BF16 || kv.dtype != RAD_BF16 ||
+        o.dtype != RAD_BF16 || bt.dtype != RAD_I32 || su.dtype != RAD_I32 || cu.dtype != RAD_I32 ||
+        (gate && gate->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    if (!q.data || !qr.data || !kv.data || !bt.data || !su.data || !cu.data || !o.data)
+        return RAD_E_INVAL;
+    if (r4d_geti_or(a, "latent_dim", 0) != D || r4d_geti_or(a, "rope_dim", 0) != RD || heads < 1 ||
+        heads > 64 || bs < 1 || bs > 256 || !std::isfinite(scale) || scale <= 0 || q.rank != 3 ||
+        q.shape[0] < 1 || q.shape[0] > 65535 || q.shape[1] != heads || q.shape[2] != D ||
+        q.stride[2] != 1 || q.stride[1] < D || q.stride[0] < heads * q.stride[1] || qr.rank != 3 ||
+        qr.shape[0] != q.shape[0] || qr.shape[1] != heads || qr.shape[2] != RD ||
+        qr.stride[2] != 1 || qr.stride[1] < RD || qr.stride[0] < heads * qr.stride[1] ||
+        kv.rank != 4 || kv.shape[0] < 1 || kv.shape[0] > INT_MAX || kv.shape[1] != 1 ||
+        kv.shape[2] != bs || kv.shape[3] < D + RD || kv.stride[3] != 1 || kv.stride[2] < D + RD ||
+        kv.stride[0] < bs * kv.stride[2] || bt.rank != 2 || bt.shape[1] < 1 ||
+        bt.shape[1] > INT_MAX / bs || bt.stride[1] < 1 || bt.stride[0] < bt.shape[1] * bt.stride[1] ||
+        su.rank != 1 || su.shape[0] < 1 || bt.shape[0] < su.shape[0] || !r4d_contig(&su) ||
+        !r4d_contig(&cu) || r4d_numel(&cu) != su.shape[0] + 1 || o.rank != 3 ||
+        o.shape[0] != q.shape[0] || o.shape[1] != heads || o.shape[2] != D || o.stride[2] != 1 ||
+        o.stride[1] < D || o.stride[0] < heads * o.stride[1] ||
+        (gate && (gate->rank != 2 || gate->shape[0] != q.shape[0] || gate->shape[1] < heads ||
+                  gate->stride[1] != 1)))
+        return RAD_E_SHAPE;
+    if (q.shape[0] < kTileFloor) return RAD_E_SHAPE;
+    const PagedMeta m{ q.stride[0],   q.stride[1],      qr.stride[0],      qr.stride[1],
+                       kv.stride[0],  kv.stride[2],     bt.stride[0],      bt.stride[1],
+                       o.stride[0],   o.stride[1],      gate ? (long)gate->stride[0] : 0L,
+                       (int)q.shape[0], (int)heads,     (int)su.shape[0],  (int)bt.shape[1],
+                       (int)bs,       (int)kv.shape[0], 1,                 scale };
+    const uint16_t* gp = gate ? (const uint16_t*)gate->data : nullptr;
+    const bool wide = !((uintptr_t)kv.data & 15) && !(kv.stride[0] % 8) && !(kv.stride[2] % 8);
+#define TILE_EMIT(W)                                                                              \
+    R4D_EMIT(stream, (attend_paged_tile<W>), dim3((m.rows + 15) / 16, m.heads), dim3(128), 0,      \
+             (const uint16_t*)q.data, (const uint16_t*)qr.data, (const uint16_t*)kv.data,         \
+             (const int*)bt.data, (const int*)su.data, (const int*)cu.data, gp,                   \
+             (uint16_t*)o.data, m)
+    const int rc = wide ? TILE_EMIT(true) : TILE_EMIT(false);
+#undef TILE_EMIT
+    return rc;
+}
 /* Heads are the matrix rows, so all sixteen share each latent load even when
  * each query selected different pages. Splitting P into BF16 high/low parts
  * preserves FP32 softmax precision without a materialized per-head KV cache.
@@ -1143,6 +1398,10 @@ extern "C" int r4d_rad_mla_project(const RadArgs* a, RadStream stream) {
 }
 extern "C" int r4d_rad_mla_attn_paged(const RadArgs* a, RadStream stream) {
     return paged_body(a, stream);
+}
+/* The prefill row: sixteen query rows and a head a workgroup (r4d_mla.hip, attend_paged_tile). */
+extern "C" int r4d_rad_mla_attn_paged_tile(const RadArgs* a, RadStream stream) {
+    return tile_body(a, stream);
 }
 extern "C" int64_t r4d_rad_mla_attn_scratch(const RadArgs*) { return scratch_bytes; }
 /* Sized at the band's top row count, at most kPagedRows (paged_splits). */

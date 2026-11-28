@@ -5497,6 +5497,17 @@ static const RadConstraint cMlaAttnPaged[] = {
     C_GE("heads", 1),   C_LE("heads", 64),    C_GE("block_size", 1),   C_LE("block_size", 256),
     C_IN("dtype", "bf16")
 };
+/* The paged op's prefill row: sixteen query rows and one head a workgroup over the history staged
+ * a chunk at a time, so a key load serves the tile's rows (the decode row re-reads it once a row).
+ * It outranks the decode row at 64 rows and up; under that floor the decode row keeps the launch,
+ * because a speculative verify of k + 1 rows (the scratch row cap, kPagedRows in r4d_mla.hip) must
+ * match the single-row decodes bit for bit, which a second kernel cannot promise. The floor also
+ * names the tile's own shape: without a row span to share it has nothing to amortize. */
+static const RadConstraint cMlaAttnPagedTile[] = {
+    C_GE("M", 64),      C_LE("M", 65535),     C_EQ("latent_dim", 512), C_EQ("rope_dim", 64),
+    C_GE("heads", 1),   C_LE("heads", 64),    C_GE("block_size", 1),   C_LE("block_size", 256),
+    C_IN("dtype", "bf16")
+};
 static const RadConstraint cMlaProject[] = { C_GE("M", 1),
                                              C_LE("M", 65535),
                                              C_GE("heads", 1),
@@ -7423,6 +7434,13 @@ static const RadKernelInfo kKernels[] = {
   "bf16 Q/rotary/cache/gate/output, f32 softmax and partials",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaAttnPaged), NOTUNE,
   nullptr, nullptr, r4d_rad_mla_attn_paged, r4d_rad_mla_attn_paged_scratch, nullptr, nullptr,
+  r4d_shape_mla_attn_paged },
+{ "mla_attn_paged_tile_bf16", "mla_attn_paged", "attn",
+  "prefill latent attention, sixteen query rows and a head a workgroup sharing each key load",
+  "latent_dim=512, rope_dim=64, heads<=64, block_size<=256, M>=64; one page table a sequence",
+  "bf16 Q/rotary/cache/gate/output, f32 softmax through high/low bf16 halves",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY + 1, ROW(cMlaAttnPagedTile), NOTUNE,
+  nullptr, nullptr, r4d_rad_mla_attn_paged_tile, nullptr, nullptr, nullptr,
   r4d_shape_mla_attn_paged },
 { "mla_project_bf16", "mla_project", "attn", "per-head absorbed MLA projections",
   "head_dim 128 or 256, latent_dim=512; pitched tensors", "bf16 input, weights and output; fp32 arithmetic",
