@@ -384,7 +384,10 @@ int launch_form(const Operands& g, RadStream stream) {
     uint16_t* y = (uint16_t*)g.y->data;
     const uint32_t a_ld = (uint32_t)g.a_ld, sa_ld = (uint32_t)g.sa_ld;
     int rc = RAD_E_SHAPE;
-    /* Four waves a tile where the tiles alone nearly fill the card, eight on narrow weights. */
+    /* Four waves a tile where the tiles alone nearly fill the card, eight on narrow weights.
+     * (The T8 sweep raised this threshold to N >= 12288 for the 96-CU card and measured 1 % in
+     * the per-op profile, so it is not kept: what limits these rows is the trellis decode, not
+     * the wave count.) */
     const bool wide = N >= 2048u;
     Operands gc = g;
     gc.chain = g.chain && M <= 64u;   /* halo_chain.h's decode heights */
@@ -401,7 +404,16 @@ int launch_form(const Operands& g, RadStream stream) {
         }
 #undef HALO_IQR_GV
     } else {
-        const uint32_t nt = M >= 64u ? 4u : (M + 15u) / 16u;
+        /* Eight 16-token tiles a block where the row takes them: one decoded weight unit then
+         * serves 128 tokens, so a 2048-token prefill chunk is 16 groups of 128 instead of 32 of
+         * 64. Measured on the 27B: -6 % on the prefill IQR rows, much less than the halved
+         * decode count suggests, so the LDS/WMMA path, not the decode, is most of their time.
+         * Shares and cuts are as they were, so each output's sum keeps its order. */
+        uint32_t nt = (M + 15u) / 16u;
+        if (nt > 8u) nt = 8u;
+        /* Eight waves of eight token tiles is 8 x (8 x 8 x 32 f32 + 2.3 KiB) = 84 KiB of LDS,
+         * over the 64 KiB a workgroup has: the narrow rows keep four tiles. */
+        if (!wide && nt > 4u) nt = 4u;
         const dim3 grid(N / 16u, (M + 16u * nt - 1u) / (16u * nt));
 #define HALO_IQR_T(kw_, nt_)                                                                      \
         rc = gc.chain                                                                              \
@@ -414,7 +426,14 @@ int launch_form(const Operands& g, RadStream stream) {
             case 1u: HALO_IQR_TK(1u); break;
             case 2u: HALO_IQR_TK(2u); break;
             case 3u: HALO_IQR_TK(3u); break;
-            default: HALO_IQR_TK(4u); break;
+            case 4u: HALO_IQR_TK(4u); break;
+            /* The 128-token groups run on the four-wave row only (nt is clamped to 4 when the
+             * row is narrow): eight waves of eight tiles would not fit LDS, so instantiating
+             * that pair would fail the link, and no geometry asks for it. */
+            case 5u: HALO_IQR_T(4u, 5u); break;
+            case 6u: HALO_IQR_T(4u, 6u); break;
+            case 7u: HALO_IQR_T(4u, 7u); break;
+            default: HALO_IQR_T(4u, 8u); break;
         }
 #undef HALO_IQR_TK
 #undef HALO_IQR_T
