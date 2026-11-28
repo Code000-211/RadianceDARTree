@@ -20,8 +20,9 @@
  * at expert_exl3i, format 15: the experts arrive as exl3i records on mad, the rule of
  * exl3quant writes them (blk.<L>.ffn_{gate_up,down}_exps.<E>.weight), and the block runs them
  * whole on their rank through its two ops moe_exl3_gate_up / moe_exl3_down (plugin/exl3i, the
- * ABI of exl3import/include/exl3i_moe_abi.h). The routed build serves one rank, a text-only
- * container without a drafter, the plain softmax router over the model's experts, and a shared
+ * ABI of exl3import/include/exl3i_moe_abi.h). The routed build serves one rank, a container
+ * without a drafter (the media path is the dense build's: the stock tower beside the experts
+ * when the container carries one), the plain softmax router over the model's experts, and a shared
  * expert of plain bf16 weights, the block's own arm -- every linear of that build is an exl3i
  * expert or a plain bf16 weight, so its Geom reads w_bf16 (the block's bf16 rails: no fused
  * norm-and-quantiser, no activation code pair), the plugin declares the routed norm itself
@@ -466,11 +467,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (meta->n_expert <= 0) {
         fprintf(stderr, "qwen35moe_exl3: needs a routed checkpoint and this one declares no "
                         "experts (num_experts %lld); that is qwen35\n", (long long)meta->n_expert);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (VisionTower::present(meta)) {
-        fprintf(stderr, "qwen35moe_exl3: this container carries a vision tower; the routed "
-                        "build serves text only\n");
         return RAD_E_UNSUPPORTED;
     }
     if (std::strstr(rad_meta_gets(meta, "draft.architectures", ""), "DFlash2")) {

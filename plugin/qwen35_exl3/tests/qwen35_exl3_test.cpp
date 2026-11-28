@@ -1959,6 +1959,89 @@ void test_moe_mtp() {
     }
 }
 
+/* The vision tower on the routed build (593's ab92eb2e): the stock tower beside the experts, the
+ * dense build's media path. Declared when the container carries the tower's rows and the
+ * deployment asked for media; text-only otherwise. An encoder pass runs the tower through the
+ * routed step. */
+void test_moe_media() {
+    printf("[TEST] Checking the vision tower on the routed build (the stock tower beside the experts)...\n");
+    MetaKV mk(make_qwen35moe_meta());
+    mk.set("vision_config.depth", "2").set("vision_config.hidden_size", "1152").set("vision_config.num_heads", "16")
+       .set("vision_config.intermediate_size", "4304").set("vision_config.patch_size", "16")
+       .set("vision_config.temporal_patch_size", "2").set("vision_config.in_channels", "3")
+       .set("vision_config.spatial_merge_size", "2").set("vision_config.out_hidden_size", "5120")
+       .set("vision_config.num_position_embeddings", "2304").set("vision_config.deepstack_visual_indexes", "")
+       .set("vision_config.hidden_act", "gelu_pytorch_tanh");
+    reg_all_exl3i(*mk.meta());
+    auto n_v = [](const RadBuilder& bb) {
+        int n = 0;
+        for (const auto& w : bb.weights) n += w.name.rfind("v.", 0) == 0;
+        return n;
+    };
+    auto build = [&](RadBuilder& b, int64_t patches, bool tower_rows) -> int {
+        if (tower_rows) b.encs = { { "v.", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = make_ctx(0, 1, 2048, 262144);
+        ctx.max_seqs = 4;
+        ctx.max_enc_patches = patches;
+        return qwen35moe_exl3::declare(&b, mk.meta(), &ctx);
+    };
+    {   /* the tower registered: the encoder "vision", every name mapped once, the scatter declared */
+        RadBuilder b;
+        assert(build(b, 1024, true) == RAD_OK);
+        assert(b.encoder_name == "vision" && b.encoder.max_patches == 1024);
+        std::map<std::string, int> nmap;
+        for (const auto& mp : b.maps) ++nmap[mp.declared];
+        for (const auto& [k, n] : nmap) { if (n != 1) fprintf(stderr, "    '%s' mapped %d times\n", k.c_str(), n); assert(n == 1); }
+        assert(nmap.count("v.patch.weight") == 1);
+        assert(n_v(b) > 0);
+        int n_scatter = 0;
+        for (const auto& o : b.ops) n_scatter += o.op == "scatter_rows";
+        assert(n_scatter == 1);
+        printf("  -> OK (the tower beside the experts: encoder 'vision' at 1024 patches, v.* mapped once, one scatter_rows)\n");
+    }
+    {   /* a recipe without the tower's rows: vision_config kept, the container packed text-only -> text only */
+        RadBuilder b;
+        assert(build(b, 1024, false) == RAD_OK);
+        assert(b.encoder_name.empty() && n_v(b) == 0);
+        int n_scatter = 0;
+        for (const auto& o : b.ops) n_scatter += o.op == "scatter_rows";
+        assert(n_scatter == 0);
+        printf("  -> OK (no v.* rows: text only, the tower's own gate keeps it)\n");
+    }
+    {   /* vision_config.depth 0: the container names no tower at all */
+        mk.set("vision_config.depth", "0");
+        RadBuilder b;
+        assert(build(b, 1024, true) == RAD_OK);
+        assert(b.encoder_name.empty() && n_v(b) == 0);
+        mk.set("vision_config.depth", "2");
+        printf("  -> OK (vision_config.depth 0: no tower, no scatter)\n");
+    }
+    {   /* mm-max-patches 0: the deployment never asked for media */
+        RadBuilder b;
+        assert(build(b, 0, true) == RAD_OK);
+        assert(b.encoder_name.empty() && n_v(b) == 0);
+        printf("  -> OK (mm-max-patches 0: the tower stays out of the graph)\n");
+    }
+    {   /* the tower itself runs: an encoder pass through the routed step, the blocks' attention counted */
+        RadBuilder b;
+        assert(build(b, 1024, true) == RAD_OK);
+        V3_WEIGHTS = nullptr; N_V3 = 0;
+        const auto en = enc_pass(RAD_MM_IMAGE, 256, 3 * 2 * 16 * 16);
+        RadCtx c{}; c.rank = 0; c.world = 1; c.b = &b; c.batch = &en->b;
+        qwen35moe_exl3::step(&c, &en->b);
+        assert(!c.issues.empty());
+        int grid = 0, dense = 0, unknown = 0;
+        for (const auto& is : c.issues) {
+            const RecOp* o = b.op_of(is.op);
+            if (!o) { ++unknown; continue; }
+            grid += o->op == "grid_embed";
+            dense += o->op == "attn_dense";
+        }
+        assert(unknown == 0 && grid == 1 && dense == 2);   /* one position map, one attention a block */
+        printf("  -> OK (an encoder pass through the routed step runs the tower: grid_embed once, 2 block attentions)\n");
+    }
+}
+
 /* The dense build's MTP head (MtpDenseEXL3) at the fixture's 4-layer geometry: the head at the
  * virtual layer 4, its leg an MlpEXL3 over the trunk's gate_up / ffn rows, the probe's depth, and
  * the leg's tensor-parallel split. */
@@ -2207,6 +2290,7 @@ int main() {
     test_moe_exl3i();
     test_moe_exl3i_tp2();
     test_moe_mtp();
+    test_moe_media();
     test_mtp_dense_declare();
     test_mtp_dense_step();
     test_mtp_dense_refusals();
