@@ -354,6 +354,15 @@ TEST(scheduler_cards_and_groups) {
     fleet::FleetConfig off;
     CHECK_EQ(yload("scheduler: {stuck-exit: 0}\nmodels:\n  a: {model: /m/a.rad}\n", &off), RAD_OK);
     CHECK_EQ(off.stuck_exit_ms, 0);
+    CHECK_EQ(off.swap_hold_ms, 0);
+    fleet::FleetConfig hold;
+    CHECK_EQ(yload("scheduler: {load-timeout: 15m, swap-hold: 10m}\nmodels:\n  a: {model: /m/a.rad}\n", &hold), RAD_OK);
+    CHECK_EQ(hold.swap_hold_ms, 600000);
+    CHECK_EQ(yload("scheduler: {swap-hold: 0}\nmodels:\n  a: {model: /m/a.rad}\n", &hold), RAD_OK);
+    CHECK_EQ(hold.swap_hold_ms, 0);
+    CHECK(refused("scheduler: {swap-hold: forever}\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("scheduler: {swap-hold: 120s}\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("scheduler: {load-timeout: 30s, swap-hold: 60s}\nmodels:\n  a: {model: /m/a.rad}\n"));
     fleet::FleetConfig slow;
     CHECK_EQ(yload("scheduler: {stuck-exit: 5m}\nmodels:\n  a: {model: /m/a.rad}\n", &slow), RAD_OK);
     CHECK_EQ(slow.stuck_exit_ms, 300000);

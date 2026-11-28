@@ -189,6 +189,7 @@ groups:
 scheduler:
   load-timeout: 120s       # a request waits this long for its model, then 503
   drain-timeout: 30s       # a model being evicted gets this long to finish its requests
+  swap-hold: 0             # hold a busy model until idle while another waits, up to this long (0: off)
   keepalive: 10s           # SSE comment interval for streaming requests waiting on a load
   stuck-exit: 60s          # a device that advances nothing this long ends the process; 0 never
   warm-up: true            # fill free VRAM, then host RAM, with models at start (§8.6)
@@ -201,7 +202,7 @@ scheduler:
 | `server:` | `host`, `port`, `api-key`, `api-key-env`, `allow-host`, `trusted-proxy`, `http-threads`, `read-timeout`, `write-timeout`, `keep-alive-timeout`, `max-body-mib`, `retry-after`, `no-cors`, `live`, `log` (`info`/`debug`/`trace`), `radiance-home`, `kernels`, `download-dir`, `proceed-with-incompatible-configuration`, `debug-accept-reference-kernels` |
 | `cards:` | `all` or a list of card indices. A fleet serves one card architecture: the first card listed (here, else by the first model that lists `cards`) chooses it, so a machine whose card 0 is an RDNA3 card serves on its RDNA4 cards when those are listed; `all` is the discrete cards of card 0's architecture |
 | `memory:` | `gpu-headroom-mib`, `gpu-memory-mib` (per card), `card-headroom-mib` (`{CARD: MiB}`, a card's own reserve), `host-mib`, `host-headroom-mib`, `disk-tier`, `pinned-numa-node`, `queue-reserve` (1-24, default 8: the HW queues a card keeps ready, §7.1) |
-| `scheduler:` | `load-timeout`, `drain-timeout`, `keepalive`, `stuck-exit`, `warm-up` |
+| `scheduler:` | `load-timeout`, `drain-timeout`, `swap-hold`, `keepalive`, `stuck-exit`, `warm-up` |
 | `defaults:` / `models.<name>:` | every per-model flag: model source, TP, placement, KV, scheduler, spec decode, LoRA, request defaults and limits, media limits, offline modes, debug; plus the fleet keys `aliases`, `priority`, `pin`, `ttl`, `flex`, `park`, `cards` |
 | `groups:` | `together` / `exclusive` lists |
 
@@ -642,12 +643,19 @@ serves a batch rather than giving its cards back for each request of another. Me
 plan of §13: 313 s without it, ~230 s with it; aging it out after a waiter's 3 s, or serving
 waiters strictly first come first served, were both slower.
 
+With `scheduler.swap-hold` set above `0` (default `0`, off; must be below `load-timeout` so the
+waiter cannot starve across `load-timeout` retries), a busy resident model keeps its cards and host
+memory past its quantum until it has no active or queued requests, up to `swap-hold` into the
+waiting model's wait. Once the busy model goes idle or the waiter reaches `swap-hold`, eviction
+proceeds as usual and drains active requests up to `drain-timeout`; `load-timeout` still bounds the
+waiting request.
+
 A demand whose room is held by something passing (another model's load, restore or park, reserved
-room, a model inside its quantum) waits for it rather than failing every request queued for it. A
-grant that waits releases the bring-up lock meanwhile, and reserves its room in the same locked
-section that found it, so two loads cannot both take it. Two parked models that each need the room
-the other's remains hold do not wait on each other: one that has waited 2 s parks the rest of itself
-and waits on.
+room, a model inside its quantum or `swap-hold`) waits for it rather than failing every request
+queued for it. A grant that waits releases the bring-up lock meanwhile, and reserves its room in the
+same locked section that found it, so two loads cannot both take it. Two parked models that each
+need the room the other's remains hold do not wait on each other: one that has waited 2 s parks the
+rest of itself and waits on.
 
 A returning model's room is counted card by card: a model of several ranks that is all out on one
 card and mostly still on another needs only its missing part on the second. Asking for the larger

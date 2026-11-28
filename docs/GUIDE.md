@@ -692,7 +692,7 @@ A key sits at one of these levels:
 |---|---|
 | `server:` | the listener and the process: `host`, `port`, `api-key`, `api-key-env`, `allow-host`, `trusted-proxy`, `http-threads`, `read-timeout`, `write-timeout`, `keep-alive-timeout`, `max-body-mib`, `retry-after`, `no-cors`, `live`, `radiance-home`, `kernels`, `download-dir`, `log` (`info`, `debug` or `trace`), `proceed-with-incompatible-configuration`, `debug-accept-reference-kernels` |
 | `memory:` | the per-card budgets: `gpu-headroom-mib`, `gpu-memory-mib`, `host-headroom-mib`; `card-headroom-mib: {CARD: MiB}`, a reserve for one card in place of `gpu-headroom-mib` (the card that drives a desktop; a model split over several cards sizes its pools to the card that is tightest once each keeps its own reserve, since every rank's pools are the same size); and `host-mib`, the pinned host memory the process may hold, `disk-tier`, a directory for parked models' copies, `pinned-numa-node`, a NUMA node preferred for pinned host memory over the node nearest each card, and `queue-reserve: N` (1-24, default 8), the hardware queues each card keeps ready for its next stream at about 41 MiB of the card apiece |
-| `scheduler:` | `load-timeout`, `drain-timeout`, `keepalive` |
+| `scheduler:` | `load-timeout`, `drain-timeout`, `swap-hold`, `keepalive` |
 | `cards:` | `all` or a list of card indices the models may use |
 | `groups:` | `together` and `exclusive` lists of model names |
 | `models:` | one entry per model, keyed by its name, holding every other key |
@@ -740,7 +740,9 @@ higher-priority one leave, even an idle one. A lower-priority model whose room o
 hold waits out `scheduler.load-timeout` (MiniMax-Music3 and Hunyuan3D-2 did, in a fleet with
 priorities on the small models), so in a fleet where every model should be reachable the entries
 carry no `priority` and the least recently used gives way. A busy model that leaves finishes its
-requests for `scheduler.drain-timeout`, then ends them.
+requests for `scheduler.drain-timeout`, then ends them. Setting `scheduler.swap-hold` above `0`
+(default `0`, off; must be below `load-timeout`) lets a busy model keep its cards until it becomes
+idle, up to that duration into the waiting model's wait, before eviction drains it.
 
 A model that leaves VRAM is **parked** where it can be: its memory goes to pinned host RAM at the
 same addresses and the engine stays, so it comes back in about a second (the 27B IQR-V4 in 0.77 s,
