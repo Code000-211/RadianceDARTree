@@ -51,7 +51,8 @@ const RadQuantOption kOptions[] = {
      "K, bits a weight: 2..8, or the half-integer 1.5 / 2.5 / 3.5 (exllamav3 1.6, mul1 only); every imported trellis "
      "must be K (its last dimension 16*K, 40 at 2.5)"},
     {"codebook", RAD_P_STR, "mul1",
-     "mul1 | mcg | 3inst; every imported projection's marker must name it (.mul1 / .mcg / none)"},
+     "mul1 | mcg | 3inst (mad is the exl3i scheme's codebook and is refused here); every imported projection's "
+     "marker must name it (.mul1 / .mcg / none)"},
 };
 
 void say(const char* weight, const std::string& why) {
@@ -81,6 +82,11 @@ bool read_opts(const RadParam* o, int n, Opts* out, std::string* why) {
             out->codebook = exl3_codebook_from_name(o[i].sval);
             if (out->codebook < 0) {
                 *why = std::string("codebook=") + o[i].sval + " is not one of mul1, mcg, 3inst";
+                return false;
+            }
+            if (out->codebook == EXL3_CB_MAD) {
+                *why = "codebook=mad is the exl3i scheme's codebook; the exl3 scheme takes mul1, mcg, 3inst "
+                       "(mad: the exl3i quantiser, plugin/exl3quant)";
                 return false;
             }
         } else {
