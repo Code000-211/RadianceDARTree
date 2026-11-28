@@ -66,6 +66,18 @@ if(TARGET libr3d)
     add_test(NAME r3d_moe_iqr_gpu COMMAND r3d_moe_iqr_gpu $<TARGET_FILE:libr3d>)
     set_tests_properties(r3d_moe_iqr_gpu PROPERTIES LABELS gpu RESOURCE_LOCK card SKIP_RETURN_CODE 77)
   endif()
+  # sample_topk's radix select against the pool pass it replaces: the decode shapes the ticket
+  # names (M 1-2, 157184 logits, a 1024-wide candidate buffer) at the whole width and the narrow
+  # top_k values, over random rows, exact ties across the k boundary, a NaN first element and
+  # masked tails, held byte for byte to a second library and to a host oracle. A second library
+  # argument makes it an A/B (tests/r3d_sample_topk_ab.cpp documents the call). It skips on a card
+  # that is not gfx1100.
+  add_executable(r3d_sample_topk_ab r3d_sample_topk_ab.cpp)
+  target_link_libraries(r3d_sample_topk_ab PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  target_compile_options(r3d_sample_topk_ab PRIVATE -ffp-contract=off)
+  add_dependencies(r3d_sample_topk_ab libr3d)
+  add_test(NAME r3d_sample_topk_ab COMMAND r3d_sample_topk_ab $<TARGET_FILE:libr3d>)
+  set_tests_properties(r3d_sample_topk_ab PROPERTIES LABELS gpu RESOURCE_LOCK card SKIP_RETURN_CODE 77)
 endif()
 # Their relayouts' vector loops, at every CPU level (libr4d/r4d_hsimd.h), built for these tests
 # whether or not libr4d itself is.
