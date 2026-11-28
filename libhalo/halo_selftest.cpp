@@ -599,12 +599,11 @@ static bool st_one_card() {
     return e && *e && std::strcmp(e, "0") != 0;
 }
 
-/* The architectures this plugin is built for (libhalo/CMakeLists.txt and rad_plugin_info's
- * build_target): RDNA 3's single-die Navi 31 and RDNA 3.5's Strix Halo. The device phase and the
- * eight-rank perf mode filter on this so an integrated part beside the discrete card is not
- * mistaken for one of them. */
+/* The architectures this plugin serves (libhalo/CMakeLists.txt, rad_plugin_open): the gfx11
+ * family. The device phase and the eight-rank perf mode filter on this so a card of another
+ * generation beside a gfx11 part is not picked. */
 static bool st_halo_arch(const char* arch) {
-    return !std::strncmp(arch, "gfx1151", 7) || !std::strncmp(arch, "gfx1100", 7);
+    return !std::strncmp(arch, "gfx11", 5);
 }
 
 #ifdef RAD_HAVE_HIP
@@ -34841,7 +34840,7 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("  device %d: %s\n", d, p.gcnArchName);
         if (st_halo_arch(p.gcnArchName)) devs.push_back(d);
     }
-    if (devs.empty()) { skip("device phase", "no gfx1100/gfx1151 device"); return; }
+    if (devs.empty()) { skip("device phase", "no gfx11 device"); return; }
     st_set_device(devs[0]);
 
     if (!g_case) std::printf("\ndevice smoke tests (device %d)\n", devs[0]);

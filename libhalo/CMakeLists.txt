@@ -1,7 +1,9 @@
-# libhalo serves the RDNA 3 / 3.5 parts it has been validated on: Strix Halo (gfx1151, RDNA 3.5)
-# and Navi 31 (gfx1100, RDNA 3), declared here and nowhere else. Its kernels rely on wave32 and the
-# gfx11 WMMA fragment layouts, which gfx1100 and gfx1151 share (the wave32 A/B fragment is the whole
-# 16-wide k run on both; see halo_wmma.h); built for other generations they would compute garbage.
+# libhalo serves the gfx11 family (RDNA 3 and 3.5), declared here and nowhere else, with the same
+# target rule as libr3d. Its kernels rely on wave32 and the gfx11 WMMA fragment layouts, which every
+# gfx11 part shares (the wave32 A/B fragment is the whole 16-wide k run; see halo_wmma.h); built for
+# other generations they would compute garbage. Validated on gfx1151 (Strix Halo), gfx1100 (Navi 31)
+# and, by community report, gfx1152; gfx1101/1102/1103 are expected to work but are untested.
+# RAD_GPU_TARGETS must name the card (or gfx11-generic): a code object is picked by exact target.
 #
 # A build targeting other cards skips libhalo. The engine then has no device kernel library for that
 # card and refuses ops only a reference library implements, unless
@@ -22,10 +24,10 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx1151$" "^gfx1100$")
+rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx11")
 if(NOT HALO_GPU_TARGETS)
   message(STATUS
-    "libhalo: RDNA 3 (gfx1100) and 3.5 (gfx1151) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
+    "libhalo: gfx11 (RDNA 3 / 3.5) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
   return()
 endif()
 
@@ -203,6 +205,12 @@ rad_add_plugin(libhalo kernels
   HIP_SOURCES ${HALO_SRC}
   GPU_TARGETS ${HALO_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
+
+# rad_plugin_info's build_target is this build's own target list, spelled as the device reports its
+# arch, because the loader warns when a plugin claims a card the running device is not
+# (core/plugin/loader.cpp, target_covers). Same as libr3d's R3D_BUILD_TARGET.
+string(REPLACE ";" " " HALO_BUILD_TARGET "${HALO_GPU_TARGETS}")
+target_compile_definitions(libhalo PRIVATE HALO_BUILD_TARGET="${HALO_BUILD_TARGET}")
 
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. Derived from libr4d's r4d_selftest.cpp (row
