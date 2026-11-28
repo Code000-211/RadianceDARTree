@@ -581,6 +581,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.priority = r.priority;
             rq.stream = r.stream;
             rq.media = r.prompts[p].media;
+            rq.history_end = r.prompts[p].history_end;
             rq.session_label = r.session_label;
             rq.lora_slot = lora_slot;
             rq.lora_uid = lora_uid;

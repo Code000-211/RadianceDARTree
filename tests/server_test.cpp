@@ -6112,6 +6112,73 @@ TEST(a_chat_prompt_gets_the_tokenizers_bos_once) {
     CHECK(n.prompts[0].tokens == text);
 }
 
+/* A chat prompt names where its rendered history ends (Request::history_end): before the
+ * template's generation prompt, the point the next turn of the conversation parts from it. The
+ * BOS in front counts; a prompt whose render has no generation prompt (a continued assistant
+ * message, or a template that reports none) names none. */
+TEST(a_chat_prompt_names_where_its_history_ends) {
+    Fixture f;
+    f.tmpl.reports_generation_prompt = true;
+    const std::string hi = R"({"messages":[{"role":"user","content":"hi"}]})";
+    const int64_t history = (int64_t)byte_ids("<user>hi").size();
+    OaiRequest r;
+    ApiError e;
+    REQUIRE(parse_chat_request(hi, f.odeps(), f.limits(), &r, &e) == RAD_OK);
+    CHECK_EQ(r.prompts[0].history_end, history);
+    CHECK_EQ((int64_t)r.prompts[0].tokens.size(), history + (int64_t)byte_ids("<assistant>").size());
+
+    f.tok.add_bos = true;
+    OaiRequest b;
+    REQUIRE(parse_chat_request(hi, f.odeps(), f.limits(), &b, &e) == RAD_OK);
+    CHECK_EQ(b.prompts[0].history_end, history + 1);
+    f.tok.add_bos = false;
+
+    OaiRequest c;
+    REQUIRE(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"},
+        {"role":"assistant","content":"he"}]})", f.odeps(), f.limits(), &c, &e) == RAD_OK);
+    CHECK_EQ(c.prompts[0].history_end, (int64_t)0);
+
+    /* And it reaches the scheduler with the request. */
+    HttpResponse res = f.post("/v1/chat/completions", hi);
+    CHECK_EQ(res.status, 200);
+    REQUIRE(!f.sched.seen.empty());
+    CHECK_EQ(f.sched.seen.back().history_end, history);
+
+    f.tmpl.reports_generation_prompt = false;
+    OaiRequest n;
+    REQUIRE(parse_chat_request(hi, f.odeps(), f.limits(), &n, &e) == RAD_OK);
+    CHECK_EQ(n.prompts[0].history_end, (int64_t)0);
+}
+
+/* The history's end is named only where the history, tokenised alone, is the prompt's first
+ * tokens: a merge across the boundary would put a snapshot where the next turn's tokens differ. */
+TEST(a_history_end_needs_the_historys_own_tokens_in_front) {
+    struct Merging : FakeTokenizer {
+        /* "ab" is one token, as a BPE merge would make it. */
+        std::vector<int32_t> encode(const std::string& s, bool add_special,
+                                    bool parse_special) const override {
+            std::vector<int32_t> v = FakeTokenizer::encode(s, add_special, parse_special);
+            std::vector<int32_t> out;
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (i + 1 < v.size() && v[i] == 'a' && v[i + 1] == 'b') { out.push_back(2000); ++i; }
+                else out.push_back(v[i]);
+            }
+            return out;
+        }
+    } tok;
+    auto end_of = [&](const std::string& rendered, const std::string& gp, int64_t lead = 0) {
+        std::vector<int32_t> t = tok.encode(rendered, false, true);
+        if (lead) t.insert(t.begin(), 1);
+        return chat_history_end(tok, rendered, gp, t, lead);
+    };
+    CHECK_EQ(end_of("xy<g>", "<g>"), (int64_t)2);
+    CHECK_EQ(end_of("xy<g>", "<g>", 1), (int64_t)3);
+    CHECK_EQ(end_of("xab", "b"), (int64_t)0);          /* "xa" alone is not "x" + "ab" */
+    CHECK_EQ(end_of("xy<g>", "<h>"), (int64_t)0);      /* not the prompt's suffix */
+    CHECK_EQ(end_of("xy<g>", ""), (int64_t)0);
+    CHECK_EQ(end_of("<g>", "<g>"), (int64_t)0);        /* no history before it */
+}
+
 /* ================================================================== infill's layout */
 
 /* /infill's prompt is llama-server's repository-level layout, token for token:

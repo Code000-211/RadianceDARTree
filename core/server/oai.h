@@ -73,6 +73,9 @@ struct PromptInput {
     std::string          text;    /* the rendered prompt; needed for `echo` and for the logs */
     /* The media parts, processed and placed; null for a text prompt (Request::media). */
     std::shared_ptr<mm::PromptMedia> media;
+    /* Where the rendered chat history ends in `tokens`, before the template's generation prompt
+     * (Request::history_end); 0 when unknown or not a chat prompt. */
+    int64_t              history_end = 0;
 };
 
 struct OaiRequest {
@@ -335,6 +338,15 @@ KeyPolicy request_key_policy();
 /* Parse. `body` is the raw request body; a malformed body is a 400 that says where. */
 int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                        OaiRequest* out, ApiError* err);
+/* Where a chat prompt's history ends in its tokens: the length of the rendered prompt less its
+ * generation prompt (ChatRender::generation_prompt), tokenised alone, when those tokens are exactly
+ * the prompt's first ones. `tokens` is `rendered` tokenised as the server sends it; `lead` the
+ * tokens put in front of that (a BOS). 0 when the generation prompt is empty or not the prompt's
+ * suffix, when the history tokenises differently alone (a merge across the boundary), or when
+ * nothing would be left on either side. */
+int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
+                         const std::string& generation_prompt, const std::vector<int32_t>& tokens,
+                         int64_t lead);
 /* `native` is llama-server's /completion: `return_tokens`, and a prompt array of strings and
  * token ids mixed as one prompt, as llama-server reads it. */
 int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,

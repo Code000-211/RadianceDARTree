@@ -167,6 +167,8 @@ struct FakeChatTemplate : IChatTemplate {
             }
         }
         if (opt.add_generation_prompt) s += "<assistant>";
+        if (opt.add_generation_prompt && reports_generation_prompt)
+            out->generation_prompt = "<assistant>";
         out->prompt = s;
         last_prompt = s;
         last_tool_msgs = tool_msgs;
@@ -215,6 +217,8 @@ struct FakeChatTemplate : IChatTemplate {
     /* The format's end-of-turn markers, which join the caller's stop strings. */
     std::vector<std::string> additional_stops;
     bool        drop_after_first = false;
+    /* Report the assistant prefix as the render's generation prompt, as the real bridge does. */
+    bool        reports_generation_prompt = false;
 
     /* Reads "TOOL:<name>:<json...>": everything after the second colon is the arguments, however
      * incomplete, arriving a piece at a time, the shape the streaming path must handle. With calls

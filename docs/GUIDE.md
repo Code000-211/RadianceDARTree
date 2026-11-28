@@ -1525,6 +1525,18 @@ nothing); a next turn then resumes from the deepest snapshot a chunk end left, t
 span boundary, and re-prefills up to an interval more. For single-shot prompts (benchmarks, one
 question per document) off is the faster schedule; for conversations that come back, on.
 
+A chat request's tail snapshot is taken where its rendered history ends instead: at the last
+quantum boundary before the template's generation prompt (the assistant prefix, and whatever the
+template writes before it, such as a reasoning-effort block). The next turn renders the same
+history and puts the reply where the generation prompt was, so it parts from this prompt there,
+and a snapshot past that point only an identical prompt reaches. It follows the tail's rule at the
+history's end -- past the first interval, and a quarter interval past the interval snapshot below
+(or inside the step, below) -- so short prompts take no snapshot slot, and none is taken past it
+either way. The few tokens after the cut are the prompt's last chunk in all but name:
+`prefill-interleave` does not hold them behind decode steps. It is not taken under
+`prefix-resume: exact`, without the prefix cache, or with `prefill-tail-snapshot: off`, and a
+prompt with media or a continued assistant message names none.
+
 Where the model's plugin can snapshot inside a step (Flash-Next, `qwen4exp_fp8`) and a hit resumes
 at the nearest snapshot (`prefix-resume: nearest`), a prefill alone in its spanned step
 (`prefill-span` above 1) gets both: its last chunk runs to the prompt's end
