@@ -824,6 +824,15 @@ struct Request {
      * quantum) and writes a checkpoint (Scheduler::plan_chunk), so following requests reuse the
      * whole head. /v1/systemone sets it on the first of several questions over one state. */
     int64_t              checkpoint_at = 0;
+    /* Where this prompt's rendered chat history ends, in prompt tokens: the template's generation
+     * prompt (the assistant prefix, and whatever a template puts before it, such as a reasoning
+     * effort block) follows it. 0 when unknown. The next turn of the conversation renders the same
+     * history and replaces the generation prompt with the reply, so it diverges from this prompt
+     * exactly here. Under --prefix-resume nearest the scheduler snapshots the linear state here
+     * (rounded down to its quantum) in place of the prompt's tail snapshot, which lies past that
+     * point (Scheduler::plan_chunk). Set by the server for a chat request
+     * (oai.cpp chat_history_end). */
+    int64_t              history_end = 0;
 
     /* Non-null: read the raw logits at these ids at the prompt's last position (TokenScores).
      * The request still samples the one token max_tokens allows; the caller discards it. */

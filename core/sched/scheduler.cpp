@@ -974,6 +974,9 @@ void Scheduler::reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_
     e.ckpt_tok = tok;
     e.ckpt_slot = cs;
     ++m_.checkpoints_written;
+    if (r.history_end > 0 && pos == r.history_end / geo_.quantum * geo_.quantum)
+        RAD_DEBUG("request %llu: a snapshot at %lld, where its chat history ends (%lld)",
+                  (unsigned long long)r.id, (long long)pos, (long long)r.history_end);
 }
 
 int Scheduler::fail_prefilling(const char* why) {
@@ -1346,9 +1349,28 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * as deep in the prompt as the rules below allow. */
         const int64_t I = geo_.checkpoint_interval;
         int64_t next = ((n_computed / I) + 1) * I;      /* strictly after n_computed */
-        if (geo_.window_ckpt && !geo_.window_periodic) {
-            /* An explicit tail-only policy should not pay for intermediate
-             * window copies or chunk splits just to retire those snapshots. */
+        /* Where a chat prompt's history ends (Request::history_end), on the quantum below it: the
+         * next turn of the conversation parts from this prompt there, so a snapshot there is the
+         * one it resumes from. It takes the tail snapshot's place (below): that one lies past the
+         * history, inside the template's generation prompt, where only an identical prompt reaches
+         * it, and as the session's deepest it would be the tip its retention keeps instead of this
+         * one. It is taken where the tail would be (tail_checkpoint, at the history's end in place
+         * of the prompt's): past the first interval and at least a quarter interval past the
+         * interval snapshot below, or the snapshot slot a short prompt (a title or summary
+         * request) takes evicts a long conversation's from the store, and a cut that gains little
+         * costs a step. Either way no tail snapshot is taken past it. With the prefix cache on
+         * (nothing else reads it) and --prefill-tail-snapshot on (an operator who turned the
+         * tail's cut off turned this one off too). Not with a window snapshot, which keeps its own
+         * margin inside its chunk, and not under exact (above), whose hits resume only on the cold
+         * run's grid. */
+        const bool chat = r && r->history_end > 0 && r->output.empty() && cfg_.prefix_cache &&
+                          cfg_.prefill_tail_snapshot && !geo_.window_ckpt;
+        const int64_t hist = chat ? std::max<int64_t>(tail_checkpoint(r->history_end), 0) : 0;
+        int64_t hist_cut = hist;    /* 0 once it is taken inside the last chunk instead */
+        if ((geo_.window_ckpt && !geo_.window_periodic) || (chat && next > r->history_end)) {
+            /* An explicit tail-only policy should not pay for intermediate window copies or chunk
+             * splits just to retire those snapshots; and a chat prompt's generation prompt does
+             * not split or snapshot on an interval boundary past history_end. */
             next = INT64_MAX;
         }
         /* Otherwise a window keeps interval snapshots too (a tail-only one is unreachable after a
@@ -1371,7 +1393,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         if (n_computed + want > far)
             want = far - n_computed;
         else if (n_computed + want > next && n_computed + want < n_target)
-            want = (n_computed + want) / I * I - n_computed;
+            want = std::min(n_computed + want, chat ? r->history_end : n_target) / I * I - n_computed;
         /* A window snapshot at the prompt's tail, a block short of its end (the next turn's
          * rendering may differ there), even where the prompt ends on an interval boundary. The
          * window's rows behind it are still held when the chunk ends (a window slides from a
@@ -1382,7 +1404,8 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         if (wtail > n_computed && wtail <= n_computed + want) {
             if (checkpoint_pos) *checkpoint_pos = wtail;
         } else if ((geo_.window_ckpt && n_computed + want == next) ||
-                   (!geo_.window_ckpt && (n_computed + want) % I == 0)) {
+                   (!geo_.window_ckpt && (n_computed + want) % I == 0 &&
+                    (!chat || n_computed + want <= r->history_end))) {
             if (checkpoint_pos) *checkpoint_pos = n_computed + want;
         } else if (n_computed + want == n_target) {
             /* Also one at the prompt's tail. The next turn resumes from the deepest snapshot
@@ -1399,11 +1422,23 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
              * past the interval boundary below it (tail_checkpoint's in_step). */
             const bool inside = ckpt_inside_ && cfg_.prefill_tail_snapshot && geo_.span > 1 &&
                                 span_now_ && cfg_.prefill_span > 1 && !geo_.window_ckpt;
-            const int64_t tail = geo_.window_ckpt ? -1 : tail_checkpoint(n_target, inside);
+            /* A history's end takes the tail's place, inside the last chunk as the tail would be,
+             * by the in-step rule (then it cuts nothing, below), or as a cut (the loop at the end). */
+            int64_t tail = -1;
+            if (chat) {
+                const int64_t h = inside ? tail_checkpoint(r->history_end, true) : hist;
+                if (h > n_computed && h < n_computed + want) {
+                    tail = h;
+                    hist_cut = 0;
+                }
+            } else if (!geo_.window_ckpt) {
+                tail = tail_checkpoint(n_target, inside);
+            }
             if (inside && tail > n_computed) {
                 if (checkpoint_pos) *checkpoint_pos = tail;
             } else if (inside && n_computed + want > next) {
-                if (checkpoint_pos) *checkpoint_pos = (n_computed + want) / I * I;
+                if (checkpoint_pos)
+                    *checkpoint_pos = std::min(n_computed + want, chat ? r->history_end : n_target) / I * I;
             } else if (!cfg_.prefill_tail_snapshot) {
                 /* --prefill-tail-snapshot off: neither cut below, so the last chunk runs to the
                  * prompt's end; its snapshot is kept where that end is the tail (no cut). */
@@ -1416,16 +1451,21 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                  * crosses, where a span of 1 writes the prompt's deepest checkpoint, and the rest
                  * (under a quarter interval) is the next chunk; otherwise the next turn would
                  * resume up to an interval earlier. */
-                want = (n_computed + want) / I * I - n_computed;
+                want = std::min(n_computed + want, chat ? r->history_end : n_target) / I * I - n_computed;
                 if (checkpoint_pos) *checkpoint_pos = n_computed + want;
             }
         }
         /* And one where the request asked (Request::checkpoint_at), on its quantum: the end of a
-         * prefix other requests are about to start from. */
-        const int64_t keep = keep_at / geo_.quantum * geo_.quantum;
-        if (keep > n_computed && keep <= n_computed + want && keep <= n_target) {
-            want = keep - n_computed;
-            if (checkpoint_pos) *checkpoint_pos = keep;
+         * prefix other requests are about to start from. The history's end is kept beside it,
+         * not in its place: the shared-head rule (admit_one) and the server's fan-out trunk set
+         * checkpoint_at, and a chat request's head and history end are different points that
+         * serve different requests. Whichever of the two this chunk crosses first cuts it; the
+         * other is the next chunk's. */
+        for (const int64_t at : { hist_cut, keep_at / geo_.quantum * geo_.quantum }) {
+            if (at > n_computed && at <= n_computed + want && at <= n_target) {
+                want = at - n_computed;
+                if (checkpoint_pos) *checkpoint_pos = at;
+            }
         }
     }
 
@@ -2933,10 +2973,17 @@ const RadBatch* Scheduler::step() {
     }
     if (cfg_.prefill_interleave != 0) {
         /* Armed only while a prompt continues past this step: after a last chunk nothing is left
-         * to interleave, and holding would only keep the next request out. */
+         * to interleave, and holding would only keep the next request out. Nor after a chunk cut
+         * at a chat prompt's history end (plan_chunk): what is left is the generation prompt and
+         * under a quantum of history, a last chunk in all but name, which runs in the next step. */
         bool continues = false;
-        for (const StepEntry& e : plan_.e)
-            if (e.is_prefill && !e.produces_token) continues = true;
+        for (const StepEntry& e : plan_.e) {
+            if (!e.is_prefill || e.produces_token) continue;
+            if (e.req && e.req->history_end > 0 && e.req->output.empty() &&
+                (int64_t)e.ctx_len + e.n_tokens == e.req->history_end / geo_.quantum * geo_.quantum)
+                continue;
+            continues = true;
+        }
         if (any_pf) interleave_left_ = any_decoding && continues ? interleave_steps() : 0;
         else if (interleave_left_ > 0) --interleave_left_;
         if (held_prefill_ > 0) ++m_.steps_held;
