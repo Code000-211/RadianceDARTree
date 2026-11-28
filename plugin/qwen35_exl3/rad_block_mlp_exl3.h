@@ -50,7 +50,7 @@ struct MlpEXL3 {
     /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next */
     void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false) const;
     /* the same over the stream's first `rows` rows: a trunk layer runs the batch's every token, the dense MTP head's
-     * leg only its draft rows (rad_block_mtp_exl3.h; MoeQ::step_rows is the routed twin) */
+     * leg only its draft rows (rad_block_mtp_exl3.h; MoeQEXL3::step_rows is the routed twin) */
     void step_rows(RadCtx* c, int64_t rows, bool pend = false, bool defer = false) const;
 };
 

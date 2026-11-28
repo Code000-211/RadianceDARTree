@@ -16,7 +16,7 @@
  * selection key is the (arch_id, quant) pair, matched exactly with no fallback, and one .so
  * cannot claim both ids): the dense build is qwen35_exl3 (arch qwen35, quant exl3), and with
  * QWEN35_EXL3_MOE the same source serves Ornith-1.5-35B-A3B and the family -- arch qwen35moe,
- * the routed feed-forward the installed MoE block (arch/common/rad_block_moe_q.h, MoeQ) reads
+ * the routed feed-forward the MoE block of this branch's core (rad_block_moe_q_exl3.h, MoeQEXL3) reads
  * at expert_exl3i, format 15: the experts arrive as exl3i records on mad, the rule of
  * exl3quant writes them (blk.<L>.ffn_{gate_up,down}_exps.<E>.weight), and the block runs them
  * whole on their rank through its two ops moe_exl3_gate_up / moe_exl3_down (plugin/exl3i, the
@@ -40,7 +40,7 @@
 #include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_vit.h>
 #if QWEN35_EXL3_MOE
-#include <arch/rad_block_moe_q.h>
+#include "rad_block_moe_q_exl3.h"
 #endif
 #include "exl3_dense_op.h"
 #include "exl3i_rerank.h"
@@ -68,7 +68,7 @@ struct Layer {
     AttnGatedEXL3 attn;
     GdnEXL3       gdn;
 #if QWEN35_EXL3_MOE
-    MoeQ          moe;
+    MoeQEXL3      moe;
 #else
     MlpEXL3       mlp;
 #endif
@@ -117,7 +117,7 @@ struct Model {
     rad_buf b_edn = 0;
     rad_buf b_sgu = 0, b_sout = 0, b_sgate = 0;
     rad_buf b_sff = 0;   /* the shared arm's activation, bf16: the exl3i build declares no code pair */
-    MoeQ::Config moecfg{};
+    MoeQEXL3::Config moecfg{};
     std::vector<MoeNorm> norms;
 #endif
     /* Full attention */
@@ -495,7 +495,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (long long)meta->n_expert, (long long)world);
             return RAD_E_UNSUPPORTED;
         }
-        MoeQ::Config& mc = m.moecfg;
+        MoeQEXL3::Config& mc = m.moecfg;
         mc.n_expert     = meta->n_expert / world;
         mc.n_expert_all = meta->n_expert;
         mc.expert_base  = rnk * mc.n_expert;
@@ -556,12 +556,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * refused by name when it is not an exl3i record on mad: this build serves exl3i
          * experts only (the plain bf16 or fp8 families are their own builds). */
         {
-            MoeQ::Src ps{};
-            RAD_ARCH_TRY(moe_expert_sources(b, nm, "format",
+            MoeQEXL3::Src ps{};
+            RAD_ARCH_TRY(moe_qexl3_expert_sources(b, nm, "format",
                                             "model.language_model.layers.0.mlp.experts", &ps));
             /* the probe names the first expert this rank owns (the block's model numbering) */
             mc.probed_expert = mc.expert_base;
-            RAD_ARCH_TRY(MoeQ::probe(b, nm, 0, ps, &mc));
+            RAD_ARCH_TRY(MoeQEXL3::probe(b, nm, 0, ps, &mc));
         }
         if (mc.expert_bf16) {
             fprintf(stderr, "qwen35moe_exl3: the experts are stored plain bf16; convert with "
@@ -805,7 +805,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * block's pass reads none (it gathers the routed delta into h), and the shared arm rides the
      * bf16 rails. */
     {
-        const MoeQ::Config& mc = m.moecfg;
+        const MoeQEXL3::Config& mc = m.moecfg;
         const int64_t R = g.max_tok, K = mc.rows * mc.top_k;
         m.b_rlogits = decl_b(b, nm.f("moe_logits"), g.act_dtype, {R, mc.n_expert_all});
         m.b_eids    = decl_b(b, nm.f("moe_ids"),    RAD_I32,     {R, mc.top_k});
@@ -996,7 +996,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * the block's normed input in x alone -- this build declares no activation code pair -- and
      * the block gathers the routed delta into it, the residual add its own op (add_out). x is
      * the stream; the shared expert rides the block's dense arm; the PERSIST histogram above. */
-    MoeQ::Wire mow{};
+    MoeQEXL3::Wire mow{};
     mow.x = m.b_x; mow.h.x = m.b_h;
     mow.logits = m.b_rlogits; mow.ids = m.b_eids; mow.ew = m.b_ew;
     mow.sorted = m.b_sorted; mow.eoff = m.b_eoff; mow.ecnt = m.b_ecnt;
@@ -1066,10 +1066,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              RAD_NOWEIGHTS),
                           {m.b_x, m.b_h}, {m.b_x});
         }
-        MoeQ::Src ms{};
+        MoeQEXL3::Src ms{};
         ms.cfg    = m.moecfg;
         ms.router = nm.ckpt("%s.%lld.mlp.gate.weight",                    pre, (long long)l);
-        RAD_ARCH_TRY(moe_expert_sources(b, nm, "layer",
+        RAD_ARCH_TRY(moe_qexl3_expert_sources(b, nm, "layer",
                                         nm.ckpt("%s.%lld.mlp.experts", pre, (long long)l), &ms));
         if (m.moecfg.n_ff_shared > 0) {
             ms.shared      = nm.ckpt("%s.%lld.mlp.shared_expert",             pre, (long long)l);
@@ -1195,7 +1195,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #if QWEN35_EXL3_MOE
             ts.mlp.cfg    = m.moecfg;   /* the head's own experts under the #28 split, the width at the model's */
             ts.mlp.router = nm.ckpt("mtp.layers.0.mlp.gate.weight");
-            RAD_ARCH_TRY(moe_expert_sources(b, nm, "mtp", nm.ckpt("mtp.layers.0.mlp.experts"), &ts.mlp));
+            RAD_ARCH_TRY(moe_qexl3_expert_sources(b, nm, "mtp", nm.ckpt("mtp.layers.0.mlp.experts"), &ts.mlp));
             if (m.moecfg.n_ff_shared > 0) {
                 ts.mlp.shared      = nm.ckpt("mtp.layers.0.mlp.shared_expert");
                 ts.mlp.shared_gate = nm.ckpt("mtp.layers.0.mlp.shared_expert_gate.weight");

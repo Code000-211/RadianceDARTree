@@ -93,8 +93,8 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
 
 /* The routed build of the same source, the engine's own two-CU shape (qwen35moe_exl3.cpp in the
  * real build): the wrappers and the fake builder shared, the namespaces apart so both builds'
- * statics sit in the one test mirror. The MoE block comes from the radiance install the plugin
- * pins (arch/common/rad_block_moe_q.h). */
+ * statics sit in the one test mirror. The MoE block comes from the plugin's own copy
+ * (rad_block_moe_q_exl3.h), not the radiance install the plugin pins. */
 #undef QWEN35_EXL3_MOE
 #undef QWEN35_EXL3_NS
 #define rad_weight_encoding test_weight_encoding

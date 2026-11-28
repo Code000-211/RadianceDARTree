@@ -7,8 +7,9 @@
  * ordinary sampler chain.
  *
  * The head's feed-forward is the trunk's own kind, so there are two heads, one a build:
- * MtpBlockEXL3 (qwen35moe_exl3) runs the routed leg -- the per-layer norm + MoeQ, add_out true,
- * the head's own experts under the #28 split -- and MtpDenseEXL3 (qwen35_exl3) runs MlpEXL3 at
+ * MtpBlockEXL3 (qwen35moe_exl3) runs the routed leg -- the per-layer norm + MoeQEXL3 (the block's
+ * own copy, rad_block_moe_q_exl3.h), add_out true, the head's own experts under the #28 split --
+ * and MtpDenseEXL3 (qwen35_exl3) runs MlpEXL3 at
  * the trunk's width over the trunk's gate_up / ffn buffers, dead by draft time. One template, not
  * a macro: the test mirror includes both builds into one translation unit, where this header is
  * read once.
@@ -33,7 +34,7 @@
 #include "rad_block_attn_gated_exl3.h"
 #include "rad_block_mlp_exl3.h"
 
-#include <arch/rad_block_moe_q.h>
+#include "rad_block_moe_q_exl3.h"
 
 #include "exl3_dense_op.h"
 #include "exl3_fuse.h"
@@ -45,10 +46,10 @@ namespace qwen35_exl3 {
 using namespace rad::arch;
 
 /* Dense: the leg is MlpEXL3, which owns the head's ffn norm (blk.<l>.ffn_norm) with its own map,
- * weight and norm / addnorm / add ops; otherwise the leg is MoeQ and the norm is the block's. */
+ * weight and norm / addnorm / add ops; otherwise the leg is MoeQEXL3 and the norm is the block's. */
 template <bool Dense>
 struct MtpHeadEXL3 {
-    using Leg = std::conditional_t<Dense, MlpEXL3, MoeQ>;
+    using Leg = std::conditional_t<Dense, MlpEXL3, MoeQEXL3>;
 
     struct Wire {
         rad_buf src    = 0;   /* [max_tok, n_embd] the trunk's h, the step just run */
