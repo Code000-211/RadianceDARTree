@@ -320,7 +320,7 @@ static __device__ __forceinline__ void splitk_reduce(v8f (&acc)[NPW], float* lds
 // matrix: WV = 8 MATS / NPW waves of NPW tiles, wave = col_local * SK + ksplit; this lane's row `row` (in the run or
 // not; live = sorted_tok >= 0). The 16-point transform in-lane and over the lane pair, the 8-point over tiles through
 // LDS (8 MATS tiles of 256 floats at `lds`), x 1/sqrt(128), x svh, then
-//   MATS 2 (EPI 1): h = f16(silu(gate) * up), gelu_tanh with p.glu, both sides clipped to p.limit with p.limit > 0,
+//   MATS 2 (EPI 1): h = f16(silu(gate) * up), both sides clipped to p.limit with p.limit > 0,
 //   gate rows [0, width), up rows [width, 2 width), f16 [T][y_pitch];
 //   MATS 1 (EPI 2): y = bf16(...), bf16 [T][y_pitch];
 // a dropped row in the run is written as zeros, rows past the run are not written. Workgroup-wide (two barriers).
@@ -472,9 +472,8 @@ static __device__ __forceinline__ void epilogue_block(const Exl3r4dGemm& p, cons
             gv = fminf(gv, p.limit);
             uv = fminf(fmaxf(uv, -p.limit), p.limit);
           }
-          /* silu as version 1 wrote it, bit for bit; gelu_tanh as libref's act_gelu_tanh and libr4d's encoder */
-          const float av = p.glu ? 0.5f * gv * (1.0f + tanhf(0.7978845608028654f * (gv + 0.044715f * gv * gv * gv)))
-                                 : gv * (1.0f / (1.0f + expf(-gv)));
+          /* silu as version 1 wrote it, bit for bit */
+          const float av = gv * (1.0f / (1.0f + expf(-gv)));
           out.hv[e] = live ? (_Float16)(av * uv) : (_Float16)0.f;
         }
         if (p.h_rot)  // v3 EPI 1: staged, rotated below with down's suh before it is stored

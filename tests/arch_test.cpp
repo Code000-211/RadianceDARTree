@@ -16098,11 +16098,14 @@ TEST(hyv3_bf16_serves_exl3i_experts_by_the_exl3_ops) {
                 if (!g && !d) continue;
                 (g ? n_gu : n_dn)++;
                 (g ? h_gu : h_dn) = (rad_op)(i + 1);
-                CHECK_EQ(pstr(&o, "rate"), std::string(g ? "4" : "2.5"));
+                CHECK_EQ(pstr(&o, "dtype"), std::string(g ? "4" : "2.5"));
                 CHECK_EQ(pstr(&o, "codebook"), std::string("mad"));
                 CHECK_EQ(pint(&o, "n_expert"), (long long)ne);
                 CHECK_EQ(pint(&o, "top_k"), 8);
                 CHECK_EQ(pint(&o, "h_rot"), 1);
+                CHECK_EQ(pint(&o, "N_odd"), (long long)(g ? 2 * 768 : 2048));
+                CHECK_EQ(pint(&o, "K_odd"), (long long)(g ? 2048 : 768));
+                if (g) CHECK_EQ(pint(&o, "a_rot"), 0);
                 CHECK_EQ(pint(&o, "N"), g ? 2 * 768 : 2048);
                 CHECK_EQ(pint(&o, "K"), g ? 2048 : 768);
                 /* gate_up: record, suh, suh.1, svh and down's suh, each class's half; down: record, suh, svh */

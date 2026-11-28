@@ -161,7 +161,6 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
     d->chunk = 16;
     d->nslot = q->max_units;
     d->h_rot = gate_up ? g.h_rot : 0;   /* the epilogue's flag is gate_up's; down's is `rot` */
-    d->glu = gate_up ? g.glu : 0;
     d->limit = gate_up ? g.limit : 0.0f;   /* 0: the epilogue clips nothing */
     q->q.m = g.m;
     q->q.cb = g.cb;

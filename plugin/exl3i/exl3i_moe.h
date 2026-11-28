@@ -6,8 +6,8 @@
 #include "exl3i.h"
 #include "exl3i_moe_abi.h"
 
-#if EXL3I_MOE_IFACE_VERSION != 3
-#error "exl3i's routed-expert rows are written against EXL3I_MOE_IFACE_VERSION 3 (include/exl3i_moe_abi.h)"
+#if EXL3I_MOE_IFACE_VERSION != 4
+#error "exl3i's routed-expert rows are written against EXL3I_MOE_IFACE_VERSION 4 (include/exl3i_moe_abi.h)"
 #endif
 
 #ifdef __cplusplus

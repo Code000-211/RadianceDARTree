@@ -10,14 +10,12 @@
 //   C  refusals.
 //   D  the M axis (#35): the same token's rows at M = 1 and inside M = 2 -- the reference's per-row
 //      order is fixed, so the routed-expert pair is pass-invariant; bit-identical expected.
-//   E  the gated activation (glu, interface version 2): a call without the key is version 1's call, its h and y
-//      pinned bit for bit (FNV-1a of the bytes, measured on the version 1 code at the same seeds); glu silu equals
-//      the absent key; gelu_tanh moves h (control). gelu_tanh's values are checked in A against the oracle.
-//   F  the clip of the gated product (`limit`, interface version 3): one case per glu value, each run without the key
-//      and with a limit, both against the same double oracle; the limit clips the gate above and the up side on both
-//      sides before the activation, as `swiglu_clamped` does.
-//   G  the four MoE families' op shapes (notes/moe-593-on-230.md section 6): the n_expert / top_k extremes and each
-//      family's glu and limit, against the same double oracle (the 1/64 bound).
+//   E  the clip of the gated product (`limit`): one case a rate, each run without the key and with a limit, both
+//      against the same double oracle; the limit clips the gate above and the up side on both sides before the
+//      activation, as `swiglu_clamped` does.
+//   F  the four MoE families' op shapes (notes/moe-593-on-230.md section 6): the n_expert / top_k extremes and each
+//      family's limit, against the same double oracle (the 1/64 bound). The families' gelu_tanh gates are not
+//      carried: the op is silu (the shared stock schema has no activation slot).
 #include "moe_fixture.h"
 
 using namespace moefx;
@@ -34,16 +32,11 @@ static std::vector<float> full_weight(const Expert& w, int m, int64_t N, int64_t
     return W;
 }
 
-static double gelu_tanh(double g) { return 0.5 * g * (1.0 + std::tanh(0.7978845608028654 * (g + 0.044715 * g * g * g))); }
-
-static void test_values(int m, int64_t W, int64_t D, int64_t ne, int64_t k, int64_t ntok, double* worst,
-                        const char* glu = nullptr) {
+static void test_values(int m, int64_t W, int64_t D, int64_t ne, int64_t k, int64_t ntok, double* worst) {
     Case c = make_case(m, W, D, ne, k, ntok, 0, 1, 2, 16, 2);
-    c.glu = glu;
-    const bool gelu = glu && !std::strcmp(glu, "gelu_tanh");
     std::vector<uint16_t> h, y;
     if (ref_pair(c, false, false, &h, &y) != RAD_OK) { fail("A: the reference refused a valid case"); return; }
-    double eh = 0, mh = 0, ey = 0, my = 0, ea = 0;   /* ea: h against the OTHER activation */
+    double eh = 0, mh = 0, ey = 0, my = 0;
     for (int64_t e = 0; e < ne; ++e) {
         if (c.rt.off[e + 1] == c.rt.off[e]) continue;
         const std::vector<float> G = full_weight(c.gu[e], m, 2 * W, D, true), Dn = full_weight(c.dn[e], m, D, W, false);
@@ -57,10 +50,8 @@ static void test_values(int m, int64_t W, int64_t D, int64_t ne, int64_t k, int6
                     g += (double)G[(size_t)(n * D + kk)] * x;
                     u += (double)G[(size_t)((W + n) * D + kk)] * x;
                 }
-                const double sl = g / (1.0 + std::exp(-g)), gt = gelu_tanh(g), got = h2f(h[(size_t)(i * W + n)]);
-                const double want = (gelu ? gt : sl) * u, other = (gelu ? sl : gt) * u;
-                eh = std::max(eh, std::fabs(want - got)); mh = std::max(mh, std::fabs(got));
-                ea = std::max(ea, std::fabs(other - got));
+                const double sl = g / (1.0 + std::exp(-g)), got = h2f(h[(size_t)(i * W + n)]);
+                eh = std::max(eh, std::fabs(sl * u - got)); mh = std::max(mh, std::fabs(got));
             }
             for (int64_t n = 0; n < D; ++n) {
                 double s = 0;
@@ -71,10 +62,8 @@ static void test_values(int m, int64_t W, int64_t D, int64_t ne, int64_t k, int6
         }
     }
     char s[160];
-    /* which function ran: h is at least 4x nearer the requested activation than the other one */
-    if (!(eh <= mh / 64) || !(ey <= my / 64) || mh == 0 || my == 0 || !(ea >= 4 * eh)) {
-        std::snprintf(s, sizeof s, "A m %d %s: h err %.3g (other activation %.3g) of max %.3g, y err %.3g of max %.3g", m,
-                      glu ? glu : "-", eh, ea, mh, ey, my);
+    if (!(eh <= mh / 64) || !(ey <= my / 64) || mh == 0 || my == 0) {
+        std::snprintf(s, sizeof s, "A m %d: h err %.3g of max %.3g, y err %.3g of max %.3g", m, eh, mh, ey, my);
         fail(s);
     }
     worst[0] = std::max(worst[0], eh / mh);
@@ -112,11 +101,14 @@ static void test_refusals() {
     HostOp o;
     build_op(c, EXL3I_MOE_GATE_UP, false, false, xa, th, &o);
     if (run(o, EXL3I_MOE_GATE_UP) != RAD_OK) fail("C: the base case");
-    { HostOp q = o; q.p.pop_back(); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_SCHEMA) fail("C: h_rot absent -> SCHEMA"); }
-    { HostOp q = o; q.p.back() = RAD_INT("h_rot", 2); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_INVAL) fail("C: h_rot 2 -> INVAL"); }
+    { HostOp q = o; q.p.erase(q.p.begin() + 7); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_SCHEMA) fail("C: h_rot absent -> SCHEMA"); }
+    { HostOp q = o; q.p[7] = RAD_INT("h_rot", 2); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_INVAL) fail("C: h_rot 2 -> INVAL"); }
     { HostOp q = o; q.p[6] = RAD_STR("codebook", "mul1"); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_DTYPE) fail("C: codebook mul1 -> DTYPE"); }
-    { HostOp q = o; q.p[5] = RAD_STR("rate", "2.3"); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_DTYPE) fail("C: rate 2.3 -> DTYPE"); }
-    { HostOp q = o; q.p.push_back(RAD_STR("act", "a8g128")); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_DTYPE) fail("C: act a8g128 -> DTYPE"); }
+    { HostOp q = o; q.p[5] = RAD_STR("dtype", "2.3"); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_DTYPE) fail("C: rate 2.3 -> DTYPE"); }
+    { HostOp q = o; q.p[5] = RAD_STR("dtype", "exl3k4"); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_DTYPE) fail("C: dtype exl3k4 -> DTYPE"); }
+    { HostOp q = o; q.p[8] = RAD_INT("a_rot", 1); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_INVAL) fail("C: a_rot 1 -> INVAL"); }
+    { HostOp q = o; q.p.push_back(RAD_INT("bi", 1)); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_UNSUPPORTED) fail("C: bi 1 -> UNSUPPORTED"); }
+    { HostOp q = o; q.p.push_back(RAD_INT("xring", 4)); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_UNSUPPORTED) fail("C: xring 4 -> UNSUPPORTED"); }
     { HostOp q = o; q.p.push_back(RAD_INT("N_odd", 128)); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_UNSUPPORTED) fail("C: N_odd != N -> UNSUPPORTED"); }
     { HostOp q = o; q.p[1] = RAD_INT("N", (int64_t)0x100000100);
       /* 2^32 + 256: N and its half keep the 128s. The parse is asked alone, past every
@@ -125,14 +117,14 @@ static void test_refusals() {
       Exl3iMoeGeom g;
       if (exl3i_moe_geom_parse(EXL3I_MOE_GATE_UP, a.p, a.n_p, &g) != RAD_E_SHAPE)
           fail("C: N past int32 -> SHAPE"); }
-    { HostOp q = o; q.p.push_back(RAD_STR("glu", "relu")); if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_DTYPE) fail("C: glu relu -> DTYPE"); }
-    { HostOp q = o; q.p.push_back(RAD_STR("glu", "gelu_tanh")); if (run(q, EXL3I_MOE_GATE_UP) != RAD_OK) fail("C: glu gelu_tanh -> OK"); }
     { HostOp q = o; q.p.push_back(RAD_F64("limit", 10.0));
       if (run(q, EXL3I_MOE_GATE_UP) != RAD_OK) fail("C: limit 10 -> OK"); }
     { HostOp q = o; q.p.push_back(RAD_F64("limit", 0.0));
       if (run(q, EXL3I_MOE_GATE_UP) != RAD_OK) fail("C: limit 0 -> OK"); }
     { HostOp q = o; q.p.push_back(RAD_F64("limit", -1.0));
       if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_INVAL) fail("C: limit -1 -> INVAL"); }
+    { HostOp q = o; q.p.push_back(RAD_F64("limit", 65505.0));
+      if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_INVAL) fail("C: limit past f16 -> INVAL"); }
     { HostOp q = o; q.p.push_back(RAD_F64("limit", INFINITY));
       if (run(q, EXL3I_MOE_GATE_UP) != RAD_E_INVAL) fail("C: limit inf -> INVAL"); }
     { HostOp q = o; q.p.push_back(RAD_F64("limit", std::nan("")));
@@ -150,7 +142,6 @@ static void test_refusals() {
     build_op(c, EXL3I_MOE_DOWN, false, false, th, mat_t(y.data(), RAD_BF16, c.rt.T, c.D), &o);
     if (run(o, EXL3I_MOE_DOWN) != RAD_OK) fail("C: the down base case");
     { HostOp q = o; q.t[EXL3I_DN_H].dtype = RAD_BF16; if (run(q, EXL3I_MOE_DOWN) != RAD_E_DTYPE) fail("C: down h bf16 -> DTYPE"); }
-    { HostOp q = o; q.p.push_back(RAD_STR("glu", "silu")); if (run(q, EXL3I_MOE_DOWN) != RAD_E_INVAL) fail("C: glu on down -> INVAL"); }
     { HostOp q = o; q.p.push_back(RAD_F64("limit", 10.0));
       if (run(q, EXL3I_MOE_DOWN) != RAD_E_INVAL) fail("C: limit on down -> INVAL"); }
     { HostOp q = o; q.t[EXL3I_DN_H].shape[0] = c.rt.T - 1; if (run(q, EXL3I_MOE_DOWN) != RAD_E_SHAPE) fail("C: down h rows -> SHAPE"); }
@@ -226,49 +217,17 @@ static void test_m_axis(int m) {
     std::printf("D the M axis: rate %s, token 0's slots identical (max |d| h %.3g, y %.3g)\n", c1.rate, dh, dy);
 }
 
-
-static uint64_t fnv(const std::vector<uint16_t>& v) {
-    uint64_t s = 0xcbf29ce484222325ull;
-    for (uint16_t x : v) for (int b = 0; b < 2; ++b) { s ^= (x >> (8 * b)) & 0xFF; s *= 0x100000001b3ull; }
-    return s;
-}
-
-static void test_glu() {
-    static const struct { int m, h_rot; uint64_t h, y; } pin[] = {
-        { 64, 0, 0xb1c2170bd5629042ull, 0x9a7fa2792d5a0138ull },
-        { 40, 1, 0xba2ad470f134825cull, 0xed2a8322a6101b84ull },
-    };
-    for (const auto& q : pin) {
-        RNG = 0x5EED0000ull + (uint64_t)q.m;
-        Case c = make_case(q.m, 128, 256, 6, 2, 5, q.h_rot, 1, 2, 16, 2);
-        std::vector<uint16_t> h0, y0, h1, y1;
-        if (ref_pair(c, false, false, &h0, &y0) != RAD_OK) { fail("E: the reference refused"); continue; }
-        if (fnv(h0) != q.h || fnv(y0) != q.y) {
-            std::fprintf(stderr, "E m %d h_rot %d: h %016llx y %016llx\n", q.m, q.h_rot,
-                         (unsigned long long)fnv(h0), (unsigned long long)fnv(y0));
-            fail("E: a call without glu is not version 1's, bit for bit");
-        }
-        c.glu = "silu";
-        if (ref_pair(c, false, false, &h1, &y1) != RAD_OK || h1 != h0 || y1 != y0) fail("E: glu silu != the absent key");
-        c.glu = "gelu_tanh";
-        if (ref_pair(c, false, false, &h1, &y1) != RAD_OK || h1 == h0) fail("E: gelu_tanh did not move h (control)");
-    }
-}
-
-// F  the clip of the gated product (`limit`, interface version 3). The gate is clipped above and the up side on both
+// E  the clip of the gated product (`limit`, the shared stock schema). The gate is clipped above and the up side on both
 //    sides BEFORE the activation, as `swiglu_clamped` does (docs/OPS.md:267-270, libref/ref_glm.cpp:157-175). One case
-//    per `glu` value runs three times: without the key (version 2's call), with a limit, and with the key at 0, which
-//    must give the first one's bits. The limit is half the largest |gate| the oracle measured in that case, so the
-//    clip bites in every case: measured here max |gate| is 56.4 at rate 4 and 47.8 at rate 2.5 (the printed line
-//    carries the number), so Hy4's own value of 10 would bite here too -- a fixed constant would be a guess a changed
-//    fixture can stop satisfying. The clipped run must move h and y and must clip at least one column: a limit that
-//    bites nothing tests nothing.
-static void test_limit(int m, const char* glu) {
+//    a rate runs twice: without the key, and with a limit; the key at 0 must give the first run's bits. The limit is
+//    half the largest |gate| the oracle measured in that case, so the clip bites in every case: measured here
+//    max |gate| is 56.4 at rate 4 and 47.8 at rate 2.5 (the printed line carries the number), so Hy4's own value of 10
+//    would bite here too -- a fixed constant would be a guess a changed fixture can stop satisfying. The clipped run
+//    must move h and y and must clip at least one column: a limit that bites nothing tests nothing.
+static void test_limit(int m) {
     const int64_t W = 128, D = 256, ne = 6, k = 2, ntok = 5;
-    RNG = 0xC1A0DE00ull + (uint64_t)m * 31u + (glu ? 7u : 1u);
+    RNG = 0xC1A0DE00ull + (uint64_t)m * 31u + 1u;
     Case c = make_case(m, W, D, ne, k, ntok, 0, 1, 2, 16, 2);
-    c.glu = glu;
-    const bool gelu = glu && !std::strcmp(glu, "gelu_tanh");
     const int64_t T = c.rt.T;
 
     // the oracle: the gate and the up pre-activation of every owned column, in double
@@ -296,11 +255,11 @@ static void test_limit(int m, const char* glu) {
     const double lim = gmax / 2.0;
 
     std::vector<uint16_t> h0, y0, h1, y1, h2, y2;
-    if (ref_pair(c, false, false, &h0, &y0) != RAD_OK) { fail("F: the reference refused the case without a limit"); return; }
+    if (ref_pair(c, false, false, &h0, &y0) != RAD_OK) { fail("E: the reference refused the case without a limit"); return; }
     c.has_limit = 1; c.limit = lim;
-    if (ref_pair(c, false, false, &h1, &y1) != RAD_OK) { fail("F: the reference refused the case with a limit"); return; }
+    if (ref_pair(c, false, false, &h1, &y1) != RAD_OK) { fail("E: the reference refused the case with a limit"); return; }
     c.limit = 0.0;
-    if (ref_pair(c, false, false, &h2, &y2) != RAD_OK || h2 != h0 || y2 != y0) fail("F: a limit of 0 is not the absent key");
+    if (ref_pair(c, false, false, &h2, &y2) != RAD_OK || h2 != h0 || y2 != y0) fail("E: a limit of 0 is not the absent key");
 
     double eh0 = 0, mh0 = 0, eh1 = 0, mh1 = 0;
     long nclip = 0;
@@ -310,59 +269,56 @@ static void test_limit(int m, const char* glu) {
             const double g = gv[(size_t)(i * W + n)], u = uv[(size_t)(i * W + n)];
             const double gc = std::min(g, lim), uc = std::min(std::max(u, -lim), lim);
             nclip += (gc != g) + (uc != u);
-            const double a0 = gelu ? gelu_tanh(g) : g / (1.0 + std::exp(-g));
-            const double a1 = gelu ? gelu_tanh(gc) : gc / (1.0 + std::exp(-gc));
+            const double a0 = g / (1.0 + std::exp(-g));
+            const double a1 = gc / (1.0 + std::exp(-gc));
             const double r0 = h2f(h0[(size_t)(i * W + n)]), r1 = h2f(h1[(size_t)(i * W + n)]);
             eh0 = std::max(eh0, std::fabs(a0 * u - r0)); mh0 = std::max(mh0, std::fabs(r0));
             eh1 = std::max(eh1, std::fabs(a1 * uc - r1)); mh1 = std::max(mh1, std::fabs(r1));
         }
     char s[220];
     if (!(eh0 <= mh0 / 64) || !(eh1 <= mh1 / 64) || mh0 == 0 || mh1 == 0) {
-        std::snprintf(s, sizeof s, "F m %d %s: h err %.3g of %.3g open, %.3g of %.3g clipped (bound 1/64)", m,
-                      glu ? glu : "-", eh0, mh0, eh1, mh1);
+        std::snprintf(s, sizeof s, "E m %d: h err %.3g of %.3g open, %.3g of %.3g clipped (bound 1/64)", m,
+                      eh0, mh0, eh1, mh1);
         fail(s);
     }
-    if (h1 == h0) fail("F: the limit did not move h (control)");
-    if (y1 == y0) fail("F: the limit did not move y (control)");
+    if (h1 == h0) fail("E: the limit did not move h (control)");
+    if (y1 == y0) fail("E: the limit did not move y (control)");
     if (nclip < 1) {
-        std::snprintf(s, sizeof s, "F m %d: the limit %.4g clipped no column (max |gate| %.4g)", m, lim, gmax);
+        std::snprintf(s, sizeof s, "E m %d: the limit %.4g clipped no column (max |gate| %.4g)", m, lim, gmax);
         fail(s);
     }
-    std::printf("F m %d %s: max |gate| %.4g, limit %.4g clips %ld columns, clipped h err %.3g of %.3g\n",
-                m, glu ? glu : "-", gmax, lim, nclip, eh1, mh1);
+    std::printf("E m %d: max |gate| %.4g, limit %.4g clips %ld columns, clipped h err %.3g of %.3g\n",
+                m, gmax, lim, nclip, eh1, mh1);
 }
 
-// G  the four MoE families' op shapes (notes/moe-593-on-230.md section 6): the n_expert / top_k extremes
-//    (256 / 8 Ornith, 128 / 8 Gemma 4 26B, 512 / 16 Hy4-flash, 512 / 8 Ling) and each family's glu and limit.
+// F  the four MoE families' op shapes (notes/moe-593-on-230.md section 6): the n_expert / top_k extremes
+//    (256 / 8 Ornith, 128 / 8 Gemma 4 26B, 512 / 16 Hy4-flash, 512 / 8 Ling) and each family's limit.
 //    W is an expert width the rows admit; D stays 256: the op's K is any multiple of 128, and the family's
 //    hidden (3072 Hy4, 2816 Gemma) is the block's K, not a different op shape. Ling runs once with its limit
 //    and once without (the per-layer list reaches the op as one scalar a launch).
 struct Family {
     const char* name;
     int64_t ne, k, W;
-    const char* glu;
     double limit;   // 0: the key absent
 };
 
 static void test_families() {
     const Family fams[] = {
-        { "qwen35moe (Ornith 1.5 35B-A3B)", 256, 8, 256, nullptr, 0.0 },
-        { "gemma4 26B-A4B",                  128, 8, 768, "gelu_tanh", 0.0 },
-        { "hy4-flash",                       512, 16, 128, nullptr, 10.0 },
-        { "ling 3.0 flash, limit 10",        512, 8, 128, nullptr, 10.0 },
-        { "ling 3.0 flash, no limit",        512, 8, 128, nullptr, 0.0 },
+        { "qwen35moe (Ornith 1.5 35B-A3B)", 256, 8, 256, 0.0 },
+        { "gemma4 26B-A4B",                  128, 8, 768, 0.0 },
+        { "hy4-flash",                       512, 16, 128, 10.0 },
+        { "ling 3.0 flash, limit 10",        512, 8, 128, 10.0 },
+        { "ling 3.0 flash, no limit",        512, 8, 128, 0.0 },
     };
     for (const Family& f : fams) {
         RNG = 0xFA4E0000ull + (uint64_t)f.ne * 131u + (uint64_t)f.k * 7u + (uint64_t)f.W + (f.limit > 0);
         const int64_t D = 256, ntok = 2;
         const int m = 64;
         Case c = make_case(m, f.W, D, f.ne, f.k, ntok, 0, 1, 2, 32, 2);
-        c.glu = f.glu;
         if (f.limit > 0) { c.has_limit = 1; c.limit = f.limit; }
-        const bool gelu = f.glu && !std::strcmp(f.glu, "gelu_tanh");
         const int64_t T = c.rt.T;
         std::vector<uint16_t> h, y;
-        if (ref_pair(c, false, false, &h, &y) != RAD_OK) { fail("G: the reference refused a family shape"); continue; }
+        if (ref_pair(c, false, false, &h, &y) != RAD_OK) { fail("F: the reference refused a family shape"); continue; }
         double eh = 0, mh = 0, ey = 0, my = 0;
         long zbad = 0;
         for (int64_t e = 0; e < f.ne; ++e) {
@@ -380,7 +336,7 @@ static void test_families() {
                     }
                     const double gc = f.limit > 0 ? std::min(g, f.limit) : g;
                     const double uc = f.limit > 0 ? std::min(std::max(u, -f.limit), f.limit) : u;
-                    const double want = (gelu ? gelu_tanh(gc) : gc / (1.0 + std::exp(-gc))) * uc;
+                    const double want = (gc / (1.0 + std::exp(-gc))) * uc;
                     const double got = h2f(h[(size_t)(i * f.W + n)]);
                     eh = std::max(eh, std::fabs(want - got)); mh = std::max(mh, std::fabs(got));
                 }
@@ -400,13 +356,13 @@ static void test_families() {
         char s[160];
         char lmbuf[16];
         if (f.limit > 0) std::snprintf(lmbuf, sizeof lmbuf, "%.4g", f.limit); else std::snprintf(lmbuf, sizeof lmbuf, "absent");
-        if (zbad) { std::snprintf(s, sizeof s, "G %s: a row no expert owns is not zero", f.name); fail(s); }
+        if (zbad) { std::snprintf(s, sizeof s, "F %s: a row no expert owns is not zero", f.name); fail(s); }
         if (!(eh <= mh / 64) || !(ey <= my / 64) || mh == 0 || my == 0) {
-            std::snprintf(s, sizeof s, "G %s: h err %.3g of %.3g, y err %.3g of %.3g", f.name, eh, mh, ey, my);
+            std::snprintf(s, sizeof s, "F %s: h err %.3g of %.3g, y err %.3g of %.3g", f.name, eh, mh, ey, my);
             fail(s);
         }
-        std::printf("G %s: n_expert %lld top_k %lld W %lld glu %s limit %s -- h err %.3g of %.3g, y err %.3g of %.3g\n",
-                    f.name, (long long)f.ne, (long long)f.k, (long long)f.W, f.glu ? f.glu : "silu", lmbuf, eh, mh, ey, my);
+        std::printf("F %s: n_expert %lld top_k %lld W %lld limit %s -- h err %.3g of %.3g, y err %.3g of %.3g\n",
+                    f.name, (long long)f.ne, (long long)f.k, (long long)f.W, lmbuf, eh, mh, ey, my);
     }
 }
 
@@ -421,18 +377,15 @@ int main() {
     test_m_axis(64); test_m_axis(40);   /* the M axis at an integer and a fractional rate */
     test_values(64, 256, 128, 4, 4, 3, worst); ++n;      /* W > D, every token to every expert */
     test_values(48, 128, 128, 16, 1, 9, worst); ++n;     /* top_k 1 */
-    for (int m : {64, 40, 122}) { test_values(m, 128, 256, 6, 2, 5, worst, "gelu_tanh"); ++n; }
     std::printf("A values: %d cases, max |err| / max |ref|: h %.3g, y %.3g (bound 1/64 = 0.0156)\n", n, worst[0], worst[1]);
     std::printf("B invariants: %zu rates (stacked == pointer, one class == two, the h_rot pair, the zero rule)\n",
                 sizeof rates / sizeof rates[0]);
     test_refusals();
-    std::printf("C refusals: 27\n");
-    test_glu();
-    std::printf("E glu: 2 pinned version 1 calls, silu == absent, gelu_tanh moves h\n");
-    for (int m : {64, 40}) { test_limit(m, nullptr); test_limit(m, "gelu_tanh"); }
-    std::printf("F limit: 4 cases (both glu values, each open and clipped), limit 0 == absent, 6 refusals\n");
+    std::printf("C refusals: 28\n");
+    for (int m : {64, 40}) { test_limit(m); }
+    std::printf("E limit: 2 cases (rate 4 and 2.5, each open and clipped), limit 0 == absent, 5 limit refusals\n");
     test_families();
-    std::printf("G families: 5 op shapes (256 / 8, 128 / 8 gelu_tanh, 512 / 16 with the limit, 512 / 8 with and without it)\n");
+    std::printf("F families: 5 op shapes (256 / 8, 128 / 8, 512 / 16 with the limit, 512 / 8 with and without it)\n");
     std::printf(FAILS ? "FAIL (%d)\n" : "PASS\n", FAILS);
     return FAILS ? 1 : 0;
 }

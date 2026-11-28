@@ -5,11 +5,15 @@
  * LINEAGE. The two ops, their routing contract, the weight tables and the h_rot flag are radiance-exl3's
  * (Dylan Johnston, Apache-2.0; docs/OPS-exl3.md of that tree, interface version 3), as imported by
  * mikoskinen/r9700-exact-serving and Dad_Vibes/radiance-ds4.1-vibes (exl3/include/exl3_abi.h). What changed for EXL3-V3:
- * the weight is the exl3i record (plane `record`, not a uK `codes` plane), so the ops name it by `rate` and `codebook`
- * as exl3i_dense does (not by dtype exl3k2..8), every rate of the format is served (fractional and sub-1 too), and the
- * decode is the format's ONE codebook hook (common/exl3i_decode.h on the host, the rate policy of exl3i_rate.hip.h on
- * the device). Not carried over (see plugin/exl3i/README.md "MoE"): prep_gu / a_rot, the fused gate_up_down, the _mod4
- * forms, two classes of different width.
+ * the weight is the exl3i record (plane `record`, not a uK `codes` plane), so the `dtype` slot carries the
+ * format's rate name (exl3i_rate_parse; a stock value is refused by name) beside `codebook` "mad", every rate of
+ * the format is served (fractional and sub-1 too), and the decode is the format's ONE codebook hook
+ * (common/exl3i_decode.h on the host, the rate policy of exl3i_rate.hip.h on the device). The op names and the
+ * schema are the stock ones (exl3/include/exl3_abi.h), so the stock and the exl3i libraries load into one
+ * registry; the rows are apart by their constraints (codebook mad, a_rot = 0). Not carried over (see
+ * plugin/exl3i/README.md "MoE"): the a_rot = 1 form (prep_gu), the fused gate_up_down, the _mod4 forms, two
+ * classes of different width, the A8 act modes (f16 rows only) and glu (the stock schema has no slot for it;
+ * gate_up is silu).
  *
  * ROUTING (radiance's moe_scatter contract, as moe_gemm_q): sorted_tok i32 [>= T] is `token * top_k + slot` grouped by
  * expert, -1 for a dropped slot; expert_offset i32 [n_expert + 1], expert e owns the sorted rows [off[e], off[e + 1]).
@@ -27,8 +31,7 @@
  *     3. o_p = had(acc_p) * svh_e[p W + n]                                              (f32)
  *     4. with `limit` > 0 both sides are clipped first, as the stock block's `swiglu_clamped` clips: o_0 =
  *        min(o_0, limit) (the gate has no lower clip), o_1 = clamp(o_1, -limit, limit); `limit` 0 or absent is no clip
- *     5. h[i][n] = f16(f(o_0[n]) * o_1[n]), f by `glu`: silu(g) = g * (1 / (1 + exp(-g))), the default, or
- *        gelu_tanh(g) = 0.5 g (1 + tanh(0.7978845608028654 (g + 0.044715 g^3))) (libref's act_gelu_tanh)
+ *     5. h[i][n] = f16(silu(o_0[n]) * o_1[n]), silu(g) = g * (1 / (1 + exp(-g)))
  *     6. with h_rot = 1: h[i] = f16(had(f16(h[i] * dn_suh_e)))   -- down's step 1, with down's suh of the same expert
  * moe_exl3_down: N = hidden, K = W. Per sorted row i of expert e:
  *     1. x = f16(had(f16(h[i] * suh_e)))    -- skipped with h_rot = 1 (x = h[i] as given; suh is not read)
@@ -38,15 +41,20 @@
  * gather does it). gate_up's `a` is f16 or bf16, one row a TOKEN; down's h is f16, one row a sorted row; gate_up writes
  * f16 [T, N / 2], down bf16 [T, N].
  *
- * Parameters: M (the pass's token count, ranged), N, K, n_expert, top_k, rate, codebook (as exl3i_dense), h_rot (0 | 1,
- * REQUIRED: a constraint on an absent key never holds), act (optional; "f16" is the one mode served: version 1 has no A8
- * path for routed rows), N_odd / K_odd (optional; if given they must equal N / K: version 1 serves experts whole),
- * glu (optional, gate_up only: `silu`, the default, or `gelu_tanh`; anything else is refused), limit (optional,
- * gate_up only, f64: the clip of step 4, 0 or absent for none; a limit on down, or one that is not positive, finite
- * and inside f32, is refused).
+ * Parameters: the stock moe_exl3_gate_up / moe_exl3_down schema (exl3/include/exl3_abi.h) slot for slot, so the
+ * stock and the exl3i libraries load into one registry (the loader compares the slots; core/plugin/loader.cpp
+ * schema_same): M (the pass's token count, ranged), N, K, n_expert, top_k, dtype (the format's rate name,
+ * exl3i_rate_parse: "0.125" .. "8" in 1/8 steps; a stock value exl3kN is refused by name), codebook ("mad";
+ * mul1 / mcg / 3inst refused by name), N_odd / K_odd (optional; if given they must equal N / K: experts whole),
+ * h_rot (0 | 1, REQUIRED: a constraint on an absent key never holds), and gate_up only: a_rot (REQUIRED, 0: the
+ * input a is the token rows; 1 is the prep_gu form no exl3i row implements, refused), limit (optional, f64: the
+ * clip of step 4, 0 or absent for none; past 65504 refused, as the stock parse's: the clipped values must fit
+ * f16), bi / xring (optional; 0 or absent only: the token-count-invariant form and the copy ring are not
+ * implemented, a nonzero value is refused).
  *
- * Both sides check EXL3I_MOE_IFACE_VERSION; bump it on any change below. Version 2 adds `glu`, version 3 adds
- * `limit`; a call without either is version 1's, bit for bit. */
+ * Both sides check EXL3I_MOE_IFACE_VERSION; bump it on any change below. Version 2 added `glu`, version 3 added
+ * `limit`, version 4 takes the shared stock schema: the rate in the `dtype` slot, `a_rot` = 0 required, `act`
+ * (the f16 rows are the only mode) and `glu` dropped, `bi` / `xring` refused. */
 #ifndef EXL3I_MOE_ABI_H
 #define EXL3I_MOE_ABI_H
 
@@ -60,7 +68,7 @@
 extern "C" {
 #endif
 
-#define EXL3I_MOE_IFACE_VERSION 3
+#define EXL3I_MOE_IFACE_VERSION 4
 
 #define EXL3I_OP_MOE_GU "moe_exl3_gate_up"
 #define EXL3I_OP_MOE_DN "moe_exl3_down"
@@ -113,20 +121,36 @@ static inline const char* exl3i_moe_role(int plane) {
 static inline int exl3i_moe_schema_count(void) { return 2; }
 
 static inline const RadOpSchema* exl3i_moe_schema_at(int i) {
-    static const RadParamSpec p_op[] = {
+    /* slot for slot with the stock moe_exl3_gate_up / moe_exl3_down of exl3/include/exl3_abi.h (exl3_schema_at):
+     * the loader compares the parameter keys, types, requiredness and roles and the operands' count, roles and
+     * optionality (core/plugin/loader.cpp, schema_same); a disagreement refuses the second library to load. */
+    static const RadParamSpec p_gu[] = {
         { "M",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
         { "N",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
         { "K",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
         { "n_expert", RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
         { "top_k",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
-        { "rate",     RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "dtype",    RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
         { "codebook", RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
-        { "h_rot",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
-        { "act",      RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "N_odd",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
         { "K_odd",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
-        { "glu",      RAD_P_STR, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "h_rot",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "a_rot",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
         { "limit",    RAD_P_F64, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "bi",       RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "xring",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+    };
+    static const RadParamSpec p_dn[] = {
+        { "M",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "N",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "K",        RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "n_expert", RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "top_k",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "dtype",    RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "codebook", RAD_P_STR, RAD_REQUIRED, RAD_PROLE_NONE },
+        { "N_odd",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "K_odd",    RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_NONE },
+        { "h_rot",    RAD_P_INT, RAD_REQUIRED, RAD_PROLE_NONE },
     };
     static const RadOperandSpec gu_opd[EXL3I_GU_N_OPD] = {
         { "a",             RAD_OPD_IN,   0 },
@@ -157,15 +181,18 @@ static inline const RadOpSchema* exl3i_moe_schema_at(int i) {
         { "y",             RAD_OPD_OUT,  0 },
     };
     static const RadOpSchema s[2] = {
-        { EXL3I_OP_MOE_GU, p_op, (int)(sizeof p_op / sizeof p_op[0]), gu_opd, EXL3I_GU_N_OPD,
-          "EXL3-V3 routed experts, gate/up: per sorted row of expert e (token sorted_tok / top_k), a x suh_e / suh.1_e "
-          "rotated, times the expert's stacked exl3i weight (any rate, the format's codebook), rotated back x svh_e, "
-          "h = f16(silu(gate) * up), or gelu_tanh(gate) with glu, both clipped to limit with limit > 0; with h_rot = 1 "
-          "rotated again by down's suh (dn_suh). Rows no expert owns and dropped slots are zero. include/exl3i_moe_abi.h." },
-        { EXL3I_OP_MOE_DN, p_op, (int)(sizeof p_op / sizeof p_op[0]), dn_opd, EXL3I_DN_N_OPD,
-          "EXL3-V3 routed experts, down: per sorted row of expert e, h x suh_e rotated (as given with h_rot = 1), times "
-          "the expert's exl3i weight, rotated back x svh_e, bf16. Rows no expert owns and dropped slots are zero. "
-          "include/exl3i_moe_abi.h." },
+        { EXL3I_OP_MOE_GU, p_gu, (int)(sizeof p_gu / sizeof p_gu[0]), gu_opd, EXL3I_GU_N_OPD,
+          "EXL3-V3 routed experts, gate/up: the stock moe_exl3_gate_up's arithmetic and schema over exl3i records "
+          "(the format's rate in the dtype slot, codebook mad): per sorted row of expert e (token sorted_tok / "
+          "top_k), a x suh_e / suh.1_e rotated, times the expert's stacked exl3i weight (any rate), rotated back "
+          "x svh_e, h = f16(silu(gate) * up), both sides clipped to limit with limit > 0; with h_rot = 1 rotated "
+          "again by down's suh (dn_suh). a_rot = 0, bi and xring 0 only. Rows no expert owns and dropped slots "
+          "are zero. include/exl3i_moe_abi.h." },
+        { EXL3I_OP_MOE_DN, p_dn, (int)(sizeof p_dn / sizeof p_dn[0]), dn_opd, EXL3I_DN_N_OPD,
+          "EXL3-V3 routed experts, down: the stock moe_exl3_down's arithmetic and schema over exl3i records (the "
+          "format's rate in the dtype slot, codebook mad): per sorted row of expert e, h x suh_e rotated (as "
+          "given with h_rot = 1), times the expert's exl3i weight (any rate), rotated back x svh_e, bf16. Rows no "
+          "expert owns and dropped slots are zero. include/exl3i_moe_abi.h." },
     };
     return i >= 0 && i < 2 ? &s[i] : 0;
 }
@@ -176,45 +203,41 @@ typedef struct Exl3iMoeGeom {
     int64_t n_expert, top_k;
     int64_t y_cols;             /* the output's width: gate_up N / 2, down N */
     int     m, cb, h_rot;
-    int     glu;                /* gate_up's activation: 0 silu, 1 gelu_tanh */
     float   limit;              /* gate_up's clip of the gated product (step 4): 0 none, else as swiglu_clamped */
 } Exl3iMoeGeom;
 
-/* RAD_OK, or: RAD_E_SCHEMA a required parameter absent; RAD_E_DTYPE a rate, codebook, act or
- * glu this interface does not serve; RAD_E_INVAL h_rot not 0 or 1, glu or limit on down, a limit
- * that is not positive, finite and inside f32; RAD_E_SHAPE
+/* RAD_OK, or: RAD_E_SCHEMA a required parameter absent; RAD_E_DTYPE a dtype (the format's rate) or codebook
+ * this interface does not serve; RAD_E_INVAL h_rot not 0 or 1, a_rot not 0 (gate_up: the a_rot = 1 form is not
+ * implemented), a limit on down, or a limit outside 0 .. 65504 (past f16, as the stock parse's);
+ * RAD_E_UNSUPPORTED N_odd / K_odd that differ from N / K, or bi / xring nonzero (the token-count-invariant form
+ * and the copy ring are not implemented); RAD_E_SHAPE
  * K or the output width not a positive multiple of 128, n_expert or top_k < 1, M < 1, or N, K,
- * n_expert, top_k or y_cols past int32 (moe.c writes them into int32 launch fields);
- * RAD_E_UNSUPPORTED N_odd / K_odd that differ from N / K. Every implementation parses through
- * this. */
+ * n_expert, top_k or y_cols past int32 (moe.c writes them into int32 launch fields). Every implementation
+ * parses through this. */
 static inline int exl3i_moe_geom_parse(int op, const RadParam* p, int n_p, Exl3iMoeGeom* g) {
-    static const char* const req[] = { "M", "N", "K", "n_expert", "top_k", "rate", "codebook", "h_rot" };
-    const char* rt = rad_param_gets(p, n_p, "rate", 0);
+    static const char* const req[] = { "M", "N", "K", "n_expert", "top_k", "dtype", "codebook", "h_rot" };
+    const char* dt = rad_param_gets(p, n_p, "dtype", 0);
     const char* cb = rad_param_gets(p, n_p, "codebook", 0);
-    const char* ac = rad_param_gets(p, n_p, "act", 0);
-    const char* gl = rad_param_gets(p, n_p, "glu", 0);
     const double lm = rad_param_getf(p, n_p, "limit", 0.0);
+    const int gate_up = op == EXL3I_MOE_GATE_UP;
     int c;
     memset(g, 0, sizeof *g);
     if (op != EXL3I_MOE_GATE_UP && op != EXL3I_MOE_DOWN) return RAD_E_INVAL;
     for (c = 0; c < (int)(sizeof req / sizeof req[0]); ++c)
         if (!rad_param_find(p, n_p, req[c])) return RAD_E_SCHEMA;
-    if (!rt || !cb) return RAD_E_SCHEMA;
+    if (gate_up && !rad_param_find(p, n_p, "a_rot")) return RAD_E_SCHEMA;
+    if (!dt || !cb) return RAD_E_SCHEMA;
     g->op = op;
-    g->m = exl3i_rate_parse(rt);
+    g->m = exl3i_rate_parse(dt);
     g->cb = exl3i_codebook_from_name(cb);
     if (g->m < 0 || g->cb < 0) return RAD_E_DTYPE;
-    if (ac && strcmp(ac, "f16") != 0) return RAD_E_DTYPE;
-    if (gl) {   /* down has no activation: a glu there is a mistake, not a no-op */
-        if (op != EXL3I_MOE_GATE_UP) return RAD_E_INVAL;
-        if (strcmp(gl, "gelu_tanh") == 0) g->glu = 1;
-        else if (strcmp(gl, "silu") != 0) return RAD_E_DTYPE;
-    }
-    if (lm != 0.0) {   /* down has no gated product: a limit there is a mistake, not a no-op */
-        if (op != EXL3I_MOE_GATE_UP) return RAD_E_INVAL;
-        /* positive, finite and inside f32: one test, so a NaN fails it too */
-        if (!(lm > 0.0 && lm <= 3.4028234663852886e+38)) return RAD_E_INVAL;
-        g->limit = (float)lm;
+    if (lm != 0.0 && !gate_up) return RAD_E_INVAL;   /* down has no gated product: a limit there is a mistake */
+    if (!(lm >= 0.0) || lm > 65504.0) return RAD_E_INVAL;   /* the clipped values must fit f16, as the stock parse's */
+    g->limit = gate_up ? (float)lm : 0.0f;
+    if (gate_up) {
+        /* the stock gu's optional keys this row does not implement: refused by name, not silently ignored */
+        if (rad_param_geti(p, n_p, "bi", 0) != 0 || rad_param_geti(p, n_p, "xring", 0) != 0) return RAD_E_UNSUPPORTED;
+        if (rad_param_geti(p, n_p, "a_rot", -1) != 0) return RAD_E_INVAL;   /* 1 is prep_gu's sorted-rows form */
     }
     g->N = rad_param_geti(p, n_p, "N", 0);
     g->K = rad_param_geti(p, n_p, "K", 0);

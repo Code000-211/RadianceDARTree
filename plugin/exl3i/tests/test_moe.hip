@@ -11,9 +11,7 @@
 //      h (f16, 11 bits): max |err| <= max |ref| / 256; y (bf16, 8 bits: ONE ulp at the top of a binade is 1/256 .. 1/128
 //      of the value, and a sum that lands on a rounding boundary flips it): max |err| <= max |ref| / 128, i.e. one bf16
 //      ulp of the largest output. The measured maxima are printed. Rows no expert owns must be exactly zero, and every row is prefilled with NaN before the launch.
-//      Cases: K 2 .. 6, 2.5, 4.125, 0.5, 7.625; 4 / 9 / 64 experts; top_k 1 / 2 / 8; 1 .. 700 tokens (both forms); empty
-//      experts, protected rows, dropped slots, holes; a f16 and bf16; glu gelu_tanh at K 4 / 2.5 / 7.625, both forms
-//      (the reference applies the same key, so a device that ignored it would miss the bound by far).
+//      experts, protected rows, dropped slots, holes; a f16 and bf16.
 //   B  bit-exact device invariants: pointer tables == stacked tables; one class == two classes; the h_rot 1 pair's y ==
 //      the h_rot 0 pair's y; the decode form == the prefill form on the same rows (EXL3I_MOE_FORM); a launch repeated.
 //   C  refusals at launch.
@@ -254,14 +252,6 @@ static void test_values() {
     test_case("A k2.5 e4 k1 tok700", make_case(40, 128, 128, 4, 1, 700, 0, 1, 0, 0, 0, false));
     test_case("A k3 e9 k2 tok300", make_case(48, 384, 256, 9, 2, 300, 0, 2, 5, 30, 9));
     test_case("A k4 e1 k1 tok5", make_case(64, 128, 128, 1, 1, 5, 0));
-    for (int m : {64, 40, 122}) {   // Gemma 4's experts: gelu_tanh(gate) * up, both forms
-        Case c = make_case(m, 128, 256, 4, 2, 1, 0);
-        c.glu = "gelu_tanh";
-        std::snprintf(nm, sizeof nm, "A m%d tok1 gelu_tanh", m);  test_case(nm, c);
-        c = make_case(m, 256, 256, 9, 8, 17, 0, 1, 3, 16, 2);
-        c.glu = "gelu_tanh";
-        std::snprintf(nm, sizeof nm, "A m%d tok17 gelu_tanh", m); test_case(nm, c);
-    }
     {   // every slot dropped: no expert owns a row
         Case c = make_case(64, 128, 128, 4, 2, 4, 0, 1, 0, 256, 0);
         test_case("A all dropped", c);
@@ -319,8 +309,10 @@ static void test_refusals() {
         const int rc = launch(PI.gu, q);
         if (rc != want) { char s[160]; std::snprintf(s, sizeof s, "C: %s: rc %d, want %d", what, rc, want); fail(s); }
     };
-    { DevOp q = g; q.p.back() = RAD_INT("h_rot", 3); expect("h_rot 3", q, RAD_E_INVAL); }
+    { DevOp q = g; q.p[7] = RAD_INT("h_rot", 3); expect("h_rot 3", q, RAD_E_INVAL); }
     { DevOp q = g; q.p[6] = RAD_STR("codebook", "mul1"); expect("codebook mul1", q, RAD_E_DTYPE); }
+    { DevOp q = g; q.p[5] = RAD_STR("dtype", "exl3k4"); expect("dtype exl3k4", q, RAD_E_DTYPE); }
+    { DevOp q = g; q.p[8] = RAD_INT("a_rot", 1); expect("a_rot 1", q, RAD_E_INVAL); }
     { DevOp q = g; q.t[EXL3I_GU_DN_SUH].data = nullptr; expect("h_rot without dn_suh", q, RAD_E_INVAL); }
     { DevOp q = g; q.t[EXL3I_GU_SVH_ODD].data = nullptr; expect("odd tables partly absent", q, RAD_E_INVAL); }
     { DevOp q = g; q.t[EXL3I_GU_RECORD].dtype = RAD_U32; expect("a record not in the stored form", q, RAD_E_DTYPE); }

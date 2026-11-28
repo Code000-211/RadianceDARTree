@@ -2113,7 +2113,8 @@ inline void MoeQ::issue_exl3(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadO
 }
 
 /* ---- EXL3-V3 experts (expert_exl3i): plugin/exl3i's whole-expert ops over this rank's experts, the exl3i record
- * under the same op names as expert_exl3 (the rows apart by their constraints: rate and codebook mad, no dtype).
+ * under the same op names AND the same schema as expert_exl3 (the rows apart by their constraints: the format's
+ * rate in the dtype slot, codebook mad, a_rot = 0 -- a stock dtype value is refused by name).
  *
  * Every expert is whole on its rank (expert parallel, or one rank): gate_up [2 n_ff, n_embd] and down [n_embd, n_ff]
  * for every expert, in two parity tables (expert e at entry e / 2 of class e % 2). One run a plane -- gate_up's
@@ -2121,7 +2122,7 @@ inline void MoeQ::issue_exl3(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadO
  * (plane, class) table is RAD_WTAB(run[q * ne / 2], ne / 2). gate_up reads the bf16 normed input (one row a token)
  * and writes f16 h already rotated for down (h_rot 1, with down's suh run as its dn_suh table); down reads h in
  * the scatter's order and writes the bf16 `edn` rows the gather sums. The silu(gate) * up and the swiglu_limit
- * clamp are the op's (interface version 2, the `limit` parameter, gate_up only). */
+ * clamp are the op's (the shared stock schema's `limit` slot, gate_up only). */
 inline int MoeQ::declare_exl3i(RadBuilder* b, Names& nm, int l) {
     const int64_t ne = c.n_expert;
     const bool ep = c.n_expert != c.n_expert_all;
@@ -2189,16 +2190,17 @@ inline int MoeQ::declare_exl3i(RadBuilder* b, Names& nm, int l) {
     tables(true);
     std::vector<RadParam> gp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", 2 * F), RAD_INT("K", D),
                                  RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
-                                 RAD_STR("rate", xi_rate[0]), RAD_STR("codebook", xi_cb[0]),
-                                 RAD_INT("h_rot", 1) };
+                                 RAD_STR("dtype", xi_rate[0]), RAD_STR("codebook", xi_cb[0]),
+                                 RAD_INT("N_odd", 2 * F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
+                                 RAD_INT("a_rot", 0) };
     if (c.swiglu_limit > 0) gp.push_back(RAD_F64("limit", c.swiglu_limit));
     op_gu = rw(b, rad_decl_op(b, EXL3I_OP_MOE_GU, gp.data(), (int)gp.size(), tab.data(), (int)tab.size()),
                {w.h.x, w.sorted, w.eoff}, {b_xih});
     tables(false);
     std::vector<RadParam> dp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", D), RAD_INT("K", F),
                                  RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
-                                 RAD_STR("rate", xi_rate[1]), RAD_STR("codebook", xi_cb[1]),
-                                 RAD_INT("h_rot", 1) };
+                                 RAD_STR("dtype", xi_rate[1]), RAD_STR("codebook", xi_cb[1]),
+                                 RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", 1) };
     op_dn = rw(b, rad_decl_op(b, EXL3I_OP_MOE_DN, dp.data(), (int)dp.size(), tab.data(), (int)tab.size()),
                {b_xih, w.sorted, w.eoff}, {w.edn});
     if (!op_gu || !op_dn) return RAD_E_INVAL;

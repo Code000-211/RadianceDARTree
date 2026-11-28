@@ -111,7 +111,7 @@ if(EXL3I_TESTS)
   set_tests_properties(embed_exl3i_test PROPERTIES LABELS "host;unit;fast")
 
   # The routed-expert ops' host reference (moe_ref.c) against the oracle's whole-weight decode in double, its invariants
-  # (table forms, classes, the h_rot pair, the zero rule), the M axis, the glu and the limit, the refusals and the
+  # (table forms, classes, the h_rot pair, the zero rule), the M axis, the limit, the refusals and the
   # four MoE families' op shapes (tests/exl3i_moe_host_test.cpp). No device.
   add_executable(exl3i_moe_host_test tests/exl3i_moe_host_test.cpp moe_ref.c ${EXL3I_COMMON}/exl3i_decode.c
                  ${EXL3I_COMMON}/exl3_decode.c)
@@ -124,6 +124,19 @@ if(EXL3I_TESTS)
   endif()
   add_test(NAME exl3i_moe_host_test COMMAND exl3i_moe_host_test)
   set_tests_properties(exl3i_moe_host_test PROPERTIES LABELS "host")
+
+  # The shared moe ops' schemas against the stock exl3's (exl3/include/exl3_abi.h), slot for slot, as the loader
+  # compares them (core/plugin/loader.cpp, schema_same): a disagreement refuses the second library to load. In-tree
+  # only: the stock ABI header is part of the tree.
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../exl3/include/exl3_abi.h)
+    add_executable(exl3i_moe_schema_test tests/exl3i_moe_schema_test.cpp)
+    target_include_directories(exl3i_moe_schema_test PRIVATE ${EXL3I_INCLUDES}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/../../exl3/include)
+    set_target_properties(exl3i_moe_schema_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    target_link_libraries(exl3i_moe_schema_test PRIVATE radiance::abi)
+    add_test(NAME exl3i_moe_schema_test COMMAND exl3i_moe_schema_test)
+    set_tests_properties(exl3i_moe_schema_test PROPERTIES LABELS "host;unit;fast")
+  endif()
 endif()
 
 set(EXL3I_HIP OFF)

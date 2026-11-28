@@ -33,12 +33,14 @@ Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 The gate/up and the down projection of a routed mixture of experts whose weights are exl3i records -- the same record,
 `suh` / `suh.1` / `svh` planes and rates as a trunk weight, so `exl3quant` / `exl3import` make an expert exactly as they
 make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down plain). The contract is
-`../exl3import/include/exl3i_moe_abi.h` (interface version 3): radiance-exl3's two ops (routing by `sorted_tok` /
-`expert_offset`, one weight TABLE a plane a parity class, `h_rot`), with `rate` + `codebook` in place of `dtype exl3kN`.
+`../exl3import/include/exl3i_moe_abi.h` (interface version 4): radiance-exl3's two ops (routing by `sorted_tok` /
+`expert_offset`, one weight TABLE a plane a parity class, `h_rot`) on the STOCK op names and schema
+(exl3/include/exl3_abi.h) -- the `dtype` slot carries the format's rate (exl3i_rate_parse; a stock value is refused),
+`codebook` is `mad`, `a_rot` = 0, `bi` / `xring` 0 only -- so the stock and the exl3i libraries load into one registry.
 
 | row | domain | what it does |
 |-----|--------|--------------|
-| `exl3i_moe_gate_up` | device | units pass, then a workgroup a (unit, 128 output columns): token rows gathered, x `suh` / `suh.1`, rotated; both halves decoded in registers; f16 WMMA; output rotation x `svh`; `h = f16(silu(gate) * up)`, or `gelu_tanh` with `glu`, both clipped to `limit` with `limit > 0`; with `h_rot = 1` rotated by down's `suh` |
+| `exl3i_moe_gate_up` | device | units pass, then a workgroup a (unit, 128 output columns): token rows gathered, x `suh` / `suh.1`, rotated; both halves decoded in registers; f16 WMMA; output rotation x `svh`; `h = f16(silu(gate) * up)`, both sides clipped to `limit` with `limit > 0`; with `h_rot = 1` rotated by down's `suh` |
 | `exl3i_moe_down` | device | the same over the sorted `h` rows (read as given with `h_rot = 1`), bf16 `y` |
 | `ref_moe_exl3i_gate_up`, `ref_moe_exl3i_down` | host | the references (`moe_ref.c`): the contract step for step, the oracle's decode |
 
@@ -48,15 +50,17 @@ make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down 
 - **Units.** `exl3i_moe_units_kernel` turns `expert_offset` into (expert, row range) units once a launch and zeroes the
   rows no expert owns; an empty expert costs nothing, a long run is several units. The scratch holds the unit table and
   the rotated rows; nothing persists between launches (no counters).
-- **Activations: f16** (the input rotated to fp16, f16 WMMA) -- `act` other than `f16` is refused. The dense op's A8 path
-  starts at 512 real rows of ONE weight; a routed run is rarely that long, so an A8 form for experts is its own design
-  (open).
+- **Activations: f16** (the input rotated to fp16, f16 WMMA) -- the shared stock schema carries no activation key; the
+  dense op's A8 path starts at 512 real rows of ONE weight; a routed run is rarely that long, so an A8 form for experts
+  is its own design (open).
 - **Numerics.** A row's arithmetic is the dense linear's (`rotate128`, one WMMA a 16 k ascending, `epilogue_block`).
   Against the host reference the device is within rounding, not byte-identical (the rotation's single rounding, WMMA sum
   order): `test_moe` bounds `h` at max |ref| / 256 and `y` at one bf16 ulp of the largest output (max |ref| / 128).
-- **Not carried over from the exl3r4d MoE library** (each would be its own port): `moe_exl3_prep_gu` / `a_rot`, the fused
-  `moe_exl3_gate_up_down`, the `_mod4` four-class forms and classes of different width (the intra-expert width split for
-  TP2 / TP4), the persistent / counter launches and the staged K loops, the T2 two-pass form for long runs.
+- **Not carried over from the exl3r4d MoE library** (each would be its own port): the `a_rot = 1` form
+  (`moe_exl3_prep_gu` writes it; the rows refuse `a_rot = 1`), the fused `moe_exl3_gate_up_down`, the `_mod4` four-class
+  forms and classes of different width (the intra-expert width split for TP2 / TP4), the persistent / counter launches
+  and the staged K loops, the T2 two-pass form for long runs, and glu (the shared schema has no slot for it; gate_up is
+  silu). `bi` and `xring` exist in the shared schema; the rows refuse a nonzero value.
 - **Tensor parallelism: experts whole on their rank.** At W ranks the routed block gives rank r the experts
   `[r E / W, (r + 1) E / W)` whole (expert parallel; E / W must be even for the two parity tables), each rank runs these
   ops over its own tables, and the block's all-reduce sums the ranks' gathered outputs; no rank holds a slice of an
@@ -65,10 +69,11 @@ make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down 
   (qwen4exp's parity split) is refused for exl3i experts until the two-width / `_mod4` forms exist.
 - **Architecture.** `arch/common/rad_block_moe_q.h` (the MoeQ block) reads an expert in the `exl3i` scheme as format 15
   (`Config::expert_exl3i`) and declares / issues these ops (`declare_exl3i`, `issue_exl3i`): two parity tables a plane,
-  `h_rot = 1`, each projection at its own rate, the block's `swiglu_limit` as the op's `limit`. The op names are the
-  core-EXL3 family's; the rows apart by their constraints (rate and codebook mad, no dtype). Any plugin on that block
-  with bf16 activations takes it; `tests/arch_test` runs the HYV3 bf16 plugin (dense layer + routed layer with a shared
-  expert) with exl3i experts at one and two ranks.
+  `h_rot = 1`, `a_rot = 0`, each projection at its own rate (the `dtype` slot), the block's `swiglu_limit` as the op's
+  `limit`. The op names and the schema are the core-EXL3 family's, so the stock and the exl3i kernel libraries load
+  together; the rows are apart by their constraints (codebook `mad`, `a_rot` = 0) and the rows refuse a `dtype` value
+  they do not decode, by name. Any plugin on that block with bf16 activations takes it; `tests/arch_test` runs the HYV3
+  bf16 plugin (dense layer + routed layer with a shared expert) with exl3i experts at one and two ranks.
 
 ### The codebook hook
 
@@ -125,7 +130,8 @@ left out and the host tests still build. `EXL3I_BUILD_ID` sets the build id the 
   `exl3i_twopass_host_test` (the A8 arithmetic, the arena, dispatch and refusals with the launchers stubbed),
   `exl3i_rerank_host_test`, `embed_exl3i_test` (the embedding host rows against the oracle, bit for bit, mad),
   `exl3i_moe_host_test` (the routed-expert reference against the oracle's whole-weight decode in double; table forms,
-  classes, the `h_rot` pair, the zero rule; the refusals).
+  classes, the `h_rot` pair, the zero rule; the limit; the refusals), `exl3i_moe_schema_test` (in-tree: the shared
+  moe schemas against the stock exl3's, as the loader compares them).
 - Device (gfx1201): `ctest --test-dir build-exl3i -L gpu` -- `exl3i_gpu_test`, `exl3i_twopass` (and
   `exl3i_twopass_nofuse`, the A8 path's two passes), `exl3i_ks`, `exl3i_r16`, `exl3i_aq`, `exl3i_rerank`,
   `embed_exl3i_gpu_test`, `exl3i_moe` (the routed-expert rows against the host reference on synthetic experts:

@@ -109,11 +109,13 @@ static const RadConstraint c_embed_exl3i[] = {
 };
 #define N_EMBED_EXL3I (int)(sizeof c_embed_exl3i / sizeof c_embed_exl3i[0])
 
-/* moe_exl3_gate_up / moe_exl3_down (include/exl3i_moe_abi.h): exl3i experts whole, any rate, the codebook the library
- * decodes, f16 rows (no A8 path for routed rows in version 1); the output width in 128s (gate_up: N / 2). */
+/* moe_exl3_gate_up / moe_exl3_down (include/exl3i_moe_abi.h): the stock op names and schema, exl3i experts whole,
+ * any rate in the dtype slot, the codebook the library decodes, a_rot = 0 (gate_up: the a_rot = 1 form is not
+ * implemented), f16 rows; the output width in 128s (gate_up: N / 2). */
 static const RadConstraint c_moe_gu[] = {
     RAD_CGE("M", 1),
     RAD_CIN("codebook", "mad"),
+    RAD_CEQ("a_rot", 0),
     RAD_CDIV("K", 128),
     RAD_CDIV("N", 256),
     RAD_CGE("n_expert", 1),
@@ -241,10 +243,11 @@ static const RadKernelInfo k_rows[] = {
         .computes = "routed experts' gate/up over exl3i records: a units pass (expert_offset -> (expert, <= 16 or 64 rows) "
                     "units; rows no expert owns zeroed), then a workgroup a (unit, 128 output columns): the token rows "
                     "gathered x suh / suh.1 rotated, both halves' trellis decoded in registers (the rate policy), f16 "
-                    "WMMA, output rotation x svh, h = f16(silu(gate) * up) or gelu_tanh with glu, both clipped to "
-                    "limit with limit > 0, with h_rot rotated by down's suh",
+                    "WMMA, output rotation x svh, h = f16(silu(gate) * up), both sides clipped to limit with "
+                    "limit > 0, with h_rot rotated by down's suh; the stock moe_exl3_gate_up's schema (the rate in "
+                    "the dtype slot, a_rot = 0, bi and xring 0 only)",
         .shape = "any M; K % 128, N % 256; experts whole, one geometry, two parity tables or one; rates 0.125 .. 8",
-        .dtypes = "exl3i (rate=, codebook= mad); a f16 or bf16; h f16",
+        .dtypes = "exl3i (the rate in the dtype slot, codebook= mad); a f16 or bf16; h f16",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_moe_gu, .n_constraints = N_MOE_GU,
         .launch = exl3i_moe_gu_launch, .scratch = exl3i_moe_gu_scratch,
@@ -257,7 +260,7 @@ static const RadKernelInfo k_rows[] = {
                     "columns): the sorted h rows x suh rotated (read as given with h_rot), the trellis decoded in "
                     "registers, f16 WMMA, output rotation x svh, bf16 y",
         .shape = "any M; K % 128, N % 128; experts whole, one geometry, two parity tables or one; rates 0.125 .. 8",
-        .dtypes = "exl3i (rate=, codebook= mad); h f16; y bf16",
+        .dtypes = "exl3i (the rate in the dtype slot, codebook= mad); h f16; y bf16",
         .domain = RAD_DOMAIN_DEVICE, .priority = 100,
         .constraints = c_moe_dn, .n_constraints = N_MOE_DN,
         .launch = exl3i_moe_dn_launch, .scratch = exl3i_moe_dn_scratch,
