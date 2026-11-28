@@ -15060,6 +15060,137 @@ TEST(the_control_vector_projection_is_issued_only_when_a_row_takes_it) {
     CHECK(!q.steered());
 }
 
+TEST(qwen35_and_gemma4_plugins_declare_single_stream_control_vectors) {
+    auto check_steps = [&](RadBuilder& b, int world, int want_steered,
+                           void (*step_fn)(RadCtx*, const RadBatch*)) {
+        RadBatch d0 = decode_batch();
+        d0.control_vector = 0;
+        RadCtx c0{ .b = &b, .batch = &d0, .world = world };
+        step_fn(&c0, &d0);
+        CHECK_LINT(b, &c0);
+        CHECK(c0.step_fail.empty());
+        CHECK_EQ(count_issued(issued_ops(b, c0), "hc_project"), 0);
+
+        RadBatch d1 = decode_batch();
+        d1.control_vector = 1;
+        RadCtx c1{ .b = &b, .batch = &d1, .world = world };
+        step_fn(&c1, &d1);
+        CHECK_LINT(b, &c1);
+        CHECK(c1.step_fail.empty());
+        CHECK_EQ(count_issued(issued_ops(b, c1), "hc_project"), want_steered);
+
+        RadBatch p1 = prefill_batch();
+        p1.control_vector = 1;
+        RadCtx cp{ .b = &b, .batch = &p1, .world = world };
+        step_fn(&cp, &p1);
+        CHECK_LINT(b, &cp);
+        CHECK(cp.step_fail.empty());
+        CHECK_EQ(count_issued(issued_ops(b, cp), "hc_project"), want_steered);
+    };
+
+    /* Qwen3.5/3.8 dense bf16 and fp8 (8 layers, hidden 5120). */
+    {
+        RadModelMeta meta = qwen35_meta();
+        RadArchProbe pb{};
+        CHECK_OK(qwen35_bf16::probe(&meta, &pb));
+        CHECK(pb.control_vector_ok);
+        pb = RadArchProbe{};
+        CHECK_OK(qwen35_fp8::probe(&meta, &pb));
+        CHECK(pb.control_vector_ok);
+
+        std::vector<float> dir((size_t)(meta.n_layers * meta.n_embd), 0.0f);
+        std::vector<float> scales((size_t)meta.n_layers, 1.0f);
+        scales[0] = 0.0f;
+        const RadControlVector cv{ dir.data(), scales.data(), meta.n_embd, meta.n_layers };
+
+        for (int world : { 1, 2 }) {
+            RadBuilder b0, b1;
+            RadBuildCtx c0 = build_ctx(0, world), c1 = build_ctx(0, world);
+            c1.cvec = &cv;
+            CHECK_OK(qwen35_bf16::declare(&b0, &meta, &c0));
+            CHECK_OK(qwen35_bf16::declare(&b1, &meta, &c1));
+            CHECK_EQ(count_op(b0, "hc_project"), 0);
+            CHECK_EQ(count_op(b1, "hc_project"), (int)meta.n_layers - 1);
+            check_steps(b1, world, (int)meta.n_layers - 1, qwen35_bf16::step);
+
+            RadBuilder f0, f1;
+            CHECK_OK(qwen35_fp8::declare(&f0, &meta, &c0));
+            CHECK_OK(qwen35_fp8::declare(&f1, &meta, &c1));
+            CHECK_EQ(count_op(f0, "hc_project"), 0);
+            CHECK_EQ(count_op(f1, "hc_project"), (int)meta.n_layers - 1);
+            check_steps(f1, world, (int)meta.n_layers - 1, qwen35_fp8::step);
+        }
+    }
+    /* Qwen3.5 MoE fp8 (35B-A3B layout). */
+    {
+        MetaKV mk = q35moe_meta();
+        RadModelMeta meta = mk.m;
+        RadArchProbe pb{};
+        CHECK_OK(qwen35moe_fp8::probe(&meta, &pb));
+        CHECK(pb.control_vector_ok);
+
+        std::vector<float> dir((size_t)(meta.n_layers * meta.n_embd), 0.0f);
+        std::vector<float> scales((size_t)meta.n_layers, 1.0f);
+        scales[0] = 0.0f;
+        const RadControlVector cv{ dir.data(), scales.data(), meta.n_embd, meta.n_layers };
+
+        for (int world : { 1, 2 }) {
+            RadBuilder b0, b1;
+            RadBuildCtx c0 = build_ctx(0, world), c1 = build_ctx(0, world);
+            c1.cvec = &cv;
+            CHECK_OK(qwen35moe_fp8::declare(&b0, &meta, &c0));
+            CHECK_OK(qwen35moe_fp8::declare(&b1, &meta, &c1));
+            CHECK_EQ(count_op(b0, "hc_project"), 0);
+            CHECK_EQ(count_op(b1, "hc_project"), (int)meta.n_layers - 1);
+            check_steps(b1, world, (int)meta.n_layers - 1, qwen35moe_fp8::step);
+        }
+    }
+    /* Gemma 4 MoE (26B-A4B, gemma4) and dense (31B/12B/E4B/E2B, gemma4_bf16). */
+    {
+        RadModelMeta moe = gemma4_moe_meta();
+        RadArchProbe pb{};
+        CHECK_OK(gemma4::probe(&moe, &pb));
+        CHECK(pb.control_vector_ok);
+
+        std::vector<float> dir_m((size_t)(moe.n_layers * moe.n_embd), 0.0f);
+        std::vector<float> scales_m((size_t)moe.n_layers, 1.0f);
+        scales_m[0] = 0.0f;
+        const RadControlVector cvm{ dir_m.data(), scales_m.data(), moe.n_embd, moe.n_layers };
+
+        for (int world : { 1, 2 }) {
+            RadBuilder g0, g1;
+            RadBuildCtx c0 = build_ctx(0, world), c1 = build_ctx(0, world);
+            c1.cvec = &cvm;
+            CHECK_OK(gemma4::declare(&g0, &moe, &c0));
+            CHECK_OK(gemma4::declare(&g1, &moe, &c1));
+            CHECK_EQ(count_op(g0, "hc_project"), 0);
+            CHECK_EQ(count_op(g1, "hc_project"), (int)moe.n_layers - 1);
+            check_steps(g1, world, (int)moe.n_layers - 1, gemma4::step);
+        }
+
+        RadModelMeta dense = gemma4_meta();
+        pb = RadArchProbe{};
+        CHECK_OK(gemma4_bf16::probe(&dense, &pb));
+        CHECK(pb.control_vector_ok);
+
+        std::vector<float> dir_d((size_t)(dense.n_layers * dense.n_embd), 0.0f);
+        std::vector<float> scales_d((size_t)dense.n_layers, 1.0f);
+        scales_d[0] = 0.0f;
+        const RadControlVector cvd{ dir_d.data(), scales_d.data(), dense.n_embd, dense.n_layers };
+
+        for (int world : { 1, 2 }) {
+            RadBuilder gb0, gb1;
+            RadBuildCtx c0 = build_ctx(0, world), c1 = build_ctx(0, world);
+            c1.cvec = &cvd;
+            CHECK_OK(gemma4_bf16::declare(&gb0, &dense, &c0));
+            CHECK_OK(gemma4_bf16::declare(&gb1, &dense, &c1));
+            CHECK_EQ(count_op(gb0, "hc_project"), 0);
+            CHECK_EQ(count_op(gb1, "hc_project"), (int)dense.n_layers - 1);
+            check_steps(gb1, world, (int)dense.n_layers - 1, gemma4_bf16::step);
+        }
+    }
+}
+
 TEST(a_scoped_vae_preserves_checkpoint_names_and_spatial_attention_weights) {
     for (bool spatial : {false, true}) {
         RadBuilder builder;

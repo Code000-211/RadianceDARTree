@@ -20,6 +20,7 @@
 #include <arch/rad_block_gemma4_audio.h>
 #include <arch/rad_block_gemma4_unified.h>
 #include <arch/rad_block_gemma4_vision.h>
+#include <arch/rad_block_hc.h>
 #include <arch/rad_gemma4_chat.h>
 #include <arch/rad_gemma4_dflash.h>
 #include <arch/rad_block_dflash2.h>
@@ -1820,6 +1821,8 @@ struct Layer {
     G4Junction j_am{}, j_ma{};
     /* the DFlash drafter's tap: this layer's output into its column slice of `dflash_src` */
     rad_op     op_tap = 0;
+    /* per-layer control vector (projection or additive steering), declared when ctx->cvec is set */
+    HcProject  proj{};
     /* The prefill overlap's reductions (trunk_overlap): attn.op_ar and mlp.op_ar at `overlap` 1,
      * the narrow launch that leaves the CUs to the other slice's compute; 0 where not declared. */
     rad_op     op_ar_att_ov = 0, op_ar_ff_ov = 0;
@@ -1842,7 +1845,7 @@ struct Model {
 
     rad_kvgroup kv_s = 0, kv_g = 0;
 
-    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
+    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_proj_on = 0;
     rad_buf b_qs = 0, b_ks = 0, b_vs = 0, b_attns = 0;   /* sliding rows */
     rad_buf b_qg = 0, b_kg = 0, b_vg = 0, b_atting = 0;  /* global rows  */
     rad_buf b_qkvs = 0, b_qkvg = 0;   /* the fused projections' rows, where a layer has one */
@@ -2345,6 +2348,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- buffers. The two classes have different row widths, so they keep their own rows. */
     m.b_x  = decl_b(b, nm.f("x"), g.act_dtype, {g.max_tok, g.n_embd});
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
     m.b_h  = decl_b(b, nm.f("h"), g.act_dtype, {g.max_tok, g.n_embd});
     m.b_qs    = decl_b(b, nm.f("attn_qs"),   g.act_dtype, {g.max_tok, m.cs.q_dim()});
     m.b_ks    = decl_b(b, nm.f("attn_ks"),   g.act_dtype, {g.max_tok, m.cs.kv_dim()});
@@ -2592,6 +2596,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 return RAD_E_INVAL;
         }
 
+        /* Per-layer control vector, after the layer scalar (and PLE branch if present). */
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
+                                      m.b_proj_on, m.b_x, 1));
+
         /* The tap: a row copy of the layer's output (after the scalar, HF's hidden_states[l + 1])
          * into the column slice the tap owns. It is declared here, in the layer it is issued
          * after, because the buffer planner's liveness is declaration order. Declared after the
@@ -2608,7 +2616,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * output (an a4 linear's decode band aside), so a bf16 k or v beside an int8 q would read a
      * stale buffer. Otherwise the blocks keep their own norms, quantisers, post-norms and adds. */
     if (m.n_main > 0) {
-        bool ok = true;
+        bool ok = !m.b_proj_on;
         for (const Layer& lay : m.layers)
             ok = ok && lay.attn.reads_pair() && lay.mlp.ln_gu.pair();
         if (ok) {
@@ -3172,6 +3180,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             RAD_ISSUE(c, l.op_scale, brows(m.b_x, batch->n_tok), RAD_W(l.w_scalar),
                       brows(m.b_x, batch->n_tok));
         }
+        l.proj.step(c, batch, 0, T);
         /* The drafter's taps, once the layer's output is whole. Either way that is after the
          * scalar, since the junction applies it to the stream it writes. */
         for (int t = 0; t < m.n_taps && l.op_tap; ++t)
@@ -3205,6 +3214,7 @@ const RadChatFormat* chat_format(const RadModelMeta*) { return gemma4_chat_forma
  * trained at, fixed. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    out->control_vector_ok = 1;
     if (has_assistant(meta)) {
         out->draft_depth = kHeadDepth;
         out->draft_depth_fixed = 0;
