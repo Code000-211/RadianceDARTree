@@ -1052,8 +1052,12 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             for (int32_t j = 0; j < e.n_tokens; ++j) s.h_lora[k + j] = ls;
             if (ls >= 0 && e.n_tokens > 0) lora_rows = true;
         }
-        /* The same rows derive.cpp's projection_on_rows sets (RadBatch::control_vector). */
-        if (e.req && e.req->sp.use_control_vector && e.n_tokens > 0) cvec_rows = 1;
+        /* The same rows derive.cpp's projection_on_rows sets (RadBatch::control_vector):
+         * bit 0 is pass 1 (row 0), bit 1 is pass 2 (row 1, stacked second slot). */
+        if (e.req && e.req->sp.use_control_vector && e.n_tokens > 0) {
+            cvec_rows |= 1;
+            if (e.req->cvec_on2) cvec_rows |= 2;
+        }
         /* Rotary position of each row at its own position (draft-head rows rotate at the index
          * they write, not the token they embed). Three planes of n_tok. */
         if (mm_on_) {

@@ -38,6 +38,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.max_n = opt_.max_n;
     lim_.max_stops = opt_.max_stops;
     lim_.max_stop_bytes = opt_.max_stop_bytes;
+    lim_.control_vector_names = (bool)deps_.control_vector.acquire;
     lim_.allow_image = opt_.allow_image;
     lim_.allow_video = opt_.allow_video;
     lim_.allow_audio = opt_.allow_audio;
@@ -235,6 +236,15 @@ void Server::register_routes() {
                  [this](const HttpRequest& q) { return handle_control_vector(q); });
     router_.post_guarded("/admin/control-vector",
                  [this](const HttpRequest& q) { return handle_control_vector(q); });
+    /* The slots of --control-vector-slots; 404 without them. */
+    router_.get_guarded ("/admin/control-vectors",
+                 [this](const HttpRequest& q) { return handle_control_vectors(q); });
+    router_.post_guarded("/admin/control-vectors",
+                 [this](const HttpRequest& q) { return handle_control_vectors(q); });
+    router_.post_guarded("/admin/control-vectors/:name",
+                 [this](const HttpRequest& q) { return handle_control_vectors(q); });
+    router_.add ("DELETE", "/admin/control-vectors/:name",
+                 [this](const HttpRequest& q) { return handle_control_vectors(q); }, true);
     /* Forget one stored conversation: by its client label in the path (or `?label=`, for a
      * label the path cannot carry), or by engine id with `?id=`. Guarded like the other admin
      * writes -- and both shapes, so the front does not wake a model to be refused. */
@@ -547,6 +557,35 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         }
     }
 
+    /* With slots a projected request claims the slot(s) it names, `default` for true, the runtime
+     * default and the variant's name. One claim per slot for the HTTP request, shared by its
+     * choices; dropped here if nothing is submitted, else by the scheduler as it closes them. */
+    CvecSlots::Lease cvec, cvec2;
+    if (projection_on && deps_.control_vector.acquire) {
+        auto acquire_slot = [&](const std::string& name, CvecSlots::Lease* out) -> int {
+            std::string why;
+            const int rc = deps_.control_vector.acquire(name, out, &why);
+            if (rc == RAD_OK) return RAD_OK;
+            if (rc == RAD_E_NOTFOUND) {
+                *err = err_bad("control_vector", why + "; GET /admin/control-vectors lists the "
+                                                       "loaded ones");
+                return RAD_E_INVAL;
+            }
+            ApiError e;
+            e.status = rc == RAD_E_STATE ? 409 : 500;
+            e.type = rc == RAD_E_STATE ? "conflict_error" : "internal_server_error";
+            e.param = "control_vector";
+            e.message = why;
+            *err = e;
+            return rc;
+        };
+        const std::string name =
+            r.control_vector_name.empty() ? std::string(kCvecDefaultSlot) : r.control_vector_name;
+        RAD_TRY(acquire_slot(name, &cvec));
+        if (!r.control_vector_name2.empty())
+            RAD_TRY(acquire_slot(r.control_vector_name2, &cvec2));
+    }
+
     int idx = 0;
     std::vector<Request> rqs;
     rqs.reserve(r.prompts.size() * (size_t)r.n);
@@ -570,6 +609,18 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.prompt = r.prompts[p].tokens;
             rq.sp = r.sp;
             rq.sp.use_control_vector = projection_on;
+            rq.cvec_offset = cvec.offset;
+            rq.cvec_salt = cvec2.hold ? control_vector_combine_salt(cvec.salt, cvec2.salt)
+                                      : cvec.salt;
+            rq.cvec_add = projection_on &&
+                          (deps_.control_vector.acquire
+                               ? cvec.mode == CvecMode::Add
+                               : (deps_.control_vector.is_add && deps_.control_vector.is_add()));
+            rq.cvec_hold = cvec.hold;
+            rq.cvec_on2 = (bool)cvec2.hold;
+            rq.cvec_offset2 = cvec2.offset;
+            rq.cvec_add2 = cvec2.hold && cvec2.mode == CvecMode::Add;
+            rq.cvec_hold2 = cvec2.hold;
             /* Distinct seeds per choice, or `n` identical completions. An offset suffices: the
              * sampler's stream is seeded, not chained. */
             rq.sp.seed = r.sp.seed + (uint64_t)k;

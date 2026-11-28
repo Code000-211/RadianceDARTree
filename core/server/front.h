@@ -91,15 +91,16 @@ public:
     Front& operator=(const Front&) = delete;
 
     /* A model the process serves, Cold. A request for it waits at most `wait_ms` for it to open.
-     * `required` models must be open for /health to answer 200 (pinned and preloaded ones). */
+     * `required` models must be open for /health to answer 200 (pinned and preloaded ones).
+     * `cvec_names`: it has control-vector slots, so a request waking it may name one. */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-             bool required);
+             bool required, bool cvec_names = false);
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
     void remove(const std::string& name);
-    /* The model's aliases, wait and health requirement change (hot reload). */
+    /* The model's aliases, wait, health requirement and slots change (hot reload). */
     void update(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required);
+                bool required, bool cvec_names = false);
     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
      * must not block or call back into the Front; the fleet queues a load. */
@@ -209,6 +210,7 @@ private:
         int64_t                  wait_ms = 0;
         bool                     required = false;
         bool                     removed = false;
+        bool                     cvec_names = false;
         int64_t                  leases = 0;
         int64_t                  waiting = 0;
         /* Leases taken under the name `name:adapter`, keyed by what the request put after the

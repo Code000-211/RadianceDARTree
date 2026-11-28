@@ -34,16 +34,18 @@ HttpResponse refuse(const std::string& path, int status, const char* type, const
 
 /* A chat or completion request's model-free checks (precheck_request), by the route's last
  * segments; false for any other route. A base prefix (/models/NAME) may precede them. */
-bool precheck_route(const HttpRequest& q, ApiError* err) {
+bool precheck_route(const HttpRequest& q, bool cvec_names, ApiError* err) {
     auto ends = [&](const char* s) {
         const size_t n = std::strlen(s);
         return q.path.size() >= n && q.path.compare(q.path.size() - n, n, s) == 0;
     };
     if (q.method != "POST") return true;
-    if (ends("/chat/completions")) return precheck_request(q.body, Endpoint::Chat, false, err) >= 0;
-    if (ends("/v1/completions")) return precheck_request(q.body, Endpoint::Completion, false, err) >= 0;
-    if (ends("/completion") || ends("/completions"))
-        return precheck_request(q.body, Endpoint::Completion, true, err) >= 0;
+    auto check = [&](Endpoint ep, bool native) {
+        return precheck_request(q.body, ep, native, err, cvec_names) >= 0;
+    };
+    if (ends("/chat/completions")) return check(Endpoint::Chat, false);
+    if (ends("/v1/completions")) return check(Endpoint::Completion, false);
+    if (ends("/completion") || ends("/completions")) return check(Endpoint::Completion, true);
     return true;
 }
 
@@ -259,24 +261,26 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
 }
 
 void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required) {
+                bool required, bool cvec_names) {
     std::lock_guard<std::mutex> lk(mu_);
     auto e = std::make_unique<Entry>();
     e->name = name;
     e->aliases = aliases;
     e->wait_ms = wait_ms;
     e->required = required;
+    e->cvec_names = cvec_names;
     entries_.push_back(std::move(e));
 }
 
 void Front::update(const std::string& name, const std::vector<std::string>& aliases,
-                   int64_t wait_ms, bool required) {
+                   int64_t wait_ms, bool required, bool cvec_names) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
             p->aliases = aliases;
             p->wait_ms = wait_ms;
             p->required = required;
+            p->cvec_names = cvec_names;
         }
 }
 
@@ -622,7 +626,15 @@ bool Front::dashboard_read(const HttpRequest& q) {
     if (q.method != "GET") return false;
     const std::string p = path_canonical(q.path);
     return p == "/stats" || p == "/sessions" || p == "/graph" ||
-           p == "/server_info" || p == "/admin/control-vector";
+           p == "/server_info" || p == "/admin/control-vector" || p == "/admin/control-vectors";
+}
+
+/* A re-tune or deletion of a control vector. Uploads die with the model, so a model that is not
+ * open holds nothing of the caller's to change, and loading it to find that out would be paid for
+ * nothing. An upload (POST on the collection) does bring it back. */
+static bool control_vector_change(const HttpRequest& q) {
+    return (q.method == "POST" || q.method == "DELETE") &&
+           path_canonical(q.path).starts_with("/admin/control-vectors/");
 }
 
 /* The routes Server::register_routes marks guarded are the ones whose handlers answer the local
@@ -706,7 +718,8 @@ HttpResponse Front::forward(HttpRequest q) {
     }
     /* A dashboard read is not a use of the model: it does not bring one back, and it does not
      * keep one that nobody asks anything of from going idle. */
-    if (dashboard_read(q) || validation) {
+    const bool cvec_change = control_vector_change(q);
+    if (dashboard_read(q) || validation || cvec_change) {
         Entry* r = nullptr;
         std::shared_ptr<void> hold;
         {
@@ -717,8 +730,10 @@ HttpResponse Front::forward(HttpRequest q) {
                 return refuse(q.path, 404, "not_found_error", "unknown model");
             if (r && r->state != State::Open)
                 return refuse(q.path, 409, "model_not_open", "model '" + r->name + "' is " +
-                                                                 state_name(r->state) +
-                                                                 "; this read does not bring it back");
+                                  state_name(r->state) +
+                                  (cvec_change ? "; a re-tune or deletion does not bring it back "
+                                                 "(an upload does)"
+                                               : "; this read does not bring it back"));
             if (r && r->server) hold = lease_quiet(r);
         }
         if (hold) {
@@ -763,18 +778,19 @@ HttpResponse Front::forward(HttpRequest q) {
                                                              state_name(r->state) +
                                                              "; this request does not bring it back");
     }
-    bool open = false;
+    bool open = false, cvec_names = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         Entry* r = resolve(model);
         open = !r || r->state == State::Open;
+        cvec_names = r && r->cvec_names;
     }
     /* A request for a model that is not open is checked before the wait: its server would refuse
      * the same fields once loaded, inside a stream already answered 200, and the load would be
      * paid for a refusal. */
     if (!open) {
         ApiError err;
-        if (!precheck_route(q, &err)) return HttpResponse::json_body(err.status, err.dump());
+        if (!precheck_route(q, cvec_names, &err)) return HttpResponse::json_body(err.status, err.dump());
     }
     /* A streaming request for a model that is not open gets its event stream at once. */
     if (keepalive_ms_ > 0 && wants_stream(q) && !open) return forward_waiting(std::move(q), model);

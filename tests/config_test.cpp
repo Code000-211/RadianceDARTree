@@ -698,6 +698,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--control-vector", { "off" } },
+        { "--control-vector-slots", { "4" } },
         { "--control-vector-variant", { "uncensored", "--control-vector", "off" } },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
@@ -936,6 +937,53 @@ TEST(the_control_vector_variant_needs_a_vector_and_a_plain_name_of_its_own) {
     refused({ "--control-vector", "off", "--control-vector-variant", "" });
     refused({ "--control-vector", "off", "--lora", "uncensored=/ad/u",
               "--control-vector-variant", "uncensored" });
+}
+
+/* Slots are off unless asked for. Asked for, they turn the feature on with the default off,
+ * need no --control-vector beside them, and contradict an explicit `disabled`. */
+TEST(control_vector_slots_imply_off_and_refuse_disabled) {
+    {
+        Config c;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK_EQ(c.control_vector_slots, 0);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector-slots", "4" }, &c), RAD_OK);
+        CHECK_EQ(c.control_vector_slots, 4);
+        CHECK_EQ(c.control_vector, std::string("off"));
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector", "on", "--control-vector-slots", "64" }, &c), RAD_OK);
+        CHECK_EQ(c.control_vector, std::string("on"));
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector-slots", "2", "--control-vector-variant", "v" }, &c),
+                 RAD_OK);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector-slots", "0" }, &c), RAD_OK);
+        CHECK_EQ(c.control_vector, std::string("disabled"));
+    }
+    for (const char* bad : { "-1", "65", "four", "" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--control-vector-slots", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--control-vector-slots"));
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] {
+            st = parse({ "--control-vector", "disabled", "--control-vector-slots", "4" }, &c);
+        });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--control-vector-slots"));
+    }
 }
 
 TEST(the_wire_mode_is_one_of_two_names) {

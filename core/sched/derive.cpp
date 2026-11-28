@@ -94,18 +94,58 @@ static int d_state_chunk_seq(const DeriveInput& in, int32_t* out, int64_t cap, i
  * All zeros is the ordinary model, byte for byte: the op skips a zero row without writing, so a
  * request that did not ask for the vector computes what it computes with no vector loaded. */
 static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
-    if (in.n_tok > cap) return RAD_E_FULL;
-    /* Zero first. The ranges below cover every row a step carries today, but the region is reused
-     * across steps and a row outside them would otherwise keep the previous step's flag -- which
-     * would project a request that did not ask for it. The fill is a memset of a few KiB. */
-    std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
+    bool has_second = false;
     for (int64_t i = 0; i < in.n_seq; ++i) {
         const StepEntry& e = in.plan->e[(size_t) i];
-        const int32_t on = (e.req && e.req->sp.use_control_vector) ? 1 : 0;
-        const int64_t b = in.cu_seqlens[i], end = in.cu_seqlens[i + 1];
-        for (int64_t k = b; k < end && k < in.n_tok; ++k) out[k] = on;
+        if (e.req && e.req->sp.use_control_vector && e.req->cvec_on2) {
+            has_second = true;
+            break;
+        }
     }
-    *n_out = in.n_tok;
+    if (!has_second) {
+        if (in.n_tok > cap) return RAD_E_FULL;
+        /* Zero first. The ranges below cover every row a step carries today, but the region is
+         * reused across steps and a row outside them would otherwise keep the previous step's flag
+         * -- which would project a request that did not ask for it. The fill is a memset of a few
+         * KiB. */
+        std::memset(out, 0, (size_t) in.n_tok * sizeof(int32_t));
+        for (int64_t i = 0; i < in.n_seq; ++i) {
+            const StepEntry& e = in.plan->e[(size_t) i];
+            /* +(1 + offset) for project, -(1 + offset) for add, 0 for stock. */
+            int32_t on = 0;
+            if (e.req && e.req->sp.use_control_vector) {
+                const int32_t mag = 1 + e.req->cvec_offset;
+                on = e.req->cvec_add ? -mag : mag;
+            }
+            const int64_t b = in.cu_seqlens[i], end = in.cu_seqlens[i + 1];
+            for (int64_t k = b; k < end && k < in.n_tok; ++k) out[k] = on;
+        }
+        *n_out = in.n_tok;
+        return RAD_OK;
+    }
+
+    /* Two-pass layout [2, max_tok]: row 0 is pass 1, row 1 (at `stride = cap / 2`) is pass 2. */
+    const int64_t stride = cap / 2;
+    if (stride < in.n_tok || (cap & 1) != 0) return RAD_E_FULL;
+    std::memset(out, 0, (size_t) (stride + in.n_tok) * sizeof(int32_t));
+    for (int64_t i = 0; i < in.n_seq; ++i) {
+        const StepEntry& e = in.plan->e[(size_t) i];
+        int32_t on1 = 0, on2 = 0;
+        if (e.req && e.req->sp.use_control_vector) {
+            const int32_t mag1 = 1 + e.req->cvec_offset;
+            on1 = e.req->cvec_add ? -mag1 : mag1;
+            if (e.req->cvec_on2) {
+                const int32_t mag2 = 1 + e.req->cvec_offset2;
+                on2 = e.req->cvec_add2 ? -mag2 : mag2;
+            }
+        }
+        const int64_t b = in.cu_seqlens[i], end = in.cu_seqlens[i + 1];
+        for (int64_t k = b; k < end && k < in.n_tok; ++k) {
+            out[k] = on1;
+            out[stride + k] = on2;
+        }
+    }
+    *n_out = stride + in.n_tok;
     return RAD_OK;
 }
 
@@ -120,8 +160,8 @@ static const DeriveRow g_rows[] = {
     { "state_chunk_seq",    d_state_chunk_seq,
       "[n_chunks] the sequence each chunk belongs to" },
     { "projection_on_rows", d_projection_on_rows,
-      "[n_tok] 1 where this token's request applies the loaded control vector, 0 for the stock "
-      "model" },
+      "[n_tok] or [2, max_tok] 0 for stock; +(1 + offset) for project, -(1 + offset) for add "
+      "(row 1 is optional stacked second slot)" },
 };
 
 int derive_index(const char* name) {

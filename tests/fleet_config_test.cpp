@@ -388,6 +388,19 @@ TEST(defaults_sit_under_models) {
     CHECK_EQ(fc.models[1].priority, 5);
 }
 
+/* One model of a fleet holds slots and another none: the flag is per model like any other. */
+TEST(control_vector_slots_are_per_model) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a:\n    model: /m/a.rad\n    control-vector-slots: 4\n"
+                   "    control-vector-variant: vector\n  b:\n    model: /m/b.rad\n", &fc),
+             RAD_OK);
+    CHECK_EQ(fc.models[0].cfg.control_vector_slots, 4);
+    CHECK_EQ(fc.models[0].cfg.control_vector, "off");
+    CHECK_EQ(fc.models[0].cfg.control_vector_variant, "vector");
+    CHECK_EQ(fc.models[1].cfg.control_vector_slots, 0);
+    CHECK_EQ(fc.models[1].cfg.control_vector, "disabled");
+}
+
 /* The variant's name is listed per model, as MODEL:NAME, so one name under defaults: gives every
  * model a variant of its own without a collision: the switch for a whole fleet at once. */
 TEST(a_control_vector_variant_under_defaults_reaches_every_model) {

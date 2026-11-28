@@ -258,6 +258,10 @@ A finished video or shape is answered by the front itself, by its id: the model 
 parked or unloaded the moment it is done, and a poll or a download is no reason to bring it back. It
 stays until it expires, as a video kept by its server does.
 
+Control-vector slots (GUIDE §4.10) live and die with a loaded model. An upload
+(`POST /admin/control-vectors?model=NAME`) acquires the entry as a request does, loading it if need
+be. A listing, a re-tune or a deletion of a model that is not open answers 409 `model_not_open`.
+
 ### 5.3 Adapters
 
 LoRA adapters are addressed `base:adapter`. `/v1/load_lora_adapter` takes `base` explicitly. The

@@ -8483,6 +8483,109 @@ TEST(an_entry_with_a_streamed_group_is_never_demoted) {
     f.pc.set_tiers(nullptr);
 }
 
+/* ================================================================== control vectors */
+/* The block hashes of a request with no vector, and of one with the single --control-vector's salt,
+ * as computed before control-vector slots existed: a deployment without slots keys its cache as it
+ * did. The constants were produced by the same test on the tree without slots. */
+/* The last block's hash of the chain below, as printed by this case's code on the tree before
+ * control-vector slots (upstream d8af833a): stock, and under a single vector's binding salt. */
+static constexpr uint64_t GOLDEN_STOCK_HI = 0xa62181334905bf72ull;
+static constexpr uint64_t GOLDEN_STOCK_LO = 0xa12e3f2796452da2ull;
+static constexpr uint64_t GOLDEN_VEC_HI = 0x910500c8ceaf280cull;
+static constexpr uint64_t GOLDEN_VEC_LO = 0x71e5231722e17966ull;
+
+static std::vector<BlockHash> cvec_chain(uint64_t binding_salt, bool on, const Request& base) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    PCBinding<PrefixCache> b(&x.f.pc);
+    b.salt_id = binding_salt;
+    Request r = base;
+    r.sp.use_control_vector = on;
+    CHECK_OK(x.f.kv.add_sequence(r.id));
+    CHECK_OK(x.f.kv.ensure(r.id, 336));
+    std::vector<std::vector<int32_t>> bt;
+    for (int32_t g : x.f.pc.cached_groups()) bt.push_back(x.f.kv.block_table(r.id, g));
+    CHECK_OK(b.insert(r, bt, 320));
+    x.f.kv.free_sequence(r.id);
+    (void)copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_clean(), 20);
+    return b.restore_plan(r, on ? binding_salt : 0);
+}
+
+TEST(block_hashes_without_control_vector_slots_are_unchanged) {
+    const Request r = turn(1, tok_run(7600, 336), {});
+    const std::vector<BlockHash> stock = cvec_chain(0, false, r);
+    const std::vector<BlockHash> vec = cvec_chain(0x0123456789abcdefull, true, r);
+    REQUIRE_EQ(stock.size(), (size_t)20);
+    REQUIRE_EQ(vec.size(), (size_t)20);
+    fprintf(stderr, "    golden stock %016llx %016llx vector %016llx %016llx\n",
+            (unsigned long long)stock.back().hi, (unsigned long long)stock.back().lo,
+            (unsigned long long)vec.back().hi, (unsigned long long)vec.back().lo);
+    CHECK_EQ(stock.back().hi, GOLDEN_STOCK_HI);
+    CHECK_EQ(stock.back().lo, GOLDEN_STOCK_LO);
+    CHECK_EQ(vec.back().hi, GOLDEN_VEC_HI);
+    CHECK_EQ(vec.back().lo, GOLDEN_VEC_LO);
+}
+
+/* With slots the salt is the request's own (Request::cvec_salt): two versions of a vector share no
+ * block and no linear-state snapshot with each other or with the stock model, and a version seen
+ * again finds its own. */
+TEST(control_vector_slot_salts_partition_blocks_and_snapshots) {
+    Fixture f;
+    REQUIRE_EQ(f.build(/*with_linear=*/true, /*ckpt_slots=*/8), RAD_OK);
+    PCBinding<PrefixCache> b(&f.pc);
+    auto via = [](Request r, uint64_t salt) {
+        r.sp.use_control_vector = salt != 0;
+        r.cvec_salt = salt;
+        return r;
+    };
+    const Request r = via(turn(7, tok_run(100, 300), tok_run(9000, 40)), 0x1111);
+    const int32_t slot = serve_turn(f, b, r, 320);
+    REQUIRE(slot >= 0);
+    const auto again = cat(cat(r.prompt, r.output), tok_run(20000, 50));
+    const CacheHit same = b.lookup(via(turn(8, again, {}), 0x1111), nullptr, nullptr);
+    CHECK_EQ(same.n_attn_tokens, 336);
+    CHECK_EQ(same.checkpoint_slot, slot);
+    for (uint64_t other : { 0ull, 0x2222ull }) {
+        const CacheHit h = b.lookup(via(turn(9, again, {}), other), nullptr, nullptr);
+        CHECK_EQ(h.n_attn_tokens, 0);
+        CHECK_EQ(h.checkpoint_slot, -1);
+    }
+}
+
+/* The host tier's restore plan takes the request's salt over the one its caller passes (0 with
+ * slots), so a dropped chain comes back only to the vector that wrote it. */
+TEST(a_restore_plan_follows_the_requests_slot_salt) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    PCBinding<PrefixCache> b(&x.f.pc);
+    auto via = [](uint64_t id, uint64_t salt) {
+        Request r = turn(id, tok_run(7600, 336), {});
+        r.sp.use_control_vector = salt != 0;
+        r.cvec_salt = salt;
+        return r;
+    };
+    for (uint64_t salt : { 0x1111ull, 0x2222ull }) {
+        const Request r = via(salt, salt);
+        CHECK_OK(x.f.kv.add_sequence(r.id));
+        CHECK_OK(x.f.kv.ensure(r.id, 336));
+        std::vector<std::vector<int32_t>> bt;
+        for (int32_t g : x.f.pc.cached_groups()) bt.push_back(x.f.kv.block_table(r.id, g));
+        CHECK_OK(b.insert(r, bt, 320));
+        x.f.kv.free_sequence(r.id);
+    }
+    (void)copy_now(x.t);
+    CHECK_EQ(x.f.pc.drop_clean(), 40);
+    const auto one = b.restore_plan(via(3, 0x1111), 0);
+    const auto two = b.restore_plan(via(4, 0x2222), 0);
+    REQUIRE_EQ(one.size(), (size_t)20);
+    REQUIRE_EQ(two.size(), (size_t)20);
+    for (const BlockHash& h : one)
+        for (const BlockHash& k : two) CHECK(h != k);
+    CHECK(b.restore_plan(via(5, 0), 0).empty());
+    CHECK(b.restore_plan(via(6, 0x3333), 0).empty());
+}
+
 RAD_TEST_MAIN()
 
 /* A streamed-only op exists only when the architecture's capability table says it can stream AND

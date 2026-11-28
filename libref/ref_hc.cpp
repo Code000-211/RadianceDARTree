@@ -270,7 +270,10 @@ int ref_hc_write(const RadArgs* a, RadStream) {
  * one without it -- the table's VRAM moves the expert/KV plan -- but that is placement, not this
  * op.)
  *
- * `on` is an int32 per row (core derive.cpp's `projection_on_rows`); the direction is f32. */
+ * `on` is an int32 per row (core derive.cpp's `projection_on_rows`); the direction is f32. A
+ * nonzero `on` also names the row's direction: the n elements at `v + (on - 1)`, so 1 is `v`
+ * itself and, with control-vector slots, each row reads its own slot's block of the table `v`
+ * points into (contiguous f32 then). */
 int ref_hc_project(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor* h  = &a->t[0];
@@ -280,7 +283,7 @@ int ref_hc_project(const RadArgs* a, RadStream) {
     const int64_t n  = p_int(a, "n", 0);
     const int64_t hc = p_int(a, "hc", 0);
     const float   sc = p_f32(a, "scale", 1.0f);
-    if (n <= 0 || hc < 1) return RAD_E_SHAPE;   /* hc 1: a plain residual stream, inkling2's */
+    if (n <= 0 || hc < 1) return RAD_E_SHAPE;   /* hc 1: a plain residual stream */
     if (numel(v) < n) return RAD_E_SHAPE;
     const int64_t hn = hc * n;
 
@@ -289,13 +292,24 @@ int ref_hc_project(const RadArgs* a, RadStream) {
 
     /* Rows are independent: each dot is over one row's own streams. The parallel index is the
      * (row, stream) pair, so one row's hc streams may run on different threads without sharing an
-     * accumulator. */
+     * accumulator. Positive `sw` projects along `v + (sw - 1)`; negative `sw` adds
+     * `scale * d` with `d` at `v + (-sw - 1)`. */
     REF_PAR_FOR(rows * hc)
     for (int64_t k = 0; k < rows * hc; ++k) {
         const int64_t r = k / hc, c = k % hc;
-        if (ld_int(on->dtype, on->data, offlin(on, r)) == 0) continue;
+        const int64_t sw = ld_int(on->dtype, on->data, offlin(on, r));
+        if (sw == 0) continue;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
-        const int64_t vb = rowoff(v, 0, n), vl = laststride(v);
+        const int64_t vl = laststride(v);
+        if (sw < 0) {
+            const int64_t vb = rowoff(v, 0, n) + (-sw - 1);
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t j = hb + (c * n + i) * hs;
+                stt(h, j, ldt(h, j) + sc * ldt(v, vb + i * vl));
+            }
+            continue;
+        }
+        const int64_t vb = rowoff(v, 0, n) + (sw - 1);   /* this row's direction */
         double acc = 0.0;
         for (int64_t i = 0; i < n; ++i)
             acc += (double) ldt(h, hb + (c * n + i) * hs) * (double) ldt(v, vb + i * vl);

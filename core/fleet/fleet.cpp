@@ -2597,7 +2597,8 @@ std::string Fleet::reload() {
                 std::lock_guard<std::mutex> lk(mu_);
                 models_.push_back(std::move(nm));
             }
-            front_.add(e.name, e.aliases, nf.load_timeout_ms, required);
+            front_.add(e.name, e.aliases, nf.load_timeout_ms, required,
+                       e.cfg.control_vector_slots > 0);
             RAD_INFO("model %s: added", e.name.c_str());
             continue;
         }
@@ -2612,7 +2613,8 @@ std::string Fleet::reload() {
             std::lock_guard<std::mutex> lk(mu_);
             m->entry = e;
         }
-        front_.update(e.name, e.aliases, nf.load_timeout_ms, required);
+        front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
+                      e.cfg.control_vector_slots > 0);
     }
     fc_ = std::move(nf);
     publish_view();
@@ -3196,7 +3198,8 @@ int Fleet::run() {
     std::vector<std::string> preload;
     for (const ModelEntry& e : fc_.models) {
         const bool required = e.pin || fc_.models.size() == 1;
-        front_.add(e.name, e.aliases, fc_.load_timeout_ms, required);
+        front_.add(e.name, e.aliases, fc_.load_timeout_ms, required,
+                   e.cfg.control_vector_slots > 0);
         if (required) preload.push_back(e.name);
     }
     front_.set_demand([this](const std::string& n) { demand(n); });

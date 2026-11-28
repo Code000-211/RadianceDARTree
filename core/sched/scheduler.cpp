@@ -593,6 +593,31 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
             if (t < 0 || t >= prog_->meta.n_vocab) return RAD_E_INVAL;
         r->may_speculate = false;
     }
+    /* With control-vector slots a projected request names its block of the table and holds it. One
+     * without both would be hashed into the stock model's prefix cache and read whatever block
+     * its offset names, so it is refused here whichever route built it. */
+    {
+        const int64_t n_slots = cfg_.control_vector_slots;
+        const int64_t block = prog_->meta.n_layers * prog_->meta.n_embd;
+        const bool slotted = n_slots > 0 && r->sp.use_control_vector;
+        const int64_t off = r->cvec_offset;
+        const int64_t off2 = r->cvec_offset2;
+        const bool bad1 =
+            slotted ? (!r->cvec_hold || r->cvec_salt == 0 || block <= 0 || off < 0 ||
+                       off % block != 0 || off / block >= n_slots)
+                    : (off != 0 || (!r->sp.use_control_vector && r->cvec_add));
+        const bool bad2 =
+            r->cvec_on2
+                ? (!slotted || !r->cvec_hold2 || r->cvec_salt == 0 || block <= 0 || off2 < 0 ||
+                   off2 % block != 0 || off2 / block >= n_slots)
+                : (off2 != 0 || r->cvec_add2 || r->cvec_hold2 != nullptr);
+        if (bad1 || bad2) {
+            RAD_ERR("request %llu refused: control-vector offset %lld/%lld does not name a held "
+                    "slot",
+                    (unsigned long long)r->id, (long long)off, (long long)off2);
+            return RAD_E_INVAL;
+        }
+    }
     /* The engine has stopped. Fail the sink, which is what the caller listens to, so it is not
      * left waiting on a step that never comes. */
     if (closed_) {
@@ -914,6 +939,11 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     if (publish) (void)publish_prefix(s);
 
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
+    /* The control-vector slot may be written again once no request can reach a step: this one is
+     * done with it. A step already issued keeps reading the block, and a write waits for the
+     * streams to drain (Engine::run_quiet). */
+    s.req->cvec_hold.reset();
+    s.req->cvec_hold2.reset();
     /* Prompt lookup's index is this text's alone. */
     s.ngram_ix.reset();
     s.suffix_ix.reset();
