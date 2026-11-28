@@ -21,8 +21,11 @@ set(SPECHUB_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/ref_spechub.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/exports.cpp)
 
-if(NOT RAD_HIP_FOUND)
-  message(STATUS "spechub: this radiance has no device build -- only the host reference is built")
+if(RAD_HIP_FOUND)
+  rad_plugin_gpu_targets(SPECHUB_GPU_TARGETS "^gfx1[12]")
+endif()
+if(NOT RAD_HIP_FOUND OR NOT SPECHUB_GPU_TARGETS)
+  message(STATUS "spechub: no device build for gfx11/gfx12 here -- only the host reference is built")
   rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON})
 else()
   # The owning project must enable HIP itself; enable_language() is project scope. The top-level tree
@@ -33,7 +36,8 @@ else()
                         "-DRAD_WITH_HIP=ON, or enable it after project()).")
   endif()
   rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON}
-                  HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/spechub.hip)
+                  HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/spechub.hip
+                  GPU_TARGETS ${SPECHUB_GPU_TARGETS})
   target_compile_definitions(spechub PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
 endif()
 
