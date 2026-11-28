@@ -7,7 +7,9 @@
  *
  * The first library is the one under test. With a second it is the "old" library, and every case
  * must reproduce the old one's cand_idx / cand_val / pairs planes byte for byte -- the claim that
- * the radix select's set is the pool pass's set. With one library the same cases are only held to
+ * the radix select's set is the pool pass's set. The exception is a row holding +infinity: the pool
+ * pass drops those logits (it returns the best finite values instead), so the +infinity cases
+ * are held to the oracle only. With one library the same cases are only held to
  * the oracle.
  *
  * Every case also has a host oracle: the k best (value descending, column ascending) of the row's
@@ -19,7 +21,7 @@
  * 1024-wide candidate buffer -- at top_k 0 (the whole width, the eval harness's default request),
  * 1024, 64, 40, 17, 1 and 300, over logits that stress the order: random values, exact ties across
  * the k boundary, a whole row of one value, -0.0 beside +0.0 at the boundary, masked (-inf)
- * tails, scattered NaNs, and a NaN first element (the reference's seed quirk). Pitched operands
+ * tails, +infinity scattered and +infinity in more than k columns, scattered NaNs, and a NaN first element (the reference's seed quirk). Pitched operands
  * (lg_ld, ci_ld, cv_ld, pairs_ld above their extents), an unaligned logits base, and a nonzero
  * vocab_off are covered too, and `pairs` is tested present and absent.
  *
@@ -100,6 +102,8 @@ enum Pattern {
     P_MASKED,       /* a finite head, -infinity tail */
     P_NAN_SCATTER,  /* NaNs everywhere but the first element, plenty of real values left */
     P_NAN_FIRST,    /* the reference's seed quirk */
+    P_POSINF,       /* a few +infinity values scattered through a finite row */
+    P_POSINF_AT_K,  /* +infinity in more than k columns, with NaNs and -infinity among them */
 };
 
 const char* pattern_name(Pattern p) {
@@ -113,6 +117,8 @@ const char* pattern_name(Pattern p) {
         case P_MASKED: return "masked";
         case P_NAN_SCATTER: return "nan-scatter";
         case P_NAN_FIRST: return "nan-first";
+        case P_POSINF: return "posinf";
+        case P_POSINF_AT_K: return "posinf-at-k";
     }
     return "?";
 }
@@ -166,6 +172,21 @@ void fill(std::vector<float>& row, Pattern p, uint64_t seed, uint32_t k) {
         case P_NAN_FIRST:
             for (size_t i = 0; i < n; ++i) row[i] = rng.uniform(-2.0f, 2.0f);
             row[0] = NAN;
+            break;
+        case P_POSINF:
+            for (size_t i = 0; i < n; ++i) {
+                row[i] = rng.uniform(-2.0f, 2.0f);
+                if ((rng.bits() & 0x1fffu) == 0) row[i] = INFINITY;
+            }
+            row[n - 1] = INFINITY;              /* and one in the last column */
+            break;
+        case P_POSINF_AT_K:
+            for (size_t i = 0; i < n; ++i) {
+                row[i] = rng.uniform(-2.0f, 2.0f);
+                if (i % 97 == 3) row[i] = INFINITY;        /* ~1620 of them in a 157184 row */
+                else if (i > 0 && i % 211 == 5) row[i] = NAN;
+                else if (i % 13 == 7) row[i] = -INFINITY;
+            }
             break;
     }
 }
@@ -336,9 +357,16 @@ void run_case(const Case& cs, const Lib& newlib, const Lib* oldlib) {
         hip_check(hipMemcpy(h_cv2.data(), d_cv[1], cv_n * 4, hipMemcpyDeviceToHost), "copy cv2");
         if (cs.pairs)
             hip_check(hipMemcpy(h_pp2.data(), d_pp[1], pr_n * 4, hipMemcpyDeviceToHost), "copy p2");
-        check_bytes("cand_idx (old)", h_ci.data(), h_ci2.data(), ci_n * 4);
-        check_bytes("cand_val (old)", h_cv.data(), h_cv2.data(), cv_n * 4);
-        if (cs.pairs) check_bytes("pairs (old)", h_pp.data(), h_pp2.data(), pr_n * 4);
+        /* The pool pass seeds its threshold from the row and never admits +infinity, so a row
+         * that holds one has no old answer to match: those cases are held to the oracle alone. */
+        bool posinf = false;
+        for (int r = 0; r < M; ++r)
+            posinf |= cs.pat[r] == P_POSINF || cs.pat[r] == P_POSINF_AT_K;
+        if (!posinf) {
+            check_bytes("cand_idx (old)", h_ci.data(), h_ci2.data(), ci_n * 4);
+            check_bytes("cand_val (old)", h_cv.data(), h_cv2.data(), cv_n * 4);
+            if (cs.pairs) check_bytes("pairs (old)", h_pp.data(), h_pp2.data(), pr_n * 4);
+        }
     }
 
     /* The oracle, on the same planes (pitched rows are compared row by row). */
@@ -456,6 +484,10 @@ int main(int argc, char** argv) {
         { "nan-scatter k=whole", { P_NAN_SCATTER, P_NAN_SCATTER }, 1, NV, NC, 0, 0, true, 0, 0, 0 },
         { "nan-first k=whole",  { P_NAN_FIRST, P_NAN_FIRST }, 1, NV, NC, 0, 0, true, 0, 0, 0 },
         { "nan-first k=40",     { P_NAN_FIRST, P_NAN_FIRST }, 1, NV, NC, 40, 0, true, 0, 0, 0 },
+        { "posinf k=whole",     { P_POSINF, P_POSINF }, 1, NV, NC, 0, 0, true, 0, 0, 0 },
+        { "posinf k=1",         { P_POSINF, P_POSINF }, 1, NV, NC, 1, 0, true, 0, 0, 0 },
+        { "posinf-at-k k=whole", { P_POSINF_AT_K, P_POSINF_AT_K }, 1, NV, NC, 0, 0, true, 0, 0, 0 },
+        { "posinf-at-k k=40 M=2", { P_POSINF_AT_K, P_POSINF }, 2, NV, NC, 40, 0, true, 0, 0, 0 },
         /* Geometry: pitches, an unaligned base, vocab_off, and no pairs plane. */
         { "pitched k=whole",    { P_RANDOM, P_RANDOM }, 1, NV, NC, 0, 0, true, 64, 24, 0 },
         { "pitched M=2 k=40",   { P_TIES, P_RANDOM }, 2, NV, NC, 40, 0, true, 8, 8, 0 },
