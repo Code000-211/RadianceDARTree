@@ -512,4 +512,85 @@ TEST(the_mask_encodes_additive_requests_as_negative_offsets) {
     CHECK_EQ(mask[5], 0);
 }
 
+TEST(the_mask_encodes_two_slot_stack_in_two_rows_and_preserves_single_row_fallback) {
+    Step s(3, 2);
+    /* Seq 0: stock (off). */
+    s.reqs[0].sp.use_control_vector = false;
+    /* Seq 1: single-slot project at offset 64. */
+    s.reqs[1].sp.use_control_vector = true;
+    s.reqs[1].cvec_offset = 64;
+    s.reqs[1].cvec_add = false;
+    /* Seq 2: two-slot stack: pass 1 project at offset 0, pass 2 add at offset 128. */
+    s.reqs[2].sp.use_control_vector = true;
+    s.reqs[2].cvec_offset = 0;
+    s.reqs[2].cvec_add = false;
+    s.reqs[2].cvec_on2 = true;
+    s.reqs[2].cvec_offset2 = 128;
+    s.reqs[2].cvec_add2 = true;
+
+    int32_t mask[16];
+    std::fill_n(mask, 16, 777);
+    int64_t n = 0;
+    CHECK_EQ(run_derive(s, mask, 6, &n), (int) RAD_E_FULL);
+    CHECK_EQ(run_derive(s, mask, 15, &n), (int) RAD_E_FULL);
+    CHECK_OK(run_derive(s, mask, 16, &n));
+    CHECK_EQ(n, (int64_t) (8 + 6));
+    /* Pass 1 (row 0, stride 8): stock, proj@64, proj@0. */
+    CHECK_EQ(mask[0], 0);
+    CHECK_EQ(mask[1], 0);
+    CHECK_EQ(mask[2], 65);
+    CHECK_EQ(mask[3], 65);
+    CHECK_EQ(mask[4], 1);
+    CHECK_EQ(mask[5], 1);
+    /* Padding in [n_tok, stride) is zeroed so H2D copies no uninitialised words. */
+    CHECK_EQ(mask[6], 0);
+    CHECK_EQ(mask[7], 0);
+    /* Pass 2 (row 1, at offset 8): stock, 0 (1-slot only), add@128. */
+    CHECK_EQ(mask[8], 0);
+    CHECK_EQ(mask[9], 0);
+    CHECK_EQ(mask[10], 0);
+    CHECK_EQ(mask[11], 0);
+    CHECK_EQ(mask[12], -129);
+    CHECK_EQ(mask[13], -129);
+
+    /* Applying pass 1 then pass 2 on libref matches sequential project -> add per row. */
+    const RadKernelInfo* k = libref_kernel("hc_project");
+    if (!k || !k->launch) ARTIFACT_MISSING("libref.so with an hc_project kernel");
+    const int64_t n_embd = 16, n_layers = 4, block = n_layers * n_embd, l = 2, hc = 1;
+    const float sc = 0.5f;
+    std::vector<float> table(3 * block, 0.0f);
+    for (int slot = 0; slot < 3; ++slot)
+        for (int64_t i = 0; i < n_embd; ++i)
+            table[(size_t) (slot * block + l * n_embd + i)] =
+                0.15f * std::sin((float) (slot * 17 + i * 3 + 1));
+    std::vector<float> h(6 * n_embd);
+    for (size_t i = 0; i < h.size(); ++i) h[i] = 0.4f * std::cos((float) (i * 5 + 2));
+    std::vector<float> want = h;
+    std::vector<int32_t> on1(mask, mask + 6);
+    std::vector<int32_t> on2(mask + 8, mask + 14);
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto& on = pass == 0 ? on1 : on2;
+        for (int64_t r = 0; r < 6; ++r) {
+            if (on[(size_t) r] == 0) continue;
+            const bool is_add = on[(size_t) r] < 0;
+            const int64_t off = (is_add ? -on[(size_t) r] : on[(size_t) r]) - 1;
+            const float* d = table.data() + l * n_embd + off;
+            float* hr = want.data() + r * n_embd;
+            if (is_add) {
+                for (int64_t i = 0; i < n_embd; ++i) hr[i] = (float) ((double) hr[i] + sc * d[i]);
+            } else {
+                double dot = 0.0;
+                for (int64_t i = 0; i < n_embd; ++i) dot += (double) hr[i] * d[i];
+                for (int64_t i = 0; i < n_embd; ++i)
+                    hr[i] = (float) ((double) hr[i] - dot * sc * d[i]);
+            }
+        }
+    }
+    CHECK_OK(launch_project(k, h, table.data() + l * n_embd, on1, n_embd, hc, sc));
+    CHECK_OK(launch_project(k, h, table.data() + l * n_embd, on2, n_embd, hc, sc));
+    for (size_t i = 0; i < h.size(); ++i) CHECK_NEAR(h[i], want[i], 1e-5);
+    /* Stock rows 0..1 are untouched bit for bit. */
+    CHECK_EQ(std::memcmp(h.data(), want.data(), (size_t) (2 * n_embd) * sizeof(float)), 0);
+}
+
 RAD_TEST_MAIN()

@@ -953,4 +953,21 @@ TEST(additive_mode_folds_linearly_supports_negative_strength_and_isolates_salts)
     CHECK_OK(t.put("ok_proj", small_vector(2)));
 }
 
+TEST(combine_salt_is_nonzero_distinct_and_order_sensitive) {
+    const uint64_t a = 0x1111222233334445ull;
+    const uint64_t b = 0x9999888877776667ull;
+    CHECK_EQ(rad::control_vector_combine_salt(a, 0), a);
+    const uint64_t ab = rad::control_vector_combine_salt(a, b);
+    const uint64_t ba = rad::control_vector_combine_salt(b, a);
+    const uint64_t aa = rad::control_vector_combine_salt(a, a);
+    CHECK(ab != 0);
+    CHECK(ba != 0);
+    CHECK(aa != 0);
+    CHECK(ab != a && ab != b);
+    CHECK(ba != a && ba != b);
+    CHECK(ab != ba);
+    CHECK(aa != a && aa != ab);
+    CHECK_EQ(ab, rad::control_vector_combine_salt(a, b));
+}
+
 RAD_TEST_MAIN()

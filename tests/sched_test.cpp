@@ -10236,6 +10236,56 @@ TEST(admission_failures_drop_the_slot_claim) {
     }
 }
 
+TEST(a_two_slot_request_validates_and_releases_both_claims) {
+    Fixture f;
+    f.build();
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    std::shared_ptr<void> c1, c2 = std::make_shared<int>(1);
+    auto make_two = [&] {
+        auto r = cvec_request(f, 16, 1, &c1, 0);
+        r->cvec_on2 = true;
+        r->cvec_offset2 = 32;
+        r->cvec_add2 = true;
+        r->cvec_hold2 = c2;
+        r->cvec_salt = 0xabcdef01ull;
+        return r;
+    };
+
+    const uint64_t id = f.add(make_two());
+    REQUIRE(id != 0);
+    CHECK(c1.use_count() > 1);
+    CHECK(c2.use_count() > 1);
+    const long h1 = c1.use_count(), h2 = c2.use_count();
+
+    /* Malformed second-slot fields are refused without leaking either claim. */
+    { auto r = make_two(); r->cvec_hold2.reset(); CHECK_EQ(f.add(std::move(r)), (uint64_t)0); }
+    for (int32_t off : { 1, 31, 64, -32 }) {
+        auto r = make_two();
+        r->cvec_offset2 = off;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    {
+        auto r = f.request(16, 8);
+        r->cvec_on2 = true;
+        r->cvec_hold2 = c2;
+        r->cvec_salt = 0x99ull;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    { auto r = cvec_request(f, 16, 8, &c1, 0); r->cvec_offset2 = 32; CHECK_EQ(f.add(std::move(r)), (uint64_t)0); }
+    { auto r = cvec_request(f, 16, 8, &c1, 0); r->cvec_add2 = true; CHECK_EQ(f.add(std::move(r)), (uint64_t)0); }
+    { auto r = cvec_request(f, 16, 8, &c1, 0); r->cvec_hold2 = c2; CHECK_EQ(f.add(std::move(r)), (uint64_t)0); }
+    CHECK_EQ(c1.use_count(), h1);
+    CHECK_EQ(c2.use_count(), h2);
+
+    /* Finishing the request drops both slot holds. */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    CHECK_EQ(c1.use_count(), 1L);
+    CHECK_EQ(c2.use_count(), 1L);
+}
+
 TEST(a_failed_prefill_and_a_shutdown_drop_slot_claims) {
     Fixture f;
     f.build();

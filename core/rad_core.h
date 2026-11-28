@@ -770,6 +770,12 @@ struct Request {
     uint64_t             cvec_salt = 0;
     bool                 cvec_add = false;
     std::shared_ptr<void> cvec_hold;
+    /* Optional second stacked control-vector slot (applied right after pass 1 on every steered
+     * layer, e.g. project refusal then add style). Only valid with --control-vector-slots. */
+    bool                 cvec_on2 = false;
+    int32_t              cvec_offset2 = 0;
+    bool                 cvec_add2 = false;
+    std::shared_ptr<void> cvec_hold2;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;

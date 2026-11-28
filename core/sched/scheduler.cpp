@@ -601,11 +601,20 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
         const int64_t block = prog_->meta.n_layers * prog_->meta.n_embd;
         const bool slotted = n_slots > 0 && r->sp.use_control_vector;
         const int64_t off = r->cvec_offset;
-        if (slotted ? (!r->cvec_hold || r->cvec_salt == 0 || block <= 0 || off < 0 ||
+        const int64_t off2 = r->cvec_offset2;
+        const bool bad1 =
+            slotted ? (!r->cvec_hold || r->cvec_salt == 0 || block <= 0 || off < 0 ||
                        off % block != 0 || off / block >= n_slots)
-                    : (off != 0 || (!r->sp.use_control_vector && r->cvec_add))) {
-            RAD_ERR("request %llu refused: control-vector offset %lld does not name a held slot",
-                    (unsigned long long)r->id, (long long)off);
+                    : (off != 0 || (!r->sp.use_control_vector && r->cvec_add));
+        const bool bad2 =
+            r->cvec_on2
+                ? (!slotted || !r->cvec_hold2 || r->cvec_salt == 0 || block <= 0 || off2 < 0 ||
+                   off2 % block != 0 || off2 / block >= n_slots)
+                : (off2 != 0 || r->cvec_add2 || r->cvec_hold2 != nullptr);
+        if (bad1 || bad2) {
+            RAD_ERR("request %llu refused: control-vector offset %lld/%lld does not name a held "
+                    "slot",
+                    (unsigned long long)r->id, (long long)off, (long long)off2);
             return RAD_E_INVAL;
         }
     }
@@ -934,6 +943,7 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * done with it. A step already issued keeps reading the block, and a write waits for the
      * streams to drain (Engine::run_quiet). */
     s.req->cvec_hold.reset();
+    s.req->cvec_hold2.reset();
     /* Prompt lookup's index is this text's alone. */
     s.ngram_ix.reset();
     s.suffix_ix.reset();

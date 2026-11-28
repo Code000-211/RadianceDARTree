@@ -48,6 +48,8 @@ namespace rad {
 inline constexpr int64_t kCvecUploadMaxBytes = 8ll << 20;
 inline constexpr float   kCvecMaxStrength    = 16.0f;
 inline constexpr int     kCvecMaxSlots       = 64;
+/* Maximum number of control-vector slots stacked on a single request. */
+inline constexpr int     kCvecMaxStack       = 2;
 /* The slot a request that says `true`, the runtime default and --control-vector-variant use. */
 inline constexpr const char* kCvecDefaultSlot = "default";
 /* How long a request waits for the slot it names to finish being written. */
@@ -142,6 +144,9 @@ const float* control_vector_upload(const ControlVector& cv, int rank);
  * the value the engine uses with no vector loaded, so a deployment without the feature hashes
  * exactly as it did before it existed. */
 uint64_t control_vector_salt(const ControlVector& cv);
+
+/* Order-sensitive cache salt for a two-slot stack (`first` applied before `second`). */
+uint64_t control_vector_combine_salt(uint64_t first, uint64_t second);
 
 /* RAD_E_UNSUPPORTED (*why names the kernel and its library) unless every kernel resolved for
  * every `hc_project` op of `p`, in every band and domain, advertises every capability bit in

@@ -7404,4 +7404,89 @@ TEST(the_slot_routes_accept_additive_mode_and_negative_strength) {
     CHECK(cv.called.empty());
 }
 
+TEST(a_request_may_stack_two_slots_in_order_and_holds_both) {
+    /* Without slots, an array control_vector is refused. */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions&, Deps& d) {
+            d.control_vector.available   = [] { return true; };
+            d.control_vector.get_default = [] { return false; };
+        } });
+        CHECK_EQ(cvec_chat(f, R"("control_vector":["default","b"])").status, 400);
+        CHECK(f.sched.seen.empty());
+    }
+
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    const auto last = [&f] { return f.sched.seen.back(); };
+
+    /* 1-element array behaves identically to a single slot name. */
+    CHECK_EQ(cvec_chat(f, R"("control_vector":"default")").status, 200);
+    const int32_t  def_off  = last().cvec_offset;
+    const uint64_t def_salt = last().cvec_salt;
+    CHECK_EQ(cvec_chat(f, R"("control_vector":["default"])").status, 200);
+    CHECK(last().sp.use_control_vector);
+    CHECK_EQ(last().cvec_offset, def_off);
+    CHECK_EQ(last().cvec_salt, def_salt);
+    CHECK(!last().cvec_on2);
+    CHECK(!last().cvec_hold2);
+
+    /* 2-element array holds both slots and produces an order-sensitive salt. */
+    f.sched.seen.clear();
+    CHECK_EQ(cvec_chat(f, R"("control_vector":["default","b"])").status, 200);
+    const uint64_t ab_salt = last().cvec_salt;
+    CHECK(last().sp.use_control_vector);
+    CHECK_EQ(last().cvec_offset, 0);
+    CHECK(last().cvec_on2);
+    CHECK_EQ(last().cvec_offset2, 32);
+    CHECK(last().cvec_hold != nullptr);
+    CHECK(last().cvec_hold2 != nullptr);
+    CHECK(ab_salt != 0 && ab_salt != def_salt);
+    CHECK_EQ(cv.slots.in_use("default"), 1);
+    CHECK_EQ(cv.slots.in_use("b"), 1);
+
+    CHECK_EQ(cvec_chat(f, R"("control_vector":["b","default"])").status, 200);
+    CHECK_EQ(last().cvec_offset, 32);
+    CHECK(last().cvec_on2);
+    CHECK_EQ(last().cvec_offset2, 0);
+    CHECK(last().cvec_salt != 0 && last().cvec_salt != ab_salt && last().cvec_salt != def_salt);
+
+    f.sched.seen.clear();
+    CHECK_EQ(cv.slots.in_use("default"), 0);
+    CHECK_EQ(cv.slots.in_use("b"), 0);
+
+    /* Bad arrays (empty, >2, non-string, empty string, unknown 2nd slot) refuse without leaking. */
+    for (const char* field : { R"("control_vector":[])",
+                               R"("control_vector":["default","b","default"])",
+                               R"("control_vector":[""])",
+                               R"("control_vector":["default",""])",
+                               R"("control_vector":["default",7])",
+                               R"("control_vector":["default","none"])" }) {
+        const HttpResponse r = cvec_chat(f, field);
+        CHECK_EQ(r.status, 400);
+        CHECK(r.body.find("control_vector") != std::string::npos);
+    }
+    CHECK(f.sched.seen.empty());
+    CHECK_EQ(cv.slots.in_use("default"), 0);
+    CHECK_EQ(cv.slots.in_use("b"), 0);
+
+    /* Busy second slot returns 409 and does not leak slot 1's claim. */
+    std::atomic<bool> writing{ false }, release{ false };
+    std::thread admin([&] {
+        std::string why;
+        cv.slots.install("b", FakeCvecSlots::vector(2),
+                         [&](int, const std::vector<float>&, std::string*) {
+                             writing = true;
+                             while (!release)
+                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                             return (int)RAD_OK;
+                         }, &why);
+    });
+    CHECK(eventually([&] { return writing.load(); }));
+    const HttpResponse busy = cvec_chat(f, R"("control_vector":["default","b"])");
+    CHECK_EQ(busy.status, 409);
+    CHECK_EQ(cv.slots.in_use("default"), 0);
+    release = true;
+    admin.join();
+}
+
 RAD_TEST_MAIN()

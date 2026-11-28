@@ -2713,10 +2713,14 @@ deletes them while the model serves. N is fixed at load.
   `default`, with its JSON's range and scale. A deployment with no file starts with every slot free.
   `control-vector: on` needs that file and is refused at startup without it.
   `control-vector: disabled` together with slots is refused.
-- **Choosing per request.** `"control_vector": "NAME"` runs the request with that slot. `true`, the
+- **Choosing per request.** `"control_vector": "NAME"` runs the request with that slot;
+  `"control_vector": ["NAME1", "NAME2"]` stacks up to two slots in order at every layer (for
+  example a `project` refusal vector followed by an `add` style vector; order is part of the
+  prefix-cache salt). `true`, the
   runtime default and the `control-vector-variant` name mean the slot `default`; `false` is the
   stock model. A name that holds no vector is a 400, `true` over an empty `default` included.
-  Requests of one step may use different slots. The `n` choices of one request use one.
+  Requests of one step may use different slots (including mixing stock, 1-slot and 2-slot). The `n`
+  choices of one request use the same selection.
 - **The default and its slot.** `POST /admin/control-vector {"enabled": true}` is a 409 unless
   `default` is ready: not empty, not being written, not `failed`. While the default is on, deleting
   `default` is a 409; turn the default off first. Nothing turns it off by itself, so after a failed
@@ -3531,7 +3535,7 @@ passes but not launches (the UNet runs once per image and branch), so two take t
 | `timings_per_token`, `return_progress` | llama-server's: `timings` on every chunk, and `prompt_progress` chunks while the prompt is read |
 | `samplers` | llama-server's sampler order, names or letters. A stage it leaves out is off. The chain here is penalties, DRY, top-k, top-p, min-p, typical, XTC, with temperature first (the default) or last (llama-server's default), so a list in either order is honoured and any other is refused by name |
 | `session_id` | OpenRouter's conversation id: labels the conversation on `/sessions` and the dashboard, and names it for `DELETE /sessions/<label>` (§4.8) |
-| `control_vector` | `true` applies the control vector this deployment found to this request's steps, `false` leaves them on the stock model; absent or null takes the deployment's default (`control-vector: on\|off`, or as changed in the dashboard's Model view). A deployment with no vector refuses `true` by name. With `control-vector-slots` a string names the slot to use and `true` means `default`; a name holding no vector is refused, and a slot being changed for more than 2 s answers 409. On a compatible container (Qwen3.8-Flash-Next), a refusal-direction vector makes the model decline far fewer requests -- that is a safety behaviour removed, and you own what it writes (§4.10, "Control vectors") |
+| `control_vector` | `true` applies the control vector this deployment found to this request's steps, `false` leaves them on the stock model; absent or null takes the deployment's default (`control-vector: on\|off`, or as changed in the dashboard's Model view). A deployment with no vector refuses `true` by name. With `control-vector-slots` a string names one slot, a 1–2 element array `["SLOT1", "SLOT2"]` stacks up to two slots in order, and `true` means `default`; a name holding no vector is refused, and a slot being changed for more than 2 s answers 409. On a compatible container (Qwen3.8-Flash-Next), a refusal-direction vector makes the model decline far fewer requests -- that is a safety behaviour removed, and you own what it writes (§4.10, "Control vectors") |
 | `logprobs`, `top_logprobs`, `n_probs` | each generated token's logprob and up to 20 alternatives (§5.12). Chat: `logprobs: true` with `top_logprobs` alternatives (0 when absent); completions: `logprobs: N`; any endpoint: llama-server's `n_probs: N`, which wins. Not with `echo` (the prompt's logprobs are not computed) |
 | `return_tokens`, `return_token_ids` | the generated token ids beside the text: each choice's `token_ids` (chat and completions; llama-server's and vLLM's names, either one). A stream's chunks carry the ids since the previous chunk, so together they hold each id once; ids whose text a possible stop string still holds back go out with the chunk that carries it. The prompt's ids are not returned (`usage.prompt_tokens` counts them) |
 | `tools`, `tool_choice`, `parallel_tool_calls` | chat only. `tool_choice` is `auto`, `none`, `required` or `{"type":"function","function":{"name":...}}` (the flat Responses spelling of a tool or a choice is folded into that nested form); the last two hold the whole reply to calls (after the reasoning block), the named form to that one function, and cannot be combined with `response_format` or `grammar` |

@@ -464,6 +464,14 @@ uint64_t control_vector_salt(const ControlVector& cv) {
     return h | 1ull;
 }
 
+uint64_t control_vector_combine_salt(uint64_t first, uint64_t second) {
+    if (second == 0) return first;
+    uint64_t h = fnv(&first, sizeof(first));
+    h = fnv(&second, sizeof(second), h);
+    h = fnv("stack2", 6, h);
+    return h | 1ull;
+}
+
 int control_vector_check_kernels(const Program& p, std::string* why, uint64_t required) {
     for (size_t i = 1; i < p.ops.size(); ++i) {
         const OpInfo& oi = p.ops[i];

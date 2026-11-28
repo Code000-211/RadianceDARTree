@@ -936,7 +936,8 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
     if (!get_bool(b, "ignore_eos", &r->ignore_eos, err)) return RAD_E_INVAL;
 
     /* The control vector (core/cvec.h), per request: absent or null takes the deployment's
-     * default. With slots, a string names the one to run with. */
+     * default. With slots, a string names one slot or a 1..2-element array stacks up to two slots
+     * in order (e.g. projective refusal ablation followed by additive style steering). */
     if (const auto it = b.find("control_vector"); it != b.end() && !it->is_null()) {
         if (lim.control_vector_names && it->is_string()) {
             r->control_vector_name = it->get<std::string>();
@@ -944,6 +945,22 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
                 *err = err_bad("control_vector", "an empty name; send true, false or a name");
                 return RAD_E_INVAL;
             }
+            r->control_vector = 1;
+        } else if (lim.control_vector_names && it->is_array()) {
+            if (it->empty() || it->size() > 2) {
+                *err = err_bad("control_vector",
+                               "expected 1 or 2 slot names, got " + std::to_string(it->size()));
+                return RAD_E_INVAL;
+            }
+            for (size_t i = 0; i < it->size(); ++i) {
+                if (!(*it)[i].is_string() || (*it)[i].get<std::string>().empty()) {
+                    *err = err_bad("control_vector",
+                                   "each entry must be a non-empty slot name");
+                    return RAD_E_INVAL;
+                }
+            }
+            r->control_vector_name = (*it)[0].get<std::string>();
+            if (it->size() == 2) r->control_vector_name2 = (*it)[1].get<std::string>();
             r->control_vector = 1;
         } else {
             bool on = false;

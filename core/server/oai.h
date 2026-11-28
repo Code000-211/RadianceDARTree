@@ -99,9 +99,10 @@ struct OaiRequest {
     /* `control_vector`, tri-state: -1 not sent (the deployment's runtime default applies), 0 the
      * stock model, 1 the loaded control vector. A deployment with no vector refuses 1. */
     int             control_vector = -1;
-    /* With control-vector slots, the slot a string `control_vector` named (then the field above
-     * is 1); "" for the booleans. */
+    /* With control-vector slots, the slot(s) a string or 1..2-element array `control_vector`
+     * named (then the field above is 1); "" for the booleans. */
     std::string     control_vector_name;
+    std::string     control_vector_name2;
     int32_t         max_tokens = 0;
     std::vector<std::string> stop;
     /* How many of `stop` the client sent; the rest are the chat format's end-of-turn markers.
