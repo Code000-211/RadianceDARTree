@@ -110,8 +110,11 @@ static int test_weight_encoding(RadBuilder* b, const char* source, RadEncoding* 
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <fstream>
 #include <map>
 #include <memory>
+#include <sstream>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -828,6 +831,54 @@ void test_fuse() {
  * GDN norm's site serves three planes (qkv 0, z 1, ab 2) and writes no h, and the GDN ops read a and b as 48-column
  * views of gdn_ab at prefill (16 and 1024 rows) and decode; layer 1 is as before. Refused: ssm_ab at another act mode
  * than qkv / z, a wrong shape, tensor parallelism 2. */
+/* Capture stderr around a refused declare, so the refusal's status and the name it points at are
+ * both asserted (the review's ask on this case). The capture never hides a sanitizer report: the
+ * ctor names the capture file on fd 2 before the redirect, and text() copies a capture with a
+ * sanitizer marker back to the real fd 2, so ctest still sees a report the window swallowed; the
+ * dtor does the same for a window nobody read. AbStderr is this tree's own name: r2.2.0/keptn-moe
+ * has a twin (struct CapErr in the same file there, keptn-moe's qwen35_exl3_test.cpp) and the two
+ * components meet in the exl3-2.2.0 release, so each keeps its own name. */
+struct AbStderr {
+    int         saved_fd = -1, cap_fd = -1;
+    std::string path;
+    explicit AbStderr() {
+        char nm[] = "/tmp/qwen35_exl3_test_err.XXXXXX";
+        cap_fd = mkstemp(nm);
+        path = nm;
+        dprintf(2, "qwen35_exl3_test: fd 2 capture -> %s\n", path.c_str());
+        saved_fd = dup(2);
+        dup2(cap_fd, 2);
+    }
+    ~AbStderr() {
+        dup2(saved_fd, 2);
+        std::ifstream f(path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        std::remove(path.c_str());   /* the usual path: text() already read and removed it */
+        pass_sanitizer_text_through(ss.str());
+        close(saved_fd);
+        close(cap_fd);
+    }
+    std::string text() const {
+        std::ifstream f(path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        pass_sanitizer_text_through(ss.str());
+        std::remove(path.c_str());
+        return ss.str();
+    }
+private:
+    void pass_sanitizer_text_through(const std::string& t) const {
+        std::string mark;
+        for (const std::string& l : {"ERROR: AddressSanitizer", "ERROR: LeakSanitizer",
+                                    "ERROR: ThreadSanitizer", "runtime error:"})
+            if (t.find(l) != std::string::npos && (mark.empty() || t.find(l) < t.find(mark)))
+                mark = l;
+        if (mark.empty()) return;
+        dprintf(saved_fd, "%s", t.substr(t.find(mark)).c_str());
+    }
+};
+
 void test_ab() {
     printf("[TEST] Checking the fused GDN a | b (ssm_ab)...\n");
     static std::vector<V3Weight> v3;
