@@ -1,6 +1,9 @@
 /* r3d_sample_topk_ab -- sample_topk against itself, byte for byte, and against a host oracle.
  *
- *   r3d_sample_topk_ab <libr3d.so> [<libr3d-old.so>]
+ *   r3d_sample_topk_ab <libr3d.so> [<libr3d-old.so>] [<case-name substring>]
+ *
+ * The optional third argument runs only the cases whose name contains it, which is how a single
+ * shape was hammered while the select's shared-memory handoff was being debugged.
  *
  * The first library is the one under test. With a second it is the "old" library, and every case
  * must reproduce the old one's cand_idx / cand_val / pairs planes byte for byte -- the claim that
@@ -415,7 +418,8 @@ int device_is_gfx1100() {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: r3d_sample_topk_ab <libr3d.so> [<libr3d-old.so>]\n");
+        std::fprintf(stderr,
+                     "usage: r3d_sample_topk_ab <libr3d.so> [<libr3d-old.so>] [<case substring>]\n");
         return 2;
     }
     if (!device_is_gfx1100()) {
@@ -429,7 +433,7 @@ int main(int argc, char** argv) {
 
     const int32_t NV = 157184, NC = 1024;
     const Case cases[] = {
-        /* The shapes the ticket names: M 1 and 2, the full 1024-wide set and the narrow ones. */
+        /* The decode shapes the engine sends: M 1 and 2, the full 1024-wide set and the narrow ones. */
         { "random k=whole",     { P_RANDOM, P_RANDOM }, 1, NV, NC, 0,    0, true, 0, 0, 0 },
         { "random k=whole M=2", { P_RANDOM, P_UNIFORM_BITS }, 2, NV, NC, 0, 0, true, 0, 0, 0 },
         { "random k=1024",      { P_RANDOM, P_RANDOM }, 1, NV, NC, 1024, 0, true, 0, 0, 0 },

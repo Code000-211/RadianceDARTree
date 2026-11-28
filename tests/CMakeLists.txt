@@ -66,8 +66,8 @@ if(TARGET libr3d)
     add_test(NAME r3d_moe_iqr_gpu COMMAND r3d_moe_iqr_gpu $<TARGET_FILE:libr3d>)
     set_tests_properties(r3d_moe_iqr_gpu PROPERTIES LABELS gpu RESOURCE_LOCK card SKIP_RETURN_CODE 77)
   endif()
-  # sample_topk's radix select against the pool pass it replaces: the decode shapes the ticket
-  # names (M 1-2, 157184 logits, a 1024-wide candidate buffer) at the whole width and the narrow
+  # sample_topk's radix select against the pool pass it replaces: the decode shapes the engine
+  # sends (M 1-2, 157184 logits, a 1024-wide candidate buffer) at the whole width and the narrow
   # top_k values, over random rows, exact ties across the k boundary, a NaN first element and
   # masked tails, held byte for byte to a second library and to a host oracle. A second library
   # argument makes it an A/B (tests/r3d_sample_topk_ab.cpp documents the call). It skips on a card
