@@ -49,6 +49,9 @@ struct MlpEXL3 {
                  const Src& src);
     /* pend: the previous block left its residual add to this norm; defer: leave this block's to the next */
     void step(RadCtx* c, const RadBatch* batch, bool pend = false, bool defer = false) const;
+    /* the same over the stream's first `rows` rows: a trunk layer runs the batch's every token, the dense MTP head's
+     * leg only its draft rows (rad_block_mtp_exl3.h; MoeQ::step_rows is the routed twin) */
+    void step_rows(RadCtx* c, int64_t rows, bool pend = false, bool defer = false) const;
 };
 
 inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
@@ -115,7 +118,10 @@ inline int MlpEXL3::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, c
 }
 
 inline void MlpEXL3::step(RadCtx* c, const RadBatch* batch, bool pend, bool defer) const {
-    const int64_t T = batch->n_tok;
+    step_rows(c, batch->n_tok, pend, defer);
+}
+
+inline void MlpEXL3::step_rows(RadCtx* c, int64_t T, bool pend, bool defer) const {
     /* AQ: from EXL3I_AQ_MIN_ROWS rows the norm writes gate_up's planes, silu_mul down's */
     const Exl3Aq* aqi = issue_in_norm(c, T, pend, op_add, op_addnorm, op_norm, aq_in, w.x, w.h, w_norm);
     issue_exl3_proj(c, op_gate_up, T, wt_gate_up, w.h, w.gate_up, aqi);

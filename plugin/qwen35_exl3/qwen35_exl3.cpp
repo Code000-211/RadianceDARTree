@@ -46,6 +46,7 @@
 #include "rad_block_attn_gated_exl3.h"
 #include "rad_block_gdn_exl3.h"
 #include "rad_block_mlp_exl3.h"
+#include "rad_block_mtp_exl3.h"
 #include "exl3_fuse.h"
 
 #include <cassert>
@@ -81,6 +82,16 @@ struct MoeNorm {
     rad_weight w = 0;
     rad_op     op_norm = 0, op_addnorm = 0, op_add = 0;
 };
+#endif
+
+/* The MTP head with the trunk's own feed-forward (rad_block_mtp_exl3.h), and the build's name at the front of the
+ * refusals both builds share (a literal, so each build's message is one string). */
+#if QWEN35_EXL3_MOE
+using MtpHead = MtpBlockEXL3;
+#define QWEN35_EXL3_TAG "qwen35moe_exl3"
+#else
+using MtpHead = MtpDenseEXL3;
+#define QWEN35_EXL3_TAG "qwen35_exl3"
 #endif
 
 struct Model {
@@ -141,6 +152,12 @@ struct Model {
     int      tap_layer[MAX_TAPS] = {};
     rad_buf  b_dfsrc = 0;   /* [max_tok, n_taps * n_embd] */
     rad_op   op_tap = 0;
+
+    /* ---- the MTP drafter (rad_block_mtp_exl3.h): the head's block and the head's own pair of embed ops -- the
+     * trunk pair writes b_x, the head's table kind is the same but its e buffer is the head's */
+    MtpHead      mtp{};
+    bool         have_mtp = false;
+    rad_op       op_embed_m = 0, op_embed_m_ar = 0;
 
     /* Vocabulary edges */
     rad_weight      w_tok = 0, w_tok_scale = 0, w_tok_table = 0, w_out_norm = 0;
@@ -385,8 +402,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 }
 
 /* The speculation depth the container's drafter supports, answered before declare (qwen35_fp8's probe): DFlash2
- * proposes its trained block in one pass, so the depth is block_size - 1 and fixed; 0 without one (this plugin
- * declares no MTP head). */
+ * proposes its trained block in one pass, so the depth is block_size - 1 and fixed; the MTP head runs its rounds
+ * serial, the depth capped at the family's 3; 0 without a drafter. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
@@ -394,9 +411,41 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);
         out->draft_depth = bs > 1 ? (int)(bs - 1) : 7;
         out->draft_depth_fixed = 1;
+        return RAD_OK;
+    }
+    if (meta_int2(meta, "qwen35.nextn_predict_layers", "mtp_num_hidden_layers", 0) > 0)
+        out->draft_depth = 3;
+    return RAD_OK;
+}
+
+#if !QWEN35_EXL3_MOE
+/* the dense leg runs the head's feed-forward over the trunk's gate_up / ffn rows, so it serves the trunk's
+ * intermediate_size only: refuse a head whose own mlp is wider (by name) */
+static int mtp_ffn_width_ok(RadBuilder* b, const Geom& g, int l, const MlpEXL3::Src& s) {
+    auto dim = [&](const char* name, int d) -> int64_t {
+        RadEncoding enc{};
+        int64_t sh[RAD_MAX_RANK] = {0};
+        uint32_t rk = 0;
+        if (!name || rad_weight_encoding(b, name, &enc, sh, &rk) != RAD_OK || rk != 2) return -1;
+        return sh[d] > 0 ? sh[d] : -1;
+    };
+    char gu[96], dn[96];
+    std::snprintf(gu, sizeof gu, "blk.%d.ffn_gate_up.weight", l);
+    std::snprintf(dn, sizeof dn, "blk.%d.ffn_down.weight", l);
+    int64_t ff_g = dim(gu, 0);
+    ff_g = ff_g > 0 ? ff_g / 2 : dim(s.gate, 0);   /* the stacked entry is gate | up */
+    int64_t ff_d = dim(dn, 1);
+    if (ff_d < 0) ff_d = dim(s.down, 1);
+    if ((ff_g > 0 && ff_g != g.n_ff_all) || (ff_d > 0 && ff_d != g.n_ff_all)) {
+        fprintf(stderr, QWEN35_EXL3_TAG ": the MTP head's feed-forward (mtp.layers.0.mlp) is %lld wide at gate_proj and "
+                        "%lld at down_proj; the dense leg serves the trunk's intermediate_size %lld only (it runs "
+                        "over the trunk's gate_up and ffn rows)\n",
+                (long long)ff_g, (long long)ff_d, (long long)g.n_ff_all);
+        return RAD_E_SHAPE;
     }
     return RAD_OK;
 }
+#endif
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
@@ -1043,10 +1092,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms));
 #endif
     }
-    /* exl3_fuse.h qk: no fill when no attention layer's prologue resolved */
+    /* exl3_fuse.h qk: no fill when no attention layer's prologue resolved (the MTP head's prologue joins
+     * the count where it declares, below) */
     bool qk_any = false;
     for (const Layer& lay : m.layers) qk_any = qk_any || (lay.full && lay.attn.op_qk_kv);
-    if (!qk_any) m.op_rope_cs = 0;
 
     /* Final norm and gather */
     m.op_final_norm = rw(b, RAD_OP(b, "rmsnorm",
@@ -1096,6 +1145,128 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
     }
 
+    /* ---- the MTP drafter (rad_block_mtp_exl3.h), the stock qwen35 household: declared only when
+     * the container carries the head and the deployment speculates, never beside the DFlash2
+     * drafter (its one-forward-a-block beats one-a-token here, the stock's exclusivity at
+     * qwen35_fp8.cpp:1355), and after the trunk's tail ops -- a drafter before them shares a trunk
+     * buffer with one of the head's, correct output and zero acceptance -- plus the serial
+     * drafter row for the engine. The virtual layer's naming is the recipe's: everything with a
+     * trunk shape at the index n_main (the container rows blk.<n_main>.*, the #32/#33 contract),
+     * the head's own trees under mtp.*. Its feed-forward is the trunk's kind: in the routed build
+     * its experts on the #28 split over the same moecfg, in the dense build an MlpEXL3 at the
+     * trunk's width. */
+    {
+        const int64_t nextn = meta_int2(meta, "qwen35.nextn_predict_layers",
+                                        "mtp_num_hidden_layers", 0);
+        if (nextn > 1) {
+            fprintf(stderr, QWEN35_EXL3_TAG ": nextn_predict_layers %lld: the build serves the one MTP "
+                            "layer (mtp.layers.0, a serial drafter); everything it reads names that scope\n",
+                    (long long)nextn);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (nextn > 0 && g.max_spec > 0 && m.n_taps == 0) {
+            if (m.tok_bits) {
+                fprintf(stderr, QWEN35_EXL3_TAG ": the MTP head embeds through the bf16 or exl3i token table; "
+                                "this container's token_embd is table-quantised (embed_tq, %d bits) -- "
+                                "convert it to speculate\n",
+                        m.tok_bits);
+                return RAD_E_UNSUPPORTED;
+            }
+            MtpHead::Wire tw{};
+            tw.src    = m.b_h;      /* the trunk's hidden, the step just run */
+            tw.h      = m.b_h;      /* the head's ffn leg norms into it (the shared working normed buffer) */
+            tw.logits = m.b_logits; /* the shared whole-vocab logits rows */
+            tw.attn   = aw;         /* x replaced inside the block: the head's own stream */
+#if QWEN35_EXL3_MOE
+            tw.mlp    = mow;        /* the routed row and shared-arm buffers stay the trunk's, dead by draft time */
+#else
+            tw.mlp    = mw;         /* the trunk's gate_up / ffn rows and AQ planes, dead by draft time */
+#endif
+
+            MtpHead::Src ts{};
+            ts.fc                 = nm.ckpt("mtp.fc.weight");
+            ts.norm               = nm.ckpt("mtp.norm.weight");
+            ts.pre_norm_hidden    = nm.ckpt("mtp.pre_fc_norm_hidden.weight");
+            ts.pre_norm_embedding = nm.ckpt("mtp.pre_fc_norm_embedding.weight");
+            ts.ffn_norm           = nm.ckpt("mtp.layers.0.post_attention_layernorm.weight");
+            ts.attn.norm   = nm.ckpt("mtp.layers.0.input_layernorm.weight");
+            ts.attn.qg     = nm.ckpt("mtp.layers.0.self_attn.q_proj.weight");
+            ts.attn.k      = nm.ckpt("mtp.layers.0.self_attn.k_proj.weight");
+            ts.attn.v      = nm.ckpt("mtp.layers.0.self_attn.v_proj.weight");
+            ts.attn.q_norm = nm.ckpt("mtp.layers.0.self_attn.q_norm.weight");
+            ts.attn.k_norm = nm.ckpt("mtp.layers.0.self_attn.k_norm.weight");
+            ts.attn.o      = nm.ckpt("mtp.layers.0.self_attn.o_proj.weight");
+#if QWEN35_EXL3_MOE
+            ts.mlp.cfg    = m.moecfg;   /* the head's own experts under the #28 split, the width at the model's */
+            ts.mlp.router = nm.ckpt("mtp.layers.0.mlp.gate.weight");
+            RAD_ARCH_TRY(moe_expert_sources(b, nm, "mtp", nm.ckpt("mtp.layers.0.mlp.experts"), &ts.mlp));
+            if (m.moecfg.n_ff_shared > 0) {
+                ts.mlp.shared      = nm.ckpt("mtp.layers.0.mlp.shared_expert");
+                ts.mlp.shared_gate = nm.ckpt("mtp.layers.0.mlp.shared_expert_gate.weight");
+            }
+#else
+            ts.mlp.gate = nm.ckpt("mtp.layers.0.mlp.gate_proj.weight");
+            ts.mlp.up   = nm.ckpt("mtp.layers.0.mlp.up_proj.weight");
+            ts.mlp.down = nm.ckpt("mtp.layers.0.mlp.down_proj.weight");
+            RAD_ARCH_TRY(mtp_ffn_width_ok(b, g, (int)m.n_main, ts.mlp));
+#endif
+
+            /* one more layer of the trunk's full-attention group, at the absolute index n_main:
+             * a draft round writes its K and V at the trunk token's slot, so a rejected draft is
+             * overwritten, not rolled back (the stock's bind, qwen35_fp8.cpp:1445) */
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)m.n_main, m.kv_full));
+            RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)m.n_main, m.kv_full, m.n_rot, m.w_tok,
+                                       m.wt_head, head_vocab, final_wadd, tw, ts));
+            m.have_mtp = true;
+
+            /* the head's own embed pair, the trunk's table through the head's e buffer */
+            if (m.tok_m) {
+                const rad_weight ew[3] = { m.w_tok, m.w_tok_suh, m.w_tok_svh };
+                m.op_embed_m = rw(b, RAD_OP(b, "embed_exl3i",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                RAD_INT("n_embd", g.n_embd),
+                                                RAD_INT("n_vocab", g.n_vocab_all),
+                                                RAD_INT("m", m.tok_m),
+                                                RAD_STR("codebook", exl3i_codebook_name(m.tok_cb)),
+                                                RAD_INT("r16", m.tok_r16)),
+                                     ew, 3),
+                                 {}, {m.mtp.w.e});
+            } else {
+                m.op_embed_m = rw(b, RAD_OP(b, "embed_lookup",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                RAD_INT("n_embd", g.n_embd),
+                                                RAD_INT("n_vocab", g.n_vocab),
+                                                RAD_STR("dtype", g.dtype),
+                                                RAD_INT("vocab_offset", g.vocab_off)),
+                                     RAD_WEIGHTS(m.w_tok)),
+                                 {}, {m.mtp.w.e});
+            }
+            if (g.world > 1 && !m.tok_m) {
+                m.op_embed_m_ar = rw(b, RAD_OP(b, "all_reduce",
+                                         RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                    RAD_RANGE("numel", g.n_embd, g.max_tok * g.n_embd),
+                                                    RAD_STR("dtype", g.dtype), RAD_INT("exact", 1)),
+                                         RAD_NOWEIGHTS),
+                                     {m.mtp.w.e}, {m.mtp.w.e});
+            }
+
+            /* serial drafter: max_spec dependent passes, each embedding the last one's proposal.
+             * The bf16 head proposes through the ordinary sampler chain (the 2-bit draft head
+             * and its rerank are the later cut; proposal 0 names that) */
+            RadDrafterDecl dd{};
+            dd.name           = "mtp";
+            dd.kind           = RAD_DRAFT_SERIAL;
+            dd.depth          = ctx->max_spec;
+            dd.proposal       = 0;
+            dd.proposal_pitch = 1;
+            dd.mask_token     = -1;
+            RAD_ARCH_TRY(rad_declare_drafter(b, &dd));
+        }
+    }
+    qk_any = qk_any || m.mtp.attn.op_qk_kv;
+    if (!qk_any) m.op_rope_cs = 0;
+
+
     return RAD_OK;
 }
 
@@ -1113,13 +1284,38 @@ static void step(RadCtx* c, const RadBatch* batch) {
     /* A drafter pass runs only the drafter: positive the query pass (the whole block), negative the context pass
      * (the committed tokens' taps into the drafter's K and V). */
     if (batch->draft_pass != 0) {
-        if (!m.have_df) {
-            rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the container has no "
-                             "`draft.` DFlash2, or declare ran at max_spec 0");
+        /* the cos / sin rows past the committed end first: a drafter pass runs at positions the
+         * trunk step never wrote (the MTP head's round k sits at head_i + k - 1) and a stale row
+         * would silently cost acceptance; a row depends only on its position, so re-filling is
+         * idempotent (the stock, qwen35_fp8.cpp:1781-1787) */
+        if (m.op_rope_cs && batch->n_tok <= exl3_qk_rows(m.g) && !rope_mixed(batch))
+            RAD_ISSUE_N(c, m.op_rope_cs, batch->n_tok, rope_pos1(batch, batch->n_tok), RAD_B(m.b_rope_cs));
+        if (m.have_df) {
+            if (batch->draft_pass > 0) m.df.step(c, batch);
+            else                       m.df.context(c, batch);
             return;
         }
-        if (batch->draft_pass > 0) m.df.step(c, batch);
-        else                       m.df.context(c, batch);
+        if (!m.have_mtp) {
+            rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the container has "
+                             "neither an `mtp.` block nor a `draft.` one, or declare ran at max_spec 0");
+            return;
+        }
+        /* the MTP head: the history rows gather first, the head's embedding into its own e is the
+         * table's kind (the pair the declare built), then the head over the two */
+        m.mtp.gather(c, batch);
+        if (m.tok_m)
+            RAD_ISSUE_N(c, m.op_embed_m, batch->n_tok,
+                        praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
+                        RAD_W(m.w_tok_suh), RAD_W(m.w_tok_svh), brows(m.mtp.w.e, batch->n_tok));
+        else
+            RAD_ISSUE_N(c, m.op_embed_m, batch->n_tok,
+                        praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
+                        brows(m.mtp.w.e, batch->n_tok));
+        if (m.op_embed_m_ar) {
+            RAD_ISSUE_N(c, m.op_embed_m_ar, (int64_t)batch->n_tok * m.g.n_embd,
+                        brows(m.mtp.w.e, batch->n_tok), RAD_NONE);
+        }
+        m.mtp.step(c, batch);
         return;
     }
 
