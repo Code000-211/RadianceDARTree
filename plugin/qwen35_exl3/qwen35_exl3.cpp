@@ -20,13 +20,15 @@
  * at expert_exl3i, format 15: the experts arrive as exl3i records on mad, the rule of
  * exl3quant writes them (blk.<L>.ffn_{gate_up,down}_exps.<E>.weight), and the block runs them
  * whole on their rank through its two ops moe_exl3_gate_up / moe_exl3_down (plugin/exl3i, the
- * ABI of exl3import/include/exl3i_moe_abi.h). The routed build serves one rank, a container
- * without a drafter (the media path is the dense build's: the stock tower beside the experts
- * when the container carries one), the plain softmax router over the model's experts, and a shared
- * expert of plain bf16 weights, the block's own arm -- every linear of that build is an exl3i
- * expert or a plain bf16 weight, so its Geom reads w_bf16 (the block's bf16 rails: no fused
- * norm-and-quantiser, no activation code pair), the plugin declares the routed norm itself
- * (ext_in: Src::norm null, the block reads h already normed).
+ * ABI of exl3import/include/exl3i_moe_abi.h). The routed build serves TP1/2 with the experts
+ * whole on their rank (the format-15 record has no width slice: the router stays replicated
+ * and the per-layer collective adds the partials), the container's MTP head with its own
+ * routed leg, and the stock tower beside the experts when the container carries one; a DFlash2
+ * drafter container is refused (the trunk only), the plain softmax router over the model's
+ * experts, and a shared expert of plain bf16 weights, the block's own arm -- every linear of
+ * that build is an exl3i expert or a plain bf16 weight, so its Geom reads w_bf16 (the block's
+ * bf16 rails: no fused norm-and-quantiser, no activation code pair), the plugin declares the
+ * routed norm itself (ext_in: Src::norm null, the block reads h already normed).
  */
 
 #include "qwen35_exl3.h"

@@ -7,8 +7,10 @@
  * Ornith-1.5-35B-A3B and the family: arch qwen35moe, the routed feed-forward the MoE block of
  * this branch's core, vendored (rad_block_moe_q_exl3.h, MoeQEXL3), reads at expert_exl3i, format 15 -- the two ops
  * moe_exl3_gate_up / moe_exl3_down, the routed experts whole on their rank, the shared expert
- * the block's own dense arm over plain bf16 weights. Slice 1: one rank, a
- * text-only container without a drafter, the plain softmax router. */
+ * the block's own dense arm over plain bf16 weights. It serves TP1/2 with the experts whole
+ * on their rank (the router replicated), the container's MTP head with its own routed leg and
+ * the stock vision tower when the container carries one; a DFlash2 drafter container is
+ * refused (the trunk only), the plain softmax router over the model's experts. */
 #define QWEN35_EXL3_MOE 1
 #define QWEN35_EXL3_NS qwen35moe_exl3
 #define QWEN35_EXL3_PLUGIN_NAME "qwen35moe_exl3"
