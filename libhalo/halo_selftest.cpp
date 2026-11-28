@@ -599,6 +599,14 @@ static bool st_one_card() {
     return e && *e && std::strcmp(e, "0") != 0;
 }
 
+/* The architectures this plugin is built for (libhalo/CMakeLists.txt and rad_plugin_info's
+ * build_target): RDNA 3's single-die Navi 31 and RDNA 3.5's Strix Halo. The device phase and the
+ * eight-rank perf mode filter on this so an integrated part beside the discrete card is not
+ * mistaken for one of them. */
+static bool st_halo_arch(const char* arch) {
+    return !std::strncmp(arch, "gfx1151", 7) || !std::strncmp(arch, "gfx1100", 7);
+}
+
 #ifdef RAD_HAVE_HIP
 
 /* Every hipError_t in this file is checked. A kernel fault leaves a sticky error, so the
@@ -32497,8 +32505,7 @@ static void ar8_perf(const Plugin& pl, int64_t numel, int iters, const char* dty
     std::vector<int> devs;
     for (int d = 0; d < nd; ++d) {
         hipDeviceProp_t p;
-        if (hipGetDeviceProperties(&p, d) == hipSuccess &&
-            !std::strncmp(p.gcnArchName, "gfx1151", 7))
+        if (hipGetDeviceProperties(&p, d) == hipSuccess && st_halo_arch(p.gcnArchName))
             devs.push_back(d);
     }
     if ((int)devs.size() < W && st_one_card() && !devs.empty()) {
@@ -34832,9 +34839,9 @@ static void device_phase(const Plugin& pl) {
         hipDeviceProp_t p;
         if (hipGetDeviceProperties(&p, d) != hipSuccess) continue;
         if (!g_case) std::printf("  device %d: %s\n", d, p.gcnArchName);
-        if (std::strncmp(p.gcnArchName, "gfx1151", 7) == 0) devs.push_back(d);
+        if (st_halo_arch(p.gcnArchName)) devs.push_back(d);
     }
-    if (devs.empty()) { skip("device phase", "no gfx1151 device"); return; }
+    if (devs.empty()) { skip("device phase", "no gfx1100/gfx1151 device"); return; }
     st_set_device(devs[0]);
 
     if (!g_case) std::printf("\ndevice smoke tests (device %d)\n", devs[0]);
@@ -35150,6 +35157,16 @@ static void device_phase(const Plugin& pl) {
      * ragged one, 28 rows in two waves. */
     attn_numeric_case(pl, "attn_decode_h256_gqa4_fp8kv",  256, 4, 16, "fp8_e4m3", 0, 2048);
     attn_numeric_case(pl, "attn_decode_h256_gqa4_bf16kv", 256, 4, 7,  "bf16",     0, 1000);
+    /* Spark X2.6 4B (T6): the same geometry with a bf16 cache is what its window-0 layers resolve
+     * to, at the engine's decode band (16) and a prefill width; its sliding layers (window 512)
+     * resolve to the windowed kernel at every q_len, so cover the scalar (1, 16) and WMMA (100)
+     * forms there too. */
+    attn_numeric_case(pl, "attn_decode_h256_gqa4_bf16kv",   256, 4, 16,  "bf16", 0,   2048);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa4_bf16kv",  256, 4, 100, "bf16", 0,   1024);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa4_bf16kv",  256, 4, 256, "bf16", 0,   2048);
+    attn_numeric_case(pl, "attn_window_h256_gqa4_bf16kv",   256, 4, 1,   "bf16", 512, 1024);
+    attn_numeric_case(pl, "attn_window_h256_gqa4_bf16kv",   256, 4, 16,  "bf16", 512, 2048);
+    attn_numeric_case(pl, "attn_window_h256_gqa4_bf16kv",   256, 4, 100, "bf16", 512, 1024);
     /* head_dim 128 at ratio 1 (plain MHA, the Unlimited-OCR decoder): q_len is bounded by the
      * workgroup's 64 rows alone, so 64 rows is one launch with four waves. */
     attn_numeric_case(pl, "attn_decode_h128_gqa1_fp8kv",  128, 1, 64, "fp8_e4m3", 0, 1000);

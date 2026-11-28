@@ -1,6 +1,7 @@
-# libhalo serves Strix Halo (gfx1151, RDNA 3.5) only, declared here and nowhere else. Its kernels
-# rely on wave32, the gfx11 WMMA fragment layouts and unified memory; built for other targets they
-# would compute garbage.
+# libhalo serves the RDNA 3 / 3.5 parts it has been validated on: Strix Halo (gfx1151, RDNA 3.5)
+# and Navi 31 (gfx1100, RDNA 3), declared here and nowhere else. Its kernels rely on wave32 and the
+# gfx11 WMMA fragment layouts, which gfx1100 and gfx1151 share (the wave32 A/B fragment is the whole
+# 16-wide k run on both; see halo_wmma.h); built for other generations they would compute garbage.
 #
 # A build targeting other cards skips libhalo. The engine then has no device kernel library for that
 # card and refuses ops only a reference library implements, unless
@@ -21,10 +22,10 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx1151$")
+rad_plugin_gpu_targets(HALO_GPU_TARGETS "^gfx1151$" "^gfx1100$")
 if(NOT HALO_GPU_TARGETS)
   message(STATUS
-    "libhalo: Strix Halo (gfx1151) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
+    "libhalo: RDNA 3 (gfx1100) and 3.5 (gfx1151) only, and this build targets ${RAD_GPU_TARGETS} -- not built")
   return()
 endif()
 
