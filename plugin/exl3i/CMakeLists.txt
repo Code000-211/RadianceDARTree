@@ -109,6 +109,21 @@ if(EXL3I_TESTS)
   endif()
   add_test(NAME embed_exl3i_test COMMAND embed_exl3i_test)
   set_tests_properties(embed_exl3i_test PROPERTIES LABELS "host;unit;fast")
+
+  # The routed-expert ops' host reference (moe_ref.c) against the oracle's whole-weight decode in double, its invariants
+  # (table forms, classes, the h_rot pair, the zero rule), the M axis, the glu and the limit, the refusals and the
+  # four MoE families' op shapes (tests/exl3i_moe_host_test.cpp). No device.
+  add_executable(exl3i_moe_host_test tests/exl3i_moe_host_test.cpp moe_ref.c ${EXL3I_COMMON}/exl3i_decode.c
+                 ${EXL3I_COMMON}/exl3_decode.c)
+  target_include_directories(exl3i_moe_host_test PRIVATE ${EXL3I_INCLUDES} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_compile_options(exl3i_moe_host_test PRIVATE -ffp-contract=off)
+  set_target_properties(exl3i_moe_host_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+  target_link_libraries(exl3i_moe_host_test PRIVATE radiance::abi)
+  if(EXL3I_LIBM)
+    target_link_libraries(exl3i_moe_host_test PRIVATE ${EXL3I_LIBM})
+  endif()
+  add_test(NAME exl3i_moe_host_test COMMAND exl3i_moe_host_test)
+  set_tests_properties(exl3i_moe_host_test PROPERTIES LABELS "host")
 endif()
 
 set(EXL3I_HIP OFF)
