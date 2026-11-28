@@ -61,70 +61,112 @@ std::vector<Band> Registry::build_bands(std::string_view op, std::string_view ra
         hi = lo;
     }
 
-    /* The union of the LE, GE and EQ values that candidate kernels from every plugin and both
-     * domains place on the ranged parameter: boundaries belong to the candidate set, not to the
-     * kernel that wins a band. An IN on the ranged parameter lists its values, each an EQ with a
-     * band of its own, so the row wins only values it serves. A DIV is not an interval and cuts no
-     * edge: a row with one is resolved at a band's upper bound, which it divides, and the band
-     * records the divisor so the issue path refuses a value inside it the row does not serve
-     * (Resolved::ranged_div). */
-    std::vector<int64_t> bounds;
-    auto add = [&](int64_t b) {
-        if (b >= lo && b < hi) bounds.push_back(b);   /* clamped to the declared range; hi closes
-                                                       * the last band and is appended below */
-    };
-    if (!ranged_key.empty()) {
-        if (const std::vector<const KernelRow*>* rows = rows_for(op)) {
-            for (const KernelRow* r : *rows) {
-                for (int i = 0; i < r->info->n_constraints; ++i) {
-                    const RadConstraint& c = r->info->constraints[i];
-                    if (!c.key || ranged_key != c.key) continue;
-                    switch (c.op) {
-                        case RAD_C_LE: add(c.ival);     break;
-                        /* A kernel that starts at v ends the band below it at v-1. */
-                        case RAD_C_GE: add(c.ival - 1); break;
-                        /* An EQ needs both edges, so its value gets a band of its own. */
-                        case RAD_C_EQ: add(c.ival - 1); add(c.ival); break;
-                        case RAD_C_IN:
-                            for (std::string_view tok : split_ws(c.sval ? c.sval : "")) {
-                                const std::string t(tok);
-                                char* end = nullptr;
-                                const long long v = std::strtoll(t.c_str(), &end, 10);
-                                if (end && *end == '\0' && end != t.c_str()) { add(v - 1); add(v); }
-                            }
-                            break;
-                        default: break;
+    /* The union of the LE, GE and EQ values that candidate kernels from `orders` (every plugin
+     * when it is empty) and both domains place on the ranged parameter: boundaries belong to the
+     * candidate set, not to the kernel that wins a band. An IN on the ranged parameter lists its
+     * values, each an EQ with a band of its own, so the row wins only values it serves. A DIV is
+     * not an interval and cuts no edge: a row with one is resolved at a band's upper bound, which
+     * it divides, and the band records the divisor so the issue path refuses a value inside it
+     * the row does not serve (Resolved::ranged_div). */
+    auto collect = [&](const std::vector<int>& orders) {
+        std::vector<int64_t> bounds;
+        auto add = [&](int64_t b) {
+            if (b >= lo && b < hi) bounds.push_back(b);   /* clamped to the declared range; hi
+                                                           * closes the last band, appended below */
+        };
+        if (!ranged_key.empty()) {
+            if (const std::vector<const KernelRow*>* rows = rows_for(op)) {
+                for (const KernelRow* r : *rows) {
+                    if (!orders.empty() &&
+                        std::find(orders.begin(), orders.end(), r->plugin_order) == orders.end())
+                        continue;
+                    for (int i = 0; i < r->info->n_constraints; ++i) {
+                        const RadConstraint& c = r->info->constraints[i];
+                        if (!c.key || ranged_key != c.key) continue;
+                        switch (c.op) {
+                            case RAD_C_LE: add(c.ival);     break;
+                            /* A kernel that starts at v ends the band below it at v-1. */
+                            case RAD_C_GE: add(c.ival - 1); break;
+                            /* An EQ needs both edges, so its value gets a band of its own. */
+                            case RAD_C_EQ: add(c.ival - 1); add(c.ival); break;
+                            case RAD_C_IN:
+                                for (std::string_view tok : split_ws(c.sval ? c.sval : "")) {
+                                    const std::string t(tok);
+                                    char* end = nullptr;
+                                    const long long v = std::strtoll(t.c_str(), &end, 10);
+                                    if (end && *end == '\0' && end != t.c_str()) {
+                                        add(v - 1); add(v);
+                                    }
+                                }
+                                break;
+                            default: break;
+                        }
                     }
                 }
             }
         }
-    }
-    std::sort(bounds.begin(), bounds.end());
-    bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
-    bounds.push_back(hi);
+        std::sort(bounds.begin(), bounds.end());
+        bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
+        bounds.push_back(hi);
+        return bounds;
+    };
 
     /* Each band is resolved at its upper bound, in both domains: the upper bound is the band's
-     * worst case, so a kernel that serves it serves the whole band. */
-    int64_t prev = lo - 1;
-    for (size_t i = 0; i < bounds.size(); ++i) {
-        Band b;
-        b.hi = bounds[i];
+     * worst case, so a kernel that serves it serves the whole band. `won` collects the plugin
+     * orders that supplied a row (either domain), for the fixed point below. */
+    auto assemble = [&](const std::vector<int64_t>& bounds, std::vector<int>& won) {
+        std::vector<Band> bands;
+        int64_t prev = lo - 1;
+        for (size_t i = 0; i < bounds.size(); ++i) {
+            Band b;
+            b.hi = bounds[i];
 
-        Geometry g = base;
-        if (!ranged_key.empty()) g.set_i(ranged_key, b.hi);
+            Geometry g = base;
+            if (!ranged_key.empty()) g.set_i(ranged_key, b.hi);
 
-        SelectionTrace t;
-        for (int dom = 0; dom < RAD_N_DOMAINS; ++dom) {
-            b.dom[dom] = resolve(op, g, dom, &t, accept);
-            if (!b.dom[dom]) b.miss[dom] = t.reason;
-            else b.dom[dom].ranged_div = ranged_div(b.dom[dom].row, ranged_key);
+            SelectionTrace t;
+            for (int dom = 0; dom < RAD_N_DOMAINS; ++dom) {
+                b.dom[dom] = resolve(op, g, dom, &t, accept);
+                if (!b.dom[dom]) b.miss[dom] = t.reason;
+                else {
+                    b.dom[dom].ranged_div = ranged_div(b.dom[dom].row, ranged_key);
+                    const int ord = b.dom[dom].row->plugin_order;
+                    if (std::find(won.begin(), won.end(), ord) == won.end()) won.push_back(ord);
+                }
+            }
+
+            b.span = band_span(ranged_key, prev, b.hi, i == 0);
+            if (!b.dom[RAD_DOMAIN_HOST])
+                b.miss[RAD_DOMAIN_HOST] += "; site 'host' is unavailable for this band";
+            bands.push_back(std::move(b));
+            prev = bounds[i];
         }
+        return bands;
+    };
 
-        b.span = band_span(ranged_key, prev, b.hi, i == 0);
-        if (!b.dom[RAD_DOMAIN_HOST])
-            b.miss[RAD_DOMAIN_HOST] += "; site 'host' is unavailable for this band";
-        out.push_back(std::move(b));
-        prev = bounds[i];
+    /* The hierarchy is absolute (select.cpp: the scan stops at the first plugin with a match), so
+     * a plugin ordered behind one that already serves a shape can never win it there. A boundary
+     * only such a plugin declares must not cut the band: the cut moves the geometry every band
+     * resolves at, and that geometry is the tune cache's key (select.cpp's geom_key,
+     * tunecache.h), so a loaded plugin that wins nothing would invalidate tuned rows for shapes
+     * its constraints carve out. libhalo's gemm_nt tiled row starts at M = 65 and split libr3d's
+     * M 17..2048 band in two; the new M 17..64 band keyed at M = 64 and missed the rows measured
+     * at M = 2048, so a plugin set that ran the same kernels ran a different tuned `impl`.
+     *
+     * First pass: every plugin cuts, as before. Then rebuild with only the plugin orders that won
+     * a band, until that set is stable. A band's winner depends only on the geometry it is
+     * resolved at, never on the boundary set, so dropping a boundary cannot move an existing
+     * winner: the winner set only shrinks, and each unstable pass drops at least one order, so
+     * the loop ends within the number of plugins (two passes in practice). `won` empty keeps the
+     * first pass's table: a bandless op has nothing to narrow to, and an empty `orders` means
+     * "every plugin". */
+    std::vector<int> orders, won;
+    out = assemble(collect(orders), won);
+    for (size_t pass = 0; pass <= plugins().size() && !won.empty(); ++pass) {
+        if (won == orders) break;
+        orders = won;
+        won.clear();
+        out = assemble(collect(orders), won);
     }
 
     /* No device kernel is fatal. No host kernel only removes host-site execution for this op;

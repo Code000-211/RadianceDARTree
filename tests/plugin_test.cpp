@@ -613,6 +613,37 @@ TEST(bands_carry_the_derived_value_into_every_band) {
     CHECK(!b[1].dom[RAD_DOMAIN_DEVICE]);
 }
 
+/* A boundary from a plugin that wins no band must not cut the bands of the plugin that does. The
+ * cut would move the geometry every band above it resolves at, and that geometry is the tune
+ * key, so a loaded but unreachable plugin would invalidate tuned rows it cannot serve.
+ * radtest_extra's t_gemm_behind (M >= 4097) sits behind radtest_base's unconstrained t_gemm_any
+ * and can never win; its boundary at 4096 must not appear. */
+TEST(bands_ignore_a_plugin_that_wins_no_band) {
+    Registry r;
+    REQUIRE_EQ(r.load_dirs({ kernels_dir(), home() + "/testkernels/extra" },
+                           { "radtest_base", "radtest_extra" }), RAD_OK);
+    REQUIRE(r.plugin("radtest_extra") != nullptr);
+    Geometry base;
+    base.set_i("N", 4096);
+    base.set_i("K", 4096);
+    base.set_s("dtype", "bf16");
+
+    /* The unreachable row is loaded and loses where its own band would start. */
+    Geometry at_bound = base;
+    at_bound.set_i("M", 4096);
+    CHECK_EQ(picked(r.select("t_gemm", at_bound, RAD_DOMAIN_DEVICE)), "t_gemm_any");
+
+    std::vector<Band> b = r.build_bands("t_gemm", "M", 1, 8192, base);
+    REQUIRE_EQ(b.size(), (size_t)3);
+    CHECK_EQ(b[0].hi, 16);
+    CHECK_EQ(b[1].hi, 64);
+    CHECK_EQ(b[2].hi, 8192);
+    CHECK_EQ(picked(b[2].dom[RAD_DOMAIN_DEVICE].row), "t_gemm_any");
+    long long m = 0;
+    CHECK(b[2].dom[RAD_DOMAIN_DEVICE].geom.get_i("M", &m));
+    CHECK_EQ(m, 8192);
+}
+
 /* §7.2: the block size comes from the resolved attention kernel's constraints, not a core
  * constant. This is the accessor the block manager reads it with. */
 TEST(a_resolved_kernel_s_constraints_are_readable) {
