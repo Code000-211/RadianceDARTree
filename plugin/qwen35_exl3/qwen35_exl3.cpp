@@ -419,11 +419,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "experts (num_experts %lld); that is qwen35\n", (long long)meta->n_expert);
         return RAD_E_UNSUPPORTED;
     }
-    if (ctx->world_size > 1) {
-        fprintf(stderr, "qwen35moe_exl3: the routed experts are served whole on one rank "
-                        "(slice 1); this engine runs tensor parallelism %d\n", ctx->world_size);
-        return RAD_E_UNSUPPORTED;
-    }
     if (VisionTower::present(meta)) {
         fprintf(stderr, "qwen35moe_exl3: this container carries a vision tower; the routed "
                         "build serves text only\n");
@@ -443,13 +438,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The routing geometry, read here so a refusal names the container's key
          * (qwen35_fp8.cpp's reads, the block's Config): `n_ff` is the expert's intermediate
          * width, moe_intermediate_size. */
+        /* Expert parallel at world > 1: each rank owns one contiguous run of whole experts --
+         * the format-15 record has no width slice -- while the router stays replicated
+         * (n_expert_all): every rank scores every expert, the block subtracts expert_base, and
+         * its per-layer collective adds the partials. */
+        const int64_t world = ctx->world_size > 1 ? ctx->world_size : 1;
+        const int64_t rnk = ctx->rank > 0 ? ctx->rank : 0;
+        if (world > 1 && meta->n_expert % world) {
+            fprintf(stderr, "qwen35moe_exl3: this model's %lld experts do not divide over %lld "
+                            "ranks; expert parallel serves whole experts\n",
+                    (long long)meta->n_expert, (long long)world);
+            return RAD_E_UNSUPPORTED;
+        }
         MoeQ::Config& mc = m.moecfg;
-        mc.n_expert     = meta->n_expert;
-        mc.n_expert_all = meta->n_expert;   /* slice 1: every rank holds every expert */
+        mc.n_expert     = meta->n_expert / world;
+        mc.n_expert_all = meta->n_expert;
+        mc.expert_base  = rnk * mc.n_expert;
         mc.top_k = meta->n_expert_used > 0 ? meta->n_expert_used
                                            : meta_int2(meta, "qwen35.expert_used_count",
                                                        "num_experts_per_tok", 0, nullptr);
-        mc.n_ff_exp = g.n_ff;
+        /* The expert's width is the model's, not the geometry's per-rank `n_ff`: each rank owns
+         * whole experts (the format-15 record has no width slice), while geom_from splits g.n_ff
+         * over the world for the width-sliced families. */
+        mc.n_ff_exp = g.n_ff_all;
         mc.norm_topk = (int)meta_int2(meta, "qwen35.expert_weights_norm", "norm_topk_prob", 1,
                                       nullptr);
         mc.n_ff_shared = meta_int2(meta, "qwen35.expert_shared_feed_forward_length",
@@ -457,10 +468,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* The pass height (qwen35_fp8.cpp's): one pass at the shipped prefill chunk, sliced above. */
         const int64_t moe_rows = 2048;
         mc.rows = g.max_tok < moe_rows ? g.max_tok : moe_rows;
-        if (mc.top_k <= 0 || mc.top_k > mc.n_expert) {
+        if (mc.top_k <= 0 || mc.top_k > mc.n_expert_all) {
             fprintf(stderr, "qwen35moe_exl3: num_experts_per_tok %lld is not in [1, %lld] "
                             "(num_experts); the container must give num_experts_per_tok\n",
-                    (long long)mc.top_k, (long long)mc.n_expert);
+                    (long long)mc.top_k, (long long)mc.n_expert_all);
             return RAD_E_INVAL;
         }
         if (mc.n_expert < 2 || mc.n_expert % 2) {
@@ -470,10 +481,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (long long)mc.n_expert);
             return RAD_E_INVAL;
         }
-        if (g.n_embd % 128 != 0 || g.n_ff % 128 != 0) {
+        if (g.n_embd % 128 != 0 || g.n_ff_all % 128 != 0) {
             fprintf(stderr, "qwen35moe_exl3: hidden_size %lld and moe_intermediate_size %lld; "
                             "the routed ops read both in 128s (the exl3i MoE ABI's geometry)\n",
-                    (long long)g.n_embd, (long long)g.n_ff);
+                    (long long)g.n_embd, (long long)g.n_ff_all);
             return RAD_E_INVAL;
         }
         if (mc.n_ff_shared % 128 != 0) {
@@ -482,6 +493,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (long long)mc.n_ff_shared);
             return RAD_E_INVAL;
         }
+        /* The shared weights stay whole on every rank (replicated); the compute slices its
+         * columns and the block's per-layer collective adds the partial -- its Config's
+         * [shared_lo, shared_hi) with `n_ff_shared` the slice's width. */
+        if (world > 1 && mc.n_ff_shared % (128 * world) != 0) {
+            fprintf(stderr, "qwen35moe_exl3: the shared expert's %lld columns do not divide into "
+                            "128-blocks over %lld ranks\n",
+                    (long long)mc.n_ff_shared, (long long)world);
+            return RAD_E_INVAL;
+        }
+        if (world > 1) {
+            mc.shared_lo = rnk * (mc.n_ff_shared / world);
+            mc.shared_hi = mc.shared_lo + mc.n_ff_shared / world;
+            mc.n_ff_shared = mc.n_ff_shared / world;
+        }
         /* The experts' stored form, read from layer 0's first expert as qwen35moe_fp8 does, and
          * refused by name when it is not an exl3i record on mad: this build serves exl3i
          * experts only (the plain bf16 or fp8 families are their own builds). */
@@ -489,6 +514,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             MoeQ::Src ps{};
             RAD_ARCH_TRY(moe_expert_sources(b, nm, "format",
                                             "model.language_model.layers.0.mlp.experts", &ps));
+            /* the probe names the first expert this rank owns (the block's model numbering) */
+            mc.probed_expert = mc.expert_base;
             RAD_ARCH_TRY(MoeQ::probe(b, nm, 0, ps, &mc));
         }
         if (mc.expert_bf16) {
