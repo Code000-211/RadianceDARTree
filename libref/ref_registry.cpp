@@ -1479,12 +1479,11 @@ static const RadOpSchema kSchemas[] = {
   "The write half: h[s] += inj[s] * y, for each of the hc streams of h. In place, and `h` is the "
   "UNNORMED stream the paired hc_read was handed -- the normalisation never enters the residual." },
 { "hc_project", ARR(pHcProject), ARR(oHcProject),
-  "The control vector's projection (llama.cpp's `--cvec-mode project`): for each of the hc "
-  "streams of a row whose `on` flag is 1, h[s] -= scale * (h[s] . v) * v, with v that layer's unit "
-  "direction and scale the norm the file stored. The dot is per stream, not on the stream mean. A "
-  "row whose flag is 0 is not read and not written, so an unprojected request is byte-identical to "
-  "a deployment with no vector loaded. A nonzero flag is 1 plus the element offset, from `v`, of "
-  "the row's direction (contiguous f32): 1 is `v` itself." },
+  "Control vector (hc >= 1): h[s] -= scale * (h[s] . v) * v for positive `on`, or "
+  "h[s] += scale * v for negative `on`, over each of the hc streams. A row whose flag is 0 is "
+  "not read and not written, so an unprojected request is byte-identical to a deployment with no "
+  "vector loaded. Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` reads "
+  "`v + (-sw - 1)` (-1 is `v` itself), contiguous f32." },
 { "mtp_enter", ARR(pMtpEnter), ARR(oMtpEnter),
   "The MTP head's entry for a wide residual stream: x[k*n+i] = fc_h[i] . grouped_norm(h)[k] "
   "+ fc_e[i] . norm(e), for each of the hc sub-streams k. `ngroup` == hc is one rsqrt per "
@@ -2895,8 +2894,9 @@ ROWL("ref_mtp_enter", "mtp_enter", "norm",
 SIMPLE("ref_hc_write", "hc_write", "norm", "gated residual write: h[s] += inj[s] * y",
        DT_FLOAT, ref_hc_write),
 SIMPLE_CAPS("ref_hc_project", "hc_project", "norm",
-            "control vector: h[s] -= scale * (h[s] . v) * v where the row's flag is on",
-            DT_FLOAT, ref_hc_project, RAD_KERNEL_CAP_CVEC_ROW_OFFSET),
+            "control vector: project (on > 0) or add (on < 0) over hc streams",
+            DT_FLOAT, ref_hc_project,
+            RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
 SIMPLE("ref_layernorm", "layernorm", "norm", "layer norm with gain and bias", DT_FLOAT,
        ref_layernorm),
 SIMPLE("ref_grid_embed", "grid_embed", "elem",

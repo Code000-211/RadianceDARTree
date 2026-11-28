@@ -417,18 +417,18 @@ below 0, and a table whose rows are not `S_h * S_w`. The vision tower of Inkling
 
 ### Hyper-connections
 
-`hc_project` is the control vector's projection (core/cvec.h): `h[s] -= scale * (h[s] . v) * v`
-for each of the `hc` streams of a row whose `on` flag (an int32 per row) is nonzero, `v` being
-that layer's unit f32 direction and `scale` the norm the file stored. A nonzero flag also names
-the row's direction: the `n` floats at `v + (on - 1)`. 1 is `v` itself; with
-control-vector slots `v` points into slot 0's block of a [slots, layers, n] table and a row
-carries 1 + its slot's element offset, so rows of one launch project along different directions
-(each folded to length `sqrt(norm * strength / scale)`). `v` is contiguous for a nonzero flag
-other than 1. A row of a library that serves this
-sets `RAD_KERNEL_CAP_CVEC_ROW_OFFSET`. It is llama.cpp's
-`--cvec-mode project`, applied after a layer's write into the stream. A row whose flag is 0 is
-neither read nor written. It is declared only by an architecture given a vector
-(`RadBuildCtx::cvec`), and not issued on a pass where no row takes it (`RadBatch::control_vector`).
+`hc_project` is the control vector op (`core/cvec.h`) over `hc >= 1` residual streams:
+for each stream `s` of a row whose `on` switch (an int32 per row) is positive, it projects
+`h[s] -= scale * (h[s] . d) * d` with `d = v + (on - 1)` (1 is `v` itself); for negative `on`, it
+adds `h[s] += scale * d` with `d = v + (-on - 1)` (-1 is `v` itself). With control-vector slots,
+`v` points into slot 0's block of a `[slots, layers, n]` table and a row carries `+(1 + offset)`
+(project, folded to length `sqrt(norm * strength / scale)`) or `-(1 + offset)` (add, folded to
+signed `norm * strength / scale`), so rows of one launch may mix off, project and additive slots.
+`v` is contiguous for a nonzero switch other than `±1`. A row of a library that serves offsets sets
+`RAD_KERNEL_CAP_CVEC_ROW_OFFSET`, and one that serves negative additive switches sets
+`RAD_KERNEL_CAP_CVEC_ADD`. A row whose flag is 0 is neither read nor written. It is declared only
+by an architecture given a vector (`RadBuildCtx::cvec`), and not issued on a pass where no row
+takes it (`RadBatch::control_vector`).
 
 `hc_read` and `hc_write` are the gated residual pair a hyper-connection model has instead of a
 pre-norm and a residual add. The stream is `hc` times the model width; every block reads a mix of

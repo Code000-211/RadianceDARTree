@@ -222,11 +222,19 @@ TEST(the_packages_json_sets_the_range_and_scale) {
     CHECK_EQ(a.cv.scales[(size_t) 7], 0.0f);
     CHECK_EQ(a.cv.scales[(size_t) 21], 0.0f);
 
-    /* Another mode is not implemented. */
+    /* Additive mode loads with its range and scale; an unknown mode is refused. */
     const Loaded b = load(make_vector(2560, 47), 2560, 48, "json-add.gguf",
                           R"({"mode":"add","scale":0.1,"layer_range":[16,32]})");
-    CHECK(b.rc < 0);
-    CHECK(b.err.find("'add'") != std::string::npos);
+    CHECK_OK(b.rc);
+    CHECK(b.cv.mode == rad::CvecMode::Add);
+    CHECK_EQ(b.cv.first, 16);
+    CHECK_EQ(b.cv.last, 32);
+    CHECK_NEAR(b.cv.scales[(size_t) 16], 0.1f, 1e-5);
+
+    const Loaded u = load(make_vector(2560, 47), 2560, 48, "json-badmode.gguf",
+                          R"({"mode":"rotate","scale":0.1,"layer_range":[16,32]})");
+    CHECK(u.rc < 0);
+    CHECK(u.err.find("'rotate'") != std::string::npos);
 
     /* Not JSON. */
     const Loaded c = load(make_vector(2560, 47), 2560, 48, "json-broken.gguf", "{ not json");
@@ -863,6 +871,86 @@ TEST(slots_need_every_hc_project_row_to_take_an_offset) {
                 CHECK(why.find("old_hc_project") != std::string::npos);
                 CHECK(why.find("libold") != std::string::npos);
             }
+    /* RAD_KERNEL_CAP_CVEC_ADD is checked independently so project-only setups do not require it. */
+    why.clear();
+    CHECK_EQ(rad::control_vector_check_kernels(p, &why, RAD_KERNEL_CAP_CVEC_ADD),
+             (int) RAD_E_UNSUPPORTED);
+    CHECK(why.find("additive") != std::string::npos);
+    with.capabilities |= RAD_KERNEL_CAP_CVEC_ADD;
+    CHECK_OK(rad::control_vector_check_kernels(p, &why, RAD_KERNEL_CAP_CVEC_ADD));
+}
+
+TEST(additive_mode_folds_linearly_supports_negative_strength_and_isolates_salts) {
+    /* Package JSON with mode "add" and negative scale loads cleanly. */
+    const Loaded add_neg = load(make_vector(8, 3), 8, 4, "add-neg.gguf",
+                                R"({"mode":"add","layer_range":[1,3],"scale":-1.5})");
+    CHECK_OK(add_neg.rc);
+    CHECK(add_neg.cv.mode == rad::CvecMode::Add);
+    CHECK_NEAR(add_neg.cv.user_scale, -1.5, 1e-6);
+
+    /* Base scales stay positive even when seeded from a negative additive startup vector, so
+     * project-mode slots folded against the same table never see a negative base scale. */
+    const std::vector<float> base = rad::control_vector_base_scales(add_neg.cv);
+    for (int64_t l = 1; l < 4; ++l) CHECK(base[(size_t) l] > 0.0f);
+
+    std::vector<float> rows;
+    std::string why;
+    CHECK_OK(rad::control_vector_fold(add_neg.cv, &rows, &why, &base));
+    /* Layer 1..3 folded against |scales[l]| must be -dir[l] (scale * (-dir) = -|scale| * dir). */
+    for (int64_t l = 1; l <= 3; ++l)
+        for (int64_t i = 0; i < 8; ++i)
+            CHECK_NEAR(rows[(size_t) (l * 8 + i)], -add_neg.cv.dir[(size_t) (l * 8 + i)], 1e-6);
+
+    /* A project vector folded against those same base scales succeeds cleanly. */
+    rad::ControlVector proj = small_vector(1);
+    CHECK_OK(rad::control_vector_fold(proj, &rows, &why, &base));
+
+    /* Single-vector salt differs between project and add even for identical directions & scale. */
+    rad::ControlVector as_add = small_vector(0);
+    as_add.mode = rad::CvecMode::Add;
+    CHECK(rad::control_vector_salt(as_add) != rad::control_vector_salt(small_vector(0)));
+    CHECK_EQ(rad::control_vector_salt(small_vector(0)), GOLDEN_SALT);
+
+    /* Slot table: mode propagates through acquire, info, json, retune, and salts stay distinct. */
+    Table t(3);
+    CHECK_OK(t.put("proj", small_vector(0)));
+    CHECK_OK(t.put("add", as_add));
+    Slots::Lease lp, la;
+    CHECK_OK(t.slots.acquire("proj", &lp, &why));
+    CHECK_OK(t.slots.acquire("add", &la, &why));
+    CHECK(lp.mode == rad::CvecMode::Project);
+    CHECK(la.mode == rad::CvecMode::Add);
+    CHECK(lp.salt != la.salt);
+    lp.hold.reset();
+    la.hold.reset();
+
+    int first = 0, last = 0;
+    float strength = 0.0f;
+    std::string src;
+    rad::CvecMode mode = rad::CvecMode::Project;
+    CHECK(t.slots.info("add", &first, &last, &strength, &src, &mode));
+    CHECK(mode == rad::CvecMode::Add);
+    CHECK(t.slots.json().find("\"mode\":\"add\"") != std::string::npos);
+
+    /* Retuning an additive slot to negative strength works; switching it to project while negative
+     * is refused, and switching with a positive strength succeeds. */
+    rad::CvecTune neg;
+    neg.strength = -2.0f;
+    CHECK_OK(t.slots.retune("add", neg, t.writer(), &why));
+    rad::CvecTune to_proj;
+    to_proj.mode = rad::CvecMode::Project;
+    CHECK_EQ(t.slots.retune("add", to_proj, t.writer(), &why), (int) RAD_E_INVAL);
+    to_proj.strength = 1.5f;
+    CHECK_OK(t.slots.retune("add", to_proj, t.writer(), &why));
+
+    /* When kernels lack RAD_KERNEL_CAP_CVEC_ADD, slots refuse additive install/retune while
+     * continuing to serve project vectors. */
+    t.slots.set_allow_add(false);
+    CHECK_EQ(t.put("blocked", as_add), (int) RAD_E_UNSUPPORTED);
+    rad::CvecTune to_add;
+    to_add.mode = rad::CvecMode::Add;
+    CHECK_EQ(t.slots.retune("proj", to_add, t.writer(), &why), (int) RAD_E_UNSUPPORTED);
+    CHECK_OK(t.put("ok_proj", small_vector(2)));
 }
 
 RAD_TEST_MAIN()

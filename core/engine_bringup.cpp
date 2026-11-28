@@ -1762,18 +1762,49 @@ int Engine::declare() {
                 return RAD_E_UNSUPPORTED;
             }
     }
-    /* With control-vector slots one launch projects rows along different directions, which a
-     * kernel has to say it does. */
-    if (cvec_slots_)
+    /* With control-vector slots one launch serves rows with different directions, which a kernel
+     * must advertise. Additive steering (single-vector or slots) requires RAD_KERNEL_CAP_CVEC_ADD;
+     * project-only setups without additive vectors remain compatible with older kernels. */
+    if (cvec_slots_) {
+        bool add_ok = true;
+        std::string add_why;
         for (auto& r : ranks_) {
             r->program.cvec_slots = true;
             std::string why;
-            if (control_vector_check_kernels(r->program, &why) != RAD_OK) {
+            if (control_vector_check_kernels(r->program, &why,
+                                             RAD_KERNEL_CAP_CVEC_ROW_OFFSET) != RAD_OK) {
                 RAD_ERR("--control-vector-slots %d: rank %d: %s", cfg_.control_vector_slots,
                         r->index, why.c_str());
                 return RAD_E_UNSUPPORTED;
             }
+            if (add_ok &&
+                control_vector_check_kernels(r->program, &add_why,
+                                             RAD_KERNEL_CAP_CVEC_ADD) != RAD_OK) {
+                add_ok = false;
+            }
         }
+        cvec_slots_->set_allow_add(add_ok);
+        int first = 0, last = 0;
+        float strength = 0.0f;
+        std::string source;
+        CvecMode def_mode = CvecMode::Project;
+        if (!add_ok &&
+            cvec_slots_->info(kCvecDefaultSlot, &first, &last, &strength, &source, &def_mode) &&
+            def_mode == CvecMode::Add) {
+            RAD_ERR("--control-vector-slots %d: startup additive vector: %s",
+                    cfg_.control_vector_slots, add_why.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+    } else if (cvec_.loaded() && cvec_.mode == CvecMode::Add) {
+        for (auto& r : ranks_) {
+            std::string why;
+            if (control_vector_check_kernels(r->program, &why, RAD_KERNEL_CAP_CVEC_ADD) != RAD_OK) {
+                RAD_ERR("--control-vector %s: rank %d: %s", cfg_.control_vector.c_str(),
+                        r->index, why.c_str());
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+    }
     /* Checkpoint weights that cannot be served as stored cannot be loaded; name them all with the
      * remedy. */
     if (ckpt_src_) {

@@ -447,8 +447,10 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
  * workgroup per (row, stream), and a zero flag is not read and not written, so an unprojected
  * request's stream is the stock model's.
  *
- * A nonzero flag also names the row's direction, the n floats at v + (flag - 1): 1 is `v` itself,
- * and with control-vector slots each row of one launch reads its own slot's block of the table. */
+ * A nonzero flag also names the row's direction and mode: positive `sw` projects along the n
+ * floats at `v + (sw - 1)` (1 is `v` itself), negative `sw` adds `scale * d` with `d` at
+ * `v + (-sw - 1)` (-1 is `v` itself). With control-vector slots each row of one launch reads its
+ * own slot's block of the table, and projection and additive rows may share one launch. */
 __global__ __launch_bounds__(kThreads)
 void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
                        const int32_t* __restrict__ on, long rows, long n, long hrow, float scale) {
@@ -457,7 +459,13 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
     const int32_t sw = on[r];
     if (sw == 0) return;                   /* a row's switch: the whole workgroup takes it */
     unsigned short* hp = h + r * hrow + (long)blockIdx.x * n;
-    const float* __restrict__ d = v + (sw - 1);      /* this row's direction */
+    if (sw < 0) {
+        const float* __restrict__ d = v + (-(long)sw - 1);
+        for (long i = threadIdx.x; i < n; i += kThreads)
+            hp[i] = f2bf(bf2f(hp[i]) + scale * d[i]);
+        return;
+    }
+    const float* __restrict__ d = v + ((long)sw - 1); /* this row's direction */
 
     float acc = 0.0f;
     for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
@@ -5551,8 +5559,8 @@ extern "C" int r4d_rad_hc_project(const RadArgs* a, RadStream stream) {
     if (!h || !v || !on) return R4D_NO(RAD_E_INVAL);
     R4D_DT(h, RAD_BF16); R4D_DT(v, RAD_F32); R4D_DT(on, RAD_I32);
     long long rows = 0, n = 0, hc = 0, hrow = 0;
-    /* hc_min 1, unlike every other caller: this op steers a plain residual stream (inkling2's),
-     * where the stream loop's degenerate single pass is exactly the wanted projection. */
+    /* hc_min 1, unlike every other caller: this op steers a plain residual stream (inkling2,
+     * qwen35, gemma4), where the stream loop's single pass is the wanted projection/addition. */
     const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
     if (rc != RAD_OK) return rc;
     long long vrows = 0, onrows = 0;

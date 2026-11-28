@@ -93,15 +93,26 @@ int control_vector_discover(const std::string& model_path, const std::string& ar
 }
 
 
+const char* control_vector_mode_name(CvecMode m) {
+    return m == CvecMode::Add ? "add" : "project";
+}
+
+bool control_vector_mode_parse(const std::string& s, CvecMode* out) {
+    if (s == "project") { if (out) *out = CvecMode::Project; return true; }
+    if (s == "add")     { if (out) *out = CvecMode::Add;     return true; }
+    return false;
+}
+
 /* The package's own JSON beside the vector (`<stem>.json`), the only place the operation's
  * parameters are stated: `{"mode": "project", "scale": 1.0, "layer_range": [4, 44]}` for the
  * published Flash-Next vector. Absent, the defaults apply. A file that is not JSON or names a mode
- * other than `project` is refused: the directions were tuned for that operation. */
+ * other than `project` or `add` is refused. */
 namespace {
 
 struct PackageJson {
-    int   first = 0, last = -1;   /* -1: not stated */
-    float scale = 1.0f;
+    int      first = 0, last = -1;   /* -1: not stated */
+    float    scale = 1.0f;
+    CvecMode mode  = CvecMode::Project;
 };
 
 int read_package_json(const std::string& gguf_path, PackageJson* out, std::string* why) {
@@ -116,11 +127,13 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
     if (!f) return RAD_OK;
     try {
         const Json j = Json::parse(f);
-        if (const auto m = j.find("mode"); m != j.end() && m->is_string() &&
-                                          m->get<std::string>() != "project") {
-            *why = "control vector " + path + ": mode '" + m->get<std::string>() +
-                   "'; only 'project' is implemented";
-            return RAD_E_UNSUPPORTED;
+        if (const auto m = j.find("mode"); m != j.end()) {
+            if (!m->is_string() || !control_vector_mode_parse(m->get<std::string>(), &out->mode)) {
+                *why = "control vector " + path + ": mode '" +
+                       (m->is_string() ? m->get<std::string>() : m->dump()) +
+                       "'; only 'project' and 'add' are implemented";
+                return RAD_E_UNSUPPORTED;
+            }
         }
         if (const auto r = j.find("layer_range"); r != j.end() && r->is_array() && r->size() == 2 &&
                                                   (*r)[0].is_number_integer() &&
@@ -216,10 +229,12 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     if (!pj_why.empty()) return fail(pj_why);
     int first = pj.first, last = pj.last;
     float scale = pj.scale;
+    CvecMode mode = pj.mode;
     if (last < 0) { first = (int) dir_first; last = (int) dir_last; }
     if (tune.first) first = *tune.first;
     if (tune.last) last = *tune.last;
     if (tune.strength) scale = *tune.strength;
+    if (tune.mode) mode = *tune.mode;
     if (first < 1 || last < first)
         return fail("control vector " + path + ": the layer range " + std::to_string(first) + ":" +
                     std::to_string(last) + " is empty");
@@ -227,8 +242,13 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         return fail("control vector " + path + ": the layer range " + std::to_string(first) + ":" +
                     std::to_string(last) + " runs past this model's " +
                     std::to_string(n_model_layers) + " layers");
-    if (!(scale > 0.0f) || !std::isfinite(scale))
-        return fail("control vector " + path + ": its scale is not a positive number");
+    if (mode == CvecMode::Project) {
+        if (!(scale > 0.0f) || !std::isfinite(scale))
+            return fail("control vector " + path + ": its scale is not a positive number");
+    } else {
+        if (scale == 0.0f || !std::isfinite(scale))
+            return fail("control vector " + path + ": its scale must be a finite nonzero number");
+    }
 
     out->n_embd = n_embd;
     /* Indexed by layer: rows 0..n_layers-1. Row 0 stays zero, the format carrying no direction
@@ -238,6 +258,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     out->first = first;
     out->last = last;
     out->user_scale = scale;
+    out->mode = mode;
     out->path = path;
     out->dir.assign((size_t) (out->n_layers * n_embd), 0.0f);
     out->scales.assign((size_t) out->n_layers, 0.0f);
@@ -284,7 +305,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                         std::to_string(last) + " includes layer " + std::to_string(l) +
                         ", which has no direction in the file");
 
-    if (worst > 1e-2)
+    if (mode == CvecMode::Project && worst > 1e-2)
         RAD_WARN("control vector: %s: the directions are not unit-normalised (worst |norm - 1| "
                  "= %.4f); each is divided by its own norm, so the operation is unchanged",
                  path.c_str(), worst);
@@ -311,9 +332,11 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
 
 namespace {
 
-std::string strength_rule() {
-    return "an uploaded strength must be above 0 and at most " +
-           std::to_string((int) kCvecMaxStrength);
+std::string strength_rule(CvecMode mode = CvecMode::Project) {
+    const std::string cap = std::to_string((int) kCvecMaxStrength);
+    return mode == CvecMode::Add
+        ? "an uploaded additive strength must be nonzero and between -" + cap + " and " + cap
+        : "an uploaded strength must be above 0 and at most " + cap;
 }
 
 int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const PackageJson& pj,
@@ -331,8 +354,8 @@ int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const Pack
     }
     RAD_TRY(read_vector(f, label, pj, std::string(), true, arch, n_embd, n_model_layers, tune, out,
                         err));
-    if (!(out->user_scale <= kCvecMaxStrength)) {
-        if (err) *err = "control vector " + label + ": " + strength_rule();
+    if (!(std::fabs(out->user_scale) <= kCvecMaxStrength)) {
+        if (err) *err = "control vector " + label + ": " + strength_rule(out->mode);
         return RAD_E_INVAL;
     }
     return RAD_OK;
@@ -436,22 +459,30 @@ const float* control_vector_upload(const ControlVector& cv, int rank) {
 
 uint64_t control_vector_salt(const ControlVector& cv) {
     if (!cv.loaded()) return 0;
-    return hash_table(cv) | 1ull;
+    uint64_t h = hash_table(cv);
+    if (cv.mode == CvecMode::Add) h = fnv("add", 3, h);
+    return h | 1ull;
 }
 
-int control_vector_check_kernels(const Program& p, std::string* why) {
+int control_vector_check_kernels(const Program& p, std::string* why, uint64_t required) {
     for (size_t i = 1; i < p.ops.size(); ++i) {
         const OpInfo& oi = p.ops[i];
         if (oi.op != "hc_project") continue;
         for (const Band& b : oi.bands)
             for (const Resolved& r : b.dom) {
                 if (!r.row || !r.row->info ||
-                    (r.row->info->capabilities & RAD_KERNEL_CAP_CVEC_ROW_OFFSET))
+                    (r.row->info->capabilities & required) == required)
                     continue;
-                if (why)
+                if (why) {
+                    const uint64_t miss = required & ~r.row->info->capabilities;
                     *why = std::string("kernel '") + r.row->info->name + "' of '" + r.row->plugin +
-                           "' does not take a per-row direction offset, so it would project every "
-                           "slot along slot 0; build the kernel libraries with this engine";
+                           (miss & RAD_KERNEL_CAP_CVEC_ROW_OFFSET
+                                ? "' does not take a per-row direction offset, so it would project "
+                                  "every slot along slot 0; build the kernel libraries with this "
+                                  "engine"
+                                : "' does not support additive control-vector steering; build the "
+                                  "kernel libraries with this engine");
+                }
                 return RAD_E_UNSUPPORTED;
             }
     }
@@ -462,7 +493,7 @@ int control_vector_check_kernels(const Program& p, std::string* why) {
 std::vector<float> control_vector_base_scales(const ControlVector& cv) {
     std::vector<float> base = cv.scales;
     for (float& b : base)
-        if (b == 0.0f) b = 1.0f;
+        b = b == 0.0f ? 1.0f : std::fabs(b);
     if (!base.empty()) base[0] = 0.0f;
     return base;
 }
@@ -478,8 +509,13 @@ int control_vector_fold(const ControlVector& cv, std::vector<float>* rows, std::
         (base && (int64_t) base->size() != cv.n_layers))
         return fail("control vector: no directions to fold");
     const float strength = cv.user_scale;
-    if (!(strength > 0.0f) || !std::isfinite(strength))
-        return fail("control vector: its scale is not a positive number");
+    if (cv.mode == CvecMode::Project) {
+        if (!(strength > 0.0f) || !std::isfinite(strength))
+            return fail("control vector: its scale is not a positive number");
+    } else {
+        if (strength == 0.0f || !std::isfinite(strength))
+            return fail("control vector: its scale must be a finite nonzero number");
+    }
     if (cv.first < 1 || cv.last < cv.first || cv.last >= cv.n_layers)
         return fail("control vector: the layer range " + std::to_string(cv.first) + ":" +
                     std::to_string(cv.last) + " is empty or outside layers 1.." +
@@ -490,9 +526,11 @@ int control_vector_fold(const ControlVector& cv, std::vector<float>* rows, std::
         if (norm == 0.0f)
             return fail("control vector: the range includes layer " + std::to_string(l) +
                         ", which has no direction in the file");
-        /* The quotient of the loader's own scale, so exactly 1 for the vector `base` is from. */
-        const float g = std::sqrt((norm * strength) / (base ? (*base)[(size_t) l] : 1.0f));
-        if (!std::isfinite(g) || !(g > 0.0f))
+        const float b = base ? (*base)[(size_t) l] : 1.0f;
+        /* Project appears quadratically (sqrt), add appears linearly (signed). */
+        const float g = cv.mode == CvecMode::Add ? (norm * strength) / b
+                                                 : std::sqrt((norm * strength) / b);
+        if (!std::isfinite(g) || (cv.mode == CvecMode::Project ? !(g > 0.0f) : g == 0.0f))
             return fail("control vector: layer " + std::to_string(l) + "'s scale is out of range");
         for (int64_t i = 0; i < cv.n_embd; ++i)
             (*rows)[(size_t) (l * cv.n_embd + i)] = cv.dir[(size_t) (l * cv.n_embd + i)] * g;
@@ -525,6 +563,7 @@ struct CvecSlots::State {
     std::string             arch;
     int64_t                 n_embd = 0, n_layers = 0;
     std::vector<float>      base;             /* the table's scale per layer */
+    bool                    allow_add = true; /* kernels advertise RAD_KERNEL_CAP_CVEC_ADD */
     bool                    closed = false;
 
     int find(const std::string& name) const {
@@ -554,7 +593,9 @@ struct CvecSlots::State {
         if (rc == RAD_OK) {
             keep = next;
             salt = fnv(base.data(), base.size() * sizeof(float),
-                       fnv(rows.data(), rows.size() * sizeof(float))) | 1ull;
+                       fnv(rows.data(), rows.size() * sizeof(float)));
+            if (next.mode == CvecMode::Add) salt = fnv("add", 3, salt);
+            salt |= 1ull;
         }
         lk.lock();
         x.busy = false;
@@ -601,12 +642,13 @@ bool CvecSlots::fits(int n, int64_t n_layers, int64_t n_embd) {
 }
 
 CvecSlots::CvecSlots(int n, const std::string& arch, int64_t n_embd, int64_t n_layers,
-                     std::vector<float> base_scales)
+                     std::vector<float> base_scales, bool allow_add)
     : s_(std::make_shared<State>()) {
     s_->slots.resize(fits(n, n_layers, n_embd) ? (size_t) n : 0);
     s_->arch = arch;
     s_->n_embd = n_embd;
     s_->n_layers = n_layers;
+    s_->allow_add = allow_add;
     if (base_scales.empty() && !s_->slots.empty()) {
         base_scales.assign((size_t) n_layers, 1.0f);
         base_scales[0] = 0.0f;
@@ -619,6 +661,14 @@ int64_t CvecSlots::block_elems() const { return s_->n_layers * s_->n_embd; }
 int64_t CvecSlots::n_embd() const { return s_->n_embd; }
 int64_t CvecSlots::n_layers() const { return s_->n_layers; }
 const std::string& CvecSlots::arch() const { return s_->arch; }
+void CvecSlots::set_allow_add(bool ok) {
+    std::lock_guard<std::mutex> lk(s_->mu);
+    s_->allow_add = ok;
+}
+bool CvecSlots::allow_add() const {
+    std::lock_guard<std::mutex> lk(s_->mu);
+    return s_->allow_add;
+}
 
 int CvecSlots::seed(const std::string& name, const ControlVector& cv, std::string* err) {
     return install(name, cv, [](int, const std::vector<float>&, std::string*) { return RAD_OK; },
@@ -632,6 +682,7 @@ int CvecSlots::acquire(const std::string& name, Lease* out, std::string* err,
     std::shared_ptr<State> s = s_;
     int slot = -1;
     uint64_t salt = 0;
+    CvecMode mode = CvecMode::Project;
     {
         std::unique_lock<std::mutex> lk(s->mu);
         for (;;) {
@@ -662,10 +713,12 @@ int CvecSlots::acquire(const std::string& name, Lease* out, std::string* err,
         State::Slot& x = s->slots[(size_t) slot];
         ++x.refs;
         salt = x.salt;
+        mode = x.cv.mode;
     }
     out->slot = slot;
     out->offset = (int32_t) ((int64_t) slot * block_elems());
     out->salt = salt;
+    out->mode = mode;
     /* Made outside the lock: the deleter takes it, and runs at once if the allocation fails. The
      * pointer is not null, so that a held claim tests true (Scheduler::add_locked asks). */
     out->hold = std::shared_ptr<void>(s.get(), [s, slot](void*) {
@@ -684,6 +737,11 @@ int CvecSlots::install(const std::string& name, const ControlVector& cv, const W
     if (cv.n_embd != s_->n_embd || cv.n_layers != s_->n_layers) {
         if (err) *err = "control vector: its shape is not this model's";
         return RAD_E_INVAL;
+    }
+    if (cv.mode == CvecMode::Add && !allow_add()) {
+        if (err) *err = "additive control-vector steering is not supported by the loaded kernel "
+                        "libraries; rebuild the kernel plugins with this engine";
+        return RAD_E_UNSUPPORTED;
     }
     std::vector<float> rows;
     if (const int rc = control_vector_fold(cv, &rows, err, &s_->base); rc != RAD_OK) return rc;
@@ -718,14 +776,26 @@ int CvecSlots::retune(const std::string& name, const CvecTune& tune, const Write
                         "upload it again";
         return RAD_E_STATE;
     }
-    if (tune.strength && !(*tune.strength <= kCvecMaxStrength)) {
-        if (err) *err = "control vector '" + name + "': " + strength_rule();
-        return RAD_E_INVAL;
-    }
     ControlVector next = s_->slots[(size_t) slot].cv;
     if (tune.first) next.first = *tune.first;
     if (tune.last) next.last = *tune.last;
+    if (tune.mode) next.mode = *tune.mode;
     if (tune.strength) next.user_scale = *tune.strength;
+    if (next.mode == CvecMode::Add && !s_->allow_add) {
+        if (err) *err = "additive control-vector steering is not supported by the loaded kernel "
+                        "libraries; rebuild the kernel plugins with this engine";
+        return RAD_E_UNSUPPORTED;
+    }
+    if (tune.strength) {
+        const float s = *tune.strength;
+        const bool ok = next.mode == CvecMode::Add
+                            ? (s != 0.0f && std::isfinite(s) && std::fabs(s) <= kCvecMaxStrength)
+                            : (s > 0.0f && std::isfinite(s) && s <= kCvecMaxStrength);
+        if (!ok) {
+            if (err) *err = "control vector '" + name + "': " + strength_rule(next.mode);
+            return RAD_E_INVAL;
+        }
+    }
     std::vector<float> rows;
     if (const int rc = control_vector_fold(next, &rows, err, &s_->base); rc != RAD_OK) return rc;
     for (int64_t l = 0; l < next.n_layers; ++l)
@@ -787,7 +857,7 @@ int CvecSlots::in_use(const std::string& name) const {
 }
 
 bool CvecSlots::info(const std::string& name, int* first, int* last, float* strength,
-                     std::string* source) const {
+                     std::string* source, CvecMode* mode) const {
     std::lock_guard<std::mutex> lk(s_->mu);
     const int i = s_->find(name);
     if (i < 0 || s_->slots[(size_t) i].failed || !s_->slots[(size_t) i].cv.loaded()) return false;
@@ -796,6 +866,7 @@ bool CvecSlots::info(const std::string& name, int* first, int* last, float* stre
     *last = cv.last;
     *strength = cv.user_scale;
     *source = cv.path;
+    if (mode) *mode = cv.mode;
     return true;
 }
 
@@ -814,6 +885,7 @@ std::string CvecSlots::json() const {
         e["state"] = x.busy ? "changing" : x.failed ? "failed" : "ready";
         e["in_use"] = x.refs;
         if (x.cv.loaded() && !x.failed) {
+            e["mode"] = control_vector_mode_name(x.cv.mode);
             e["first"] = x.cv.first;
             e["last"] = x.cv.last;
             e["strength"] = x.cv.user_scale;

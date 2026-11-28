@@ -607,6 +607,10 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.sp.use_control_vector = projection_on;
             rq.cvec_offset = cvec.offset;
             rq.cvec_salt = cvec.salt;
+            rq.cvec_add = projection_on &&
+                          (deps_.control_vector.acquire
+                               ? cvec.mode == CvecMode::Add
+                               : (deps_.control_vector.is_add && deps_.control_vector.is_add()));
             rq.cvec_hold = cvec.hold;
             /* Distinct seeds per choice, or `n` identical completions. An offset suffices: the
              * sampler's stream is seeded, not chained. */

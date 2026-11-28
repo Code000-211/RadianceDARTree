@@ -350,7 +350,7 @@ AVX_KERNEL(hc_project) {
     const int64_t n  = p_int(a, "n", 0);
     const int64_t hc = p_int(a, "hc", 0);
     const float   sc = p_f32(a, "scale", 1.0f);
-    /* hc 1 is legal: a plain residual stream (inkling2's). The stream loop is then one pass. */
+    /* hc 1 is legal: a plain residual stream (inkling2, qwen35, gemma4). */
     if (n <= 0 || hc < 1 || numel(v) < n) return RAD_E_SHAPE;
     const int64_t hn = hc * n;
     const int64_t rows = numel(h) / hn;
@@ -363,7 +363,7 @@ AVX_KERNEL(hc_project) {
     } else {
         for (int64_t r = 0; r < rows; ++r) {
             const int64_t sw = ldi(on, offlin(on, r));
-            if (sw != 0 && sw != 1) return RAD_E_UNSUPPORTED;
+            if (sw != 0 && sw != 1 && sw != -1) return RAD_E_UNSUPPORTED;
         }
         table = in_row(v, vb, n, scratch_f32_c((size_t) n));
     }
@@ -373,11 +373,27 @@ AVX_KERNEL(hc_project) {
         const int64_t r = k / hc, c = k % hc;
         const int64_t sw = ldi(on, offlin(on, r));
         if (sw == 0) continue;
-        const float* vec = table + (sw - 1);   /* this row's direction */
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         const int64_t base = hb + c * n;
         float* hv = scratch_f32((size_t) n);
         const float* row = in_row(h, base, n, hv);
+        if (sw < 0) {
+            const float* vec = table + (-sw - 1);   /* additive direction */
+            if (hs != 1) {
+                for (int64_t i = 0; i < n; ++i)
+                    stt(h, base + i * hs, row[i] + sc * vec[i]);
+                continue;
+            }
+            if (row != hv) std::memcpy(hv, row, (size_t) n * sizeof(float));
+            const vf vs = vf_set1(sc);
+            int64_t i = 0;
+            for (; i + VF_N <= n; i += VF_N)
+                vf_storeu(hv + i, vf_fma(vs, vf_loadu(vec + i), vf_loadu(hv + i)));
+            for (; i < n; ++i) hv[i] += sc * vec[i];
+            out_row(h, base, n, hv);
+            continue;
+        }
+        const float* vec = table + (sw - 1);   /* this row's direction */
         if (hs != 1) {
             float dot = 0.0f;
             for (int64_t i = 0; i < n; ++i) dot += row[i] * vec[i];

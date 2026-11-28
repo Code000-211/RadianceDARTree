@@ -598,7 +598,7 @@ static const RadOperandSpec oHcProject[] = {
     { "h", RAD_OPD_INOUT, 0 }, { "v", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
 };
 static const RadConstraint cHcProject[] = {
-    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
 /* The gated residual. `hc_enter` and `hc_write` share a parameter list; `hc_read` adds the two
  * switches its operand list depends on: `inject` 0 is the final mixer and `group` 0 a read whose
@@ -3747,12 +3747,11 @@ static const RadOpSchema kSchemas[] = {
            "the mean of the gated streams -- plus the per-branch write gains and, optionally, "
            "the block-scaled fp8 form of the block input and its Hadamard-rotated twin."),
     SCHEMA("hc_project", pHcProject, oHcProject,
-           "the control vector's projection (llama.cpp's `--cvec-mode project`): for each of the "
-           "hc streams of a row whose `on` flag is 1, h[s] -= scale * (h[s] . v) * v, v that "
-           "layer's unit direction -- the same v for every stream -- and scale its stored norm. A "
-           "row whose flag is 0 is neither read nor written, so an unprojected request's stream is "
-           "the stock model's. A nonzero flag is 1 plus the element offset, from `v`, of the row's "
-           "direction (contiguous f32): 1 is `v` itself."),
+           "control vector (hc >= 1): h[s] -= scale * (h[s] . v) * v for positive `on`, or "
+           "h[s] += scale * v for negative `on`, over each of the hc streams. A row whose flag is "
+           "0 is neither read nor written, so an unprojected request's stream is the stock "
+           "model's. Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` "
+           "reads `v + (-sw - 1)` (-1 is `v` itself), contiguous f32."),
     SCHEMA("hc_write", pHcPlain, oHcWrite,
            "the write half: h[s] += inj[s] * y, into the UNNORMED stream."),
     SCHEMA("mtp_enter", pMtpEnter, oMtpEnter,
@@ -9172,13 +9171,14 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
   halo_shape_hc_write },
 
 { "hc_project_bf16", "hc_project", "norm",
-  "control vector: h[s] -= scale * (h[s] . v) * v where the row's flag is on",
-  "any M, any n, hc 2..8",
+  "control vector: project (on > 0) or add (on < 0) over hc streams",
+  "any M, any n, hc 1..8",
   "bf16 stream, f32 direction, i32 switch",
   RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
   ROW(cHcProject), NOTUNE,
   nullptr, nullptr, halo_rad_hc_project, nullptr, nullptr, nullptr,
-  halo_shape_hc_project, nullptr, nullptr, RAD_KERNEL_CAP_CVEC_ROW_OFFSET },
+  halo_shape_hc_project, nullptr, nullptr,
+  RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD },
 
 { "mtp_enter_bf16", "mtp_enter", "norm",
   "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",

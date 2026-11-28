@@ -2729,14 +2729,22 @@ body.
 
 | route | |
 |---|---|
-| `GET /admin/control-vectors` | `{"slots", "default_name", "default", "vectors": [{"slot", "name", "state", "in_use", "first", "last", "strength", "directions", "source", "salt"}]}`; `state` is `ready`, `changing` or `failed` |
-| `POST /admin/control-vectors?name=NAME&first=A&last=B[&strength=S]` | upload the GGUF as the body, `Content-Type: application/octet-stream`. The range is required, since the bytes carry no package JSON; `strength` defaults to 1 |
-| `POST /admin/control-vectors`, `Content-Type: application/json` | `{"name": NAME, "path": FILE, "strength"?, "first"?, "last"?}`: upload from a file on the server, whose `<stem>.json` gives what the request does not |
-| `POST /admin/control-vectors/NAME` | `{"strength"?, "first"?, "last"?}`, at least one: change the range or strength without sending the file again |
+| `GET /admin/control-vectors` | `{"slots", "default_name", "default", "vectors": [{"slot", "name", "state", "in_use", "mode", "first", "last", "strength", "directions", "source", "salt"}]}`; `state` is `ready`, `changing` or `failed`; `mode` is `project` or `add` |
+| `POST /admin/control-vectors?name=NAME&first=A&last=B[&strength=S][&mode=project\|add]` | upload the GGUF as the body, `Content-Type: application/octet-stream`. The range is required, since the bytes carry no package JSON; `strength` defaults to 1, `mode` defaults to `project` |
+| `POST /admin/control-vectors`, `Content-Type: application/json` | `{"name": NAME, "path": FILE, "strength"?, "first"?, "last"?, "mode"?}`: upload from a file on the server, whose `<stem>.json` gives what the request does not |
+| `POST /admin/control-vectors/NAME` | `{"strength"?, "first"?, "last"?, "mode"?}`, at least one: change the range, strength or mode without sending the file again |
 | `DELETE /admin/control-vectors/NAME` | free the slot |
 
 Each success answers with the listing. An upload to a name that exists replaces it; a new name takes
 a free slot.
+
+- **Modes (`project` and `add`).** `project` (the default) removes `s_l * (h . v_l) * v_l` from each
+  residual stream (directional ablation; `strength` in `(0, 16]`). `add` adds `s_l * v_l` directly to
+  each residual stream (additive steering; `strength` nonzero in `[-16, 16]`, so negative strengths
+  steer in the opposite direction). Slots of both modes and stock (`off`) requests may run in the
+  same batch; `add` and `project` use distinct cache salts and never share prefix-cache entries.
+  Additive vectors require kernels advertising `RAD_KERNEL_CAP_CVEC_ADD` (checked only when an
+  additive vector is loaded or uploaded, so existing project-only setups are unaffected).
 
 - **A slot in use does not change.** While any request naming it is running or queued, preempted
   ones included, an upload over it, a re-tune and a deletion answer 409, and nothing is touched. No

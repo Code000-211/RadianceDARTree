@@ -53,11 +53,20 @@ inline constexpr const char* kCvecDefaultSlot = "default";
 /* How long a request waits for the slot it names to finish being written. */
 inline constexpr std::chrono::milliseconds kCvecBusyWait{2000};
 
-/* A caller's own layer range and strength, each in place of the package JSON's where given. */
+/* How a control vector modifies each residual stream:
+ *   Project: h <- h - s_l (h . v_l) v_l   (directional ablation; strength > 0)
+ *   Add:     h <- h + s_l v_l             (additive steering; strength != 0, sign steers toward/away) */
+enum class CvecMode : uint8_t { Project = 0, Add = 1 };
+
+const char* control_vector_mode_name(CvecMode m);
+bool        control_vector_mode_parse(const std::string& s, CvecMode* out);
+
+/* A caller's own layer range, strength and mode, each in place of the package JSON's where given. */
 struct CvecTune {
-    std::optional<int>   first, last;
-    std::optional<float> strength;
-    bool empty() const { return !first && !last && !strength; }
+    std::optional<int>      first, last;
+    std::optional<float>    strength;
+    std::optional<CvecMode> mode;
+    bool empty() const { return !first && !last && !strength && !mode; }
 };
 
 /* What a loaded vector keeps on the host, before it is uploaded per rank. `dir` is
@@ -74,6 +83,7 @@ struct ControlVector {
     int64_t n_dirs = 0;               /* directions the file carried (47 for the published one) */
     int     first = -1, last = -1;    /* inclusive layer range */
     float   user_scale = 1.0f;
+    CvecMode mode = CvecMode::Project;
     std::string path;
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
@@ -134,10 +144,10 @@ const float* control_vector_upload(const ControlVector& cv, int rank);
 uint64_t control_vector_salt(const ControlVector& cv);
 
 /* RAD_E_UNSUPPORTED (*why names the kernel and its library) unless every kernel resolved for
- * every `hc_project` op of `p`, in every band and domain, reads a row's switch as a direction
- * offset (RAD_KERNEL_CAP_CVEC_ROW_OFFSET). One that does not would project every slot's rows
- * along slot 0's directions. */
-int control_vector_check_kernels(const Program& p, std::string* why);
+ * every `hc_project` op of `p`, in every band and domain, advertises every capability bit in
+ * `required` (default: RAD_KERNEL_CAP_CVEC_ROW_OFFSET). */
+int control_vector_check_kernels(const Program& p, std::string* why,
+                                 uint64_t required = RAD_KERNEL_CAP_CVEC_ROW_OFFSET);
 
 /* ------------------------------------------------------------------ slots */
 /* The scale a slot table declares for each layer (row 0: 0): that of `cv`, the vector found at
@@ -184,21 +194,25 @@ public:
         int                   slot = -1;
         int32_t               offset = 0;
         uint64_t              salt = 0;
+        CvecMode              mode = CvecMode::Project;
         std::shared_ptr<void> hold;
     };
 
     /* Whether an [n, n_layers, n_embd] table can be addressed by a row's int32 switch. */
     static bool fits(int n, int64_t n_layers, int64_t n_embd);
 
-    /* `base_scales`: the scale per layer the table is declared with; empty means 1. */
+    /* `base_scales`: the scale per layer the table is declared with; empty means 1.
+     * `allow_add`: whether the resolved `hc_project` kernels advertise RAD_KERNEL_CAP_CVEC_ADD. */
     CvecSlots(int n, const std::string& arch, int64_t n_embd, int64_t n_layers,
-              std::vector<float> base_scales = {});
+              std::vector<float> base_scales = {}, bool allow_add = true);
 
     int     size() const;
     int64_t block_elems() const;
     int64_t n_embd() const;
     int64_t n_layers() const;
     const std::string& arch() const;
+    void    set_allow_add(bool ok);
+    bool    allow_add() const;
 
     /* Fill slot 0 before anything is served, the card already holding `rows`. */
     int seed(const std::string& name, const ControlVector& cv, std::string* err);
@@ -228,9 +242,10 @@ public:
     /* Whether `name` names a usable or loading vector. */
     bool has(const std::string& name) const;
     int  in_use(const std::string& name) const;
-    /* The range, strength and source of a ready vector; false for none of that name. */
+    /* The range, strength, source and optional mode of a ready vector; false for none of that
+     * name. */
     bool info(const std::string& name, int* first, int* last, float* strength,
-              std::string* source) const;
+              std::string* source, CvecMode* mode = nullptr) const;
     /* The listing GET /admin/control-vectors returns. */
     std::string json() const;
     /* Wake and refuse every waiter, and refuse what follows: the engine is stopping. */

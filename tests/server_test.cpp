@@ -7362,4 +7362,46 @@ TEST(a_raw_upload_over_a_socket_takes_its_parameters_from_the_query_alone) {
     serving.join();
 }
 
+TEST(the_slot_routes_accept_additive_mode_and_negative_strength) {
+    FakeCvecSlots cv;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    auto send = [&](const HttpRequest& q) { return f.srv->router().dispatch(q); };
+
+    /* Raw upload with ?mode=add&strength=-1.5 passes mode and negative strength. */
+    HttpRequest raw = cvec_admin("POST", "/admin/control-vectors", "GGUF",
+                                 "application/octet-stream");
+    raw.query = { { "name", "w" }, { "first", "2" }, { "last", "3" },
+                  { "mode", "add" }, { "strength", "-1.5" } };
+    CHECK_EQ(send(raw).status, 200);
+    CHECK(cv.tune.mode && *cv.tune.mode == CvecMode::Add);
+    CHECK(cv.tune.strength && *cv.tune.strength == -1.5f);
+
+    /* Raw upload with negative strength without mode=add (defaults to project) is refused. */
+    cv.called.clear();
+    raw.query = { { "name", "w" }, { "first", "2" }, { "last", "3" }, { "strength", "-1.5" } };
+    CHECK_EQ(send(raw).status, 400);
+    raw.query = { { "name", "w" }, { "first", "2" }, { "last", "3" }, { "mode", "nope" } };
+    CHECK_EQ(send(raw).status, 400);
+    CHECK(cv.called.empty());
+
+    /* JSON path upload and re-tune accept mode:"add" and negative strength, and refuse bad mode
+     * or negative strength with explicit mode:"project". */
+    CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors",
+                             R"({"name":"w","path":"/v/w.gguf","mode":"add","strength":-0.5})"))
+                 .status, 200);
+    CHECK(cv.tune.mode && *cv.tune.mode == CvecMode::Add);
+    CHECK(cv.tune.strength && *cv.tune.strength == -0.5f);
+
+    CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors/b",
+                             R"({"mode":"add","strength":-2.0})")).status, 200);
+    CHECK(cv.tune.mode && *cv.tune.mode == CvecMode::Add);
+    CHECK(cv.tune.strength && *cv.tune.strength == -2.0f);
+
+    cv.called.clear();
+    for (const char* bad : { R"({"mode":"nope"})", R"({"mode":1})",
+                             R"({"mode":"project","strength":-1.0})" })
+        CHECK_EQ(send(cvec_admin("POST", "/admin/control-vectors/b", bad)).status, 400);
+    CHECK(cv.called.empty());
+}
+
 RAD_TEST_MAIN()

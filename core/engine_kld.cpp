@@ -215,6 +215,8 @@ int Engine::run_kld() {
         r->sp.use_control_vector = cvec_default_on();
         r->cvec_offset = cvec.offset;
         r->cvec_salt   = cvec.salt;
+        r->cvec_add    = cvec_default_on() &&
+                         (cvec_slotted() ? cvec.mode == CvecMode::Add : cvec_.mode == CvecMode::Add);
         r->cvec_hold   = cvec.hold;
         /* --kld-lora-sources: the other documents run as the base, in the same steps. */
         const bool via = cfg_.kld_lora_sources.empty() ||

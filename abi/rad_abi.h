@@ -495,6 +495,11 @@ typedef struct RadKernelInfo {
  * refuses --control-vector-slots over a row without this flag, which would project every such row
  * along `v` itself. */
 #define RAD_KERNEL_CAP_CVEC_ROW_OFFSET (1ull << 1)
+/* An `hc_project` row that also serves additive steering when `on` < 0: a row with `on` < 0 adds
+ * `scale * d` to each stream, where `d` is the n elements at `v + (-on - 1)` (`on` == -1 is `v`
+ * itself). Positive `on` keeps the projection contract above. The core refuses additive vectors
+ * over a row without this flag, which would index `v` at a negative offset. */
+#define RAD_KERNEL_CAP_CVEC_ADD (1ull << 2)
 
 /* ================================================================== kernel plugin exports */
 /* Every kernel plugin exports the whole set. The first plugin in hierarchy order to declare an op

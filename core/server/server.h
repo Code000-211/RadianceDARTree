@@ -75,6 +75,7 @@ struct Deps {
         std::function<bool()>        available;
         std::function<bool()>        get_default;
         std::function<void(bool)>    set_default;
+        std::function<bool()>        is_add;
         std::function<std::string()> json;
         /* --control-vector-slots (core/cvec.h, CvecSlots); all null without it, and the single
          * vector above is the whole feature. With it a request's `control_vector` may name a

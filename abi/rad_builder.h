@@ -344,10 +344,12 @@ static inline int rad_ctx_draft_head(const RadBuildCtx* ctx) {
  * with the loader.
  *
  * With control-vector slots (--control-vector-slots N) `dir` is [N, n_layers, n_embd] and the
- * fields describe one slot's [n_layers, n_embd] block: a row's switch carries 1 + the element
- * offset of its slot's block (RAD_KERNEL_CAP_CVEC_ROW_OFFSET), every layer above 0 has scale 1,
- * and a row's strength and layer range are folded into the slot's directions (length
- * sqrt(|d_l| * strength), zero outside the range). A plugin declares the same ops either way. */
+ * fields describe one slot's [n_layers, n_embd] block: a row's switch carries +(1 + offset) for
+ * projection (RAD_KERNEL_CAP_CVEC_ROW_OFFSET) or -(1 + offset) for additive steering
+ * (RAD_KERNEL_CAP_CVEC_ADD), every layer above 0 has a positive base scale, and a row's strength
+ * and layer range are folded into the slot's directions (length sqrt(|d_l| * strength / base_l)
+ * for project, signed |d_l| * strength / base_l for add, zero outside the range). A plugin
+ * declares the same ops either way. */
 typedef struct RadControlVector {
     const float* dir;        /* device, [n_layers, n_embd] f32, unit rows */
     const float* scales;     /* host,    [n_layers]     f32, |d_l| * user scale; 0 = not steered */

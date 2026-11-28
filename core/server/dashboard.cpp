@@ -19,6 +19,7 @@
 #include "util/json.h"
 
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <vector>
 
@@ -131,7 +132,7 @@ HttpResponse Server::handle_control_vector(const HttpRequest& req) {
  * the listing. Nothing here is kept on disk. */
 namespace {
 
-/* The caller's range and strength from query text; false (*why) for anything but a number. */
+/* The caller's range, mode and strength from query text; false (*why) for invalid values. */
 bool tune_from_query(const HttpRequest& req, CvecTune* out, std::string* why) {
     for (const char* key : { "first", "last" }) {
         const auto it = req.query.find(key);
@@ -143,13 +144,26 @@ bool tune_from_query(const HttpRequest& req, CvecTune* out, std::string* why) {
         }
         (std::string(key) == "first" ? out->first : out->last) = std::stoi(v);
     }
+    if (const auto it = req.query.find("mode"); it != req.query.end()) {
+        CvecMode m = CvecMode::Project;
+        if (!control_vector_mode_parse(it->second, &m)) {
+            *why = "mode must be 'project' or 'add'";
+            return false;
+        }
+        out->mode = m;
+    }
     if (const auto it = req.query.find("strength"); it != req.query.end()) {
         const std::string& v = it->second;
         char* end = nullptr;
         const float s = std::strtof(v.c_str(), &end);
-        if (v.empty() || end != v.c_str() + v.size() || !(s > 0.0f) || !(s <= kCvecMaxStrength)) {
-            *why = "strength must be a number above 0 and at most " +
-                   std::to_string((int)kCvecMaxStrength);
+        const bool add = out->mode && *out->mode == CvecMode::Add;
+        const bool ok = !v.empty() && end == v.c_str() + v.size() && std::isfinite(s) &&
+                        (add ? (s != 0.0f && std::fabs(s) <= kCvecMaxStrength)
+                             : (s > 0.0f && s <= kCvecMaxStrength));
+        if (!ok) {
+            const std::string cap = std::to_string((int)kCvecMaxStrength);
+            *why = add ? "additive strength must be nonzero and between -" + cap + " and " + cap
+                       : "strength must be a number above 0 and at most " + cap;
             return false;
         }
         out->strength = s;
@@ -157,7 +171,9 @@ bool tune_from_query(const HttpRequest& req, CvecTune* out, std::string* why) {
     return true;
 }
 
-/* The same from a JSON body's members. */
+/* The same from a JSON body's members. When `mode` is omitted, a negative strength is allowed here
+ * so a re-tune of an additive slot (or a path upload whose package JSON states `add`) can pass one;
+ * `CvecSlots` and the loader refuse a negative strength when the effective mode is `project`. */
 bool tune_from_json(const json& body, CvecTune* out, std::string* why) {
     for (const char* key : { "first", "last" }) {
         const auto it = body.find(key);
@@ -168,11 +184,25 @@ bool tune_from_json(const json& body, CvecTune* out, std::string* why) {
         }
         (std::string(key) == "first" ? out->first : out->last) = it->get<int>();
     }
+    if (const auto it = body.find("mode"); it != body.end() && !it->is_null()) {
+        CvecMode m = CvecMode::Project;
+        if (!it->is_string() || !control_vector_mode_parse(it->get<std::string>(), &m)) {
+            *why = "mode must be 'project' or 'add'";
+            return false;
+        }
+        out->mode = m;
+    }
     if (const auto it = body.find("strength"); it != body.end() && !it->is_null()) {
         const double s = it->is_number() ? it->get<double>() : 0.0;
-        if (!(s > 0.0) || !(s <= (double)kCvecMaxStrength) || !((float)s > 0.0f)) {
-            *why = "strength must be a number above 0 and at most " +
-                   std::to_string((int)kCvecMaxStrength);
+        const bool proj = out->mode && *out->mode == CvecMode::Project;
+        const bool ok = it->is_number() && std::isfinite(s) &&
+                        (proj ? (s > 0.0 && s <= (double)kCvecMaxStrength && (float)s > 0.0f)
+                              : (s != 0.0 && std::fabs(s) <= (double)kCvecMaxStrength &&
+                                 (float)s != 0.0f));
+        if (!ok) {
+            const std::string cap = std::to_string((int)kCvecMaxStrength);
+            *why = proj ? "strength must be a number above 0 and at most " + cap
+                        : "strength must be a nonzero number between -" + cap + " and " + cap;
             return false;
         }
         out->strength = (float)s;
@@ -248,7 +278,7 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
             for (const auto& [key, value] : body.items()) {
                 (void)value;
                 if (key != "model" && key != "strength" && key != "first" && key != "last" &&
-                    !(upload && (key == "name" || key == "path")))
+                    key != "mode" && !(upload && (key == "name" || key == "path")))
                     return bad("unknown field '" + key + "'");
             }
             if (!tune_from_json(body, &tune, &why)) return bad(why);
@@ -260,7 +290,7 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
                 if (!control_vector_name_ok(n->get<std::string>())) return bad(kCvecNameRule);
                 rc = cv.upload_path(n->get<std::string>(), p->get<std::string>(), tune, &why);
             } else {
-                if (tune.empty()) return bad("give strength, first or last");
+                if (tune.empty()) return bad("give strength, first, last or mode");
                 rc = cv.retune(param->second, tune, &why);
             }
         }

@@ -435,4 +435,81 @@ TEST(the_reference_projection_removes_the_direction_per_stream) {
     }
 }
 
+static void check_additive_and_single_stream(const RadKernelInfo* k) {
+    CHECK((k->capabilities & RAD_KERNEL_CAP_CVEC_ADD) != 0);
+    for (int64_t hc : { (int64_t) 1, (int64_t) 4 }) {
+        const int64_t n = 64, N = 3, L = 2, block = L * n, l = 1, rows = 5;
+        std::vector<float> table((size_t) (N * block + block),
+                                 std::numeric_limits<float>::quiet_NaN());
+        for (int64_t s = 0; s < N * L; ++s) {
+            std::vector<float> row = some_values((size_t) n, 1.0 + (double) s);
+            normalise(row.data(), n);
+            std::copy(row.begin(), row.end(), table.begin() + s * n);
+        }
+        /* Mix off (0), project slot 0 (+1), additive slot 1 (-(1+block)), additive slot 2
+         * (-(1+2*block)), project slot 2 (+(1+2*block)) in one launch. */
+        const std::vector<int32_t> on{
+            0, 1, -(int32_t)(1 + block), -(int32_t)(1 + 2 * block), (int32_t)(1 + 2 * block)
+        };
+        const double sc = 0.75;
+        std::vector<float> h = some_values((size_t) (rows * hc * n), 3.0);
+        std::vector<float> want = h;
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t sw = on[(size_t) r];
+            if (sw == 0) continue;
+            const int64_t off = sw < 0 ? -(int64_t) sw - 1 : (int64_t) sw - 1;
+            const float* d = table.data() + l * n + off;
+            for (int64_t c = 0; c < hc; ++c) {
+                float* hr = want.data() + (r * hc + c) * n;
+                if (sw < 0) {
+                    for (int64_t i = 0; i < n; ++i) hr[i] = (float) ((double) hr[i] + sc * d[i]);
+                } else {
+                    double dot = 0.0;
+                    for (int64_t i = 0; i < n; ++i) dot += (double) hr[i] * d[i];
+                    for (int64_t i = 0; i < n; ++i)
+                        hr[i] = (float) ((double) hr[i] - dot * sc * d[i]);
+                }
+            }
+        }
+        CHECK_OK(launch_project(k, h, table.data() + l * n, on, n, hc, sc));
+        for (size_t i = 0; i < h.size(); ++i) CHECK_NEAR(h[i], want[i], 1e-5);
+        /* Row 0 is off: untouched bit for bit. */
+        CHECK_EQ(std::memcmp(h.data(), want.data(), (size_t) (hc * n) * sizeof(float)), 0);
+    }
+}
+
+TEST(libref_supports_additive_mixed_batch_and_single_stream) {
+    const RadKernelInfo* k = libref_kernel("hc_project");
+    if (!k || !k->launch) ARTIFACT_MISSING("libref.so with an hc_project kernel");
+    check_additive_and_single_stream(k);
+}
+
+TEST(libavx_supports_additive_mixed_batch_and_single_stream) {
+    const RadKernelInfo* k = host_kernel("libavx.so", "hc_project");
+    if (!k || !k->launch) ARTIFACT_MISSING("libavx.so with an hc_project kernel");
+    check_additive_and_single_stream(k);
+}
+
+TEST(the_mask_encodes_additive_requests_as_negative_offsets) {
+    Step s(3, 2);
+    s.reqs[0].sp.use_control_vector = true;
+    s.reqs[0].cvec_offset = 64;
+    s.reqs[0].cvec_add = false;
+    s.reqs[1].sp.use_control_vector = true;
+    s.reqs[1].cvec_offset = 128;
+    s.reqs[1].cvec_add = true;
+    s.reqs[2].sp.use_control_vector = false;
+
+    int32_t mask[8] = {};
+    int64_t n = 0;
+    CHECK_OK(run_derive(s, mask, 8, &n));
+    CHECK_EQ(n, (int64_t) 6);
+    CHECK_EQ(mask[0], 65);
+    CHECK_EQ(mask[1], 65);
+    CHECK_EQ(mask[2], -129);
+    CHECK_EQ(mask[3], -129);
+    CHECK_EQ(mask[4], 0);
+    CHECK_EQ(mask[5], 0);
+}
+
 RAD_TEST_MAIN()

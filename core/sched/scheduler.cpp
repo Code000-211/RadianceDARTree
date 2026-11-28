@@ -603,7 +603,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
         const int64_t off = r->cvec_offset;
         if (slotted ? (!r->cvec_hold || r->cvec_salt == 0 || block <= 0 || off < 0 ||
                        off % block != 0 || off / block >= n_slots)
-                    : off != 0) {
+                    : (off != 0 || (!r->sp.use_control_vector && r->cvec_add))) {
             RAD_ERR("request %llu refused: control-vector offset %lld does not name a held slot",
                     (unsigned long long)r->id, (long long)off);
             return RAD_E_INVAL;

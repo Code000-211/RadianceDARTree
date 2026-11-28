@@ -768,6 +768,7 @@ struct Request {
      * drops the claim when it closes the request; the salt stays. All zero without slots. */
     int32_t              cvec_offset = 0;
     uint64_t             cvec_salt = 0;
+    bool                 cvec_add = false;
     std::shared_ptr<void> cvec_hold;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;

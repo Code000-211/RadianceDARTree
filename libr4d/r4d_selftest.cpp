@@ -9762,6 +9762,97 @@ static void hc_project_slots_case(const Plugin& pl) {
          " off_rows_changed=" + std::to_string(touched));
 }
 
+/* hc_project additive steering (RAD_KERNEL_CAP_CVEC_ADD) and single-stream (hc=1) support:
+ * mixed off / project / add rows in one launch over both hc=4 and hc=1 against f64. */
+static void hc_project_add_case(const Plugin& pl) {
+    const char* what = "hc_project additive steering (on < 0) and hc=1, against f64";
+    const RadKernelInfo* r = find(pl, "hc_project_bf16");
+    if (!r) { ok(what, false, "row absent"); return; }
+    if (!(r->capabilities & RAD_KERNEL_CAP_CVEC_ADD)) {
+        ok(what, false, "row does not report RAD_KERNEL_CAP_CVEC_ADD");
+        return;
+    }
+    int64_t bad = 0, touched = 0;
+    for (const int64_t hc : { (int64_t)1, (int64_t)4 }) {
+        const int64_t M = 6, n = 2560, W = hc * n, N = 3, L = 2, block = L * n, l = 1;
+        std::vector<float> table((size_t)(N * block + block),
+                                 std::numeric_limits<float>::quiet_NaN());
+        for (int64_t k = 0; k < N * L; ++k) {
+            float* v = table.data() + k * n;
+            double nn = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                v[i] = (float)std::sin((0.19 + 0.13 * (double)k) * (double)i + 0.2);
+                nn += (double)v[i] * v[i];
+            }
+            for (int64_t i = 0; i < n; ++i) v[i] = (float)((double)v[i] / std::sqrt(nn));
+        }
+        const std::vector<int32_t> on{
+            0, 1, -(int32_t)(1 + block), -(int32_t)(1 + 2 * block), (int32_t)(1 + 2 * block), -1
+        };
+        std::vector<uint16_t> h((size_t)(M * W));
+        for (size_t i = 0; i < h.size(); ++i)
+            h[i] = h_to_bf16((float)(1.5 * std::cos(0.07 * (double)i) - 0.3));
+
+        void* d_h = dalloc(h.size() * 2);
+        void* d_v = dalloc(table.size() * 4);
+        void* d_on = dalloc(on.size() * 4);
+        if (!d_h || !d_v || !d_on) { ok(what, false, "hipMalloc failed"); return; }
+        st_memcpy(d_h, h.data(), h.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_v, table.data(), table.size() * 4, hipMemcpyHostToDevice);
+        fill_i32(d_on, on);
+
+        const double scale = 0.8;
+        std::vector<RadTensor> ts = {
+            T(d_h, RAD_BF16, { M, W }),
+            T((float*)d_v + l * n, RAD_F32, { n }),
+            T(d_on, RAD_I32, { M }),
+        };
+        std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("hc", hc), PF("scale", scale),
+                                     PS("dtype", "bf16") };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        const int rc = r->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        if (rc != RAD_OK) { ok(what, false, "launch rc=" + std::to_string(rc)); return; }
+
+        std::vector<uint16_t> got(h.size());
+        st_memcpy(got.data(), d_h, got.size() * 2, hipMemcpyDeviceToHost);
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t c = 0; c < hc; ++c) {
+                const size_t b = (size_t)(m * W + c * n);
+                const int32_t sw = on[(size_t)m];
+                if (sw == 0) {
+                    for (int64_t i = 0; i < n; ++i) touched += got[b + i] != h[b + i];
+                    continue;
+                }
+                const int64_t off = sw < 0 ? -(int64_t)sw - 1 : (int64_t)sw - 1;
+                const float* v = table.data() + off + l * n;
+                if (sw < 0) {
+                    for (int64_t i = 0; i < n; ++i) {
+                        const double want = (double)h_bf16(h[b + i]) + scale * (double)v[i];
+                        const double e = std::fabs((double)h_bf16(got[b + i]) - want);
+                        bad += !(e <= 1e-2 * std::fabs(want) + 1e-3);
+                    }
+                } else {
+                    double dot = 0.0, hmax = 0.0;
+                    for (int64_t i = 0; i < n; ++i) {
+                        dot += (double)h_bf16(h[b + i]) * v[i];
+                        hmax = std::max(hmax, std::fabs((double)h_bf16(h[b + i])));
+                    }
+                    for (int64_t i = 0; i < n; ++i) {
+                        const double want = (double)h_bf16(h[b + i]) - dot * scale * v[i];
+                        const double e = std::fabs((double)h_bf16(got[b + i]) - want);
+                        bad += !(e <= 1e-2 * std::fabs(want) + 2e-3 * hmax);
+                    }
+                }
+            }
+    }
+    ok(what, bad == 0 && touched == 0, "bad=" + std::to_string(bad) +
+         " off_rows_changed=" + std::to_string(touched));
+}
+
 /* rmsnorm's rows against the same rows in a larger launch, byte for byte. The workgroup widens at
  * small M (r4d_act_threads: 1024 threads to 32 rows, 512 to the K crossover, 256 past it), and a
  * row's norm must not move with it: a token prefilled in a 64-token chunk and in a 2048-token one
@@ -37009,6 +37100,7 @@ static void device_phase(const Plugin& pl) {
                                  "implements\n");
         hc_project_case(pl);
         hc_project_slots_case(pl);
+        hc_project_add_case(pl);
     }
 
     if (sel("gelu_mul_bf16")) {

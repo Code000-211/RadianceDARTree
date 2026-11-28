@@ -283,7 +283,7 @@ int ref_hc_project(const RadArgs* a, RadStream) {
     const int64_t n  = p_int(a, "n", 0);
     const int64_t hc = p_int(a, "hc", 0);
     const float   sc = p_f32(a, "scale", 1.0f);
-    if (n <= 0 || hc < 1) return RAD_E_SHAPE;   /* hc 1: a plain residual stream, inkling2's */
+    if (n <= 0 || hc < 1) return RAD_E_SHAPE;   /* hc 1: a plain residual stream */
     if (numel(v) < n) return RAD_E_SHAPE;
     const int64_t hn = hc * n;
 
@@ -292,7 +292,8 @@ int ref_hc_project(const RadArgs* a, RadStream) {
 
     /* Rows are independent: each dot is over one row's own streams. The parallel index is the
      * (row, stream) pair, so one row's hc streams may run on different threads without sharing an
-     * accumulator. */
+     * accumulator. Positive `sw` projects along `v + (sw - 1)`; negative `sw` adds
+     * `scale * d` with `d` at `v + (-sw - 1)`. */
     REF_PAR_FOR(rows * hc)
     for (int64_t k = 0; k < rows * hc; ++k) {
         const int64_t r = k / hc, c = k % hc;
@@ -300,6 +301,14 @@ int ref_hc_project(const RadArgs* a, RadStream) {
         if (sw == 0) continue;
         const int64_t hb = rowoff(h, r, hn), hs = laststride(h);
         const int64_t vl = laststride(v);
+        if (sw < 0) {
+            const int64_t vb = rowoff(v, 0, n) + (-sw - 1);
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t j = hb + (c * n + i) * hs;
+                stt(h, j, ldt(h, j) + sc * ldt(v, vb + i * vl));
+            }
+            continue;
+        }
         const int64_t vb = rowoff(v, 0, n) + (sw - 1);   /* this row's direction */
         double acc = 0.0;
         for (int64_t i = 0; i < n; ++i)

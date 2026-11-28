@@ -3300,8 +3300,8 @@ int Engine::cvec_upload_bytes(const std::string& name, std::vector<uint8_t> byte
                                       cvec_slots_->n_layers(), &cv, err, tune));
     const int rc = cvec_slots_->install(name, cv, cvec_writer(), err);
     if (rc == RAD_OK)
-        RAD_INFO("control vectors: '%s' uploaded: layers %d..%d, strength %.3f", name.c_str(),
-                 cv.first, cv.last, (double)cv.user_scale);
+        RAD_INFO("control vectors: '%s' uploaded (%s): layers %d..%d, strength %.3f", name.c_str(),
+                 control_vector_mode_name(cv.mode), cv.first, cv.last, (double)cv.user_scale);
     return rc;
 }
 
@@ -3313,8 +3313,9 @@ int Engine::cvec_upload_path(const std::string& name, const std::string& path,
                                        cvec_slots_->n_layers(), &cv, err, tune));
     const int rc = cvec_slots_->install(name, cv, cvec_writer(), err);
     if (rc == RAD_OK)
-        RAD_INFO("control vectors: '%s' loaded from %s: layers %d..%d, strength %.3f",
-                 name.c_str(), path.c_str(), cv.first, cv.last, (double)cv.user_scale);
+        RAD_INFO("control vectors: '%s' loaded from %s (%s): layers %d..%d, strength %.3f",
+                 name.c_str(), path.c_str(), control_vector_mode_name(cv.mode),
+                 cv.first, cv.last, (double)cv.user_scale);
     return rc;
 }
 
@@ -3349,6 +3350,7 @@ std::string Engine::cvec_json() const {
         o["n_layers"] = cvec_.n_layers;
         o["scale"]   = cvec_.user_scale;
         o["file"]    = cvec_.path;
+        CvecMode mode = cvec_.mode;
         if (cvec_slots_) {
             /* The range, strength and file are the default slot's; zero and "" while it holds
              * nothing, so the keys a client reads are always there. */
@@ -3358,17 +3360,18 @@ std::string Engine::cvec_json() const {
             o["file"] = "";
             o["slots"] = cvec_slots_->size();
             o["default_name"] = kCvecDefaultSlot;
+            mode = CvecMode::Project;
             int first = 0, last = 0;
             float strength = 0.0f;
             std::string source;
-            if (cvec_slots_->info(kCvecDefaultSlot, &first, &last, &strength, &source)) {
+            if (cvec_slots_->info(kCvecDefaultSlot, &first, &last, &strength, &source, &mode)) {
                 o["first"] = first;
                 o["last"] = last;
                 o["scale"] = strength;
                 o["file"] = source;
             }
         }
-        o["mode"]    = "project";
+        o["mode"]    = control_vector_mode_name(mode);
     }
     return o.dump();
 }
@@ -3859,6 +3862,7 @@ int Engine::run_server() {
         d.control_vector.available  = [this] { return cvec_loaded(); };
         d.control_vector.get_default = [this] { return cvec_default_on(); };
         d.control_vector.set_default = [this](bool on) { set_cvec_default(on); };
+        d.control_vector.is_add      = [this] { return !cvec_slotted() && cvec_.mode == CvecMode::Add; };
         d.control_vector.json        = [this] { return cvec_json(); };
         if (cvec_slotted()) {
             d.control_vector.acquire = [this](const std::string& n, CvecSlots::Lease* l,
