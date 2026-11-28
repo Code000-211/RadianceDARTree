@@ -6,7 +6,8 @@
 # is in: everything of it with a trunk shape rides the ordinary classes at the virtual layer
 # N = n_layers (the attention, the router, the shared expert and the expert twins -- the wildcards below already
 # cover blk.40.*), its fused fc takes the mtp.fc name and its three root singles their mtp names. The vision
-# tower stays out (the build carries no tower, plugin/qwen35_exl3/qwen35_exl3.cpp:434).
+# tower stays out: this recipe writes no v.* rows, so the container packs text-only and the build's media gate
+# (the container's own tower rows) keeps it; the tower variant is ornith-15-35b-a3b-exl3-k4v.recipe.
 #
 #   data/exl3_level_stamp.py <level>        # once, before converting
 #   data/exl3_recipe_check.py <level> <checkpoint> \
@@ -23,8 +24,8 @@
 # lines read the checkpoint through the arch's maps: the embeddings and the final norm (qwen35_exl3.cpp:833-837),
 # the plain classes
 # (:805-808; the blocks' src fields, rad_block_attn_gated_exl3.h:94-100, rad_block_gdn_exl3.h:119-132 and
-# :627-629 for a / b, rad_block_moe_fp8.h:780 for ffn_norm, :922 for the router, :1593-1619 for the shared
-# expert and :1656 for its gate). First match wins; one rule per weight.
+# :627-629 for a / b, rad_block_moe_q.h:856 for ffn_norm, :1058 for the router, :1760-1838 for the shared
+# expert and its gate). First match wins; one rule per weight.
 
 # -- the trunk, from the level. a / b stay plain: 10416 rows are not in 128s at this model
 #    (plugin/qwen35_exl3/rad_block_gdn_exl3.h:120-124).

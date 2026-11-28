@@ -1,0 +1,107 @@
+# ornith-15-35b-a3b-exl3-k4v.recipe -- the tower variant of ornith-15-35b-a3b-exl3-k4.recipe: the same
+#   routed qwen35moe container over exllamav3's output level <level>, plus the vision tower's weights. The
+#   first recipe stays as it is, so the released text-only containers keep their exact rows; the changes
+#   here are the title, the tower's 21 rows at the bottom, and the convert note here below.
+# Ornith-1.5-35B-A3B (ornith-ai/Ornith-1.5-35B-A3B rev 10fbf86f) as the routed
+# qwen35moe build over exllamav3's output level <level>. The
+# trunk linears and every routed expert import the level's EXL3-V3 trellises (uniform 4.0 bpw, codebook mad) as
+# exl3i planes; the shared expert, the router, the norms and the GDN's small tensors stay what the checkpoint
+# is; the head imports the level's own quantised lm_head as exl3i (K8, no bf16 cast). The MTP layer
+# is in: everything of it with a trunk shape rides the ordinary classes at the virtual layer
+# N = n_layers (the attention, the router, the shared expert and the expert twins -- the wildcards below already
+# cover blk.40.*), its fused fc takes the mtp.fc name and its three root singles their mtp names. The vision
+# tower comes with this variant: 21 cast rows, the v.* container names the stock block reads
+# (arch/common/rad_block_vit.h:194-226), and the convert keeps the checkpoint's vision_config -- the container
+# carries the tower's weights and the build declares it beside the experts
+# (plugin/qwen35_exl3/qwen35_exl3.cpp, the routed build's media gate, the dense build's path).
+#
+#   data/exl3_level_stamp.py <level>        # once, before converting
+#   data/exl3_recipe_check.py <level> <checkpoint> \
+#       --recipe plugin/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4v.recipe
+#   rad-convert <checkpoint> \
+#       --recipe plugin/exl3quant/recipes/ornith-15-35b-a3b-exl3-k4v.recipe -o ornith-15-35b-a3b-exl3-k4v.rad
+#       (no --set vision_config.depth=0: this container carries the tower)
+#
+# What each exl3i line reads, per container weight, through the rule of PR #9 / #19 / #32: the trunk arm
+# (plugin/exl3quant/exl3_quant.cpp:77-92, kDense), the expert arms, the layer prefixes
+# model.language_model.layers.<L>[.mlp.experts.<E>] and the MTP forms (prefix_for :152-186: the twin at layer
+# = n_layers, the head's virtual layer, and the mtp.* scopes), the trellis (:385-403) and the suh / svh
+# planes (:494-504) -- one EXL3-V3 linear per name, the level's own tensors. codebook=mad is checked against
+# the level's stamp.json (stamp_agrees, :277-310), which data/exl3_level_stamp.py writes once. The rtn / cast
+# lines read the checkpoint through the arch's maps: the embeddings and the final norm (qwen35_exl3.cpp:833-837),
+# the plain classes
+# (:805-808; the blocks' src fields, rad_block_attn_gated_exl3.h:94-100, rad_block_gdn_exl3.h:119-132 and
+# :627-629 for a / b, rad_block_moe_q.h:856 for ffn_norm, :1058 for the router, :1760-1838 for the shared
+# expert and its gate). First match wins; one rule per weight.
+
+# -- the trunk, from the level. a / b stay plain: 10416 rows are not in 128s at this model
+#    (plugin/qwen35_exl3/rad_block_gdn_exl3.h:120-124).
+blk.*.attn_qg.weight             exl3i  src=<level> codebook=mad
+blk.*.attn_k.weight              exl3i  src=<level> codebook=mad
+blk.*.attn_v.weight              exl3i  src=<level> codebook=mad
+blk.*.attn_output.weight         exl3i  src=<level> codebook=mad
+blk.*.ssm_qkv.weight             exl3i  src=<level> codebook=mad
+blk.*.ssm_z.weight               exl3i  src=<level> codebook=mad
+blk.*.ssm_out.weight             exl3i  src=<level> codebook=mad
+
+# -- every routed expert, per expert: gate and up of one expert into the gate_up record's classes 0 and 1,
+#    down into its own record (the names the converter wrote, the per-expert arm of the restored rule).
+blk.*.ffn_gate_up_exps.*.weight  exl3i  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     exl3i  src=<level> codebook=mad
+
+# -- the head, the level's own quantised lm_head as exl3i (K8 -- no bf16 cast, no rtn round-trip).
+output.weight                    exl3i  src=<level> codebook=mad
+
+# -- the MTP head: its fused fc on the mtp.fc name (the head's root), its three root singles
+#    cast from the checkpoint like the other norms; the rest of the head rides the wildcards above at the
+#    virtual layer blk.40.* (the attention rows, blk.40.attn_{qg,k,v,output} + the q/k norms + the
+#    layernorms; the router, blk.40.ffn_gate_inp; the shared expert, blk.40.ffn_*_shexp + the gate; the
+#    expert twins, blk.40.ffn_{gate_up,down}_exps.*).
+mtp.fc.weight                    exl3i  src=<level> codebook=mad
+mtp.norm.weight                  cast   dtype=f32
+mtp.pre_fc_norm_hidden.weight    cast   dtype=f32
+mtp.pre_fc_norm_embedding.weight cast   dtype=f32
+
+# -- the plain classes, the checkpoint's own floats: norms f32 (the arch declares them so), the router, the
+#    shared expert and its gate, the GDN's conv / a_log / dt_bias and plain a / b, the embeddings, bf16.
+blk.*.attn_norm.weight           cast   dtype=f32
+blk.*.ffn_norm.weight            cast   dtype=f32
+blk.*.ssm_norm.weight            cast   dtype=f32
+blk.*.attn_q_norm.weight         cast   dtype=f32
+blk.*.attn_k_norm.weight         cast   dtype=f32
+blk.*.ssm_conv1d.weight          cast   dtype=bf16
+blk.*.ssm_a_log                  cast   dtype=f32
+blk.*.ssm_dt.bias                cast   dtype=f32
+blk.*.ssm_a.weight               cast   dtype=bf16
+blk.*.ssm_b.weight               cast   dtype=bf16
+blk.*.ffn_gate_inp.weight        cast   dtype=bf16
+blk.*.ffn_gate_up_shexp.weight   cast   dtype=bf16
+blk.*.ffn_down_shexp.weight      cast   dtype=bf16
+blk.*.ffn_gate_shexp.weight      cast   dtype=bf16
+token_embd.weight                cast   dtype=bf16
+output_norm.weight               cast   dtype=f32
+
+# -- the vision tower: the v.* container names of the stock block (arch/common/rad_block_vit.h:194-226),
+#    cast bf16 from the checkpoint through its maps -- the tower's norms are bf16 as well, unlike the
+#    trunk's f32 rows above; the checkpoint's own names live under model.visual.*.
+v.patch.weight                   cast   dtype=bf16
+v.patch.bias                     cast   dtype=bf16
+v.pos.weight                     cast   dtype=bf16
+v.blk.*.norm1.weight             cast   dtype=bf16
+v.blk.*.norm1.bias               cast   dtype=bf16
+v.blk.*.qkv.weight               cast   dtype=bf16
+v.blk.*.qkv.bias                 cast   dtype=bf16
+v.blk.*.proj.weight              cast   dtype=bf16
+v.blk.*.proj.bias                cast   dtype=bf16
+v.blk.*.norm2.weight             cast   dtype=bf16
+v.blk.*.norm2.bias               cast   dtype=bf16
+v.blk.*.fc1.weight               cast   dtype=bf16
+v.blk.*.fc1.bias                 cast   dtype=bf16
+v.blk.*.fc2.weight               cast   dtype=bf16
+v.blk.*.fc2.bias                 cast   dtype=bf16
+v.merger.norm.weight             cast   dtype=bf16
+v.merger.norm.bias               cast   dtype=bf16
+v.merger.fc1.weight              cast   dtype=bf16
+v.merger.fc1.bias                cast   dtype=bf16
+v.merger.fc2.weight              cast   dtype=bf16
+v.merger.fc2.bias                cast   dtype=bf16
