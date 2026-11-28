@@ -9104,7 +9104,8 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
 { "gdn_conv_recurrent_update_had_k128_v128_bf16", "gdn_conv_recurrent_update_had", "gdn",
   "gdn_conv_recurrent_update_k128_v128_bf16 followed by had_quant_act_i8g over its bf16 `o`, two "
   "launches behind one op (libr4d folds the quantiser into the update's epilogue)",
-  "as gdn_conv_recurrent_update_k128_v128_bf16; int8 codes; group 128",
+  "as gdn_conv_recurrent_update_k128_v128_bf16; int8 codes at group 128, or 256 for IQ8R's "
+  "(one scale per two value heads, had_quant_act_iq8r's)",
   "as gdn_conv_recurrent_update_k128_v128_bf16, the codes had_quant_act_i8g's over `o`: the "
   "pair's bytes by construction",
   RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
