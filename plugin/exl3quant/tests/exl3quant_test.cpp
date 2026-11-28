@@ -406,6 +406,167 @@ void test_exl3i_mad() {
     check(exl3i_decode_rows(&v, 0, 128, want.data()) == 0 && full == want, "exl3i mad: decode hook = the oracle");
 }
 
+/* ------------------------------------------------------------------ exl3i, the MoE level (per expert, exllamav3's output layout) */
+
+std::string DIRMOE;
+std::vector<char> TRM_GU[2][4][2], TRM_DN[2][4];   /* [layer][expert] gate | up / down trellises */
+
+/* A routed level in exllamav3's OUTPUT layout (gate and up separate per expert, never
+ * stacked, architecture/qwen3_5.py:402-404 at v1.6.3 a3bfbfd): 2 layers, 4 experts, one integer rate K4
+ * (the first Ornith level is one integer rate), D 256, F 128. Beside the routed experts the level carries
+ * the classes the rule does not import: the shared expert's projections (dense mlp twins the rule's dense
+ * arm could read -- but no recipe weight maps there, so they are skipped), the MTP twin's experts (the
+ * refusal must be by name, not by absence) and one visual tower tensor (no mapped name, skipped). */
+void build_level_moe(std::string* dir) {
+    st_all.clear(); st_off = 0;
+    *dir = std::tmpnam(nullptr);
+    std::string save = DIR; DIR = *dir;
+    if (std::system(("mkdir -p '" + *dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
+    put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 2 } }");
+    put_str("stamp.json", "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"mad\"}}]");
+    auto key = [](int l, int e, const char* proj) {
+        return "model.language_model.layers." + std::to_string(l) + ".mlp.experts." + std::to_string(e) +
+               "." + proj;
+    };
+    uint32_t seed = 100;
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 4; ++e) {
+            TRM_GU[l][e][0] = proj_i(key(l, e, "gate_proj"), 256, 128, 64, seed++);
+            TRM_GU[l][e][1] = proj_i(key(l, e, "up_proj"),   256, 128, 64, seed++);
+            TRM_DN[l][e]    = proj_i(key(l, e, "down_proj"),  128, 256, 64, seed++);
+        }
+    /* the shared expert and the router: plain projections exist in a real level; no recipe weight maps here */
+    proj_i("model.language_model.layers.0.mlp.shared_expert.gate_proj", 256, 128, 64, seed++);
+    proj_i("model.language_model.layers.0.mlp.shared_expert.up_proj",   256, 128, 64, seed++);
+    proj_i("model.language_model.layers.0.mlp.shared_expert.down_proj",  128, 256, 64, seed++);
+    /* the MTP twin's experts, present in the level */
+    proj_i("mtp.layers.0.mlp.experts.0.gate_proj", 256, 128, 64, seed++);
+    proj_i("mtp.layers.0.mlp.experts.0.up_proj",   256, 128, 64, seed++);
+    proj_i("mtp.layers.0.mlp.experts.0.down_proj", 128, 256, 64, seed++);
+    /* the visual tower's tensor, present in the level */
+    proj_i("model.visual.blocks.0.mlp.up_proj", 256, 128, 64, seed);
+    std::string h = "{\"__metadata__\": {\"format\": \"pt\"}";
+    for (auto& t : st_all) h += "," + t.header;
+    h += "}";
+    std::string body(8, (char)0);
+    for (int i = 0; i < 8; ++i) body[i] = (char)((uint64_t)h.size() >> (8 * i));
+    body += h;
+    for (auto& t : st_all) body.append(t.data.data(), t.data.size());
+    put("model.safetensors", body.data(), body.size());
+    DIR = save;
+}
+
+void test_exl3i_moe() {
+    build_level_moe(&DIRMOE);
+    Opts o = base(DIRMOE);
+    o.s("codebook", "mad");
+    RadEncoding e;
+    int m = 0, cb = 0, stk = 0;
+    int64_t r = 0, c = 0;
+
+    /* every expert of both layers reaches its own per-expert projections at K4 */
+    bool all = true;
+    for (int ly = 0; ly < 2; ++ly)
+        for (int ex = 0; ex < 4; ++ex)
+            all = all &&
+                 enc_i(("blk." + std::to_string(ly) + ".ffn_gate_up_exps." + std::to_string(ex) + ".weight").c_str(),
+                       256, 256, o, &e) == RAD_OK &&
+                 exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK &&
+                 m == 64 && cb == EXL3I_CB_MAD && stk == 1 && r == 256 && c == 256 &&
+                 enc_i(("blk." + std::to_string(ly) + ".ffn_down_exps." + std::to_string(ex) + ".weight").c_str(),
+                       256, 128, o, &e) == RAD_OK &&
+                 exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 64 && !stk && r == 256 && c == 128;
+    check(all, "exl3i moe: all 8 experts of both layers encode at K4 (gate_up stacked, down plain)");
+    check(!std::strcmp(e.transform, "mad/h128/k4"), "exl3i moe: the transform spells mad/h128/k4");
+
+    /* the gate_up record: the planes the block declares (rad_block_moe_q.h's roles), by name and extent */
+    check(enc_i("blk.0.ffn_gate_up_exps.0.weight", 256, 256, o, &e) == RAD_OK, "exl3i moe: expert 0's gate_up encodes");
+    check(e.n_planes == 5 && !std::strcmp(e.plane[EXL3I_PLANE_CODES].role, "codes") &&
+          !std::strcmp(e.plane[EXL3I_PLANE_RECORD].role, "record") &&
+          e.plane[EXL3I_PLANE_RECORD].extent[0] == 16 && e.plane[EXL3I_PLANE_RECORD].extent[1] == 16 * 32 &&
+          !std::strcmp(e.plane[EXL3I_PLANE_SUH].role, "suh") &&
+          !std::strcmp(e.plane[EXL3I_PLANE_SVH].role, "svh") &&
+          !std::strcmp(e.plane[EXL3I_PLANE_SUH1].role, "suh.1"),
+          "exl3i moe: gate_up's planes are the block's (record [rows/16, (cols/16) K/2], suh, svh, suh.1)");
+    std::vector<std::vector<char>> pl;
+    check(quant_i(e, "blk.0.ffn_gate_up_exps.0.weight", 256, 256, o, &pl) == RAD_OK, "exl3i moe: gate_up imports");
+    check(pl[EXL3I_PLANE_SUH].size() == 512 && pl[EXL3I_PLANE_SVH].size() == 512 &&
+          pl[EXL3I_PLANE_SUH1].size() == 512, "exl3i moe: the class planes at D 256");
+    {   /* class 0 = gate, class 1 = up (moe_ref.c's silu(acc[n]) * acc[W+n]) */
+        const auto g = what_from_source(TRM_GU[0][0][0], 256, 128, 64, EXL3I_CB_MAD);
+        const auto u = what_from_source(TRM_GU[0][0][1], 256, 128, 64, EXL3I_CB_MAD);
+        Exl3iView v{};
+        v.rows = 256; v.cols = 256; v.m = 64; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pl[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)256 * 256);
+        check(exl3i_decode_what_rows(&v, 0, 256, got.data()) == 0 &&
+              std::vector<float>(got.begin(), got.begin() + 128 * 256) == g &&
+              std::vector<float>(got.begin() + 128 * 256, got.end()) == u,
+              "exl3i moe: gate rows then up rows, the source's tiles per projection");
+    }
+    {   /* suh / suh.1 from the gate / up sources; svh in halves (the fixture's scales are index patterns:
+          * proj_i writes suh[i] = 0x3C00 + i % 64, svh[i] = 0x3C00 - i % 32) */
+        uint16_t s0 = 0, s1 = 0, v0 = 0, v1 = 0;
+        std::memcpy(&s0, pl[EXL3I_PLANE_SUH].data() + 2 * 5, 2);
+        std::memcpy(&s1, pl[EXL3I_PLANE_SUH1].data() + 2 * 130, 2);
+        std::memcpy(&v0, pl[EXL3I_PLANE_SVH].data() + 2 * 3, 2);
+        std::memcpy(&v1, pl[EXL3I_PLANE_SVH].data() + 2 * (128 + 17), 2);
+        check(s0 == 0x3C00 + 5 && s1 == 0x3C00 + (130 % 64) &&
+              v0 == 0x3C00 - 3 && v1 == 0x3C00 - 17,
+              "exl3i moe: suh the gate's, suh.1 the up's, svh in halves (up's rows past the gate's)");
+    }
+    /* the down record of one expert, end to end into the planes */
+    {
+        check(enc_i("blk.0.ffn_down_exps.3.weight", 256, 128, o, &e) == RAD_OK, "exl3i moe: expert 3's down encodes");
+        std::vector<std::vector<char>> pd;
+        check(quant_i(e, "blk.0.ffn_down_exps.3.weight", 256, 128, o, &pd) == RAD_OK, "exl3i moe: down imports");
+        Exl3iView v{};
+        v.rows = 256; v.cols = 128; v.m = 64; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(pd[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)256 * 128);
+        check(exl3i_decode_what_rows(&v, 0, 256, got.data()) == 0 &&
+              got == what_from_source(TRM_DN[0][3], 128, 256, 64, EXL3I_CB_MAD),
+              "exl3i moe: down W_hat = the source's tiles (K at the expert's width)");
+    }
+    /* layer 1's expert 2, its own trellises (the layer and expert go to the right projections) */
+    {
+        check(enc_i("blk.1.ffn_gate_up_exps.2.weight", 256, 256, o, &e) == RAD_OK, "exl3i moe: layer 1 expert 2 encodes");
+        std::vector<std::vector<char>> p1;
+        check(quant_i(e, "blk.1.ffn_gate_up_exps.2.weight", 256, 256, o, &p1) == RAD_OK, "exl3i moe: layer 1 expert 2 imports");
+        const auto g = what_from_source(TRM_GU[1][2][0], 256, 128, 64, EXL3I_CB_MAD);
+        const auto u = what_from_source(TRM_GU[1][2][1], 256, 128, 64, EXL3I_CB_MAD);
+        Exl3iView v{};
+        v.rows = 256; v.cols = 256; v.m = 64; v.cb = EXL3I_CB_MAD;
+        v.record = reinterpret_cast<const uint32_t*>(p1[EXL3I_PLANE_RECORD].data());
+        std::vector<float> got((size_t)256 * 256);
+        check(exl3i_decode_what_rows(&v, 0, 256, got.data()) == 0 &&
+              std::vector<float>(got.begin(), got.begin() + 128 * 256) == g &&
+              std::vector<float>(got.begin() + 128 * 256, got.end()) == u,
+              "exl3i moe: layer 1 expert 2's own source tiles, not another expert's");
+    }
+    /* the refused classes, by name (the twin's tensors are present in the level) */
+    check(enc_i("blk.2.ffn_gate_up_exps.0.weight", 256, 256, o, &e) == RAD_E_UNSUPPORTED,
+          "exl3i moe: the MTP twin at layer 2 (the source's layer count) is refused by name");
+    check(enc_i("blk.2.ffn_down_exps.0.weight", 256, 128, o, &e) == RAD_E_UNSUPPORTED,
+          "exl3i moe: the twin's down is refused by name");
+    check(enc_i("mtp.mlp_gate_up.weight", 256, 256, o, &e) == RAD_E_UNSUPPORTED,
+          "exl3i moe: the dense mtp.mlp_gate_up name is refused (no drafter)");
+    check(enc_i("mtp.mlp_down.weight", 256, 128, o, &e) == RAD_E_UNSUPPORTED,
+          "exl3i moe: the dense mtp.mlp_down name is refused (no drafter)");
+    check(enc_i("blk.3.ffn_gate_up_exps.0.weight", 256, 256, o, &e) == RAD_E_NOTFOUND,
+          "exl3i moe: layer 3 is past the source and its head (E_NOTFOUND, unchanged)");
+    check(enc_i("blk.0.visual_proj.weight", 256, 128, o, &e) == RAD_E_UNSUPPORTED,
+          "exl3i moe: no name is a vision name -- the tower's tensors are skipped, not mapped (declined here)");
+    /* rate= and rows= against the experts: the checks of the dense arms reach the per-expert arm too */
+    Opts r2 = base(DIRMOE), rr = base(DIRMOE);
+    r2.s("codebook", "mad").s("rate", "2");
+    rr.s("codebook", "mad").s("rows", "r16");
+    check(enc_i("blk.0.ffn_gate_up_exps.0.weight", 256, 256, r2, &e) == RAD_E_DTYPE,
+          "exl3i moe: rate=2 against the K4 experts is E_DTYPE");
+    check(enc_i("blk.0.ffn_gate_up_exps.0.weight", 256, 256, rr, &e) == RAD_E_UNSUPPORTED,
+          "exl3i moe: rows=r16 on an expert is refused (the experts' rows are natural)");
+}
+
 /* ------------------------------------------------------------------ exl3i, rows=r16 (the head in R16 order) */
 
 std::string DIRR, DIRR_BAD;   /* ourq head levels stamped with head_perm: the R16 file / an identity file */
@@ -510,9 +671,10 @@ int main(int argc, char** argv) {
 
     test_exl3i();
     test_exl3i_mad();
+    test_exl3i_moe();
     test_exl3i_r16();
 
-    for (const std::string* d : {&DIRI, &DIRR, &DIRR_BAD, &DIRM[0], &DIRM[1], &DIRM[2], &DIRM[3], &DIRM[4], &DIRM[5]}) {
+    for (const std::string* d : {&DIRI, &DIRMOE, &DIRR, &DIRR_BAD, &DIRM[0], &DIRM[1], &DIRM[2], &DIRM[3], &DIRM[4], &DIRM[5]}) {
         std::remove((*d + "/config.json").c_str());
         std::remove((*d + "/stamp.json").c_str());
         std::remove((*d + "/model.safetensors").c_str());
