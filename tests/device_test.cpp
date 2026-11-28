@@ -79,6 +79,14 @@ bool need_vmem(bool host_visible = false) {
     return false;
 }
 
+bool need_vmem_host() {
+    if (!need_vmem()) return false;
+    const auto* be = rad::active_backend();
+    if (be && be->vmem_commit_host && be->vmem_swap) return true;
+    radtest::skip("no host-backed virtual memory on this runtime");
+    return false;
+}
+
 /* False, with the case marked skipped, on a card. */
 bool need_host_backend() {
     if (rad::device_is_host()) return true;
@@ -1951,7 +1959,7 @@ TEST(a_chunk_remapped_right_after_its_release_keeps_what_is_written) {
 }
 
 TEST(a_parked_allocation_comes_back_exact_from_host_copies) {
-    if (!need_vmem()) return;
+    if (!need_vmem_host()) return;
     Paged a(9101, kParkBytes, 11u);
     CHECK(a.d != nullptr);
     CHECK_OK(a.upload());
@@ -2125,7 +2133,9 @@ TEST(a_write_after_a_park_moves_only_its_blocks_back_out) {
         rad::dev_page_invalidate((char*)a.d + (70 << 20), 1);
         rad::dev_page_invalidate((char*)a.d + (130 << 20) - 10, 20);
     };
-    for (int host = 0; host < 2; ++host) {
+    const auto* be = rad::active_backend();
+    const int max_host = (be && be->vmem_commit_host && be->vmem_swap) ? 2 : 1;
+    for (int host = 0; host < max_host; ++host) {
         Paged a(9107 + host, kParkBytes, 31u + 2 * host);
         CHECK_OK(a.upload());
         rad::dev_page_seal(a.d);
@@ -2197,7 +2207,7 @@ TEST(an_allocation_its_owner_refills_parks_with_no_copy_and_comes_back_to_be_fil
 /* Runtime LoRA state is a mutable arena allocation, separate from the container-backed base
  * weights. Refilling base weights must neither discard nor overwrite the occupied adapter. */
 TEST(container_weights_and_mutable_adapters_survive_park_and_refill) {
-    if (!need_vmem()) return;
+    if (!need_vmem_host()) return;
     Paged weights(9125, kParkChunk + (3 << 20), 63u);
     Paged adapter(9125, kParkChunk + (1 << 20), 79u);
     REQUIRE(weights.d && adapter.d);
@@ -2232,7 +2242,7 @@ TEST(container_weights_and_mutable_adapters_survive_park_and_refill) {
  * link with nothing handed back; the copy stays exact, so the next park leaves by the swap; once
  * the host copies are dropped the chunks are the owner's to refill again. */
 TEST(a_refilled_allocation_fills_into_host_memory_and_keeps_that_copy) {
-    if (!need_vmem()) return;
+    if (!need_vmem_host()) return;
     Paged a(9113, kParkBytes, 59u);
     CHECK_OK(a.upload());
     rad::dev_page_seal(a.d);
@@ -2288,7 +2298,7 @@ TEST(a_refilled_allocation_fills_into_host_memory_and_keeps_that_copy) {
  * it there, over the link, and a restore brings back what was written meanwhile. A second park
  * of the sealed allocation, its host copy kept, leaves by a swap of mappings and copies nothing. */
 TEST(a_parked_chunk_is_read_and_written_in_place_from_host_memory) {
-    if (!need_vmem()) return;
+    if (!need_vmem_host()) return;
     Paged a(9109, kParkBytes, 41u);
     CHECK_OK(a.upload());
     rad::dev_page_seal(a.d);
@@ -2319,7 +2329,7 @@ TEST(a_parked_chunk_is_read_and_written_in_place_from_host_memory) {
  * moves them onto the card in a quiet window. A write that lands between the promotion's copy and
  * its swap (here, inside the quiet hook before the swap runs) is copied again, not lost. */
 TEST(a_live_restore_serves_from_host_memory_until_promoted) {
-    if (!need_vmem()) return;
+    if (!need_vmem_host()) return;
     Paged a(9110, kParkBytes, 51u);
     CHECK_OK(a.upload());
     rad::dev_page_seal(a.d);
@@ -2363,7 +2373,7 @@ TEST(a_live_restore_serves_from_host_memory_until_promoted) {
 /* Parked to the disk tier alone, then read into host memory while it waits: the chunks are
  * readable in place there, and the restore copies them over the link. */
 TEST(a_chunk_parked_on_the_drive_fills_into_host_memory_and_comes_back_exact) {
-    if (!need_vmem()) return;
+    if (!need_vmem_host()) return;
     const std::string dir = park_dir();
     CHECK(!dir.empty());
     Paged a(9111, kParkBytes, 61u);
@@ -2395,7 +2405,7 @@ TEST(a_chunk_parked_on_the_drive_fills_into_host_memory_and_comes_back_exact) {
  * card and its host copy then let go, the next park writes it again rather than unmapping it
  * against the drive, and it comes back with the write. */
 TEST(a_chunk_written_in_place_does_not_go_out_against_its_stale_drive_copy) {
-    if (!need_vmem()) return;
+    if (!need_vmem_host()) return;
     const std::string dir = park_dir();
     CHECK(!dir.empty());
     Paged a(9112, kParkBytes, 71u);
