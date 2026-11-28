@@ -1363,13 +1363,14 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * tail's cut off turned this one off too). Not with a window snapshot, which keeps its own
          * margin inside its chunk, and not under exact (above), whose hits resume only on the cold
          * run's grid. */
-        const bool chat = r && r->history_end > 0 && cfg_.prefix_cache &&
+        const bool chat = r && r->history_end > 0 && r->output.empty() && cfg_.prefix_cache &&
                           cfg_.prefill_tail_snapshot && !geo_.window_ckpt;
         const int64_t hist = chat ? std::max<int64_t>(tail_checkpoint(r->history_end), 0) : 0;
         int64_t hist_cut = hist;    /* 0 once it is taken inside the last chunk instead */
-        if (geo_.window_ckpt && !geo_.window_periodic) {
-            /* An explicit tail-only policy should not pay for intermediate
-             * window copies or chunk splits just to retire those snapshots. */
+        if ((geo_.window_ckpt && !geo_.window_periodic) || (chat && next > r->history_end)) {
+            /* An explicit tail-only policy should not pay for intermediate window copies or chunk
+             * splits just to retire those snapshots; and a chat prompt's generation prompt does
+             * not split or snapshot on an interval boundary past history_end. */
             next = INT64_MAX;
         }
         /* Otherwise a window keeps interval snapshots too (a tail-only one is unreachable after a
@@ -1392,7 +1393,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         if (n_computed + want > far)
             want = far - n_computed;
         else if (n_computed + want > next && n_computed + want < n_target)
-            want = (n_computed + want) / I * I - n_computed;
+            want = std::min(n_computed + want, chat ? r->history_end : n_target) / I * I - n_computed;
         /* A window snapshot at the prompt's tail, a block short of its end (the next turn's
          * rendering may differ there), even where the prompt ends on an interval boundary. The
          * window's rows behind it are still held when the chunk ends (a window slides from a
@@ -1403,7 +1404,8 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
         if (wtail > n_computed && wtail <= n_computed + want) {
             if (checkpoint_pos) *checkpoint_pos = wtail;
         } else if ((geo_.window_ckpt && n_computed + want == next) ||
-                   (!geo_.window_ckpt && (n_computed + want) % I == 0)) {
+                   (!geo_.window_ckpt && (n_computed + want) % I == 0 &&
+                    (!chat || n_computed + want <= r->history_end))) {
             if (checkpoint_pos) *checkpoint_pos = n_computed + want;
         } else if (n_computed + want == n_target) {
             /* Also one at the prompt's tail. The next turn resumes from the deepest snapshot
@@ -1424,7 +1426,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
              * by the in-step rule (then it cuts nothing, below), or as a cut (the loop at the end). */
             int64_t tail = -1;
             if (chat) {
-                const int64_t h = inside ? tail_checkpoint(r->history_end, true) : -1;
+                const int64_t h = inside ? tail_checkpoint(r->history_end, true) : hist;
                 if (h > n_computed && h < n_computed + want) {
                     tail = h;
                     hist_cut = 0;
@@ -1435,7 +1437,8 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
             if (inside && tail > n_computed) {
                 if (checkpoint_pos) *checkpoint_pos = tail;
             } else if (inside && n_computed + want > next) {
-                if (checkpoint_pos) *checkpoint_pos = (n_computed + want) / I * I;
+                if (checkpoint_pos)
+                    *checkpoint_pos = std::min(n_computed + want, chat ? r->history_end : n_target) / I * I;
             } else if (!cfg_.prefill_tail_snapshot) {
                 /* --prefill-tail-snapshot off: neither cut below, so the last chunk runs to the
                  * prompt's end; its snapshot is kept where that end is the tail (no cut). */
@@ -1448,7 +1451,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                  * crosses, where a span of 1 writes the prompt's deepest checkpoint, and the rest
                  * (under a quarter interval) is the next chunk; otherwise the next turn would
                  * resume up to an interval earlier. */
-                want = (n_computed + want) / I * I - n_computed;
+                want = std::min(n_computed + want, chat ? r->history_end : n_target) / I * I - n_computed;
                 if (checkpoint_pos) *checkpoint_pos = n_computed + want;
             }
         }
@@ -2975,11 +2978,8 @@ const RadBatch* Scheduler::step() {
         bool continues = false;
         for (const StepEntry& e : plan_.e) {
             if (!e.is_prefill || e.produces_token) continue;
-            const Request* r = e.slot >= 0 && (size_t)e.slot < reqs_.size() && reqs_[(size_t)e.slot]
-                                   ? reqs_[(size_t)e.slot]->req.get()
-                                   : nullptr;
-            if (r && r->history_end > 0 &&
-                (int64_t)e.ctx_len + e.n_tokens == r->history_end / geo_.quantum * geo_.quantum)
+            if (e.req && e.req->history_end > 0 && e.req->output.empty() &&
+                (int64_t)e.ctx_len + e.n_tokens == e.req->history_end / geo_.quantum * geo_.quantum)
                 continue;
             continues = true;
         }

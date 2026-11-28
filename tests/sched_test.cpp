@@ -704,6 +704,17 @@ TEST(a_chat_prompt_snapshots_where_its_history_ends) {
     s.sch.set_ckpt_inside(true);
     CHECK_EQ(s.sch.plan_chunk(512, 1000, 512, &ck, 0, &r), 488);
     CHECK_EQ(ck, 896);
+
+    /* Without set_ckpt_inside, a spanned last chunk still cuts directly at the history's end
+     * instead of splitting at the interval boundary first. */
+    Fixture sp;
+    sp.build(/*blocks=*/512, /*states=*/64, /*max_tok=*/1024);
+    sp.cfg.prefill_span = 4;
+    CHECK_OK(sp.start());
+    CHECK_EQ(sp.sch.plan_chunk(512, 1000, 1024, &ck, 0, &r), 384);
+    CHECK_EQ(ck, 896);
+    CHECK_EQ(sp.sch.plan_chunk(896, 1000, 1024, &ck, 0, &r), 104);
+    CHECK_EQ(ck, -1);
 }
 
 /* The history's end follows the tail's rule (tail_checkpoint): a prompt inside the first interval
@@ -770,6 +781,125 @@ TEST(interleave_does_not_hold_the_rest_after_a_history_end) {
          * last at the history's end, and its rest in the very next step. */
         CHECK_EQ(shape, std::string(named ? "CDDCDDCCDD" : "CDDCDDCDDC"));
     }
+}
+
+/* A chat prompt whose generation prompt straddles an interval boundary (history_end < k*I <= n_target)
+ * must neither split nor snapshot at k*I past history_end, and must not arm --prefill-interleave
+ * before the remainder of the generation prompt. */
+TEST(generation_prompt_straddling_interval_does_not_snapshot_past_history_end) {
+    int64_t ck = -1;
+    Request r;
+
+    /* n_target = 1024, history_end = 990 (span=1): snapshots at 960, no snapshot at 1024. */
+    Fixture f;
+    f.build();                            /* interval 256, quantum 64, budget 512 */
+    CHECK_OK(f.start());
+    r.history_end = 990;
+    CHECK_EQ(f.sch.plan_chunk(768, 1024, 512, &ck, 0, &r), 192);
+    CHECK_EQ(ck, 960);
+    CHECK_EQ(f.sch.plan_chunk(960, 1024, 512, &ck, 0, &r), 64);
+    CHECK_EQ(ck, -1);
+
+    /* Same with span=2 and ckpt_inside_=true: in-step snapshot at 960, no snapshot at 1024. */
+    Fixture s;
+    s.build();
+    s.cfg.prefill_span = 2;
+    CHECK_OK(s.start());
+    s.sch.set_ckpt_inside(true);
+    CHECK_EQ(s.sch.plan_chunk(512, 1024, 512, &ck, 0, &r), 512);
+    CHECK_EQ(ck, 960);
+
+    /* n_target = 1040, history_end = 1010: [768, 960) snapshots at 960, [960, 1040) runs to end
+     * in one chunk with no split or snapshot at 1024. */
+    r.history_end = 1010;
+    CHECK_EQ(f.sch.plan_chunk(768, 1040, 512, &ck, 0, &r), 192);
+    CHECK_EQ(ck, 960);
+    CHECK_EQ(f.sch.plan_chunk(960, 1040, 512, &ck, 0, &r), 80);
+    CHECK_EQ(ck, -1);
+
+    /* Under --prefill-interleave, the remainder [960, 1040) runs in the very next step without
+     * hold and commits no snapshot at 1024. */
+    {
+        Fixture il;
+        il.build();                       /* interval 256, quantum 64 */
+        il.cfg.prefill_interleave = 2;
+        CHECK_OK(il.start());
+        il.submit(100, 512);
+        CHECK(il.sch.step() != nullptr);
+        il.commit_plain(11);
+        auto chat = il.request(1040, 4);
+        chat->history_end = 1010;
+        const uint64_t p = chat->id;
+        REQUIRE(il.add(std::move(chat)) != 0);
+        std::string shape;
+        for (int k = 0; k < 12; ++k) {
+            if (!il.sch.step()) break;
+            bool chunk = false;
+            for (const StepEntry& e : il.sch.plan().e) if (e.seq == p && e.is_prefill) chunk = true;
+            shape += chunk ? 'C' : 'D';
+            il.commit_plain(12);
+        }
+        CHECK_EQ(shape, std::string("CDDCDDCDDCCD"));
+        const std::vector<int64_t> want = { 256, 512, 768, 960 };
+        CHECK(il.pc.committed == want);
+    }
+
+    /* Short prompt straddling the first interval runs in one chunk with no snapshot. */
+    r.history_end = 250;
+    CHECK_EQ(f.sch.plan_chunk(0, 270, 512, &ck, 0, &r), 270);
+    CHECK_EQ(ck, -1);
+
+    Fixture g;
+    g.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048);
+    g.cfg.checkpoint_interval = 1024;
+    CHECK_OK(g.start());
+    r.history_end = 1020;
+    CHECK_EQ(g.sch.plan_chunk(0, 1030, 2048, &ck, 0, &r), 1030);
+    CHECK_EQ(ck, -1);
+}
+
+/* A preempted chat request re-prefilling prompt ++ output has non-empty output: plan_chunk must
+ * not cut at history_end and --prefill-interleave must still hold after a chunk landing on
+ * history_end / Q * Q. */
+TEST(preempted_chat_request_ignores_history_end_on_reprefill) {
+    Fixture f;
+    f.build();                            /* interval 256, quantum 64, budget 512 */
+    CHECK_OK(f.start());
+    Request r;
+    r.history_end = 950;
+    r.output = { 1, 2, 3 };
+
+    int64_t ck = -1;
+    /* Takes the ordinary tail snapshot at 960 instead of cutting at history_end's 896. */
+    CHECK_EQ(f.sch.plan_chunk(768, 1003, 512, &ck, 0, &r), 192);
+    CHECK_EQ(ck, 960);
+    /* Does not suppress interval boundaries past history_end when re-prefilling prompt ++ output. */
+    CHECK_EQ(f.sch.plan_chunk(768, 1040, 512, &ck, 0, &r), 256);
+    CHECK_EQ(ck, 1024);
+
+    /* Under --prefill-interleave, a re-prefill chunk landing on history_end / Q * Q still holds. */
+    Fixture il;
+    il.build();                           /* interval 256, quantum 64 */
+    il.cfg.prefill_interleave = 2;
+    CHECK_OK(il.start());
+    il.submit(100, 512);
+    CHECK(il.sch.step() != nullptr);
+    il.commit_plain(11);
+    auto chat = il.request(600, 256);
+    chat->history_end = 520;              /* 520 / 64 * 64 == 512, an interval boundary */
+    chat->output.assign(200, 7);          /* re-prefilling 600 + 200 = 800 tokens */
+    const uint64_t p = chat->id;
+    REQUIRE(il.add(std::move(chat)) != 0);
+    std::string shape;
+    for (int k = 0; k < 10; ++k) {
+        if (!il.sch.step()) break;
+        bool chunk = false;
+        for (const StepEntry& e : il.sch.plan().e) if (e.seq == p && e.is_prefill) chunk = true;
+        shape += chunk ? 'C' : 'D';
+        il.commit_plain(12);
+    }
+    /* [0,256) C D D, [256,512) C D D (still holds at 512!), [512,768) C D D, [768,800) C. */
+    CHECK_EQ(shape, std::string("CDDCDDCDDC"));
 }
 
 /* The next turn of a conversation renders the same history and replaces the generation prompt
