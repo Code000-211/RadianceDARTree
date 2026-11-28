@@ -39,12 +39,14 @@ if(RAD_BUILD_TESTS)
   # same checks to the exl3 libraries beside the tree's own, in hierarchy order, and exits nonzero
   # on any of them. No card is needed: it only reads the static schema tables. Libraries defined
   # later in the configure (plugin/exl3i) are taken by TARGET_EXISTS, which is evaluated once every
-  # directory has been read.
+  # directory has been read. A library left out of this build (exl3r4d and exl3i on a target they
+  # do not serve) is dropped from the list, not passed as an empty path rad-schemas cannot open.
   set(_exl3_libs)
   foreach(_lib libr4d exl3r4d exl3i libavx libref exl3ref)
     list(APPEND _exl3_libs "$<$<TARGET_EXISTS:${_lib}>:${RAD_PLUGIN_OUT}/kernels/${_lib}.so>")
   endforeach()
-  add_test(NAME exl3_schemas_agree COMMAND rad-schemas ${_exl3_libs} COMMAND_EXPAND_LISTS)
+  add_test(NAME exl3_schemas_agree COMMAND rad-schemas "$<FILTER:${_exl3_libs},EXCLUDE,^$>"
+           COMMAND_EXPAND_LISTS)
   set_tests_properties(exl3_schemas_agree PROPERTIES LABELS "host;unit"
                        ENVIRONMENT "ROCR_VISIBLE_DEVICES=99")
 endif()
