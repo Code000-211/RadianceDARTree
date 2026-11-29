@@ -140,6 +140,8 @@ static const RadOperandSpec oHcProject[] = { INOUT("h"), OPD("v"), OPD("on") };
 static const RadOperandSpec oHcEnter[] = { OPD("x"), OUT("h") };
 static const RadOperandSpec oHcWrite[] = { OPD("y"), OPD("inj"), INOUT("h") };
 static const RadParamSpec pMhcPre[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
+    P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype") };
+static const RadParamSpec pMhcMix[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
     P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_STR("dtype") };
 static const RadOperandSpec oMhcPre[] = { OPD("h"), WGT("fn"), WGT("scale"), WGT("base"),
     OUT("x"), OUT("post"), OUT("comb") };
@@ -147,7 +149,8 @@ static const RadParamSpec pMhcPrePartial[] = { P_INT("M"), P_INT("n"), P_INT("hc
     P_INT("chunk"), P_INT("first"), P_INT("chunks"), P_STR("dtype") };
 static const RadOperandSpec oMhcPrePartial[] = { OPD("h"), WGT("fn"), OUT("part") };
 static const RadParamSpec pMhcPreFinish[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
-    P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_INT("chunk"), P_STR("dtype") };
+    P_INT("iterations"), P_F64("eps"), P_F64("hc_eps"), P_INT("chunk"),
+    P_INTO("eps_outside"), P_STR("dtype") };
 static const RadOperandSpec oMhcPreFinish[] = { OPD("part"), OPD("h"), WGT("scale"), WGT("base"),
     OUT("x"), OUT("post"), OUT("comb") };
 static const RadOperandSpec oMhcPost[] = { OPD("x"), OPD("h"), OPD("post"), OPD("comb"),
@@ -156,6 +159,10 @@ static const RadOperandSpec oMhcContract[] = { OPD("h"), OUT("x") };
 static const RadOperandSpec oMhcMix[] = { OPD("h"), WGT("fn"), WGT("scale"), WGT("base"),
     OUT("pre"), OUT("post"), OUT("comb") };
 static const RadOperandSpec oMhcCollapse[] = { OPD("h"), OPD("pre"), OUT("x") };
+static const RadParamSpec pMhcHead[] = { P_INT("M"), P_INT("n"), P_INT("hc"),
+    P_F64("eps"), P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype") };
+static const RadOperandSpec oMhcHead[] = { OPD("h"), WGT("fn"), WGT("scale"), WGT("base"),
+    OUT("x") };
 static const RadParamSpec pKdaUpdate[] = { P_INT("M"), P_INT("heads"), P_INT("head_k"),
     P_INT("head_v"), P_F64("lower_bound"), P_F64("scale"), P_F64("l2_eps"),
     P_STR("mode"), P_STR("dtype"), P_STRO("state_form") };
@@ -231,10 +238,33 @@ static const RadParamSpec pDsaPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"),
 /* `kv_dtype`: the latent cache's dtype when it is not the query's (fp8_e4m3, at descale 1). */
 static const RadParamSpec pMlaAttn[] = { P_INT("M"), P_INT("latent_dim"), P_INT("heads"),
     P_INT("blocks"), P_INT("block_size"), P_F64("scale"), P_STR("dtype"), P_STRO("kv_dtype") };
-static const RadParamSpec pMlaProject[] = { P_INT("M"), P_INT("heads"), P_INT("head_dim"),
-    P_INT("latent_dim"), P_STR("mode"), P_STR("dtype") };
-static const RadOperandSpec oMlaAttn[] = { OPD("q"), OPD("kv"), OPD("bt"), OPD("length"),
-    OUT("out") };
+static const RadParamSpec pMlaProject[] = { P_INT("M"),          P_INT("heads"), P_INT("head_dim"),
+    P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype"),
+    P_INTO("w_stride"),  P_INTO("w_offset") };
+static const RadParamSpec pDsaIndexStore[] = { P_INT("M"), P_INT("n"), P_INT("block_size") };
+static const RadOperandSpec oDsaIndexStore[] = {
+    OPD("k"), OPD("k_scale"), OPD("slot_mapping"), INOUT("cache")
+};
+static const RadParamSpec pDsaTokenScore[] = { P_INT("M"),      P_INT("n"),          P_INT("heads"),
+                                               P_INT("window"), P_INT("block_size"), P_INT("seqs"),
+                                               P_STR("dtype"),  P_INTO("row_part") };
+static const RadOperandSpec oDsaTokenScore[] = {
+    OPD("q"), OPD("q_scale"), OPD("gate"), OPD("cache"), OPD("bt"), OPD("positions"), OPD("cu"),
+    OUT("score"), OUT_O("cu_part")
+};
+static const RadParamSpec pDsaTokenSelect[] = { P_INT("M"), P_INT("topk"), P_INT("window"),
+                                                P_INT("block_size"), P_INT("seqs") };
+static const RadOperandSpec oDsaTokenSelect[] = {
+    OPD_O("scores"), OPD("kv_bt"), OPD("positions"), OPD("cu_seqlens"), OUT("slots"), OUT("length")
+};
+static const RadParamSpec pMlaAttnSparse[] = { P_INT("M"),          P_INT("heads"),
+                                               P_INT("latent_dim"), P_INT("rope_dim"),
+                                               P_INT("block_size"), P_F64("scale"),
+                                               P_STR("dtype"),      P_STRO("kv_dtype") };
+static const RadOperandSpec oMlaAttnSparse[] = {
+    OPD("q"), OPD_O("q_rope"), OPD("kv"), OPD("slots"), OPD("length"), WGT_O("sinks"), OUT("out")
+};
+static const RadOperandSpec oMlaAttn[] = { OPD("q"), OPD("kv"), OPD("bt"), OPD("length"), OUT("out") };
 static const RadParamSpec pMlaAttnPaged[] = { P_INT("M"), P_INT("heads"), P_INT("latent_dim"),
     P_INT("rope_dim"), P_INT("block_size"), P_F64("scale"), P_STR("dtype") };
 static const RadOperandSpec oMlaAttnPaged[] = { OPD("q"), OPD_O("q_rope"), OPD("kv"),
@@ -256,6 +286,10 @@ static const RadParamSpec pRouterScored[] = { P_INT("M"), P_INT("n_expert"), P_I
  * don't. */
 static const RadOperandSpec oRouterScoredVL[] = { OPD("logits"), WGT("bias"), WGT("bias_vl"),
                                                   OPD("mask"), OUT("ids"), OUT("weights") };
+static const RadParamSpec pRouterErnie[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
+    P_INT("norm"), P_STR("dtype") };
+static const RadOperandSpec oRouterErnie[] = { OPD("logits"), WGT("bias"), WGT("scale"),
+    OUT("ids"), OUT("weights") };
 static const RadParamSpec pRouterSigmoidGroup[] = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"),
     P_INT("n_group"), P_INT("topk_group"), P_INT("norm"), P_F64("route_scale"), P_STR("dtype") };
 static const RadParamSpec pMnD[] = { P_INT("M"), P_INT("n"), P_STR("dtype") };
@@ -270,6 +304,7 @@ static const RadParamSpec pMulWeight[] = { P_INT("M"), P_INT("n"), P_STR("dtype"
 static const RadParamSpec pMnCap[] = { P_INT("M"), P_INT("n"), P_F64("cap"), P_STR("dtype") };
 static const RadOperandSpec oBinary[]  = { OPD("a"), OPD("b"), OUT("y") };
 static const RadOperandSpec oGateUp[]  = { OPD("gate_up"), OUT("y") };
+static const RadOperandSpec oMultimax[] = { OPD("x"), WGT("r"), WGT("t"), OUT("y") };
 static const RadOperandSpec oMulWeight[] = { OPD("x"), WGT("w"), OUT("y") };
 static const RadParamSpec pActMul[] = { P_INT("M"), P_INT("n"), P_STR("act"), P_STR("dtype") };
 /* `M` is the step's token count and bands the op; the segment count is cu_seqlens' length. */
@@ -330,6 +365,8 @@ static const RadParamSpec pCast[] = { P_INT("M"), P_INT("n"), P_STR("from"), P_S
 
 /* ---- quantisation and rotation ------------------------------------------------------------ */
 static const RadParamSpec pQuant[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype") };
+static const RadParamSpec pQuantFp8[] = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
+                                          P_INTO("ue8m0") };
 /* gram_accum's: `upper` 1 accumulates only k2 >= k1, the half a reader of a symmetric H needs. */
 static const RadParamSpec pGram[]  = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
                                       P_INTO("upper") };
@@ -417,6 +454,8 @@ static const RadOperandSpec oDequant[] = { OPD("q"), OPD("scale"), OUT("y") };
 
 /* ---- gemm --------------------------------------------------------------------------------- */
 static const RadParamSpec pGemm[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype") };
+static const RadParamSpec pGemmNtF32[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
+                                           P_STRO("w_dtype") };
 static const RadOperandSpec oGemm[]     = { OPD("a"), WGT("b"), OUT("y") };
 /* The bias form carries an optional epilogue: an activation of the biased product, then a residual
  * add, each rounded to the output dtype as separate tensors would be. */
@@ -560,7 +599,33 @@ static const RadParamSpec pRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_he
                                       P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
                                       P_STRO("ladder"), P_F64O("llama3_factor"),
                                       P_F64O("llama3_low"), P_F64O("llama3_high"),
-                                      P_F64O("llama3_orig") };
+                                      P_F64O("llama3_orig"), P_INTO("rotary_offset"),
+                                      P_INTO("inverse") };
+
+static const RadParamSpec pVhaPostmix[] = {
+    P_INT("M"), P_INT("heads"), P_INT("head_dim"), P_INT("rank"), P_STR("dtype"),
+};
+static const RadOperandSpec oVhaPostmix[] = {
+    OPD("x"), WGT("u"), WGT("v"), OUT("out"),
+};
+
+static const RadParamSpec pHcaCompress[] = {
+    P_INT("M"), P_INT("n"), P_INT("ratio"), P_INT("rotary_dim"), P_INTO("rotary_offset"),
+    P_INTO("block_size"), P_F64("eps"), P_F64("theta"), P_F64O("scale"), P_STR("dtype"),
+    P_F64O("yarn_factor"), P_F64O("yarn_low"), P_F64O("yarn_high"), P_F64O("yarn_magnitude"),
+};
+static const RadOperandSpec oHcaCompress[] = {
+    OPD("kg"), WGT("ape"), WGT("w"), OPD_O("page"), OPD("pos"), OUT("out"),
+};
+
+static const RadParamSpec pHcaAttn[] = {
+    P_INT("M"), P_INT("heads"), P_INT("latent_dim"), P_INT("ratio"), P_INT("window"),
+    P_INT("block_size"), P_F64("scale"), P_STR("dtype"), P_INTO("anchor"),
+};
+static const RadOperandSpec oHcaAttn[] = {
+    OPD("q"), OPD_O("comp_kv"), OPD_O("comp_bt"), OPD("raw_kv"), OPD("raw_bt"), OPD_O("raw_used"),
+    OPD("positions"), OPD("cu_seqlens"), WGT("sinks"), OUT("out"),
+};
 static const RadOperandSpec oRope[] = { INOUT("qkv"), OPD("positions") };
 
 static const RadParamSpec pPositionScale[] = { P_INT("M"), P_INT("n"), P_INT("original"),
@@ -1439,7 +1504,7 @@ static const RadOpSchema kSchemas[] = {
   "out must not alias h. No normalization of the residual stream." },
 { "mhc_contract", ARR(pHcWrite), ARR(oMhcContract),
   "x[i] = mean over hc streams h[stream,i], rounded once to dtype." },
-{ "mhc_mix", ARR(pMhcPre), ARR(oMhcMix),
+{ "mhc_mix", ARR(pMhcMix), ARR(oMhcMix),
   "mhc_pre without the collapse: the same RMS-scaled projection, gates and Sinkhorn mixing, with "
   "the pre gates written to `pre` (f32 [M, hc]) instead of collapsing h. For models that collapse "
   "a sublayer's input with gates an earlier sublayer computed (DeepSeek-V4.1); mhc_collapse "
@@ -1447,6 +1512,9 @@ static const RadOpSchema kSchemas[] = {
 { "mhc_collapse", ARR(pHcWrite), ARR(oMhcCollapse),
   "x[i] = sum over hc streams of pre[stream] * h[stream, i], accumulated in f32 and rounded once "
   "to dtype. pre is f32 [M, hc]; with every pre 1/hc it is mhc_contract." },
+{ "mhc_head", ARR(pMhcHead), ARR(oMhcHead),
+  "Learned mHC stream contraction: RMS-scaled projection of hc*n residual (`eps_outside` 1 puts "
+  "eps outside sqrt by default), sigmoid gate + hc_eps, weighted sum over hc streams." },
 { "kda_update", ARR(pKdaUpdate), ARR(oKdaUpdate),
   "L2-normalized KDA: per-channel decay exp(lower_bound*sigmoid(exp(A_log)*(a+dt_bias))), "
   "beta=sigmoid(b), S*=decay; S+=beta*(v-S*k)*k; o=scale*S*q. State is f32 [slot,heads,V,K]. "
@@ -1656,9 +1724,33 @@ static const RadOpSchema kSchemas[] = {
   "Dense causal latent attention over a paged cache whose token row is the latent then the rotated "
   "key part: score = scale * (q . latent + q_rope . rope), value = the latent; sequences as in "
   "attn_paged. With `gate`, out = bf16(bf16(out) * bf16(sigmoid(gate[head])))." },
+{ "vha_postmix", ARR(pVhaPostmix), ARR(oVhaPostmix),
+  "ERNIE-5.5 low-rank value-head post-attention mixing: out[m, i, d] = sum_j bf16(I[i, j] + "
+  "v[i] . u[j]) * x[m, j, d] accumulated in f32." },
+{ "hca_compress", ARR(pHcaCompress), ARR(oHcaCompress),
+  "ERNIE-5.5 HCA KV block compressor: per-block channel softmax pooling over `ratio` keys with "
+  "position bias `ape`, bf16 RMSNorm with gain `w`, and GPT-J YaRN RoPE on [rotary_offset, "
+  "rotary_offset + rotary_dim) at block position `pos`." },
+{ "hca_attn", ARR(pHcaAttn), ARR(oHcaAttn),
+  "ERNIE-5.5 HCA causal latent MQA over compressed block pages union raw sliding window with a "
+  "per-head softmax denominator sink. Without `raw_used`, raw token t of sequence s is at "
+  "raw_bt[s][t / block_size]; with it (the window group's seqused, i32 [S]) the table starts at "
+  "first = positions[cu[s]] + (cu[s+1] - cu[s]) - raw_used[s], token t is at "
+  "raw_bt[s][(t - first) / block_size], and the window is clamped to [first, first + "
+  "cols * block_size). `ratio` 0 has no compressed entries (comp_kv and comp_bt may then be "
+  "absent). With `anchor` 1 every row of a sequence sees its first row's window and the keys up to "
+  "its last row: compressed blocks j < (a + 1) / ratio and raw tokens a - window < t <= e, a and e "
+  "the positions of its first and last rows (a block drafter's non-causal block)." },
 { "mla_project", ARR(pMlaProject), ARR(oGemm),
-  "Per-head query absorption or value expansion through the shared "
-  "[head,(K|V),latent] BF16 matrix." },
+  "Per-head query absorption or value expansion through the shared [head,(K|V),latent] BF16 matrix." },
+{ "dsa_index_store", ARR(pDsaIndexStore), ARR(oDsaIndexStore),
+  "Scatter per-token FP8 indexer keys and F32 scales into paged U8 cache blocks." },
+{ "dsa_token_score", ARR(pDsaTokenScore), ARR(oDsaTokenScore),
+  "Score causal remote indexer tokens via multi-head FP8 WMMA with ReLU and per-head gates." },
+{ "dsa_token_select", ARR(pDsaTokenSelect), ARR(oDsaTokenSelect),
+  "Deterministic top-topk remote token selection union local sliding window to physical slots." },
+{ "mla_attn_sparse", ARR(pMlaAttnSparse), ARR(oMlaAttnSparse),
+  "Sparse causal absorbed MLA MQA over physical KV slots with optional RoPE and sink offset." },
 { "dsa_score", ARR(pDsaScore), ARR(oDsaScore),
   "Per-head ReLU of FP8 dot products, then signed head gates and scales; invalid "
   "history is -inf." },
@@ -1688,6 +1780,9 @@ static const RadOpSchema kSchemas[] = {
   "rank issues where it computes nothing and a reader downstream -- an all-reduce, a residual -- "
   "still expects a defined buffer." },
 { "logit_softcap", ARR(pMnCap), ARR(oUnary), "y = cap * tanh(x / cap); the final-logit softcap." },
+{ "multimax", ARR(pMnD), ARR(oMultimax),
+  "ERNIE-5.5 piecewise polynomial logit activation: "
+  "x + t0*ReLU(r0 - x) + t1*ReLU(x - r1) + t2*ReLU(r2 - x)^2 + t3*ReLU(x - r3)^2." },
 { "scale", ARR(pMnD), ARR(oScale),
   "y = x * s, s a [1] weight broadcast over every element; the per-tensor scalar "
   "(per-layer scalar, "
@@ -1768,7 +1863,7 @@ static const RadOpSchema kSchemas[] = {
   "activation of the i8a8 GEMMs." },
 /* Not one of docs/OPS.md's original ops: ref adopts the schema libr4d/r4d_rows.cpp fixed, and
  * implements it so the production fp8 activation format has an oracle. */
-{ "quant_act_fp8", ARR(pQuant), ARR(oQuantFp8),
+{ "quant_act_fp8", ARR(pQuantFp8), ARR(oQuantFp8),
   "Symmetric E4M3 per group of `group` contiguous elements: scale = amax / 448 (a DEQUANT "
   "multiplier, the same sense as a checkpoint's weight_scale_inv), q = clamp(x / scale, +-448), "
   "scale shaped [M, ceil(n/group)] in f32. An all-zero group gets scale 1, not scale 0: the GEMM "
@@ -1849,9 +1944,8 @@ static const RadOpSchema kSchemas[] = {
   "y = q * scale, the inverse of quant_act_i8g. It does NOT undo a rotation." },
 
 { "gemm_nt", ARR(pGemm), ARR(oGemm), "y[M,N] = a[M,K] @ b[N,K]^T, f32 accumulate." },
-{ "gemm_nt_f32", ARR(pGemm), ARR(oGemm),
-  "BF16 activations times F32 weights, F32 accumulation and output; preserves routing and index "
-  "gate precision." },
+{ "gemm_nt_f32", ARR(pGemmNtF32), ARR(oGemm),
+  "BF16 activations times F32 or BF16 weights, F32 accumulation and output; preserves routing and index gate precision." },
 { "gemm_nt_bias", ARR(pGemmBias), ARR(oGemmBias),
   "gemm_nt with a per-column bias added in f32, rounded to y's dtype; then, optionally, `act` of "
   "that (\"gelu\" exact, \"gelu_tanh\" the tanh approximation, \"none\"), rounded; then `res` "
@@ -2092,6 +2186,8 @@ static const RadOpSchema kSchemas[] = {
 { "router_scored_topk_vl", ARR(pRouterScored), ARR(oRouterScoredVL),
   "router_scored_topk with two correction biases: rows with mask 1 (an image span) select by "
   "score + bias_vl, other rows by score + bias; weights are the unbiased scores either way." },
+{ "router_ernie_topk", ARR(pRouterErnie), ARR(oRouterErnie),
+  "ERNIE-5.5 dual-sigmoid split-feature routing with correction bias, normalization, and per-expert F32 scales." },
 { "router_topk", ARR(pRouter), ARR(oRouter),
   "Softmax over ALL n_expert logits, then the top_k by probability with ties to the lower expert "
   "id, then -- if `norm` -- renormalise the kept weights to sum to one." },
@@ -2666,6 +2762,7 @@ static bool ref_readable(uint32_t dt) {
         case RAD_F32: case RAD_F16: case RAD_BF16: case RAD_F8E4M3: case RAD_F8E5M2:
         case RAD_I8: case RAD_U8: case RAD_BOOL: case RAD_I16: case RAD_U16: case RAD_I32:
         case RAD_U32: case RAD_I64: case RAD_I4: case RAD_I2: case RAD_FP4E2M1: case RAD_E8M0:
+        case RAD_I4R: case RAD_I6R:   /* the rotated caches' rows: bytes, read through abi/rad_kv_i4r.h */
             return true;
         default:
             return false;
@@ -2676,6 +2773,7 @@ static bool ref_storable(uint32_t dt) {
         case RAD_F32: case RAD_F16: case RAD_BF16: case RAD_F8E4M3: case RAD_F8E5M2:
         case RAD_I8: case RAD_U8: case RAD_BOOL: case RAD_I16: case RAD_U16: case RAD_I32:
         case RAD_U32: case RAD_I64: case RAD_I4: case RAD_I2: case RAD_FP4E2M1:
+        case RAD_I4R: case RAD_I6R:
             return true;
         default:
             return false;
@@ -2877,6 +2975,8 @@ SIMPLE("ref_mhc_mix", "mhc_mix", "norm",
 SIMPLE("ref_mhc_collapse", "mhc_collapse", "norm",
        "manifold residual streams collapsed by given gates", DT_FLOAT,
        ref_mhc_collapse),
+SIMPLE("ref_mhc_head", "mhc_head", "norm", "learned mHC contraction of manifold residual streams",
+       DT_FLOAT, ref_mhc_head),
 SIMPLE("ref_kda_update", "kda_update", "gdn",
        "bounded per-channel delta recurrence and candidate rollback", DT_FLOAT,
        ref_kda_update),
@@ -2947,10 +3047,28 @@ SIMPLE("ref_gemm_nt_f32", "gemm_nt_f32", "gemm", "F32 routing projection", DT_FL
 SIMPLE("ref_mla_attn_paged", "mla_attn_paged", "attn",
        "dense paged latent attention with a rotary part",
        DT_FLOAT, ref_mla_attn_paged),
+SIMPLE("ref_vha_postmix", "vha_postmix", "attn", "low-rank value-head post-attention mix",
+       DT_FLOAT, ref_vha_postmix),
+SIMPLE("ref_hca_compress", "hca_compress", "attn", "HCA KV block compressor",
+       DT_FLOAT, ref_hca_compress),
+SIMPLE("ref_hca_attn", "hca_attn", "attn", "HCA causal latent MQA over compressed blocks and raw window",
+       DT_FLOAT, ref_hca_attn),
 SIMPLE("ref_swiglu_step", "swiglu_step", "elem", "SwiGLU clipped after the SiLU", DT_FLOAT,
        ref_swiglu_step),
 SIMPLE("ref_mla_project", "mla_project", "attn", "absorbed MLA projections", DT_FLOAT,
        ref_mla_project),
+SIMPLE("ref_dsa_index_store", "dsa_index_store", "attn",
+       "scatter FP8 indexer keys and F32 scales into paged U8 cache", DT_ANY,
+       ref_dsa_index_store),
+SIMPLE("ref_dsa_token_score", "dsa_token_score", "attn",
+       "multi-head FP8 causal remote indexer scoring", DT_ANY,
+       ref_dsa_token_score),
+SIMPLE("ref_dsa_token_select", "dsa_token_select", "attn",
+       "deterministic top-topk remote token selection union window", DT_ANY,
+       ref_dsa_token_select),
+SIMPLE("ref_mla_attn_sparse", "mla_attn_sparse", "attn",
+       "sparse causal absorbed MLA attention over physical KV slots", DT_FLOAT,
+       ref_mla_attn_sparse),
 SIMPLE("ref_swiglu_clamped", "swiglu_clamped", "elem", "asymmetrically clipped SwiGLU", DT_FLOAT,
        ref_swiglu_clamped),
 SIMPLE("ref_silu_mul", "silu_mul", "elem", "silu-gated product over a fused gate_up", DT_FLOAT,
@@ -3003,6 +3121,8 @@ SIMPLE("ref_gelu_mul", "gelu_mul", "elem",
        ref_gelu_mul),
 SIMPLE("ref_logit_softcap", "logit_softcap", "elem", "final-logit softcap: cap * tanh(x / cap)",
        DT_FLOAT, ref_logit_softcap),
+SIMPLE("ref_multimax", "multimax", "elem", "ERNIE-5.5 piecewise polynomial logit activation",
+       DT_FLOAT, ref_multimax),
 SIMPLE("ref_scale", "scale", "elem", "per-tensor scalar scale: y = x * s (s a [1] weight)",
        DT_FLOAT, ref_scale),
 SIMPLE("ref_ngram_ids", "ngram_ids", "vocab", "hashed n-gram row ids for PLE", DT_ANY,
@@ -3185,6 +3305,8 @@ SIMPLE("ref_router_scored_topk", "router_scored_topk", "moe",
 SIMPLE("ref_router_scored_topk_vl", "router_scored_topk_vl", "moe",
        "correction-bias routing with a second bias for image-span rows", DT_FLOAT,
        ref_router_scored_topk_vl),
+SIMPLE("ref_router_ernie_topk", "router_ernie_topk", "moe",
+       "ERNIE-5.5 dual-sigmoid split-feature routing", DT_FLOAT, ref_router_ernie_topk),
 SIMPLE("ref_router_topk", "router_topk", "moe", "softmax then exact top-k routing", DT_FLOAT,
        ref_router_topk),
 SIMPLE("ref_moe_scatter", "moe_scatter", "moe", "stable counting sort of routing slots by expert",

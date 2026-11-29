@@ -29,7 +29,7 @@ specification; this document says where multi-model serving changes it.
 | Shared cards | Concurrent queues: measured against time-sliced steps, which lost everywhere and were removed (§9). |
 | Load wait | Requests wait up to a timeout, then 503; streaming clients get SSE keepalive comments meanwhile (§8.2). |
 | Adapters | Addressed as `base:adapter` (§5.3). |
-| Groups | `together` and `exclusive` co-residency rules (§8.5). |
+| Groups and pools | `together` and `exclusive` co-residency rules; virtual ids that route among pool members (§8.5). |
 | Hardware | Discrete multi-card hosts (two R9700 on the test host, §13), unified-memory APUs (gfx1151), and arbitrary public machines. |
 
 ---
@@ -182,6 +182,10 @@ models:
     max-num-seqs: 64
     cards: [1]             # only ever on card 1, e.g. to keep it off the card that drives a display
 
+  coding:                    # not a model: a virtual id (§8.5), reachable as coding or assist
+    pool: [flashnext, qwen]  # tried in order; the first resident member answers
+    aliases: [assist]        # none resident: asks the first one failure does not hold, and waits
+
 groups:
   rag: { together: [qwen, embed] }          # load embed whenever qwen loads, and the reverse
   big: { exclusive: [flashnext, flux] }     # never resident at the same time
@@ -203,7 +207,7 @@ scheduler:
 | `cards:` | `all` or a list of card indices. A fleet serves one card architecture: the first card listed (here, else by the first model that lists `cards`) chooses it, so a machine whose card 0 is an RDNA3 card serves on its RDNA4 cards when those are listed; `all` is the discrete cards of card 0's architecture |
 | `memory:` | `gpu-headroom-mib`, `gpu-memory-mib` (per card), `card-headroom-mib` (`{CARD: MiB}`, a card's own reserve), `host-mib`, `host-headroom-mib`, `disk-tier`, `pinned-numa-node`, `queue-reserve` (1-24, default 8: the HW queues a card keeps ready, §7.1) |
 | `scheduler:` | `load-timeout`, `drain-timeout`, `swap-hold`, `keepalive`, `stuck-exit`, `warm-up` |
-| `defaults:` / `models.<name>:` | every per-model flag: model source, TP, placement, KV, scheduler, spec decode, LoRA, request defaults and limits, media limits, offline modes, debug; plus the fleet keys `aliases`, `priority`, `pin`, `ttl`, `flex`, `park`, `cards` |
+| `defaults:` / `models.<name>:` | every per-model flag: model source, TP, placement, KV, scheduler, spec decode, LoRA, request defaults and limits, media limits, offline modes, debug; plus the fleet keys `aliases`, `priority`, `pin`, `ttl`, `flex`, `park`, `cards`. An entry may instead carry `pool` and no model source (a virtual id, §8.5): it then takes only `aliases` beside it, and `pool` may not appear in `defaults:` |
 | `groups:` | `together` / `exclusive` lists |
 
 A key at the wrong level is refused with the level it belongs to. An unknown key is refused with
@@ -247,7 +251,8 @@ the front borrows while the model is loaded.
 1. The router reads the body's `model` before any parsing; multipart bodies (transcriptions) read the
    form field. The parsers then run against that model's `ModelFront`.
 2. `model` resolves through names and aliases. A request without `model` goes to the model named
-   `default` (by name or alias); with no such model it is refused.
+   `default` (by name or alias); with no such model it is refused. A virtual id (§8.5) resolves to
+   the member it currently routes to.
 3. A modality route checks the resolved model serves that modality (an image request to a text model
    is a 400 naming what the model serves), so `/v1/images/generations` with no `model` resolves to
    the only image model when there is exactly one.
@@ -271,13 +276,19 @@ LoRA adapters are addressed `base:adapter`. `/v1/load_lora_adapter` takes `base`
 ### 5.4 Fleet-wide routes
 
 - `/v1/models` lists every entry and alias with `state` (`resident`, `loading`, `closing`, `parked`,
-  `cold`, `failed`), `kind`, `tp`, `cards`, and its adapters as `base:adapter` children.
-  `/admin/fleet` adds `waiting` for a model that waits for room (§8.1).
-- `/health` is the process (200 once the front listens); `/health?model=NAME` is that model.
+  `cold`, `failed`), `kind`, `tp`, `cards`, and its adapters as `base:adapter` children. A virtual
+  id (§8.5) is listed too: its entry keeps the asked id and adds `virtual: true`, `routes_to` and
+  the routed member's `state` in place of the engine fields a real model reports (a `GET` of a
+  virtual id whose member is resident reads that member's own entry, engine fields and all, with
+  the markers added). `/admin/fleet` adds `waiting` for a model that waits for room (§8.1); a
+  virtual id appears there reported through its routed member.
+- `/health` is the process (200 once the front listens); `/health?model=NAME` is that model, and
+  for a virtual id it answers through the routed member with the asked id under `via`.
 - `/metrics` carries a `model` label on every per-model series, plus fleet series: per-card
   committed fixed/flex bytes, parked bytes, loads, parks, evictions and their durations.
 - `/stats`, `/sessions` and the dashboard take `?model=`; the dashboard grows a fleet page.
-- `/admin/models/NAME/{load,park,unload,pin,unpin}`, `/admin/reload`.
+- `/admin/models/NAME/{load,park,unload,pin,unpin}`, `/admin/reload`. The commands address
+  members: a virtual id is refused with its member list (§8.5).
 
 ---
 
@@ -685,11 +696,33 @@ reload that changes it unloads the model, which then loads again on the new list
 or with `cards: all`, a model may use any card of the fleet. On a machine whose cards differ, or
 where one card also drives a display, this keeps a model off the card it should not take.
 
-### 8.5 Groups
+### 8.5 Groups and pools
 
 - `together: [a, b]`: loading one loads the others; parking one parks the others. A request for any
   member waits for all of them.
 - `exclusive: [a, b]`: at most one member is resident; loading one parks the others first.
+- A `models:` entry with `pool: [a, b]` and no `model:` file is a **virtual id**: it configures no
+  engine, and a request naming it routes to a resident pool member, in pool order. The pool is a
+  preference order: while none is resident, the request joins a member already loading, or asks
+  the first member failure does not hold to load, and waits exactly as if that member had been
+  named (§8.2); it re-routes on every wake-up, so a handover is followed rather than waited
+  through. Members keep their own names and their force-load semantics: the virtual id only
+  spares a client that does not care which member answers (a cron, a network service) from
+  starting a handover with every request. When a preferred member returns, traffic migrates back
+  and its conversations prefill again (§7.1): keeping a conversation on the member that warmed
+  its cache is not built.
+- A pool routes; groups couple residency. The two are independent: pool members may sit in any
+  groups, or none. A demand that lands on a member of a `together:` group loads the whole group,
+  exactly as naming that member directly would.
+- A virtual id answers wherever its member does, and the answer names the member: a request that
+  came through the virtual id is served under the member's own name, its adapter tail kept
+  (§5.3), and a refusal names both (`'coding' routes to 'qwen' is ...`). Load, park, unload, pin
+  and unpin name members, never the virtual id (§5.4). Routing happens wherever acquisition
+  happens, so a read that would not wake a model never wakes one.
+- The config check requires the pool to be a non-empty list of real model ids (not aliases, not
+  virtual ids; §4.3). Pooling models declares them interchangeable: the server checks the names,
+  never what the members can do, and a request the answering member cannot serve (a media part
+  for a text-only one) is refused naming what it serves.
 
 The config check refuses contradictions (a pair both together and exclusive, a together group whose
 members cannot fit at once).
@@ -815,6 +848,11 @@ anything. Then, per entry:
   once if pinned);
 - removed: drained and unloaded; its name answers 404;
 - added: registered cold.
+
+Virtual ids (§8.5) follow the file the same way: added or retargeted ones take effect at once,
+removed ones answer 404 (a request already waiting through one drains behind it, to its load
+timeout at the latest, and finishes on the member it reached), and a name may change, in either
+direction, between a model and a virtual id.
 
 `server:` changes other than `log` need a restart and are refused by reload with that reason.
 

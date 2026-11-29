@@ -95,7 +95,15 @@ int64_t weight_bytes(const WeightInfo& w) {
 
 int64_t file_stage_reserve(int64_t widest, bool routed) {
     return (int64_t)RAD_PLACE_FILE_STAGE_SLOTS * widest +
-           (routed ? (int64_t)RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES : 0);
+           (routed ? (int64_t)RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES +
+                         RAD_PLACE_FILE_ZERO_BYTES
+                   : 0);
+}
+
+int64_t file_stage_vram(const WeightFootprint& wf) {
+    return wf.routed && wf.expert_layer_max > 0
+               ? 2 * wf.expert_layer_max + RAD_ALIGN_UNIT
+               : 0;
 }
 
 int64_t expert_vram_floor(const WeightFootprint& wf, int64_t host_room) {

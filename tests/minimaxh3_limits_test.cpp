@@ -79,9 +79,9 @@ MetaKV h3_fixture() {
         .set("transformer.attention_head_dim", "128").set("transformer.ffn_dim", "256")
         .set("vae.latent_channels", "24").set("vae.clip_length", "17").set("vae.token_drop", "3")
         .set("vae.decoder_num_register_tokens", "4").set("vae.decoder_num_layers", "1")
-        .set("vae.block_out_channels", "[128,256,512,512,1024,1024]")
-        .set("vae.spatial_downsample_factors", "[1,2,2,2,2,1]")
-        .set("vae.temporal_downsample_factors", "[1,1,2,2,1,1]")
+        .set("vae.block_out_channels", "[128,256,256,512,512,1024]")
+        .set("vae.spatial_downsample_factors", "[2,2,2,2,1,1]")
+        .set("vae.temporal_downsample_factors", "[1,2,2,1,1,1]")
         .set("audio_vae.latent_channels", "32").set("audio_vae.sampling_rate", "32000")
         .set("audio_vae.decoder_rates", "[2,2,2,2,2,5,5]")
         .set("audio_vae.decoder_kernel_sizes", "[4,4,4,4,4,10,10]")
@@ -358,6 +358,142 @@ TEST(h3_sparse_profiles_issue_the_ops_each_profile_declares) {
                 CHECK_EQ(s.none[i][7], !cs.gated);   // gate
             }
         }
+    }
+}
+
+TEST(h3_audio_encoder_snake_operands_are_host_domain) {
+    // The f32 snake has only a host kernel; a host op handed a VRAM pointer faults the CPU.
+    auto meta = h3_fixture();
+    meta.set("audio_vae.encoder_rates", "[2,4,4,5,5]").set("audio_vae.latent_dim", "2048")
+        .set("audio_vae.encoder_dim", "64").set("audio_vae.num_attention_heads", "8");
+    RadBuilder builder; h3_encodings(builder);
+    builder.encs.push_back({"aenc.mp.weight", rad_enc_plain(RAD_F32)});
+    auto ctx = build_ctx(); ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    int snakes = 0;
+    for (const auto& op : builder.ops) {
+        if (op.op != "snake") continue;
+        ++snakes;
+        for (const auto* list : {&op.reads, &op.writes})
+            for (const rad_buf id : *list) {
+                REQUIRE(id >= 1 && (size_t)id <= builder.bufs.size());   // handles are 1-based
+                const auto& buf = builder.bufs[(size_t)id - 1];
+                CHECK_EQ(buf.d.domain, RAD_DOMAIN_HOST);
+            }
+    }
+    CHECK_EQ(snakes, 5 * 7 + 1);   // a block: three units of two, one closing; plus the last
+}
+
+/* A rotated four-bit DiT needs rotated activation producers on every TP rank;
+ * interpreting its codes in the unrotated W8A8 basis changes the denoiser. */
+TEST(h3_rotated_w4a8_selects_matching_modulation_producers_or_refuses) {
+    auto meta = h3_fixture();
+    auto encoding = rad_enc_affine(RAD_U4, RAD_F16, 1, 128);
+    rad_enc_copy_str(encoding.transform, "fwht128");
+    rad_enc_add_plane(&encoding, "zero", RAD_U8, 1, 128);
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank)
+        for (bool supported : {true, false}) {
+            RadBuilder builder;
+            for (const char* projection : {"attn_qkv", "attn_output", "ffn_gate_up", "ffn_down"})
+                builder.encs.push_back({std::string("dit.blk.0.") + projection + ".weight", encoding});
+            h3_encodings(builder);
+            if (!supported) builder.undeclared.insert("rms_mod_had_quant_i8g");
+            auto ctx = build_ctx(rank, world);
+            ctx.max_tok = 1000000;
+            REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx),
+                       supported ? RAD_OK : RAD_E_UNSUPPORTED);
+            if (!supported) continue;
+            const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+            CHECK(model.a_hm.q8_rot);
+            CHECK(model.a_attn.q8_rot);
+            const auto* attention_quant = builder.op_of(model.dit[0].q_attn.op);
+            REQUIRE(attention_quant);
+            CHECK_EQ(attention_quant->op, std::string("had_quant_act_i8g"));
+            // ffn_down is not fed by a producer (silu only): it quantizes its own input, and for a
+            // rotated weight that quantizer must be the rotating one, read by the rotated GEMM.
+            const auto* down_quant = builder.op_of(model.dit[0].down.op_q);
+            REQUIRE(down_quant);
+            CHECK_EQ(down_quant->op, std::string("had_quant_act_i8g"));
+            const auto* down_gemm = builder.op_of(model.dit[0].down.op);
+            REQUIRE(down_gemm);
+            CHECK_EQ(pstr(down_gemm, "dtype"), std::string("w4a8i8_asym"));
+            int producers = 0;
+            for (const auto& op : builder.ops)
+                producers += op.op == "rms_mod_had_quant_i8g";
+            CHECK(producers > 0);
+        }
+}
+
+/* Reference clips and pictures use the same device encoder graph on every rank. */
+TEST(h3_reference_encoder_issues_complete_device_geometry_on_each_rank) {
+    for (bool same_final_width : {false, true}) {
+        auto meta = h3_fixture();
+        if (same_final_width) meta.set("vae.block_out_channels", "[128,256,256,512,512,512]");
+        for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+            RadBuilder builder;
+            h3_encodings(builder);
+            auto ctx = build_ctx(rank, world); ctx.max_tok = 1000000;
+            REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+            const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+            REQUIRE(model.venc);
+            for (int frames : {1, 17}) {
+                int32_t geometry[25]{};
+                REQUIRE(minimaxh3::venc_geom(frames, 256, 256, geometry));
+                std::vector<float> pixels((size_t)geometry[23] * 256 * 256 * 3);
+                RadVideoGenBatch video{};
+                video.enc_pixels = pixels.data(); video.enc_geom_d = geometry;
+                video.enc_frames = geometry[23]; video.enc_height = video.enc_width = 256;
+                video.enc_kind = frames == 1 ? RAD_ENC_IMAGE : RAD_ENC_VIDEO;
+                video.enc_slot = 1;
+                RadBatch batch{}; batch.gen = RAD_GEN_PASS_VENCODE; batch.vgen_b = &video;
+                RadCtx call; call.b = &builder; call.batch = &batch; call.rank = rank; call.world = world;
+                minimaxh3::step(&call, &batch);
+                CHECK(call.step_fail.empty());
+                for (int level = 0; level < 4; ++level) {
+                    const auto* down = builder.op_of(model.v_lv[(size_t)level].op_dn);
+                    REQUIRE(down);
+                    CHECK_EQ(pint(down, "stride"), 2);
+                    CHECK_EQ(pint(down, "stride_t"), level == 1 || level == 2 ? 2 : 1);
+                    const int geometry_level = level + 1;
+                    const int64_t expected_rows = (int64_t)geometry[3 * geometry_level] *
+                        geometry[3 * geometry_level + 1] * geometry[3 * geometry_level + 2];
+                    bool found = false;
+                    for (const auto& issue : call.issues)
+                        if (issue.op == model.v_lv[(size_t)level].op_dn) {
+                            found = true;
+                            CHECK_EQ(issue.n, expected_rows);
+                        }
+                    CHECK(found);
+                }
+                int convolutions = 0;
+                for (const auto& issue : call.issues) {
+                    const auto* op = builder.op_of(issue.op);
+                    if (!op || op->op != "conv3d_ndhwc") continue;
+                    ++convolutions;
+                    if (pstr(op, "pad") == "down") {
+                        CHECK_EQ(pint(op, "stride"), 2);
+                        CHECK(pint(op, "stride_t") == 1 || pint(op, "stride_t") == 2);
+                    } else {
+                        CHECK_EQ(pint(op, "stride"), 1);
+                        CHECK_EQ(pint(op, "stride_t"), 1);
+                        CHECK_EQ(pstr(op, "pad"), std::string("same"));
+                    }
+                }
+                CHECK(convolutions > 0);
+                CHECK_LINT(builder, &call);
+            }
+        }
+    }
+}
+
+TEST(h3_reference_encoder_refuses_stride_profiles_its_geometry_cannot_serve) {
+    for (bool spatial : {false, true}) {
+        auto meta = h3_fixture();
+        meta.set(spatial ? "vae.spatial_downsample_factors" : "vae.temporal_downsample_factors",
+                 spatial ? "[1,2,2,2,2,1]" : "[1,1,2,2,1,1]");
+        RadBuilder builder; h3_encodings(builder);
+        auto ctx = build_ctx(); ctx.max_tok = 1000000;
+        CHECK_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_E_UNSUPPORTED);
     }
 }
 

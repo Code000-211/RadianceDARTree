@@ -872,6 +872,51 @@ TEST(glm_index_cache_pages_are_sized_by_the_real_pool_consumer) {
     CHECK_EQ(b.program().kv_groups[group].bytes_per_block, (int64_t)(2 * 136));
 }
 
+/* The rotated int4 and int6 caches (kv-cache-dtype i4r, i6r): a token's row in a head is
+ * head_dim + 4 and 1.5 head_dim + 4 bytes, so Qwen3.8-Flash-Next's page at four ranks (4 tokens, one
+ * KV head of 256, 13 layers) is 13 520 and 20 176 bytes, against the int8 cache's 26 832. The host
+ * tier and the streamed mirror copy these pages as bytes, so their entry follows from this figure. */
+TEST(the_rotated_groups_page_at_their_row_bytes_a_token) {
+    Registry reg;
+    REQUIRE_EQ(reg.load_dir(home() + "/kernels", { "libref" }), RAD_OK);
+    const struct { uint32_t dt; const char* name; int64_t row, page; } cases[] = {
+        { RAD_I8, "i8", 516, 26832 }, { RAD_I4R, "i4r", 260, 13520 }, { RAD_I6R, "i6r", 388, 20176 },
+    };
+    for (const auto& c : cases) {
+        Builder b(reg, make_meta(), make_ctx());
+        RadKVGroupDecl kd{};
+        kd.kind = RAD_KV_FULL;
+        kd.dtype = c.dt;
+        kd.n_head_kv = 1;
+        kd.head_dim = 256;
+        const auto group = b.decl_kv_group("kv_attn", &kd);
+        const RadParam params[] = { RAD_RANGE("q_len", 1, 64), RAD_INT("head_dim", 256),
+                                    RAD_INT("gqa", 6), RAD_INT("block_size", 4),
+                                    RAD_INT("causal", 1), RAD_INT("window", 0),
+                                    RAD_STR("q_dtype", "bf16"), RAD_STR("kv_dtype", c.name) };
+        REQUIRE(b.decl_op("attn_paged", params, 8, nullptr, 0));
+        CHECK_EQ(b.kv_block_size(group), 4);
+        CHECK_EQ(b.kv_layer_bytes(group), (int64_t)(4 * c.row));
+        for (int l = 0; l < 13; ++l) CHECK_OK(b.bind_layer_kv(l, group));
+        REQUIRE_EQ(b.finish(), RAD_OK);
+        CHECK_EQ(b.program().kv_groups[group].bytes_per_block, c.page);
+    }
+}
+
+/* A group with no dtype is refused at declare: that is how a plugin's refusal of a
+ * --kv-cache-dtype it does not serve (rad_kv_cache_dtype) arrives. */
+TEST(a_kv_group_with_no_dtype_is_refused) {
+    Registry reg;
+    REQUIRE_EQ(reg.load_dir(home() + "/kernels", { "libref" }), RAD_OK);
+    Builder b(reg, make_meta(), make_ctx());
+    RadKVGroupDecl kd{};
+    kd.kind = RAD_KV_FULL;
+    kd.n_head_kv = 1;
+    kd.head_dim = 256;
+    CHECK(b.decl_kv_group("kv_attn", &kd) == RAD_NULL_HANDLE);
+    CHECK(has(b.errors().back(), "no dtype"));
+}
+
 TEST(a_kv_group_with_no_layers_is_an_error) {
     NEED_PLUGIN(reg)
     Builder b(reg, make_meta(), make_ctx());
@@ -2548,6 +2593,82 @@ TEST(a_unipc_declaration_rejects_unsupported_schedule_combinations) {
     unsupported.sample_rate = 48000;
     unsupported.audio_rate = 100;
     CHECK_EQ(declare(unsupported), RAD_E_INVAL);
+}
+
+/* Only an encoder's auxiliary outputs are kept alive past their declared uses. The main output
+ * stays reusable scratch (its bytes are read back before any trunk pass), so declaring an
+ * encoder does not grow the memory plan of a model without auxiliary outputs. */
+TEST(encoder_main_output_stays_reusable_scratch_while_auxiliary_outputs_are_kept) {
+    NEED_PLUGIN(reg)
+    for (int with_aux = 0; with_aux < 2; ++with_aux) {
+        auto ctx = make_ctx(); ctx.max_enc_patches = 4;
+        Builder b(reg, make_meta(), ctx);
+        RadBufDecl bd{};
+        bd.dtype = RAD_BF16; bd.rank = 2;
+        bd.shape[0] = 4; bd.shape[1] = 8;
+        bd.kind = RAD_BUF_TRANSIENT; bd.domain = RAD_DOMAIN_DEVICE;
+        const rad_buf out = b.decl_buffer("encoded", &bd);
+        const rad_buf aux = b.decl_buffer("auxiliary", &bd);
+        const rad_buf y = b.decl_buffer("trunk", &bd);
+        const rad_weight w = decl_w(b, "w0");
+        rad_op o[3];
+        for (rad_op& h : o) h = decl_gemm(b, w);
+        CHECK_OK(b.op_writes(o[0], &out, 1));
+        CHECK_OK(b.op_writes(o[0], &aux, 1));
+        CHECK_OK(b.op_reads(o[1], &out, 1));
+        CHECK_OK(b.op_writes(o[2], &y, 1));
+        RadEncoderDecl e{};
+        e.name = "vision"; e.modalities = RAD_MM_IMAGE;
+        e.patch_dim = 12; e.merge = 1; e.max_patches = 4;
+        e.n_embd = 8; e.out = out;
+        if (with_aux) { e.n_aux = 1; e.aux_out[0] = aux; }
+        CHECK_OK(b.declare_encoder(&e));
+        CHECK_OK(b.finish());
+        const BufferInfo* bo = b.program().buffer(out);
+        const BufferInfo* ba = b.program().buffer(aux);
+        const BufferInfo* by = b.program().buffer(y);
+        /* Never extended to the end of the program, with or without auxiliary outputs. */
+        CHECK_EQ(bo->last_use, (int32_t)o[1]);
+        if (with_aux) {
+            CHECK_EQ(ba->last_use, (int32_t)o[2]);
+            CHECK(by->arena_offset >= ba->arena_offset + ba->bytes ||
+                  ba->arena_offset >= by->arena_offset + by->bytes);
+        } else {
+            CHECK_EQ(ba->last_use, (int32_t)o[0]);
+        }
+        /* The trunk buffer takes the main output's bytes. */
+        CHECK(by->arena_offset < bo->arena_offset + bo->bytes &&
+              bo->arena_offset < by->arena_offset + by->bytes);
+    }
+}
+
+/* Auxiliary features are plugin-provided handles, so reject invalid counts and storage
+ * before copying the declaration or planning media buffers. */
+TEST(encoder_auxiliary_features_validate_count_storage_and_output_size) {
+    for (int variant = 0; variant < 8; ++variant) {
+        Registry registry;
+        auto ctx = make_ctx(); ctx.max_enc_patches = 4;
+        Builder builder(registry, make_meta(), ctx);
+        RadBufDecl output{};
+        output.dtype = RAD_BF16; output.rank = 2;
+        output.shape[0] = 4; output.shape[1] = 8;
+        output.kind = RAD_BUF_TRANSIENT; output.domain = RAD_DOMAIN_DEVICE;
+        const auto base = builder.decl_buffer("encoded", &output);
+        if (variant == 3) output.dtype = RAD_F32;
+        if (variant == 4) output.domain = RAD_DOMAIN_HOST;
+        if (variant == 5) output.shape[0] = 3;
+        const auto aux = builder.decl_buffer("auxiliary", &output);
+        RadEncoderDecl encoder{};
+        encoder.name = "vision"; encoder.modalities = RAD_MM_IMAGE;
+        encoder.patch_dim = 12; encoder.merge = 1; encoder.max_patches = 4;
+        encoder.n_embd = 8; encoder.out = base; encoder.n_aux = 1;
+        encoder.aux_out[0] = aux;
+        if (variant == 1) encoder.n_aux = -1;
+        if (variant == 2) encoder.n_aux = INT64_MAX;
+        if (variant == 6) encoder.aux_out[0] = RAD_NULL_HANDLE;
+        if (variant == 7) encoder.n_embd = INT64_MAX;
+        CHECK_EQ(builder.declare_encoder(&encoder), variant == 0 ? RAD_OK : RAD_E_INVAL);
+    }
 }
 
 RAD_TEST_MAIN()

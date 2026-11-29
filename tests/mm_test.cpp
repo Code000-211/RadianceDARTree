@@ -20,6 +20,7 @@
 #include "rad_types.h"
 #include "mm/imaging.h"
 #include "mm/media.h"
+#include "mm/mp4.h"
 #include "mm/processor.h"
 #include "gemma4_golden.h"
 #include "gemma4u_golden.h"
@@ -2791,6 +2792,109 @@ TEST(avx2_preprocessing_is_bit_identical_to_scalar) {
             CHECK_EQ(b->n_patch, a->n_patch);
             CHECK(b->pixels == a->pixels);
             CHECK(b->expand == a->expand);
+        }
+    }
+}
+
+TEST(smart_resize_rejects_nonpositive_dimensions_and_extreme_ratios) {
+    int64_t oh = 0, ow = 0;
+    std::string why;
+    CHECK_EQ(smart_resize_video(4, 0, 100, 2, 28, 28 * 28, 1024 * 1024, &oh, &ow, &why), RAD_E_INVAL);
+    CHECK_EQ(smart_resize_video(4, 100, -1, 2, 28, 28 * 28, 1024 * 1024, &oh, &ow, &why), RAD_E_INVAL);
+    CHECK_EQ(smart_resize_video(1, 100, 100, 2, 28, 28 * 28, 1024 * 1024, &oh, &ow, &why), RAD_E_INVAL);
+    CHECK(has(why, "too few frames"));
+    CHECK_EQ(smart_resize_video(4, 10, 2500, 2, 28, 28 * 28, 1024 * 1024, &oh, &ow, &why), RAD_E_INVAL);
+    CHECK(has(why, "200:1"));
+
+    CHECK_EQ(smart_resize_image(0, 100, 28, 28 * 28, 1024 * 1024, &oh, &ow, &why), RAD_E_INVAL);
+    CHECK_EQ(smart_resize_image(100, -4, 28, 28 * 28, 1024 * 1024, &oh, &ow, &why), RAD_E_INVAL);
+    CHECK_EQ(smart_resize_image(10, 2500, 28, 28 * 28, 1024 * 1024, &oh, &ow, &why), RAD_E_INVAL);
+    CHECK(has(why, "200:1"));
+}
+
+TEST(image_only_families_refuse_video_and_uocr_base_mode_checks_image_size) {
+    auto empty_enc = [](const std::string&) { return std::vector<int32_t>{}; };
+    Video v;
+    v.frames.push_back(frame(1, 64, 64));
+    v.frames.push_back(frame(2, 64, 64));
+    v.info.fps = 2.0;
+    v.info.n_frames = 2;
+    v.index = { 0, 1 };
+
+    {
+        Processor p;
+        REQUIRE_EQ(p.init(lfm2_cfg(), empty_enc, lfm2_marker), RAD_OK);
+        std::shared_ptr<Item> it;
+        std::string why;
+        CHECK_EQ(p.video_from(v, &it, &why), RAD_E_UNSUPPORTED);
+        const uint8_t dummy[4] = { 0, 0, 0, 0 };
+        CHECK_EQ(p.video(dummy, sizeof dummy, &it, &why), RAD_E_UNSUPPORTED);
+    }
+    {
+        Processor p;
+        REQUIRE_EQ(p.init(uocr_cfg(), empty_enc, uocr_marker), RAD_OK);
+        std::shared_ptr<Item> it;
+        std::string why;
+        CHECK_EQ(p.video_from(v, &it, &why), RAD_E_UNSUPPORTED);
+    }
+    {
+        ImageMode mode;
+        mode.kind = ImageMode::Base;
+        mode.base_size = 1024;
+        mode.image_size = 640;
+        bool crop = false;
+        int32_t bs = 0, is = 0;
+        std::string why;
+        CHECK_EQ(uocr_mode(uocr_cfg(), mode, &crop, &bs, &is, &why), RAD_E_INVAL);
+    }
+}
+
+TEST(encode_image_and_mp4_writer_handle_unaligned_tight_widths) {
+    if (!decoder_available()) return;
+    std::string why;
+    constexpr int64_t kMaxPx = 16LL << 20;
+    for (const auto& sz : { std::pair{ 17, 13 }, std::pair{ 1788, 17 } }) {
+        const std::vector<uint8_t> rgb = pixels(1, sz.second, sz.first, 3);
+        for (const char* fmt : { "jpeg", "webp" }) {
+            std::vector<uint8_t> enc;
+            REQUIRE_EQ(encode_image(rgb.data(), sz.first, sz.second, 3, fmt, 85, &enc, &why), RAD_OK);
+            Frame dec;
+            REQUIRE_EQ(decode_image(enc.data(), enc.size(), kMaxPx, &dec, &why), RAD_OK);
+            CHECK_EQ(dec.w, sz.first);
+            CHECK_EQ(dec.h, sz.second);
+        }
+    }
+    {
+        const std::vector<uint8_t> rgba = pixels(2, 13, 17, 4);
+        std::vector<uint8_t> enc;
+        REQUIRE_EQ(encode_image(rgba.data(), 17, 13, 4, "webp", 85, &enc, &why), RAD_OK);
+        Frame dec;
+        REQUIRE_EQ(decode_image(enc.data(), enc.size(), kMaxPx, &dec, &why), RAD_OK);
+        CHECK_EQ(dec.w, 17);
+        CHECK_EQ(dec.h, 13);
+    }
+    if (h264_roundtrip_available()) {
+        Mp4Writer mw;
+        REQUIRE_EQ(mw.open(66, 34, 24, 1, 0, 0, &why), RAD_OK);
+        const std::vector<uint8_t> rgb = pixels(3, 34, 66, 3);
+        std::vector<uint8_t> two;
+        two.insert(two.end(), rgb.begin(), rgb.end());
+        two.insert(two.end(), rgb.begin(), rgb.end());
+        REQUIRE_EQ(mw.add_frames(two.data(), 2, &why), RAD_OK);
+        std::string mp4;
+        REQUIRE_EQ(mw.finish(&mp4, &why), RAD_OK);
+        auto all_frames = [](const VideoInfo& info, const void*) {
+            std::vector<int64_t> idx;
+            for (int64_t i = 0; i < info.n_frames; ++i) idx.push_back(i);
+            return idx;
+        };
+        Video dec;
+        REQUIRE_EQ(decode_video(reinterpret_cast<const uint8_t*>(mp4.data()), mp4.size(),
+                                all_frames, nullptr, kMaxPx, &dec, &why), RAD_OK);
+        CHECK_EQ(dec.frames.size(), 2u);
+        if (!dec.frames.empty()) {
+            CHECK_EQ(dec.frames[0].w, 66);
+            CHECK_EQ(dec.frames[0].h, 34);
         }
     }
 }

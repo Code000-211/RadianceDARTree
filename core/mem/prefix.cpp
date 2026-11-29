@@ -1012,6 +1012,20 @@ void PrefixCache::clear() {
     map_.clear();
     lru_.clear();
     drop_wait_.clear();
+
+    std::vector<std::pair<uint64_t, BlockHash>> ckpts;
+    ckpts.reserve(ck_by_prefix_.size());
+    for (const auto& kvp : ck_by_prefix_) {
+        if (handed(kvp.first) || reserved(kvp.first)) continue;
+        ckpts.emplace_back(kvp.second.session, kvp.first);
+    }
+    for (const auto& [sess, h] : ckpts) {
+        auto it = ck_by_prefix_.find(h);
+        if (it == ck_by_prefix_.end()) continue;
+        retire_ckpt(it);
+        ++stats_.ckpt_evictions;
+        unindex_ckpt(sess, h);
+    }
 }
 
 std::vector<BlockHash> PrefixCache::lru_order() const {

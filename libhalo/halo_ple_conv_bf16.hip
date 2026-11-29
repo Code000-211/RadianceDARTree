@@ -461,6 +461,7 @@ int conv_launch(const RadArgs* a, RadStream s, bool silu, const RadTensor* x, co
     const bool sconv_w4_vec8 = sconv && wid == 4 && dil == 1 && !b && (n % 8) == 0 &&
                                (!dyn || ((hch % 8) == 0 && rad_ptr_aligned(dyn->data, 8) && (dld % 4) == 0)) &&
                                rad_ptr_aligned(x->data, 16) && (xld % 8) == 0 &&
+                               rad_ptr_aligned(w->data, 8) && (wld % 4) == 0 &&
                                rad_ptr_aligned(y->data, 16) && (yld % 8) == 0 &&
                                (!resid || (rad_ptr_aligned(resid->data, 16) && (rld % 8) == 0));
     if (sconv_w4_vec8) {

@@ -8347,6 +8347,67 @@ TEST(an_admission_short_of_blocks_takes_them_from_the_cache) {
     CHECK(f.pc.holds.empty());
 }
 
+/* A long prompt into a pool the cache fills, with nothing running: the admission rounds reclaim
+ * at most kEvictRounds x kEvictBlocks entries, fewer than such a prompt needs from a large pool of
+ * small entries (a 370K-token prompt under --kv-host-tokens is 92K four-token entries). Nothing
+ * runs to free the rest, so the idle engine must keep reclaiming rather than fail a request the
+ * pool holds once the cache gives way. */
+TEST(an_idle_admission_reclaims_the_cache_past_the_round_bound) {
+    Fixture f;
+    f.build(/*blocks=*/600, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/16384);
+    f.prog.meta.n_ctx_train = 16384;
+    f.cfg.prefill_room_gate = true;
+    CHECK_OK(f.start());
+    f.pc.seed(590 * 16);                             /* 590 of 600 blocks held by the cache */
+    f.pc.attn = 0;                                   /* none of them is this prompt */
+    f.pc.evict_frees = true;
+    f.pc.evict_grant = 1 << 20;
+    f.pc.evict_per_call = 1;                         /* 256 rounds free 256 blocks */
+    const uint64_t a = f.submit(8000, 8);            /* 501 blocks with its first token */
+    REQUIRE(a != 0);
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK(f.pc.evict_calls > 256);
+}
+
+/* A full KV budget is shared like a full pool: the cache gives its blocks back before a running
+ * request is preempted, and only then does the lowest-priority request go. */
+TEST(a_full_kv_budget_gives_back_the_cache_before_it_preempts_the_lowest_priority) {
+    Fixture f;
+    f.build(/*blocks=*/22, /*states=*/64);
+    CHECK_OK(f.start());
+    f.pc.seed(32);                                   /* two blocks held by a finished conversation */
+    f.pc.attn = 0;
+    f.pc.evict_frees = true;
+    f.pc.evict_grant = 1 << 20;
+
+    const uint64_t a = f.submit(160, 64, /*priority=*/0);
+    const uint64_t b = f.submit(160, 64, /*priority=*/5);
+    REQUIRE(a && b);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), (size_t)2);
+    f.commit_plain();
+    CHECK_EQ(f.kv.available_blocks(0), (int64_t)0);
+
+    /* Both reach a block boundary with the pool full: the cache's two blocks go, nobody is
+     * preempted. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.plan().e.size(), (size_t)2);
+    CHECK(f.pc.evict_calls >= 1);
+    CHECK(f.pc.seeded[0].empty());
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+    f.commit_plain();
+
+    /* At the next boundary the cache has nothing left: the lowest priority gives way. */
+    for (int i = 0; i < 32 && f.sch.metrics().preemptions == 0; ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ(f.sch.metrics().preemptions, 1);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+}
+
 /* A refused admission holds what its restore brought back and lets go once the request is gone,
  * so the next attempt finds the chain on the card instead of copying it again. */
 TEST(a_refused_admission_holds_its_chain_until_the_request_goes) {
@@ -9841,6 +9902,75 @@ TEST(media_rows_are_staged_by_chunk_at_the_tokens_that_take_them) {
     }
 }
 
+/* DeepStack features belong to each request's encoded item, not to the last
+ * vision pass. Chunk A, chunk B, then A again; every TP rank receives the taps,
+ * while only rank zero contributes the base rows before vocabulary reduction. */
+TEST(deepstack_rows_survive_interleaved_items_and_chunk_reuse_on_two_ranks) {
+    Fixture f;
+    f.build(4096, 64, 64);
+    auto& enc = f.prog.encoder;
+    enc.modalities = RAD_MM_IMAGE; enc.n_embd = 4; enc.patch_dim = 4;
+    enc.merge = 1; enc.max_patches = 32; enc.n_aux = 3;
+    ChunkGeometry geo;
+    CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+    KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+    for (size_t i = 0; i < kvg.g.size(); ++i) {
+        const int64_t width = f.kv.state_index_width((int)i);
+        if (width > 0) kvg.g[i].sidx_width = width;
+    }
+    BatchBuilder bb;
+    std::vector<BatchBuilder::RankIO> ranks{{0, nullptr, &f.prog}, {0, nullptr, &f.prog}};
+    CHECK_OK(bb.init(f.prog, f.cfg, geo, kvg, ranks));
+    auto req = f.request(64, 4);
+    req->media = std::make_shared<mm::PromptMedia>();
+    for (int n = 0; n < 2; ++n) {
+        auto item = std::make_shared<mm::Item>();
+        item->n_seg = 1; item->seg_rows = 8; item->encoded = true;
+        item->embd.assign(32, (uint16_t)(100 + n));
+        item->aux_embd.resize(3);
+        for (int tap = 0; tap < 3; ++tap)
+            item->aux_embd[tap].assign(32, (uint16_t)(1000 + 100 * n + tap));
+        req->media->items.push_back(mm::Placed{item, 0});
+        mm::RopeLayout::Run run;
+        run.tok = n == 0 ? 4 : 20; run.n = 8; run.w = 8; run.item = n; run.flat = true;
+        req->media->rope.runs.push_back(run);
+    }
+    CHECK_OK(f.kv.add_sequence(1)); CHECK_OK(f.kv.ensure(1, 64));
+    for (int chunk : {0, 1, 0}) {
+        StepPlan plan; plan.reset();
+        StepEntry entry; entry.seq = 1; entry.card = 0; entry.n_tokens = 16;
+        entry.ctx_len = chunk * 16; entry.req = req.get();
+        plan.e.push_back(entry); plan.n_tok = 16;
+        REQUIRE(bb.build(plan, f.kv, chunk) != nullptr);
+        for (int rank = 0; rank < 2; ++rank) {
+            const auto* batch = bb.batch_for(rank);
+            REQUIRE(batch != nullptr); REQUIRE_EQ(batch->n_mm_rows, (int64_t)8);
+            REQUIRE_EQ(batch->n_mm_aux, 3);
+            const auto* base = static_cast<const uint16_t*>(batch->mm_embd);
+            for (int i = 0; i < 32; ++i) CHECK_EQ(base[i], (uint16_t)(rank ? 0 : 100 + chunk));
+            for (int tap = 0; tap < 3; ++tap) {
+                const auto* rows = static_cast<const uint16_t*>(batch->mm_aux[tap]);
+                REQUIRE(rows != nullptr);
+                for (int i = 0; i < 32; ++i) CHECK_EQ(rows[i], (uint16_t)(1000 + 100 * chunk + tap));
+            }
+        }
+    }
+    StepPlan retry; retry.reset();
+    StepEntry entry; entry.seq = 1; entry.card = 0; entry.n_tokens = 16; entry.req = req.get();
+    retry.e.push_back(entry); retry.n_tok = 16;
+    req->media->rope.runs[0].row0 = 9;
+    CHECK(bb.build(retry, f.kv, 3) == nullptr);
+    req->media->rope.runs[0].row0 = 0;
+    const int before_syncs = g_fake_stream_syncs;
+    g_fake_copy_fail_dst = bb.batch_for(0)->mm_aux[1]; /* fail after earlier tap submissions */
+    const auto* failed = bb.build(retry, f.kv, 4);
+    g_fake_copy_fail_dst = nullptr;
+    CHECK(failed == nullptr);
+    CHECK_EQ(g_fake_stream_syncs - before_syncs, 2);
+    REQUIRE(bb.build(retry, f.kv, 5) != nullptr);
+    bb.fini();
+}
+
 /* ================================================================== runs read both ways */
 /* A picture whose placeholders the model reads both ways (RadEncoderDecl::bidirectional) is never
  * cut by a chunk: the chunk ends before it on the quantum (64 here, the linear group's chunk), or,
@@ -11228,4 +11358,139 @@ TEST(adaptive_depth_rows_are_issued_ahead_in_a_suffix_deployment_unless_a_sequen
             CHECK_EQ(q[1], 4);   /* 1 + the 3 of the other */
         }
     }
+}
+
+TEST(prefill_room_gate_wait_undoes_checkpoint_hit_and_holds_prefix) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);
+    f.cfg.max_seqs = 2;
+    f.cfg.prefill_room_gate = true;
+    f.pc.seed(64);
+    f.pc.lin = 64;
+    f.pc.src = 3;
+    CHECK_OK(f.start());
+
+    const uint64_t a = f.submit(160, /*max_tokens=*/64, /*priority=*/5);
+    const uint64_t b = f.submit(208, /*max_tokens=*/64, /*priority=*/0);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+    CHECK_EQ(f.sch.find(b)->n_computed, 0);
+    CHECK_EQ(f.sch.find(b)->n_cached, 0);
+    CHECK(std::find(f.pc.holds.begin(), f.pc.holds.end(), b) != f.pc.holds.end());
+}
+
+TEST(cancel_on_failed_request_is_idempotent_and_preserves_failed_state) {
+    Fixture f;
+    f.build(/*blocks=*/64, /*states=*/64);
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+    for (auto& fl : f.kv.freelist) fl.clear();
+
+    const uint64_t id = f.submit(64, /*max_tokens=*/8);
+    CHECK(f.sch.step() == nullptr);
+    REQUIRE(f.sch.find(id) != nullptr);
+    REQUIRE_EQ((int)f.sch.find(id)->state, (int)ReqState::Failed);
+    const int64_t before = f.sch.metrics().cancelled;
+    CHECK_OK(f.sch.cancel(id));
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Failed);
+    CHECK_EQ(f.sch.metrics().cancelled, before);
+}
+
+TEST(rswa_and_non_speculative_requests_are_gated_out_of_all_speculation_paths) {
+    /* (A) may_speculate == false is excluded from serial_begin(). */
+    {
+        Fixture f;
+        f.build(/*blocks=*/64, /*states=*/64);
+        f.cfg.n_spec = 4;
+        CHECK_OK(f.start());
+        const uint64_t a = f.submit(32, 64);
+        f.sch.find(a)->may_speculate = false;
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        int rounds = 0;
+        Scheduler::SerialRow rows[4];
+        CHECK_EQ(f.sch.serial_begin(&rounds, rows, 4), 0);
+    }
+
+    /* (B) R-SWA sequence is excluded from block_begin() for both host and on-card modes. */
+    {
+        Fixture f;
+        f.build(/*blocks=*/64, /*states=*/64);
+        f.cfg.n_spec = 4;
+        f.kv.ring_w = 16;
+        CHECK_OK(f.start());
+        const uint64_t a = f.submit(32, 64);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(7);
+        Scheduler::BlockRow rows[4];
+        CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, false), 0);
+        CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, true), 0);
+        (void)a;
+    }
+
+    /* (C) R-SWA sequence does not engage suffix drafting. */
+    {
+        Fixture f;
+        suffix_setup(f);
+        f.kv.ring_w = 16;
+        CHECK_OK(f.start());
+        const uint64_t a = ngram_cycle_request(f);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(100);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        CHECK_EQ(b->n_spec, 0);
+        CHECK(!f.sch.find(a)->draft_suffix);
+    }
+}
+
+TEST(max_in_flight_caps_admission_live_without_evicting_running_sequences) {
+    Fixture f;
+    f.build(/*blocks=*/128, /*states=*/64);
+    f.cfg.max_seqs = 4;
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.max_seqs(), 4);
+    CHECK_EQ(f.sch.max_in_flight(), 4);
+
+    /* Out-of-range caps are rejected and leave the current cap untouched. */
+    CHECK_EQ(f.sch.set_max_in_flight(0), RAD_E_INVAL);
+    CHECK_EQ(f.sch.set_max_in_flight(-2), RAD_E_INVAL);
+    CHECK_EQ(f.sch.set_max_in_flight(5), RAD_E_INVAL);
+    CHECK_EQ(f.sch.max_in_flight(), 4);
+
+    /* Submit 3 sequences with cap=4 -> all 3 admit and run. */
+    const uint64_t a = f.submit(16, 4);
+    const uint64_t b = f.submit(16, 4);
+    const uint64_t c = f.submit(16, 4);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().running, 3);
+    CHECK_EQ(f.sch.metrics().queue_depth, 0);
+    f.commit_plain(7);
+
+    /* Lower cap to 1 while 3 are running: all 3 stay running (no eviction), and a 4th stays Waiting. */
+    CHECK_OK(f.sch.set_max_in_flight(1));
+    CHECK_EQ(f.sch.max_in_flight(), 1);
+    const uint64_t d = f.submit(16, 4);
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().running, 3);
+    CHECK_EQ(f.sch.metrics().queue_depth, 1);
+    CHECK_EQ((int)f.sch.find(d)->state, (int)ReqState::Waiting);
+    f.commit_plain(7);
+
+    /* Cancel 2 of the 3 running sequences -> 1 remains running, so d still waits at cap=1. */
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_OK(f.sch.cancel(b));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().running, 1);
+    CHECK_EQ(f.sch.metrics().queue_depth, 1);
+    f.commit_plain(7);
+
+    /* Raise cap to 2 -> d is admitted immediately on the next step. */
+    CHECK_OK(f.sch.set_max_in_flight(2));
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.metrics().running, 2);
+    CHECK_EQ(f.sch.metrics().queue_depth, 0);
+    CHECK_EQ((int)f.sch.find(d)->state, (int)ReqState::Running);
+    (void)c;
 }

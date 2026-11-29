@@ -1829,6 +1829,303 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
        fmt("corrupted ref must fail: max_err=%.5g bad=%d", nmax, nbadc));
 }
 
+/* The upper bound of the `attn_paged` bucket a launch of `q_len` lands in. The engine resolves every
+ * band at its upper bound (core/plugin/bands.cpp: "the only safe value to select and size on"), and
+ * the bounds are the union of every candidate row's LE value on q_len. A decode launch is therefore
+ * declared with the scratch its hook returns at the smallest such bound >= q_len, not at q_len. */
+static int64_t attn_band_hi(const Plugin& pl, int64_t q_len) {
+    int64_t hi = 0;
+    for (int k = 0; k < pl.kernel_count(); ++k) {
+        const RadKernelInfo* r = pl.kernel_at(k);
+        if (!r->op || std::strcmp(r->op, "attn_paged") != 0) continue;
+        for (int i = 0; i < r->n_constraints; ++i) {
+            const RadConstraint& c = r->constraints[i];
+            if (c.key && !std::strcmp(c.key, "q_len") && c.op == RAD_C_LE &&
+                c.ival >= q_len && (hi == 0 || c.ival < hi))
+                hi = c.ival;
+        }
+    }
+    return hi > 0 ? hi : q_len;
+}
+
+/* The split-KV decode's partial buffer is declared once per band, from the geometry frozen at the
+ * band's upper bound. `decode_scratch` sweeps the sequence count but (before this ticket) not
+ * q_len, and the split law is not monotone in q_len: at gqa 8 the law targets 192 workgroups up to
+ * q_len 4 and 128 from q_len 5, so a 4-row verify step asks for 4 * 192 = 768 units while the band
+ * bound 5 asks for only 5 * 128 = 640. The band-sized buffer then refuses the verify launch with
+ * RAD_E_SCRATCH ("scratch buffer absent or too small"). This sweeps q_len 1..8 at gqa 6 and gqa 8
+ * and requires every launch to fit the buffer its own band declares: gqa 8's 4-row step is the
+ * reproduction, everything else the control (gqa 6 is equal by construction, 5 * 6 <= 32). */
+static void attn_scratch_band_case(const Plugin& pl) {
+    /* The parent run names the child after a row, so the sweep rides on the gqa-8 decode row and
+     * also answers its own name for the reproducer (`--case attn_decode_scratch_band`). */
+    if (!sel("attn_decode_scratch_band") && !sel("attn_decode_h256_gqa8_i8")) return;
+    const int64_t hd = 256, bs = 16, kv_heads = 2, max_ctx = 8192, max_seqs = 2, seqs = 1;
+    const int64_t ctx = 256;                     /* a short real context keeps the workgroups cheap */
+    const int64_t max_blocks = max_ctx / bs;
+    const int64_t rowe = 2 * hd + 4;             /* i8: K bytes, V bytes, two f16 scales */
+    const struct { const char* row; int64_t gqa; } geoms[] = {
+        { "attn_decode_h256_gqa6_i8", 6 },
+        { "attn_decode_h256_gqa8_i8", 8 },
+    };
+    for (const auto& g : geoms) {
+        const RadKernelInfo* r = find(pl, g.row);
+        if (!r) { ok(g.row, false, "row absent"); continue; }
+        const int64_t q_heads = kv_heads * g.gqa;
+
+        std::vector<uint16_t> qh((size_t)(8 * q_heads * hd));
+        for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16((uint32_t)i + 11u);
+        const int64_t nelem = max_blocks * kv_heads * bs * rowe;
+        std::vector<uint8_t> hv((size_t)nelem * 2);
+        for (int64_t e = 0; e < nelem; ++e) hv[(size_t)e] = (uint8_t)st_rand_e4m3((uint32_t)e + 5u);
+        /* f16 scales of one in every (block, head, slot) row */
+        _Float16 one = (_Float16)1.0f;
+        uint16_t oneb; std::memcpy(&oneb, &one, 2);
+        for (int64_t b = 0; b < max_blocks; ++b)
+            for (int64_t kh = 0; kh < kv_heads; ++kh)
+                for (int64_t sl = 0; sl < bs; ++sl) {
+                    uint8_t* base = &hv[(size_t)(((b * kv_heads + kh) * bs + sl) * rowe)];
+                    std::memcpy(base + 2 * hd, &oneb, 2);
+                    std::memcpy(base + 2 * hd + 2, &oneb, 2);
+                }
+
+        void* d_q  = dalloc((size_t)(8 * q_heads * hd) * 2);
+        void* d_kv = dalloc((size_t)nelem * 2);
+        void* d_bt = dalloc((size_t)(seqs * max_blocks) * 4);
+        void* d_su = dalloc((size_t)seqs * 4);
+        void* d_out = dalloc((size_t)(8 * q_heads * hd) * 2);
+        if (!d_q || !d_kv || !d_bt || !d_su || !d_out) { ok(g.row, false, "hipMalloc failed"); continue; }
+        st_memcpy(d_q, qh.data(), qh.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_kv, hv.data(), hv.size(), hipMemcpyHostToDevice);
+        fill_i32(d_bt, iota_i32(max_blocks));
+        fill_i32(d_su, rep_i32(seqs, (int32_t)ctx));
+
+        auto params = [&](int64_t q_band) {
+            return std::vector<RadParam>{
+                PI("q_len", q_band), PI("head_dim", hd), PI("gqa", g.gqa), PI("block_size", bs),
+                PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"), PS("kv_dtype", "i8"),
+                PI("n_head", q_heads), PI("max_seqs", max_seqs), PI("max_ctx", max_ctx) };
+        };
+        auto launch = [&](int64_t q, int64_t band, void* scr, int64_t scr_bytes) {
+            std::vector<RadTensor> ts = {
+                T(d_q, RAD_BF16, { q, q_heads, hd }),
+                T(d_kv, RAD_I8, { max_blocks, kv_heads, bs, rowe }),
+                T(d_bt, RAD_I32, { seqs, max_blocks }),
+                T(d_su, RAD_I32, { seqs }),
+                TF32({ seqs, kv_heads }, 1.0f),
+                TF32({ seqs, kv_heads }, 1.0f),
+                RadTensor{},
+                T(d_out, RAD_BF16, { q, q_heads, hd }),
+            };
+            std::vector<RadParam> ps = params(band);
+            RadArgs a; std::memset(&a, 0, sizeof(a));
+            a.t = ts.data(); a.n_t = (int)ts.size();
+            a.p = ps.data(); a.n_p = (int)ps.size();
+            a.world_size = 1; a.scratch = scr; a.scratch_bytes = scr_bytes;
+            return r->launch(&a, (RadStream)nullptr);
+        };
+
+        for (int64_t q = 1; q <= 8; ++q) {
+            const int64_t band = attn_band_hi(pl, q);
+            int64_t declared = 0, need = 0;
+            {
+                std::vector<RadParam> ps = params(band);
+                RadArgs a; std::memset(&a, 0, sizeof(a));
+                a.p = ps.data(); a.n_p = (int)ps.size(); a.world_size = 1;
+                declared = r->scratch ? r->scratch(&a) : 0;
+            }
+            {
+                std::vector<RadParam> ps = params(q);
+                RadArgs a; std::memset(&a, 0, sizeof(a));
+                a.p = ps.data(); a.n_p = (int)ps.size(); a.world_size = 1;
+                need = r->scratch ? r->scratch(&a) : 0;
+            }
+            void* scr = declared > 0 ? dalloc((size_t)declared) : nullptr;
+            const int rc = launch(q, band, scr, declared);
+            char nm[128];
+            std::snprintf(nm, sizeof nm, "%s: q_len %lld fits the buffer its band (q_len %lld) declares",
+                          g.row, (long long)q, (long long)band);
+            ok(nm, rc == RAD_OK,
+               fmt("rc=%d, band-sized scratch %lld B, this step's need %lld B%s", rc,
+                   (long long)declared, (long long)need,
+                   need > declared ? " (need exceeds the declared buffer)" : ""));
+        }
+    }
+}
+
+/* A mixed step: one sequence's verify block beside another sequence's prefill chunk. The arch
+ * issues the decode half first at its own band, then the prefill half at the op's top band with
+ * cu_seqlens past the decode sequences (rad_block_attn_gated_q.h:900-950). The two launches share
+ * the op's scratch, so when the prefill half splits, its merge walks every row of the step --
+ * including the decode half's rows, which its own kernel never wrote. Their (m, l) pairs are the
+ * decode launch's stale partials, and the merge overwrote the already-correct decode output with
+ * whatever those bytes mean as f32 partials. This runs each half alone, then the pair in the
+ * engine's order on one scratch, and compares the decode rows byte for byte with the decode run
+ * alone (and the prefill rows with the prefill run alone). */
+static void attn_mixed_step_case(const Plugin& pl) {
+    /* Rides on the prefill row in the parent run; its own name is the reproducer. */
+    if (!sel("attn_mixed_step") && !sel("attn_prefill_h256_gqa6_i8")) return;
+    const int64_t hd = 256, gqa = 6, kv_heads = 2, bs = 16;
+    const int64_t q_heads = kv_heads * gqa;
+    const int64_t p = 32;                        /* the prefill chunk: long enough to split */
+    const int64_t ctx0 = 256, ctx1 = 2048;
+    const int64_t max_ctx = 8192, max_seqs = 2;
+    const int64_t nb0 = ctx0 / bs;
+    const int64_t max_blocks = ctx1 / bs;
+    const int64_t kv_blocks = nb0 + max_blocks;
+    const int64_t rowe = 2 * hd + 4;
+    const RadKernelInfo* rd = find(pl, "attn_decode_h256_gqa6_i8");
+    const RadKernelInfo* rp = find(pl, "attn_prefill_h256_gqa6_i8");
+    if (!rd || !rp) { ok("attn_mixed_step", false, "decode or prefill row absent"); return; }
+
+    for (const int64_t d : { 1, 4, 8 }) {        /* a plain decode and a depth-3/depth-7 verify */
+        const int64_t Tt = d + p;
+        std::vector<uint16_t> hq((size_t)(Tt * q_heads * hd));
+        for (size_t i = 0; i < hq.size(); ++i) hq[i] = st_rand_bf16((uint32_t)i + 3u);
+        const int64_t nelem = kv_blocks * kv_heads * bs * rowe;
+        std::vector<uint8_t> hv((size_t)nelem);
+        for (int64_t e = 0; e < nelem; ++e) hv[(size_t)e] = (uint8_t)st_rand_e4m3((uint32_t)e + 7u);
+        _Float16 one = (_Float16)1.0f;
+        uint16_t oneb; std::memcpy(&oneb, &one, 2);
+        for (int64_t b = 0; b < kv_blocks; ++b)
+            for (int64_t kh = 0; kh < kv_heads; ++kh)
+                for (int64_t sl = 0; sl < bs; ++sl) {
+                    uint8_t* base = &hv[(size_t)(((b * kv_heads + kh) * bs + sl) * rowe)];
+                    std::memcpy(base + 2 * hd, &oneb, 2);
+                    std::memcpy(base + 2 * hd + 2, &oneb, 2);
+                }
+        /* Sequence 0 owns blocks [0, ctx0/bs), sequence 1 the rest. */
+        std::vector<int32_t> bt((size_t)(2 * max_blocks), 0);
+        for (int64_t i = 0; i < nb0; ++i) bt[(size_t)i] = (int32_t)i;
+        for (int64_t i = 0; i < max_blocks; ++i) bt[(size_t)(max_blocks + i)] = (int32_t)(nb0 + i);
+        const std::vector<int32_t> used = { (int32_t)ctx0, (int32_t)ctx1 };
+        const std::vector<int32_t> cu = { 0, (int32_t)d, (int32_t)Tt };
+
+        void* d_q  = dalloc((size_t)(Tt * q_heads * hd) * 2);
+        void* d_kv = dalloc((size_t)nelem);
+        void* d_bt = dalloc(bt.size() * 4);
+        void* d_su = dalloc(used.size() * 4);
+        void* d_cu = dalloc(cu.size() * 4);
+        void* d_out = dalloc((size_t)(Tt * q_heads * hd) * 2);
+        if (!d_q || !d_kv || !d_bt || !d_su || !d_cu || !d_out) {
+            ok("attn_mixed_step", false, "hipMalloc failed"); return;
+        }
+        st_memcpy(d_q, hq.data(), hq.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_kv, hv.data(), hv.size(), hipMemcpyHostToDevice);
+        fill_i32(d_bt, bt);
+        fill_i32(d_su, used);
+        fill_i32(d_cu, cu);
+
+        const int64_t dbound = attn_band_hi(pl, d);
+        auto params = [&](int64_t q_band) {
+            return std::vector<RadParam>{
+                PI("q_len", q_band), PI("head_dim", hd), PI("gqa", gqa), PI("block_size", bs),
+                PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"), PS("kv_dtype", "i8"),
+                PI("n_head", q_heads), PI("max_seqs", max_seqs), PI("max_ctx", max_ctx) };
+        };
+        auto decl = [&](const RadKernelInfo* r, int64_t band) {
+            std::vector<RadParam> ps = params(band);
+            RadArgs a; std::memset(&a, 0, sizeof(a));
+            a.p = ps.data(); a.n_p = (int)ps.size(); a.world_size = 1;
+            return r->scratch ? r->scratch(&a) : 0;
+        };
+        const int64_t sdec = decl(rd, dbound);
+        const int64_t spre = decl(rp, 16384);     /* the op's top band, as the arch issues it */
+        if (sdec <= 0 || spre <= 0) {
+            skip("attn_mixed_step", fmt("scratch hooks returned %lld / %lld", (long long)sdec,
+                                        (long long)spre).c_str());
+            continue;
+        }
+        void* scr = dalloc((size_t)std::max(sdec, spre));
+        if (!scr) { ok("attn_mixed_step", false, "hipMalloc failed"); continue; }
+
+        auto decode_launch = [&](int64_t n, int64_t bytes) {
+            const int64_t rows = n;
+            std::vector<RadTensor> ts = {
+                T(d_q, RAD_BF16, { rows, q_heads, hd }),
+                T(d_kv, RAD_I8, { kv_blocks, kv_heads, bs, rowe }),
+                T(d_bt, RAD_I32, { 1, max_blocks }),
+                T(d_su, RAD_I32, { 1 }),
+                TF32({ 1, kv_heads }, 1.0f), TF32({ 1, kv_heads }, 1.0f),
+                T(d_cu, RAD_I32, { 2 }),
+                T(d_out, RAD_BF16, { rows, q_heads, hd }),
+            };
+            std::vector<RadParam> ps = params(dbound);
+            /* the arch's decode half: the band is d's, the issued extent is d */
+            for (auto& pr : ps) if (!std::strcmp(pr.key, "q_len")) pr.ival = dbound;
+            RadArgs a; std::memset(&a, 0, sizeof(a));
+            a.t = ts.data(); a.n_t = (int)ts.size();
+            a.p = ps.data(); a.n_p = (int)ps.size();
+            a.world_size = 1; a.scratch = scr; a.scratch_bytes = bytes;
+            return rd->launch(&a, (RadStream)nullptr);
+        };
+        auto prefill_launch = [&](int64_t bytes) {
+            std::vector<RadTensor> ts = {
+                T(d_q, RAD_BF16, { Tt, q_heads, hd }),
+                T(d_kv, RAD_I8, { kv_blocks, kv_heads, bs, rowe }),
+                T((int32_t*)d_bt + max_blocks, RAD_I32, { 1, max_blocks }),
+                T((int32_t*)d_su + 1, RAD_I32, { 1 }),
+                TF32({ 1, kv_heads }, 1.0f), TF32({ 1, kv_heads }, 1.0f),
+                T((int32_t*)d_cu + 1, RAD_I32, { 2 }),
+                T(d_out, RAD_BF16, { Tt, q_heads, hd }),
+            };
+            std::vector<RadParam> ps = params(16384);
+            for (auto& pr : ps) if (!std::strcmp(pr.key, "q_len")) pr.ival = 16384;
+            RadArgs a; std::memset(&a, 0, sizeof(a));
+            a.t = ts.data(); a.n_t = (int)ts.size();
+            a.p = ps.data(); a.n_p = (int)ps.size();
+            a.world_size = 1; a.scratch = scr; a.scratch_bytes = bytes;
+            return rp->launch(&a, (RadStream)nullptr);
+        };
+
+        const size_t ob = (size_t)(Tt * q_heads * hd) * 2;
+        std::vector<uint16_t> dec_alone((size_t)(d * q_heads * hd)), pre_alone((size_t)(p * q_heads * hd));
+        /* each half alone, its own scratch contents */
+        st_memset(scr, 0, (size_t)std::max(sdec, spre));
+        st_memset(d_out, 0, ob);
+        int rc = decode_launch(d, sdec);
+        if (rc == RAD_OK) st_memcpy(dec_alone.data(), d_out, dec_alone.size() * 2, hipMemcpyDeviceToHost);
+        st_memset(scr, 0, (size_t)std::max(sdec, spre));
+        st_memset(d_out, 0, ob);
+        const int rc2 = prefill_launch(spre);
+        if (rc2 == RAD_OK) st_memcpy(pre_alone.data(), (char*)d_out + (size_t)(d * q_heads * hd) * 2,
+                                     pre_alone.size() * 2, hipMemcpyDeviceToHost);
+        /* the engine's order, one scratch, nothing cleared between the two launches */
+        st_memset(scr, 0, (size_t)std::max(sdec, spre));
+        st_memset(d_out, 0, ob);
+        const int rc3 = decode_launch(d, sdec);
+        const int rc4 = rc3 == RAD_OK ? prefill_launch(spre) : rc3;
+        std::vector<uint16_t> och((size_t)(Tt * q_heads * hd));
+        st_memcpy(och.data(), d_out, ob, hipMemcpyDeviceToHost);
+
+        int64_t dbad = 0, pbad = 0, dfirst = -1, pfirst = -1;
+        for (int64_t t = 0; t < d; ++t)
+            for (int64_t i = 0; i < q_heads * hd; ++i) {
+                const size_t k = (size_t)(t * q_heads * hd + i);
+                if (och[k] != dec_alone[k]) { if (dfirst < 0) dfirst = t; ++dbad; }
+            }
+        for (int64_t t = 0; t < p; ++t)
+            for (int64_t i = 0; i < q_heads * hd; ++i) {
+                const size_t k = (size_t)((d + t) * q_heads * hd + i);
+                if (och[k] != pre_alone[(size_t)(t * q_heads * hd + i)]) { if (pfirst < 0) pfirst = d + t; ++pbad; }
+            }
+        char nm[160];
+        std::snprintf(nm, sizeof nm,
+                      "attn_mixed_step d=%lld p=%lld: the decode rows survive a splitting prefill beside them",
+                      (long long)d, (long long)p);
+        ok(nm, rc == RAD_OK && rc2 == RAD_OK && rc3 == RAD_OK && rc4 == RAD_OK && dbad == 0,
+           fmt("rc %d/%d/%d/%d, %lld of %lld decode elements differ%s", rc, rc2, rc3, rc4,
+               (long long)dbad, (long long)(d * q_heads * hd),
+               dbad ? fmt(" (first row %lld)", (long long)dfirst).c_str() : ""));
+        std::snprintf(nm, sizeof nm,
+                      "attn_mixed_step d=%lld p=%lld: the prefill rows equal their solo run",
+                      (long long)d, (long long)p);
+        ok(nm, pbad == 0,
+           fmt("%lld of %lld elements differ%s", (long long)pbad, (long long)(p * q_heads * hd),
+               pbad ? fmt(" (first row %lld)", (long long)pfirst).c_str() : ""));
+    }
+}
+
 
 /* The windowed kernels' other masks, against an f64 oracle with a negative control (libhalo's own
  * check: r4d_selftest has none for these). `form`: 's' attn_paged_sink (a logit a head, no value),
@@ -35135,6 +35432,11 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_prefill_h128_gqa2w_i8", 128, 2, 64, "i8", 1024, 2048);
     attn_numeric_case(pl, "attn_decode_h128_gqa2w_i8", 128, 2, 1, "i8", 1024, 2048);
     attn_numeric_case(pl, "attn_decode_h128_gqa2w_i8", 128, 2, 8, "i8", 1024, 2048);
+    /* The two latent h256 defects: the decode scratch's declare-time sweep must cover q_len as
+     * well as the sequence count, and a split prefill's merge must leave the decode half of a
+     * mixed step alone. */
+    attn_scratch_band_case(pl);
+    attn_mixed_step_case(pl);
     /* Sixteen queries per kv head at head_dim 128 (eight decode row tiles: a verify of 8 query
      * rows), and seven (21 prefill warps, a 63-row decode cap), both caches. */
     for (const char* kvd : { "i8", "bf16" }) {

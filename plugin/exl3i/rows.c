@@ -243,7 +243,7 @@ static const RadKernelInfo k_rows[] = {
         .computes = "routed experts' gate/up over exl3i records: a units pass (expert_offset -> (expert, <= 16 or 64 rows) "
                     "units; rows no expert owns zeroed), then a workgroup a (unit, 128 output columns): the token rows "
                     "gathered x suh / suh.1 rotated, both halves' trellis decoded in registers (the rate policy), f16 "
-                    "WMMA, output rotation x svh, h = f16(silu(gate) * up), both sides clipped to limit with "
+                    "WMMA, output rotation x svh, h = f16(silu(gate) * up), or gelu_tanh with glu, both sides clipped to limit with "
                     "limit > 0, with h_rot rotated by down's suh; the stock moe_exl3_gate_up's schema (the rate in "
                     "the dtype slot, a_rot = 0, bi and xring 0 only)",
         .shape = "any M; K % 128, N % 256; experts whole, one geometry, two parity tables or one; rates 0.125 .. 8",

@@ -8,7 +8,8 @@
  *   memory:     per-card VRAM headroom and the host budgets
  *   scheduler:  load and drain timeouts, the keepalive interval
  *   defaults:   per-model keys merged under every model
- *   models:     one entry per model, keyed by its id
+ *   models:     one entry per model, keyed by its id; an entry with `pool:` and no `model:` file
+ *               is a virtual id that routes requests among the listed models
  *   groups:     together / exclusive co-residency rules
  *
  * Top-level keys that start with `x-` are ignored, so a file can keep anchors there and merge them
@@ -89,6 +90,17 @@ struct Group {
     std::vector<std::string> members;
 };
 
+/* A virtual model id (docs/MULTIMODEL.md 8.5): a `models:` entry with `pool:` and no `model:`
+ * file. It configures no engine -- requests that name it route to whichever pooled model is
+ * resident, in pool order, and ask the first one failure is not holding to load when none is. The
+ * Front routes it (server/front.h add with members); the scheduler never loads, parks or evicts
+ * it. */
+struct VirtualEntry {
+    std::string              name;
+    std::vector<std::string> aliases;
+    std::vector<std::string> members;  /* the pool, in preference order: the front is preferred */
+};
+
 struct FleetConfig {
     std::string path;               /* the file read, for messages */
 
@@ -128,9 +140,14 @@ struct FleetConfig {
      * VRAM and park to host memory and the disk tier as later ones displace them, so a first
      * request finds its model parked rather than cold (docs/MULTIMODEL.md §8.6). */
     bool    warm_up          = true;
+    /* Live admission ceiling across models (<= each model's max-num-seqs); 0 = unset (use each
+     * model's max-num-seqs). Hot-reloaded and overridden per model via POST /admin/models/<name>/max-in-flight. */
+    int64_t max_in_flight    = 0;
 
     std::vector<ModelEntry> models;
     std::vector<Group>      groups;
+    /* Virtual names (VirtualEntry); the post-pass validates each pool member against the models. */
+    std::vector<VirtualEntry> virtuals;
 
     /* The model a name or alias resolves to, or null. */
     const ModelEntry* find(const std::string& name_or_alias) const;

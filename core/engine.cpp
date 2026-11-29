@@ -362,6 +362,11 @@ void Engine::hold_point(StallWatch* watch) {
         return;
     }
     hold_ack_.store(true, std::memory_order_release);
+    /* Wake any run_quiet() caller so it does not wait for the duration of the park. */
+    {
+        std::lock_guard<std::mutex> qlk(quiet_mu_);
+    }
+    quiet_cv_.notify_all();
     /* A park lasts as long as the fleet keeps the model off its cards. The loop sleeps until the
      * hold clears or the engine stops, waking once a second besides to mark the step watch, so a
      * model parked for minutes is not reported as a step that stopped (and is not woken a thousand
@@ -920,9 +925,12 @@ int Engine::run_quiet(const std::function<int()>& fn) {
     quiet_done_ = false;
     quiet_pending_.store(true, std::memory_order_release);
     sched_.wake();
-    /* Polled for a stop: the step loop may end without passing a step boundary again. */
+    /* Polled for a stop: the step loop may end without passing a step boundary again,
+     * or park into hold_point() where quiet_service() does not run. */
     while (!quiet_cv_.wait_for(lk, std::chrono::milliseconds(50), [&] {
-        return quiet_done_ || stopping_.load(std::memory_order_acquire);
+        return quiet_done_ || stopping_.load(std::memory_order_acquire) ||
+               hold_ack_.load(std::memory_order_acquire) ||
+               parked_.load(std::memory_order_acquire);
     })) {}
     quiet_pending_.store(false, std::memory_order_release);
     quiet_fn_ = nullptr;
@@ -1002,6 +1010,10 @@ Engine::~Engine() {
         if (RadStream s = r->mover.transfer_stream()) (void)rad_stream_sync(s);
         r->tierx.quiesce();
     }
+    /* The step batch's staging, events and media buffers (BatchBuilder), freed BEFORE ctx.shutdown()
+     * destroys the rank streams that BatchBuilder::free_media() may sync, and while the ranks' KV
+     * managers the scheduler releases sequences into still exist. */
+    sched_.fini();
     for (auto& r : ranks_) r->ctx.shutdown();
     if (cards_claimed_) {
         const std::vector<int> cards = rank_devices();
@@ -1012,10 +1024,6 @@ Engine::~Engine() {
      * since a pass reads them. Safe after a failed bring-up. */
     for (auto& r : ranks_) r->kv.free_stream(rad_device_allocator());
     step_state_fini();
-    /* The step batch's staging, events and media buffers (BatchBuilder), freed while the ranks'
-     * KV managers the scheduler releases sequences into still exist. A process that unloads
-     * models would otherwise keep every engine's. */
-    sched_.fini();
     ranks_.clear();
     for (TableCopy& c : table_copies_) table_copy_free(&c);
     table_copies_.clear();
@@ -1222,17 +1230,12 @@ void Engine::tiering_dispatch(Rank& r, int step) {
     /* Swaps go behind every trunk pass, one the prefill stager armed included, so the residency
      * follows a long prompt's routing as it does when nothing is staged. They share the transfer
      * stream with the stager's copies, but each promotion is a unit the stager no longer copies
-     * in later passes: on ERNIE-5.5 at TP3 a 32K-token prompt took 46.0 s with them and 46.2 s
-     * without. Withheld, the prompt ran on the placement it started with, and the short turns
-     * that followed on its context hit VRAM less and ran slower than with no ring at all (a
-     * 600-token turn 2.95 s against 2.60 s; 2.55 s with the swaps).
+     * in later passes, so long prompts stay flat while follow-up turns on the cached context hit
+     * VRAM more and run faster.
      *
      * Fill after the swaps: swaps are the policy's decisions, fills only use spare memory, and a
      * fill must not take a move record the next swap needs. The turnover slots stay free behind
-     * a staged pass as behind any other, since its swaps use them. Filled there instead, the
-     * swaps fell to the shadow slots, and the first unstaged step after the prompt refilled the
-     * lent arena with the turnover on top (3.2 GiB a card instead of 2.5 at the 600-token turn
-     * above). */
+     * a staged pass as behind any other, since its swaps use them. */
     std::vector<Swap> swaps;
     if (r.heat.step(&swaps) < 0) return;
     /* What the turnover slots follow (MoverConfig::turnover_adaptive). */

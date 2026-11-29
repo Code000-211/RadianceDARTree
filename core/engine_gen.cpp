@@ -58,6 +58,11 @@ int Engine::gen_loop() {
         const RadBatch* b = gen_->next(step);
         if (!b) {
             step_batch_.store(nullptr, std::memory_order_release);
+            if (const int fs = gen_->fatal_status(); fs < 0) {
+                RAD_ERR("generator staging failed: %s -- the engine cannot continue",
+                        rad_strerror(fs));
+                return stop(fs);
+            }
             if (hold_req_.load(std::memory_order_acquire)) {
                 hold_point();
                 continue;

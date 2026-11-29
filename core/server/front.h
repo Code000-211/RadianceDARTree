@@ -92,9 +92,22 @@ public:
 
     /* A model the process serves, Cold. A request for it waits at most `wait_ms` for it to open.
      * `required` models must be open for /health to answer 200 (pinned and preloaded ones).
+     * Non-empty `members` instead makes the name a virtual id (docs/MULTIMODEL.md §8.5): it
+     * configures no engine and is never open, loaded or leased itself. Requests naming it route
+     * to whichever member is open, in the order listed; while none is, they join a member
+     * already loading, or ask the first member that failure is not holding to load, and wait,
+     * exactly as if that member had been named. Its card in /v1/models reports the member it
+     * currently routes to. Members are looked up when a request routes, so they may be added
+     * after the virtual name; the list may also clear again (a reload that turned the name back
+     * into a model passes empty members), in the same lock hold as the registration.
      * `cvec_names`: it has control-vector slots, so a request waking it may name one. */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-             bool required, bool cvec_names = false);
+             bool required, const std::vector<std::string>& members = {}, bool cvec_names = false);
+    /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
+     * addresses). */
+    bool is_virtual(const std::string& name) const;
+    /* The members a virtual name routes among, in order; empty for a name that is not virtual. */
+    std::vector<std::string> virtual_members(const std::string& name) const;
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
     void remove(const std::string& name);
@@ -204,6 +217,10 @@ private:
         std::vector<std::string> aliases;
         Server*                  server = nullptr;
         State                    state = State::Cold;
+        /* A virtual name (add with members): the pool it routes among, in preference order (the
+         * front is preferred). Empty members means an ordinary model. The entry keeps no
+         * server, state or lease of its own -- routing reads the members. */
+        std::vector<std::string> members;
         std::string              why;               /* State::Failed: the reason */
         std::string              caps;              /* what it does, from when it last opened */
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */
@@ -233,18 +250,30 @@ private:
 
     /* The entry `model` resolves to (a name, an alias, or `base` of base:adapter), under mu_. */
     Entry* resolve(const std::string& model);
+    /* The member a virtual entry currently routes to (caller holds mu_): the first of its
+     * members that is Open, else one already Loading (to join its load), else the preferred
+     * member. Null when the pool names nothing the Front can serve. `e` itself when ordinary. */
+    Entry* routed_locked(Entry* e) const;
+    /* Makes a leased request name the server it reached: `base:adapter` becomes the adapter's
+     * own name and a virtual id (§8.5) becomes the member's name (its adapter tail kept).
+     * `via_virtual` is the lease's verdict, taken under the lock, that the name the request
+     * carried was a virtual id: a reload that flips the name afterward must not redecide how
+     * an already-leased request spells itself. */
+    void serve_as(HttpRequest* q, const std::string& model, const std::string& target,
+                  bool via_virtual) const;
     /* A lease on the entry `model` resolves to, waiting for it to open for at most `wait_ms`
      * (-1: until the whole wait's end). *until_ns (rad_mono_ns) is the end of the whole wait; a
      * zero there, or a null `until_ns`, starts the wait now with the entry's load timeout, and the
      * end is written back so later calls continue the same wait. Refused with *refusal set when
      * there is no such model, it failed, or the whole wait passed; Waiting when only `wait_ms`
-     * passed. */
+     * passed. `*via_virtual`, when given, says whether the name the request carried was a virtual
+     * id -- decided under the lock, so a later reload cannot redecide the request's spelling. */
     /* `operator_ok` is the caller's verdict of operator_rule_ on its request: a Failed model's
      * refusal prose (the last load error, which names paths and fetch URLs) goes to operators
      * only; a stranger gets the state without the story. */
     Got lease(const std::string& model, const std::string& path, int64_t wait_ms,
               uint64_t* until_ns, Entry** out, std::shared_ptr<void>* held, HttpResponse* refusal,
-              bool operator_ok);
+              bool operator_ok, bool* via_virtual = nullptr);
     /* `adapter` is the tail of the requested name after the colon, empty when the request named
      * the model itself: the lease then marks no adapter. */
     std::shared_ptr<void> lease_entry(Entry* e, const std::string& adapter = "");

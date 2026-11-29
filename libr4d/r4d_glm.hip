@@ -14,15 +14,29 @@ namespace {
 // k before their FMAs: at a decode pass's few rows a wave streams its weight row with no other
 // work to hide the load behind, and one step in flight left the router at 150 GB/s. Tail rows and
 // columns read a clamped valid address and are never stored.
-template <int R, int C, int U>
+template <bool WBF16>
+struct GemmF32W {
+    using val_t = float;
+    static __device__ __forceinline__ float decode(float v) { return v; }
+};
+template <>
+struct GemmF32W<true> {
+    using val_t = uint16_t;
+    static __device__ __forceinline__ float decode(uint16_t v) { return bf16_to_f32(v); }
+};
+
+template <int R, int C, int U, bool WBF16 = false>
 __device__ __forceinline__ void
-    gemm_nt_f32_tile_body(const uint16_t* x, const float* w, float* y, long xp, long wp, long yp,
-                          int m, int n, int k) {
+    gemm_nt_f32_tile_body(const uint16_t* x, const void* w_raw, float* y, long xp, long wp,
+                          long yp, int m, int n, int k) {
+    using W = GemmF32W<WBF16>;
+    using w_t = typename W::val_t;
     const int lane = threadIdx.x & 31, c0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * C,
               r0 = blockIdx.y * R;
     if (c0 >= n) return;
     const uint16_t* xr[R];
-    const float* wc[C];
+    const w_t* w = (const w_t*)w_raw;
+    const w_t* wc[C];
 #pragma unroll
     for (int q = 0; q < R; ++q) xr[q] = x + (long)(r0 + q < m ? r0 + q : m - 1) * xp;
 #pragma unroll
@@ -34,7 +48,7 @@ __device__ __forceinline__ void
         for (int c = 0; c < C; ++c) sum[q][c] = 0;
     int j = lane;
     for (; j + 32 * (U - 1) < k; j += 32 * U) {
-        float weight[U][C];
+        w_t weight[U][C];
         uint16_t in[U][R];
 #pragma unroll
         for (int u = 0; u < U; ++u)
@@ -50,7 +64,7 @@ __device__ __forceinline__ void
             for (int q = 0; q < R; ++q) {
                 const float v = bf16_to_f32(in[u][q]);
 #pragma unroll
-                for (int c = 0; c < C; ++c) sum[q][c] = fmaf(v, weight[u][c], sum[q][c]);
+                for (int c = 0; c < C; ++c) sum[q][c] = fmaf(v, W::decode(weight[u][c]), sum[q][c]);
             }
     }
     for (; j < k; j += 32) {
@@ -58,7 +72,7 @@ __device__ __forceinline__ void
         for (int q = 0; q < R; ++q) {
             const float v = bf16_to_f32(xr[q][j]);
 #pragma unroll
-            for (int c = 0; c < C; ++c) sum[q][c] = fmaf(v, wc[c][j], sum[q][c]);
+            for (int c = 0; c < C; ++c) sum[q][c] = fmaf(v, W::decode(wc[c][j]), sum[q][c]);
         }
     }
 #pragma unroll
@@ -77,31 +91,38 @@ __device__ __forceinline__ void
                 if (c0 + c < n) y[(long)(r0 + q) * yp + c0 + c] = sum[q][c];
 }
 
-template <int R, int C, int U, class CH = R4dUnchained>
+template <int R, int C, int U, class CH = R4dUnchained, bool WBF16 = false>
 __global__ void __launch_bounds__(128)
-    gemm_nt_f32_tile_kernel(const uint16_t* x, const float* w, float* y, long xp, long wp, long yp,
+    gemm_nt_f32_tile_kernel(const uint16_t* x, const void* w, float* y, long xp, long wp, long yp,
                             int m, int n, int k) {
     if (CH::on) r4d_chain_wait();
-    gemm_nt_f32_tile_body<R, C, U>(x, w, y, xp, wp, yp, m, n, k);
+    gemm_nt_f32_tile_body<R, C, U, WBF16>(x, w, y, xp, wp, yp, m, n, k);
     if (CH::on) r4d_chain_done();
 }
 
-template <int R, int C, int U = 1>
+template <int R, int C, int U = 1, bool WBF16 = false>
 int gemm_f32_tile(RadStream stream, const RadTensor& x, const RadTensor& w, const RadTensor& y,
                   long n, long k, bool chain) {
     const long m = x.shape[0];
     return R4D_EMIT(stream,
-                    (chain ? gemm_nt_f32_tile_kernel<R, C, U, r4dchain>
-                           : gemm_nt_f32_tile_kernel<R, C, U, R4dUnchained>),
+                    (chain ? gemm_nt_f32_tile_kernel<R, C, U, r4dchain, WBF16>
+                           : gemm_nt_f32_tile_kernel<R, C, U, R4dUnchained, WBF16>),
                     dim3((unsigned)((n + 4 * C - 1) / (4 * C)), (unsigned)((m + R - 1) / R)),
-                    dim3(128), 0, (const uint16_t*)x.data, (const float*)w.data, (float*)y.data,
-                    x.stride[0], w.stride[0], y.stride[0], (int)m, (int)n, (int)k);
+                    dim3(128), 0, (const uint16_t*)x.data, w.data, (float*)y.data, x.stride[0],
+                    w.stride[0], y.stride[0], (int)m, (int)n, (int)k);
 }
 int gemm_f32_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     const auto &x = a->t[0], &w = a->t[1], &y = a->t[2];
     const long n = r4d_geti_or(a, "N", 0), k = r4d_geti_or(a, "K", 0);
-    if (x.dtype != RAD_BF16 || w.dtype != RAD_F32 || y.dtype != RAD_F32) return RAD_E_DTYPE;
+    const char* wd = r4d_gets(a, "w_dtype");
+    bool w_bf16 = false;
+    if (wd && std::strcmp(wd, "f32") != 0) {
+        if (std::strcmp(wd, "bf16") == 0) w_bf16 = true;
+        else return RAD_E_DTYPE;
+    }
+    const uint32_t wdt = w_bf16 ? RAD_BF16 : RAD_F32;
+    if (x.dtype != RAD_BF16 || w.dtype != wdt || y.dtype != RAD_F32) return RAD_E_DTYPE;
     if (!x.data || !w.data || !y.data) return RAD_E_INVAL;
     /* Any width: the grid spans n (a wave a C-column tile), so the bound is not the router's 512.
      * A compressor's fused kv|gate projection is 1024 wide. */
@@ -120,6 +141,13 @@ int gemm_f32_body(const RadArgs* a, RadStream stream) {
      * A projection of a few columns has too few waves for wide tiles at any M. */
     const long rows = x.shape[0];
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    if (w_bf16) {
+        if (n <= 8) return gemm_f32_tile<4, 1, 1, true>(stream, x, w, y, n, k, chain);
+        if (rows <= 16 || (rows < 64 && n < 128))
+            return gemm_f32_tile<2, 2, 16, true>(stream, x, w, y, n, k, chain);
+        if (rows < 64) return gemm_f32_tile<8, 1, 8, true>(stream, x, w, y, n, k, chain);
+        return gemm_f32_tile<8, 4, 1, true>(stream, x, w, y, n, k, chain);
+    }
     if (n <= 8) return gemm_f32_tile<4, 1>(stream, x, w, y, n, k, chain);
     if (rows <= 16 || (rows < 64 && n < 128))
         return gemm_f32_tile<2, 2, 16>(stream, x, w, y, n, k, chain);
@@ -362,6 +390,78 @@ int router_body(const RadArgs* a, RadStream stream) {
                     lg.stride[0], bias.stride[0], ids.stride[0], w.stride[0], (int)lg.shape[0],
                     (int)ne, (int)k, norm, factor);
 }
+template <int OWN>
+__global__ void __launch_bounds__(128)
+    router_ernie_wave_kernel(const float* logits, const float* bias, const float* scale, int* ids,
+                             float* weights, long lp, long bp, long sp, long ip, long wp, int m,
+                             int ne, int k, int norm) {
+    const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (r >= m) return;
+    float p[OWN];
+    unsigned long long key[OWN];
+#pragma unroll
+    for (int i = 0; i < OWN; ++i) {
+        const int e = lane + 32 * i, s = e < ne ? e : 0;
+        const float l0 = logits[(long)r * lp + s];
+        const float l1 = logits[(long)r * lp + ne + s];
+        p[i] = 1.0f / (1.0f + expf(-l0)) + 1.0f / (1.0f + expf(-l1));
+        key[i] = e < ne ? router_rank_key(p[i] + bias[(long)s * bp], e) : 0ull;
+    }
+    unsigned long long below = ~0ull, mine = 0;
+    for (int j = 0; j < k; ++j) {
+        unsigned long long best = 0;
+#pragma unroll
+        for (int i = 0; i < OWN; ++i) {
+            const unsigned long long c = key[i] < below ? key[i] : 0ull;
+            best = c > best ? c : best;
+        }
+        best = router_wave_max(best);
+        if (lane == j) mine = best;
+        below = best;
+    }
+    const int e = mine ? (int)~(uint32_t)mine : 0;
+    float chosen = 0;
+#pragma unroll
+    for (int i = 0; i < OWN; ++i) {
+        const float v = __shfl(p[i], e & 31, 32);
+        if ((e >> 5) == i) chosen = v;
+    }
+    float total = 0;
+    for (int j = 0; j < k; ++j)
+        total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
+    if (lane < k) {
+        const float base = norm ? chosen / (total + 1e-20f) : chosen;
+        ids[(long)r * ip + lane] = e;
+        weights[(long)r * wp + lane] = base * scale[(long)e * sp];
+    }
+}
+int router_ernie_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const auto &lg = a->t[0], &bias = a->t[1], &sc = a->t[2], &ids = a->t[3], &w = a->t[4];
+    const long ne = r4d_geti_or(a, "n_expert", 0), k = r4d_geti_or(a, "top_k", 0);
+    if (lg.dtype != RAD_F32 || bias.dtype != RAD_F32 || sc.dtype != RAD_F32 ||
+        ids.dtype != RAD_I32 || w.dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    if (ne < 1 || ne > 512 || k < 1 || k > 32 || k > ne || !lg.data || !bias.data || !sc.data ||
+        !ids.data || !w.data || lg.rank != 2 || lg.shape[0] < 1 || lg.shape[0] > 65535 ||
+        lg.shape[1] != 2 * ne || bias.rank != 1 || bias.shape[0] != ne || sc.rank != 1 ||
+        sc.shape[0] != ne || ids.rank != 2 || w.rank != 2 || ids.shape[0] != lg.shape[0] ||
+        w.shape[0] != lg.shape[0] || ids.shape[1] != k || w.shape[1] != k || lg.stride[1] != 1 ||
+        ids.stride[1] != 1 || w.stride[1] != 1 || lg.stride[0] < 2 * ne || ids.stride[0] < k ||
+        w.stride[0] < k || bias.stride[0] < 1 || sc.stride[0] < 1)
+        return RAD_E_SHAPE;
+    const int norm = (int)(r4d_geti_or(a, "norm", 0) != 0);
+    const dim3 grid((unsigned)((lg.shape[0] + 3) / 4));
+    if (ne <= 9 * 32)
+        return R4D_EMIT(stream, router_ernie_wave_kernel<9>, grid, dim3(128), 0,
+                        (const float*)lg.data, (const float*)bias.data, (const float*)sc.data,
+                        (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0], sc.stride[0],
+                        ids.stride[0], w.stride[0], (int)lg.shape[0], (int)ne, (int)k, norm);
+    return R4D_EMIT(stream, router_ernie_wave_kernel<16>, grid, dim3(128), 0,
+                    (const float*)lg.data, (const float*)bias.data, (const float*)sc.data,
+                    (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0], sc.stride[0],
+                    ids.stride[0], w.stride[0], (int)lg.shape[0], (int)ne, (int)k, norm);
+}
 int router_group_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 4) return RAD_E_INVAL;
     const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
@@ -577,6 +677,9 @@ extern "C" int r4d_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
 }
 extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
     return router_body(a, stream);
+}
+extern "C" int r4d_rad_router_ernie_topk(const RadArgs* a, RadStream stream) {
+    return router_ernie_body(a, stream);
 }
 extern "C" int r4d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream stream) {
     return router_scatter_body(a, stream);

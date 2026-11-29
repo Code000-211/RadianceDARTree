@@ -7,7 +7,7 @@ if(NOT COMMAND rad_add_plugin)
   set(RAD_PLUGIN_INSTALL_HOME "${CMAKE_BINARY_DIR}/home" CACHE PATH "the \$RADIANCE_HOME this build installs under")
   find_package(radiance REQUIRED)
   rad_plugin_defaults()
-  set(GEMMA4_EXL3_ABI 44)
+  set(GEMMA4_EXL3_ABI 46)
   if(NOT RADIANCE_ABI_VERSION EQUAL GEMMA4_EXL3_ABI)
     message(FATAL_ERROR "gemma4_exl3 is written against radiance plugin ABI ${GEMMA4_EXL3_ABI}; "
                         "the radiance found has ABI ${RADIANCE_ABI_VERSION}. Point CMAKE_PREFIX_PATH at a matching "

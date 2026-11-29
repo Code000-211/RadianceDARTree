@@ -80,6 +80,21 @@ models:
     model: /models/Qwen3-ASR-1.7B-hf
     tp: 1
     max-num-seqs: 16
+  # Each Qwen3 retrieval input must fit in one step. Both examples cap inputs at 8192 encoded tokens.
+  # Qwen 3 Reranker 0.6B, 4B, or 8B (BF16), the checkpoint directory as Qwen ships it: /rerank, /v1/rerank.
+  qwen3-reranker:
+    model: /models/Qwen3-Reranker-0.6B # or /models/Qwen3-Reranker-4B or /models/Qwen3-Reranker-8B
+    tp: 1
+    max-num-seqs: 64
+    max-model-len: 8192
+    max-num-batched-tokens: 8192
+  # Qwen 3 Embeddding 0.6B, 4B, or 8B (BF16), the checkpoint directory as Qwen ships it: /v1/embeddings
+  qwen3-embedding:
+    model: /models/Qwen3-Embedding-0.6B # or /models/Qwen3-Embedding-4B or /models/Qwen3-Embedding-8B
+    tp: 1
+    max-num-seqs: 64
+    max-model-len: 8192
+    max-num-batched-tokens: 8192
   # Breeze-TTS-2 bf16: /v1/audio/speech, whole, streamed or live.
   breeze-tts2:
     model: /models/breeze-tts2-bf16.rad

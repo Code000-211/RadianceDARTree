@@ -21,6 +21,8 @@
 #ifndef SCHED_FAKES_KV_ONLY
 /* Set by the fake rad_dev_alloc: a binary that reads it false runs on the real backend. */
 static bool g_fake_device = false;
+static const void* g_fake_copy_fail_dst = nullptr;
+static int g_fake_stream_syncs = 0;
 
 /* ================================================================== the device fakes */
 /* Weak, so a linked-in real host backend replaces them. Device memory is host memory here, so the
@@ -37,8 +39,10 @@ __attribute__((weak)) void rad_dev_free(void* p, int) { std::free(p); }
  * the linker would pull in dispatch.cpp.o, whose strong rad_dev_alloc/rad_memcpy_async would
  * replace every weak fake above and run this test on the real HIP backend with a null stream. */
 __attribute__((weak)) int rad_dev_set(int) { return RAD_OK; }
+__attribute__((weak)) int rad_stream_sync(RadStream) { ++g_fake_stream_syncs; return RAD_OK; }
 
 __attribute__((weak)) int rad_memcpy_async(void* d, const void* s, int64_t n, RadStream) {
+    if (g_fake_copy_fail_dst && d == g_fake_copy_fail_dst) return RAD_E_DEVICE;
     if (n > 0) std::memcpy(d, s, (size_t)n);
     return RAD_OK;
 }
@@ -516,6 +520,7 @@ struct FakePC : IPrefixCache {
         ++evict_calls;
         if (evict_grant <= 0) return 0;
         int64_t took = n < evict_grant ? n : evict_grant;
+        if (evict_per_call > 0 && took > evict_per_call) took = evict_per_call;
         if (evict_frees) {
             /* An entry is one block in every cached group: give that many back to the pool. */
             int64_t have = seeded.empty() ? 0 : (int64_t)seeded[0].size();
@@ -531,6 +536,9 @@ struct FakePC : IPrefixCache {
         return took;
     }
     bool evict_frees = false;    /* evict() returns the seeded blocks to the pool */
+    /* Nonzero: at most this many entries a call, as a cache whose entries are smaller than the
+     * scheduler's batch gives back (a four-token entry against kEvictBlocks). */
+    int64_t evict_per_call = 0;
     std::vector<uint64_t> holds, releases;
     void hold(const Request& r) override { holds.push_back(r.id); }
     void release(const Request& r) override { releases.push_back(r.id); }

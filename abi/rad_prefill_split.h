@@ -25,6 +25,14 @@ static inline int rad_prefill_splits_law(int bq, int tile, int q_len, int total_
     return std::max(1, std::min(sp, 64));
 }
 
+/* Whether attn_paged_rel takes its WMMA prefill path (libr4d/r4d_attn_rel.hip, launch_rel): a
+ * longest query `q_max` of 32 rows or more and at least 16 rows a sequence. That grid holds every
+ * (sequence, 128-row tile) and no KV split, so it does not follow the live KV maximum, and a pass
+ * key can key a prefill or mixed pass whose attention takes it (arch/inkling2). */
+static inline bool rad_rel_wmma_prefill(long long q_max, long long rows, long long n_seq) {
+    return q_max >= 32 && rows >= n_seq * 16;
+}
+
 /* The launcher's live-context refinement of the initial model-bound law. */
 static inline int rad_prefill_splits_for_live(int bq, int tile, int q_len, int total_q,
                                                int num_seqs, int kv_heads, int max_ctx,

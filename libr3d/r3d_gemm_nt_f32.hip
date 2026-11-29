@@ -185,5 +185,8 @@ int gemm_f32_body(const RadArgs* a, RadStream s) {
  * upper bound, and `N` and `K` are read as the shim's extents, exactly as libr4d's shim reads them. */
 extern "C" int r3d_rad_gemm_nt_f32(const RadArgs* a, RadStream s)
 {
+    // `w_dtype` bf16 (libr4d's bf16-weight form) is not served here; f32, the default, is.
+    if (const char* wd = r3d_gets(a, "w_dtype"))
+        if (std::strcmp(wd, "f32") != 0) return R3D_NO(RAD_E_UNSUPPORTED);
     return gemm_f32_body(a, s);
 }

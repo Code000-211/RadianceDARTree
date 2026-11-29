@@ -1,13 +1,13 @@
-# gemma4_exl3 -- Gemma 4 dense with EXL3-V3 trunk linears
+# gemma4_exl3 -- Gemma 4 (26B-A4B MoE and dense) with EXL3-V3 trunk linears
 
 One codebook for the exl3i weights: **mad**.
 
-The radiance architecture plugin for the dense models of the Gemma 4 family (31B, 12B, E4B) whose trunk
+The radiance architecture plugin for the Gemma 4 family (26B-A4B MoE, 31B, 12B, E4B) whose trunk
 linears are EXL3-V3 trellis weights (plugin `exl3i`). Radiance at plugin ABI 44. It declares
 the model's graph and does not run kernels itself: a container's EXL3-V3 trunk linear is the
 `exl3i_dense` op through `plugin/qwen35_exl3/exl3_dense_op.h`, and everything else is
 `gemma4_bf16`'s path. It registers as `(gemma4, exl3)`; a checkpoint with experts
-(Gemma 4 26B-A4B) is refused by its expert count. `rad-convert` packs a Gemma 4 checkpoint into the
+(Gemma 4 26B-A4B) takes the routed branch (below). `rad-convert` packs a Gemma 4 checkpoint into the
 container the way `plugin/exl3quant/README.md`'s Gemma 4 rows map its names (`self_attn.q_proj`,
 `self_attn.o_proj`).
 
@@ -48,6 +48,21 @@ container the way `plugin/exl3quant/README.md`'s Gemma 4 rows map its names (`se
   per-layer table (`ple_token_embd`, n_layer x n_ple wide) may be quantised the same two ways.
   Every rank gathers its whole rows, so they need no all-reduce, and they are scaled by sqrt(n_ple)
   (16 at 256) with a `fill` and a `mul`, as the token table is.
+- **Routed experts (Gemma 4 26B-A4B, `Gemma4Moe`)**: each layer splits its feed-forward into two
+  arms that read the residual stream. The dense arm runs the `exl3i_dense` MLP with
+  `post_feedforward_layernorm_1`. The routed arm follows `arch/gemma4`'s chain (router norm, bf16
+  GEMM, top-k, `per_expert_scale`, `pre_feedforward_layernorm_2`, `moe_scatter`, `moe_gather`,
+  `post_feedforward_layernorm_2`) and runs EXL3-V3 `moe_exl3_gate_up` (`dtype` rate string,
+  `a_rot` 0, `glu` `gelu_tanh`) and `moe_exl3_down`. The router, `router.scale`, `per_expert_scale`,
+  and the norms stay plain bf16 weights. Experts use expert parallelism: each rank holds
+  `n_expert / world` whole experts, while every rank replicates the router. Both arms write their
+  partial sums into one `[2T, n_embd]` buffer and share one all-reduce. Residual junctions, weight
+  prefetch, and prefill overlap stay off on routed models because three readers share the residual.
+  The plugin refuses and names: unpadded expert or dense widths (pad experts to 768 and the dense
+  arm to 2560 with zero rows and columns), non-exl3i experts, mixed rates within a layer projection,
+  rank counts that do not give each rank an even expert count, and speculative decoding with an
+  assistant head. Tensor parallelism 4 works when global KV heads split evenly; Gemma 4 26B-A4B has
+  two global KV heads, so it serves at TP 1 and 2.
 - **The stock rest**: the vision tower, the E2B/E4B audio encoder, the 12B's embedders and the
   three drafters (the assistant head, DFlash, DFlash2) are `gemma4_bf16`'s, but for the token table
   above; a step's decode rows chain as there, the EXL3 linears keeping the barrier (plugin/exl3i has
@@ -88,7 +103,13 @@ the step order, a mixed container, two engines in one process on their own slots
 table (a quantised one gathered on every rank, each plane read by the gather alone, and scaled on
 rank 0, zeros on the others; the assistant head's gather; the forms the gathers do not serve
 refused), and Gemma 4 E4B: its KV-shared layers, tp 2, and its per-layer table quantised (gathered
-whole on every rank, scaled by 16, no all-reduce) or refused. Two DFlash cases declare a drafter
+  whole on every rank, scaled by 16, no all-reduce) or refused. Gemma 4 26B-A4B (30 layers, 128
+  experts) declares at TP 1 and 2, and declares at TP 4 when four global KV heads are present. The
+  test checks op counts, expert parameters (`dtype`, `a_rot` 0, `glu` `gelu_tanh`), weight tables,
+  name maps, the shared layer all-reduce, all three router paths, multi-pass routing, and every
+  named refusal. The shared BF16 vision tower (`Gemma4Vision`) declares on both dense and routed
+  models, runs its encoder pass, scatters media rows in text passes, and wires E-series per-layer
+  image placeholders. Two DFlash cases declare a drafter
 beside the EXL3 trunk linears (the 31B shape at block 16, and Bolt-E4B's at block 8 on E4B at tp 1
 and 2): each tap is written once a decode step, and the context and query passes run the drafter
 alone, linted with the step. Gemma 4 E2B's geometry (one KV head, a double-wide MLP on the

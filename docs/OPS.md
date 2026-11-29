@@ -196,22 +196,23 @@ at once. Run it before adding a kernel plugin; the loader names only the first c
 | `rmsnorm_p` | `M`(range) `n` `eps`:f64 `dtype` | `x` → `y` |
 | `rmsnorm_add` | `M`(range) `n` `eps`:f64 `dtype` `wadd`:f64/opt | `x`, `residual`, `w`w → `y`, `residual_out` |
 | `hc_enter` | `M`(range) `n` `hc` `dtype` | `x` → `h` |
-| `mhc_pre` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `dtype` | `h`, `fn`w, `scale`w, `base`w → `x`, `post`, `comb` |
+| `mhc_pre` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `eps_outside`/opt `dtype` | `h`, `fn`w, `scale`w, `base`w → `x`, `post`, `comb` |
 | `mhc_pre_partial` | `M`(range) `n` `hc` `chunk` `first` `chunks` `dtype` | `h`, `fn`w → `part` |
-| `mhc_pre_finish` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `chunk` `dtype` | `part`, `h`, `scale`w, `base`w → `x`, `post`, `comb` |
+| `mhc_pre_finish` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `chunk` `eps_outside`/opt `dtype` | `part`, `h`, `scale`w, `base`w → `x`, `post`, `comb` |
 | `mhc_post` | `M`(range) `n` `hc` `dtype` | `x`, `h`, `post`, `comb` → `out` |
 | `mhc_contract` | `M`(range) `n` `hc` `dtype` | `h` → `x` |
 | `mhc_mix` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `dtype` | `h`, `fn`w, `scale`w, `base`w → `pre`, `post`, `comb` |
 | `mhc_collapse` | `M`(range) `n` `hc` `dtype` | `h`, `pre` → `x` |
 | `mhc_collapse_rmsnorm` | `M`(range) `n` `hc` `eps`:f64 `dtype` `wadd`:f64/opt `mult`:f64/opt | `h`, `pre` → `x`; `w`w → `y` (device-only: mhc_collapse then rmsnorm, x rounded before the norm reads it) |
 | `mhc_post_collapse_rmsnorm` | `M`(range) `n` `hc` `eps`:f64 `dtype` `wadd`:f64/opt `mult`:f64/opt | `x`, `h`, `post`, `comb` → `out`; `pre` → `xc`; `w`w → `y` (device-only: mhc_post, mhc_collapse over out, rmsnorm over xc; each rounded before the next reads it; out must not alias h) |
+| `mhc_head` | `M`(range) `n` `hc` `eps`:f64 `hc_eps`:f64 `eps_outside`/opt `dtype` | `h`, `fn`w, `scale`w, `base`w → `x` |
 | `hc_read` | `M`(range) `n` `hc` `lowrank` `eps`:f64 `dtype` `wadd`:f64/opt `inject`/opt `group`/opt `rotate`/opt `mix`/opt | `h`, `w`w, `mix_down`w, `mix_up`w, `inject_w`w? → `x`, `inj`?, `q`?, `scale`?, `rq`?, `rscale`? |
 | `hc_write` | `M`(range) `n` `hc` `dtype` | `y`, `inj`, `h`:inout |
 | `hc_project` | `M`(range) `n` `hc` `scale`:f64 `dtype` | `h`:inout, `v`, `on` |
 | `layernorm` | `M`(range) `n` `eps`:f64 `dtype` | `x`, `w`w, `b`w? → `y` |
 | `grid_embed` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
 | `grid_embed_pad` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
-| `window_order` | `M`(range) `window` | `coord`, `cu` → `idx`, `inv`, `pos`, `cuw` |
+| `window_order` | `M`(range) `window` | `crd`, `cu`? → `idx`, `inv`, `pos`, `cuw` |
 | `grid_embed_aa` | `M`(range) `n` `side` `dtype` | `x`:inout, `table`w, `coord` |
 | `grid_embed_cpe` | `M`(range) `n` `side` `dtype` `n_prefix`/opt | `x`:inout, `table`w, `coord`, `prefix`w? |
 | `grid_embed_hw` | `M`(range) `n` `side` `dtype` `n_prefix`/opt | `x`:inout, `table`w, `coord`, `prefix`w? |
@@ -244,6 +245,7 @@ at once. Run it before adding a kernel plugin; the loader names only the first c
 | `softmax` | `M`(range) `n` `dtype` | `x` → `y` |
 | `sigmoid` | `M`(range) `n` `dtype` | `x` → `y` |
 | `logit_softcap` | `M`(range) `n` `cap`:f64 `dtype` | `x` → `y` |
+| `multimax` | `M`(range) `n` `dtype` | `x`, `r`w, `t`w → `y` |
 | `scale` | `M`(range) `n` `dtype` | `x`, `s`w → `y` |
 | `silu` | `M` `n` `dtype` | `x` → `y` |
 | `fill` | `M`(range) `n` `dtype` `value`:f64/opt | → `y` |
@@ -254,6 +256,10 @@ op.
 **`gelu_quick`** is CLIP's `quick_gelu`, `x * sigmoid(1.702 x)`, rounded where torch stores each
 tensor in a reduced dtype: `a = rd(1.702 x)`, `s = rd(1 / (1 + exp(-a)))`, `y = rd(x s)`, `rd` the
 rounding to `y`'s dtype and the arithmetic f32 (CLIP-L's feed-forward in SDXL's text encoder).
+
+**`multimax`** is ERNIE-5.5's piecewise-polynomial logit activation, in f32 and rounded once:
+`y = x + t0*relu(r0 - x) + t1*relu(x - r1) + t2*relu(r2 - x)^2 + t3*relu(x - r3)^2`, with `r` and
+`t` four-element weights. `y` may be `x`.
 
 **`rmsnorm`** is `y = x * rsqrt(mean(x^2) + eps) * (w + wadd)`; `wadd` is GemmaRMSNorm's `1 +`,
 added in f32. `mult` scales the normed row before its one rounding, for a residual branch weighted
@@ -278,6 +284,11 @@ host deployment runs the chain.
 **`gelu_mul`** is `silu_mul` with the tanh GELU: Gemma's gated FFN is trained with
 `gelu_pytorch_tanh`, while the unary `gelu` is the exact erf form. Both split the fused `gate_up`
 with the gate in the first half.
+
+`situ_mul` is `silu_mul` with the SiTU gate: `y = gcap * tanh(g / gcap) * sigmoid(g) * ucap *
+tanh(u / ucap)` for `gate_up = [g | u]` (gate first, sigmoid on the raw gate), in f32, rounded
+once. `gate_cap` and `up_cap` default to 0 (no softcap on that side); ERNIE-5.5 uses
+`gate_cap=4`, `up_cap=25`.
 
 `swiglu_clamped` splits `[M, 2n]` as gate then up, as `silu_mul` does, and computes
 `silu(min(gate, limit)) * clamp(up, -limit, limit)` in f32, rounded once to `y`'s dtype. `limit`
@@ -367,7 +378,7 @@ a grid upsamples past the table, which is the common case for Muse (448 px and l
 
 **`window_order`** computes the window-attention permutation of one encoder pass, entirely from
 on-device coordinates: HF's `get_vision_window_index` as a gather-index computation over the packed
-pass. `coord` is `[4, P]` i32 (row, column, segment height, segment width per patch) and `cu` is
+pass. `crd` is `[4, P]` i32 (row, column, segment height, segment width per patch) and `cu` is
 `[S+1]` i32, the per-frame segment boundaries. Windows of `window` patches partition each segment
 (one segment == one frame), scanned window-row-major, ragged at the segment's right and bottom
 edges; patches keep raster order within a window and windows never span segments. The outputs are
@@ -482,6 +493,17 @@ streams weighted by the pre gates, rounded once to `dtype`; `post` `[M, hc]` and
 separate buffer (`out` must not alias `h`), with no normalization of the stream. `mhc_contract` is
 the mean over the streams, rounded once.
 
+`eps_outside` 1 (`mhc_pre`, `mhc_pre_finish`, `mhc_head`) puts the epsilon outside the root: the
+scale is `1 / (sqrt(mean(h^2)) + eps)` rather than `1 / sqrt(mean(h^2) + eps)`. Absent it is 0 for
+`mhc_pre` and `mhc_pre_finish` (the form above) and 1 for `mhc_head`. ERNIE-5.5 takes the outside
+form throughout.
+
+`mhc_head` is the learned contraction that ends a stack of mHC streams, for a model whose final
+mixer is not a plain mean (ERNIE-5.5; `mhc_contract` is the mean). `h` is `[M, hc*n]`, `fn` f32
+`[hc, hc*n]`, `scale` and `base` f32 `[hc]`. With `inv` the scale above over the whole row, the
+gate of stream `j` is `sigmoid(dot(h, fn[j]) * inv * scale[j] + base[j]) + hc_eps` and
+`x[i] = sum_j gate[j] * h[j, i]`, rounded once to `dtype`. `hc` is 2 to 8, `eps` is positive.
+
 `mhc_pre_partial` and `mhc_pre_finish` are `mhc_pre` split by residual columns, so
 tensor-parallel ranks share its projection instead of each computing it whole. Chunk `c` covers
 columns `[c*chunk, (c+1)*chunk)` of the `hc*n` row (`chunk` divides it). `mhc_pre_partial`
@@ -533,7 +555,7 @@ of the scalar kernels that serve the rows it cannot read.
 |---|---|---|
 | `norm_add_norm` | `M`(range) `n` `eps`:f64 `dtype` | `a`, `w_a`w, `x`:inout, `w_y`w → `y` |
 | `norm_add_norm_route` | `M`(range) `n` `eps`:f64 `dtype` `mult`:f64 `group` | `a`, `w_a`w, `x`:inout, `w_y`w → `y`; `w_r`w → `r`; `w_e`w → `q`, `qs` |
-| `norm_add_norm_route_i8g` | as `norm_add_norm_route` | as `norm_add_norm_route`, `q` int8 |
+| `norm_add_norm_route_i8g` | `M`(range) `n` `eps`:f64 `dtype` `mult`:f64 `group` | `a`, `w_a`w, `x`:inout, `w_y`w → `y`; `w_r`w → `r`; `w_e`w → `q`, `qs` (`q` int8) |
 | `join_add_scale` | `M`(range) `n` `eps`:f64 `dtype` | `d`, `w_d`w, `r`, `w_r`w, `w_j`w, `x`:inout, `s`w, `w_n`w? → `y`? |
 | `expert_scale` | `M`(range) `n_expert` `top_k` `dtype` | `ids`, `w_e`w, `ew`:inout |
 | `attn_paged_qrow` | `q_len`(range) `head_dim` `gqa` `block_size`/der `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `prefill_fp8`/opt | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`? → `out` |
@@ -744,12 +766,20 @@ and is optional.
 
 ### The fp8 fusions
 
+`quant_act_fp8`'s `ue8m0` 1 rounds each group's scale up to a power of two, `2^ceil(log2(amax /
+448))` (an all-zero group 1), the E8M0 scale of the MXFP8 format; absent or 0 the scale is
+`amax / 448`. `group` 128 is the trunk's block form, 32 the routed experts' (`moe_mxfp4`'s
+activation). `gated_had_quant_fp8` is `gated_quant_fp8` with the gated product rounded to bf16,
+rotated by a 128-wide Hadamard and then quantised; `out_bf16` is the unrotated product. It pairs
+with a down projection whose weight is stored rotated.
+
 | op | params | operands |
 |---|---|---|
-| `quant_act_fp8` | `M` `n` `group` `dtype` | `x` → `q`, `scale` |
+| `quant_act_fp8` | `M` `n` `group` `dtype` `ue8m0`/opt | `x` → `q`, `scale` |
 | `quant_cols_fp8` | `M` `n` `dtype` | `x` → `y`, `scale` |
 | `rmsnorm_quant_fp8` | `M` `n` `eps`:f64 `group` `dtype` `wadd`:f64/opt | `x`, `residual`:inout?, `w`w → `q`, `scale`, `out_bf16`? |
 | `gated_quant_fp8` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
+| `gated_had_quant_fp8` | `M` `n` `group` `dtype` `act`:str/opt | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `gemm_nt_q_gated` | `M` `N` `K` `group` `dtype` `act` | `a`, `a_scale`, `b`w, `b_scale`w → `q`, `scale`, `out_bf16`? |
 
 `quant_cols_fp8` is the same E4M3 quantiser with one scale per column over all `M` rows,
@@ -848,7 +878,7 @@ may not have arrived.
 | op | params | operands |
 |---|---|---|
 | `gemm_nt` | `M`(range) `N` `K` `dtype` | `a`, `b`w → `y` |
-| `gemm_nt_f32` | `M`(range) `N` `K` `dtype` | `a`, `b`w → `y` |
+| `gemm_nt_f32` | `M`(range) `N` `K` `dtype` `w_dtype`:str/opt | `a`, `b`w → `y` |
 | `gemm_nt_bias` | `M`(range) `N` `K` `dtype` `act`/opt | `a`, `b`w, `bias`w, `res`? → `y` |
 | `gemm_nt_q` | `M`(range) `N` `K` `group` `dtype` `pb1`/opt `pb2`/opt `split_n`/opt `w_rb`/opt | `a`, `a_scale`?, `b`w, `b_scale`w → `y`; `a_sum`?, `b_ref`w? |
 | `gemm_nt_q_bias` | `M`(range) `N` `K` `group` `dtype` | `a`, `a_scale`, `b`w, `b_scale`w, `bias`w → `y` |
@@ -957,7 +987,8 @@ implementation reads `res` before it stores the product over it.
 `gemm_nt_f32` is `y[M, N] = a[M, K] @ b[N, K]^T` with a bf16 activation, an f32 weight, f32
 accumulation and an f32 `y`; `dtype` (`bf16`) names the activation. It exists for the projections
 whose weights and results must not narrow to bf16: GLM's router logits and its indexer's signed
-head gates.
+head gates. `w_dtype` (`f32`, the default, or `bf16`) names the weight's dtype: ERNIE-5.5's router
+and head gates are stored bf16 and the products stay f32.
 
 libr4d's `gemm_nt_f32_bf16` takes `N` up to 512, `K` up to 16384, `M` up to 65535 and pitched
 rows. A wave computes a tile of rows by columns, chosen by `M` and `N` (a single column per wave
@@ -1051,7 +1082,7 @@ as the weight's GEMM stored them and claims no form. It changes no value.
 | op | params | operands |
 |---|---|---|
 | `attn_paged` | `q_len`(range) `head_dim` `gqa` `block_size`/der `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `prefill_fp8`/opt | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`? → `out` |
-| `attn_paged_anchor_window` | same parameters as `attn_paged` | same operands as `attn_paged` → `out` |
+| `attn_paged_anchor_window` | `q_len`(range) `head_dim` `gqa` `block_size`/der `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `prefill_fp8`/opt | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`? → `out` (`attn_paged`'s) |
 | `attn_paged_sink` | `q_len`(range) `head_dim` `gqa` `block_size`/der `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `prefill_fp8`/opt | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`?, `sinks`w → `out` |
 | `attn_paged_rel` | `q_len`(range) `head_dim` `gqa` `block_size`/der `causal` `window` `q_dtype` `kv_dtype` `scale`:f64/opt `max_ctx`/opt `n_head`/opt `max_seqs`/opt `prefill_fp8`/opt `d_rel` `extent` | `q`, `kv_cache`, `block_table`, `seqused`, `k_descale`?, `v_descale`?, `cu_seqlens`?, `r`, `rel_proj`w, `sink` → `out` |
 | `attn_dense` | `M`(range) `head_dim` `gqa` `causal` `dtype` `scale`:f64/opt `max_seqlen`/opt `window`/opt `cu_div`/opt `block`/opt `window_right`/opt | `q`, `k`, `v`, `cu_seqlens` → `out` |
@@ -1061,8 +1092,8 @@ as the weight's GEMM stored them and claims no form. It changes no value.
 | `sam_attn` | `M`(range) `head_dim` `n_head` `grid_h` `grid_w` `window` `scale`:f64 `dtype` | `q`, `k`, `v`, `cu_seqlens`, `out`, `rel_pos_h`w, `rel_pos_w`w |
 | `kv_store` | `M`(range) `head_dim` `n_head_kv` `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt | `k`, `v`, `slot_mapping`, `kv_cache`:inout |
 | `kv_store_streamed` | `M`(range) `head_dim` `n_head_kv` `block_size` `kv_dtype` `k_scale`:f64/opt `v_scale`:f64/opt | `k`, `v`, `slot_mapping`, `kv_cache`:inout, `res`, `host`:inout |
-| `rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `ladder`/opt `llama3_factor`:f64/opt `llama3_low`:f64/opt `llama3_high`:f64/opt `llama3_orig`:f64/opt | `qkv`:inout, `positions` |
-| `rope_rows` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `ladder`/opt `llama3_factor`:f64/opt `llama3_low`:f64/opt `llama3_high`:f64/opt `llama3_orig`:f64/opt | `qkv`:inout, `positions` (the same rotation; at 64+ rows and 4+ heads one angle a (token, pair), byte-identical) |
+| `rope` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `ladder`/opt `llama3_factor`:f64/opt `llama3_low`:f64/opt `llama3_high`:f64/opt `llama3_orig`:f64/opt `rotary_offset`/opt `inverse`/opt | `qkv`:inout, `positions` |
+| `rope_rows` | `M`(range) `head_dim` `n_head` `n_head_kv` `theta`:f64 `scale`:f64 `mode` `rotary_dim`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `ladder`/opt `llama3_factor`:f64/opt `llama3_low`:f64/opt `llama3_high`:f64/opt `llama3_orig`:f64/opt `rotary_offset`/opt `inverse`/opt | `qkv`:inout, `positions` (the same rotation; at 64+ rows and 4+ heads one angle a (token, pair), byte-identical) |
 | `rope_table` | `M`(range) `rot` `theta`:f64 `scale`:f64 `dtype` `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt `head_dim`/opt `ladder`/opt | `positions` → `cos_sin` |
 | `rope_rows` | `M`(range) `n_head` `head_dim` `rot` `off` `mode` `inverse` `dtype` | `x`:inout, `cos_sin`, `positions` |
 | `quant_roundtrip` | `M`(range) `n` `block` `format`:str `scale`:str `dtype` | `x`:inout |
@@ -1109,7 +1140,8 @@ adds), so no `[M, n_head, extent]` table exists. The model's shape is `d_rel` 16
 head_dim 128, gqa 3 over 8 KV heads, with `window` 1024 on the local layers and 0 on the full ones.
 Kernels: libref (the oracle), libavx (online softmax over each row's keys) and libr4d's
 `attn_rel_h128_gqa{1,2,3,4,8}_{bf16kv,i8kv}`, each one plain kernel for every q_len; the int8 cache
-is the attn_paged layout with its per-slot f16 scales.
+is the attn_paged layout with its per-slot f16 scales. gqa 3 also has `_short` rows, a band edge at
+q_len 8 so a block drafter's verify keeps the packed kernel.
 
 **`attn_paged`**'s band is `q_len`, not `M`: one query row at decode, `1 + n_spec` at a speculative
 verify, thousands in a prefill chunk, and libr4d has a different kernel for each band.
@@ -1249,6 +1281,14 @@ prefix of the full-width table: at `head_dim 512, rotary_dim 128`, frequency `i 
 ladders), and the head past `rotary_dim` is untouched either way. `rope_table` takes `head_dim` for
 the same reason: its angles must stay `rope`'s exactly.
 
+`rotary_offset` (default 0) moves the rotated span from the front of the head to channels
+`[rotary_offset, rotary_offset + rotary_dim)`, which must lie inside `head_dim`; the others are left
+as they are: ERNIE-5.5 rotates the trailing 64 channels of its heads (`rotary_offset` 448 of 512
+in the HCA layers, 192 of 256 in the D layers). The `ladder` `head` form, which spans the whole
+head, takes none. `inverse` 1 turns by the negative angle, the rotation undone up to rounding: the
+HCA layers' attention output carries the keys' rotary in its trailing channels and un-rotates it
+at the query's position.
+
 **`position_scale`** multiplies query row `r` by
 `1 + beta * log(1 + floor(positions[r] / original))`, rounding the multiplier to the input's
 dtype before multiplying. It takes a pitched `[M, n]` query view and nonnegative i32 positions;
@@ -1374,6 +1414,26 @@ magnitude in that token over 127, rounded to f16 and at most 515, and a code is 
 clamped to +-127, so a value is `code * scale`. `kv_store` writes that row and every paged attention
 reads it, in libr4d, libavx and libref alike. An E4M3 group (GLM-5.3's latent cache) holds one code
 an element at `kv_store`'s `k_scale` / `v_scale`, 1 when absent.
+
+A rotated int4 group (`RAD_I4R`, `kv_dtype` `i4r`, `kv-cache-dtype: i4r`, abi/rad_kv_i4r.h) holds
+`head_dim + 4` bytes a token and head: K's 4-bit codes (element `2j` in the low nibble of byte `j`),
+V's, then K's f16 scale and V's. What is coded is `y = H D x / sqrt(head_dim)`, D the fixed sign
+table `RAD_KV_I4R_SIGNS`, H the Sylvester Hadamard matrix; a code `c` (-8..7) is the level
+`(c + 0.5) * scale`, `floor(y / scale)` clamped, and the scale is the least squared error of the
+sixteen f16 candidates `absmax * (32 - j) / 240`. abi/rad_kv_i4r.h fixes every rounding and the
+order of every sum, so `kv_store` writes the same bytes in libr4d (`kv_store_i4r`, one wave a head),
+libref and libavx. `attn_paged` and `attn_paged_gate_(had_)quant` over such a group take `q` and give
+`out` in the model's basis: the kernel rotates the query at load and un-rotates the output row once
+(in the split-KV merge, before a folded gate). `RADIANCE_KV_I4R_ROTATE` (`kv` default, `k`, `none`)
+leaves V, or both, unrotated for an ablation; every library reads it.
+
+A rotated int6 group (`RAD_I6R`, `kv_dtype` `i6r`) is the same at 6-bit codes (-32..31): `1.5 *
+head_dim + 4` bytes, the codes' low nibbles in i4r's place (K's, then V's), then their high two bits,
+K's `head_dim / 4` bytes and V's, a dword a sixteen-element chunk (byte `j` of chunk `t` holds element
+`16t+2j` in bits 0-1, `16t+2j+1` in 2-3, `16t+8+2j` in 4-5, `16t+9+2j` in 6-7), then the two scales.
+Its candidates are `absmax * (128 - j) / 4032` and its scale is clamped at 2048 (so `31.5 * scale`
+is an f16). libr4d serves it with the same rows under `_i6r` names (`kv_store_i6r`,
+`attn_decode_h256_gqa6_bs4_i6r`, ...), one kernel source at either width.
 
 **A streamed group's cache operand is its ring.** Its pool holds `slots` blocks while the block
 table names up to `blocks` ids, so the sparse path resolves the selected ids to ring slots first
@@ -2305,6 +2365,7 @@ The VAEs' convolutions are `conv3d_ndhwc` with `tpad` and the audio VAE's `conv2
 | `router_sigmoid_topk` | `M`(range) `n_expert` `top_k` `norm` `route_scale`:f64 `dtype` | `logits`, `bias`w → `ids`, `weights` |
 | `router_scored_topk` | `M`(range) `n_expert` `top_k` `norm` `route_scale`:f64 `score`:str `dtype` | `logits`, `bias`w → `ids`, `weights` |
 | `router_sigmoid_group_topk` | `M`(range) `n_expert` `top_k` `n_group` `topk_group` `norm` `route_scale`:f64 `dtype` | `logits`, `bias`w → `ids`, `weights` |
+| `router_ernie_topk` | `M`(range) `n_expert` `top_k` `norm` `dtype` | `logits`, `bias`w, `scale`w → `ids`, `weights` |
 | `router_sigmoid_topk_scatter` | `M`(range) `n_expert` `n_local`/opt `top_k` `norm` `route_scale`:f64 `dtype` `expert_base`/opt `protect`:str/opt | `logits`, `bias`w → `ids`, `weights`, `sorted_tok`, `expert_offset`, `expert_count`, `gate`?, `inverse`? |
 | `moe_scatter_inv` | `M`(range) `n_expert` `top_k` `expert_base`/opt `protect`:str/opt | `expert_ids` → `sorted_tok`, `expert_offset`, `expert_count`, `inverse` |
 | `moe_gather_inv` | `M`(range) `n` `top_k` `dtype` `act`:str/opt | `y_expert`, `expert_w`, `inverse`, `shared`?, `shared_gate`? → `y` |
@@ -2411,8 +2472,8 @@ at every size.
 
 | op | params | operands |
 |---|---|---|
-| `moe_gemm_q` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt `a_group`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `y` |
-| `moe_gemm_q_mod4` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_1`/opt `K_1`/opt `N_2`/opt `K_2`/opt `N_3`/opt `K_3`/opt `parts`/opt `a_group`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_1`wt, `w_1_scale`wt, `w_2`wt, `w_2_scale`wt, `w_3`wt, `w_3_scale`wt → `y` |
+| `moe_gemm_q` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_odd`/opt `K_odd`/opt `parts`/opt `a_group`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_odd`wt, `w_odd_scale`wt → `y`, `split`? |
+| `moe_gemm_q_mod4` | `M`(range) `N` `K` `n_expert` `top_k` `group` `a_order` `dtype` `N_1`/opt `K_1`/opt `N_2`/opt `K_2`/opt `N_3`/opt `K_3`/opt `parts`/opt `a_group`/opt | `a`, `a_scale`?, `w`wt, `w_scale`wt, `sorted_tok`, `expert_offset`, `w_1`wt, `w_1_scale`wt, `w_2`wt, `w_2_scale`wt, `w_3`wt, `w_3_scale`wt → `y`, `split`? |
 | `scale_rows` | `M`(range) `n` `act` `dtype` | `x`, `s`, `add`? → `y` |
 
 The arithmetic is the same whether a kernel is handed the tables or the stacked form
@@ -2464,6 +2525,12 @@ expert, and the weights are the selected `p`, never the biased ranks. With `norm
 `p * (route_scale / (sum + 1e-20))` over the row's selected `p`, with `norm` 0 `p * route_scale`;
 `route_scale` is positive and finite. A rank that is NaN or `-inf` is never selected, and a row
 with fewer than `top_k` selectable experts has no defined selection (libref refuses it).
+`router_ernie_topk` is ERNIE-5.5's routing: `logits` is `[M, 2*n_expert]`, two halves of
+`n_expert` split-feature logits, the score `p = sigmoid(first) + sigmoid(second)`, selection of the
+`top_k` largest `p + bias` (`bias` f32 `[n_expert]`, ties to the lower expert), and weight
+`p * scale[e]` (`scale` f32 `[n_expert]`, one per expert), with `norm` 1 dividing the selected `p`
+by `sum + 1e-20` first. `n_expert` is at most 512.
+
 Grouped selection (`n_group > 1`) is `router_sigmoid_group_topk`, below. GLM-5.3 routes 8 of 288
 experts in one group with `route_scale` 2.5.
 
@@ -3381,7 +3448,11 @@ order, not a slow one.
 | `dsa_score` | `M`(range) `n` `heads` `blocks` `seqs` `dtype` `row_part`/opt | `q`, `q_scale`, `gate`, `k`, `k_scale`?, `bt`, `cu`, `nc` → `score`, `cu_part`? |
 | `mla_attn` | `M`(range) `latent_dim` `heads` `blocks` `block_size` `scale`:f64 `dtype` `kv_dtype`/opt | `q`, `kv`, `bt`, `length` → `out` |
 | `mla_attn_paged` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `scale`:f64 `dtype` | `q`, `q_rope`?, `kv`, `block_table`, `seqused`, `cu_seqlens`, `gate`? → `out` |
-| `mla_project` | `M`(range) `heads` `head_dim` `latent_dim` `mode` `dtype` | `a`, `b`w → `y` |
+| `dsa_index_store` | `M`(range) `n` `block_size` | `k`, `k_scale`, `slot_mapping`, `cache`:inout |
+| `dsa_token_score` | `M`(range) `n` `heads` `window` `block_size` `seqs` `dtype` `row_part`/opt | `q`, `q_scale`, `gate`, `cache`, `bt`, `positions`, `cu` → `score`, `cu_part`? |
+| `dsa_token_select` | `M`(range) `topk` `window` `block_size` `seqs` | `scores`?, `kv_bt`, `positions`, `cu_seqlens` → `slots`, `length` |
+| `mla_attn_sparse` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `scale`:f64 `dtype` `kv_dtype`/opt | `q`, `q_rope`?, `kv`, `slots`, `length`, `sinks`w? → `out` |
+| `mla_project` | `M`(range) `heads` `head_dim` `latent_dim` `mode` `dtype` `w_stride`/opt `w_offset`/opt | `a`, `b`w → `y` |
 | `qsa_score` | `M`(range) `n` `heads` `blocks` `seqs` `dtype` | `q`, `bk`, `bt`, `cu`, `nc` → `score` |
 | `qsa_select` | `M`(range) `blocks` `topk` `ratio` `seqs` `signed`/opt | `score`, `bt`, `nc`, `pos`, `cu` → `sel`, `nsel`, `seqused` |
 | `kv_resolve` | `M`(range) `blocks` `slots` `sel_pitch` `block_bytes` | `sel`:inout, `nsel`, `res`:inout, `slot_block`:inout, `slot_state`:inout, `ctl`:inout, `host`, `kv_cache`:inout |
@@ -3781,11 +3852,102 @@ weight `b` `[heads*2*head_dim, latent_dim]` that stores each head's key rows, th
 accumulate in f32 and round once to bf16. The KV cache stays latent; only this weight carries the
 per-head width. Its rows are head-major, so a tensor-parallel slice of whole heads is a row range.
 `a` and `y` may also be `[M, heads*width]`, heads contiguous, with their own token pitch.
+`w_stride` and `w_offset` read a weight whose key and value blocks differ in width: each head owns
+`w_stride` rows (default `2*head_dim`) and the block used is the `head_dim` rows starting `w_offset`
+into it (default 0 for `absorb`, `head_dim` for `expand`), so `w` is `[heads*w_stride,
+latent_dim]` and `w_offset + head_dim <= w_stride`. ERNIE-5.5's `kv_b_proj` holds `W_UK` `[192, 512]`
+then `W_UV` `[256, 512]` per head: `w_stride` 448, `absorb` at `head_dim` 192 and offset 0,
+`expand` at `head_dim` 256 and offset 192.
 
 libr4d's `mla_project_bf16` serves `head_dim` 128 or 256 and `latent_dim` 512, up to 64 heads,
 pitched tensors. It takes up to eight rows a thread (`absorb`) or a wave (`expand`), loading each
 weight element once for them, with every row's sum in the same order whatever the group, so a row's
 bytes do not depend on the batch.
+
+### ERNIE-5.5's attention
+
+| op | params | operands |
+|---|---|---|
+| `vha_postmix` | `M`(range) `heads` `head_dim` `rank` `dtype` | `x`, `u`w, `v`w → `out` |
+| `hca_compress` | `M`(range) `n` `ratio` `rotary_dim` `rotary_offset`/opt `block_size`/opt `eps`:f64 `theta`:f64 `scale`:f64/opt `dtype` `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt | `kg`, `ape`w, `w`w, `page`?, `pos` → `out` |
+| `hca_attn` | `M`(range) `heads` `latent_dim` `ratio` `window` `block_size` `scale`:f64 `dtype` `anchor`/opt | `q`, `comp_kv`?, `comp_bt`?, `raw_kv`, `raw_bt`, `raw_used`?, `positions`, `cu_seqlens`, `sinks`w → `out` |
+
+`vha_postmix` mixes the heads of an attention output through a low-rank-plus-identity matrix:
+`out[m, i, d] = sum_j bf16(I[i, j] + v[i] . u[j]) * x[m, j, d]`, with `x`, `out` `[M, heads,
+head_dim]` (or `[M, heads*head_dim]`, `out` not aliasing `x`), `u` and `v` `[heads, rank]`. The
+`heads x heads` matrix is rounded to `dtype` once, the sum is f32. ERNIE-5.5: 64 heads, rank 16.
+
+`hca_compress` is `dsa_pool` for HCA's keys without the quantiser. `kg` is `[M*ratio, 2n]`, each
+row a key followed by its gate logits; the block's key is the channel-wise softmax pooling over its
+`ratio` rows of the logits plus the f32 or bf16 position bias `ape` `[ratio, n]`, rounded to `dtype`,
+then RMS-normed with gain `w` (`eps` inside the root; the norm's output rounds again), then rotated
+at block position `pos` (GPT-J pairs `(2i, 2i+1)` over `[rotary_offset, rotary_offset + rotary_dim)`,
+`theta`, `rope`'s YaRN coefficients when given, the position divided by `scale`, which with YaRN
+must be 1). `out` `[pages, ..., n]`, inner dims contiguous; `page[M]` names each block's destination
+page, a negative or out-of-range id skipping the block, and absent the block `b` goes to page `b`.
+`block_size`, when given, is `ratio`. ERNIE-5.5: `n` 512, `ratio` 128, `rotary_dim` 64,
+`rotary_offset` 448, `theta` 160000 with YaRN.
+
+`hca_attn` is causal latent multi-query attention over two groups of keys, one latent vector a
+token serving as key and value: the compressed blocks `comp_kv` `[pages, ..., latent_dim]` through
+`comp_bt` `[seqs, blocks]`, of which row `r` at position `positions[r]` sees the first
+`(position + 1) / ratio`, and the raw sliding window `raw_kv` `[pages, 1, block_size,
+>= latent_dim]` through `raw_bt`, the last `window` tokens up to and including the row's own. A
+score is `scale * dot(q, key)`, the keys are shared by every head, and the softmax carries a per-head
+denominator sink `sinks[h]` (a logit with no value). Sequence `s` owns query rows `[cu[s],
+cu[s+1])`; a row past the last sequence outputs zero, as does a row with no live key, and a
+missing or out-of-range page contributes nothing. The softmax and sum are f32 and `out` rounds once;
+`q` and `out` are `[M, heads, latent_dim]` or flattened. `raw_used`, i32 `[seqs]` and optional, is
+the raw group's own `seqused`, which lets `raw_bt` be a rebased `RAD_KV_WINDOW` block table (its
+columns counted from the window's start, not from position 0). Absent, `raw_bt` is indexed by
+absolute position.
+
+`ratio` 0 is the window alone: no compressed entries, and `comp_kv` and `comp_bt` may be absent
+(at a positive `ratio` they are required). `anchor` 1 (optional; absent is 0) is a block
+drafter's attention, ERNIE-5.5's bundled DSpark: every row of sequence `s` sees the same keys,
+bounded below by its first row's position `a` (the anchor) and above by its last row's `e`, the
+compressed blocks `j < (a + 1) / ratio` and the raw tokens `a - window < t <= e`. So a block of
+rows written past the context sees the window behind its anchor and the whole block, with no
+causal mask inside it; `raw_used` rebases the table as above. The rows of a sequence are the
+block in position order. libref, libavx and libr4d serve both forms.
+
+`dsa_index_store`, `dsa_token_score`, `dsa_token_select` and `mla_attn_sparse` are the D layers'
+token-level counterparts of GLM-5.3's block ones, for an indexer whose unit is a token and whose
+selection is deterministic.
+
+`dsa_index_store` scatters `M` indexer keys, E4M3 `k` `[M, n]` and f32 `k_scale` `[M]` or `[M, 1]`,
+into the paged u8 `cache` `[pages, 1, block_size, >= n + 4]`: token `m` goes to `slot_mapping[m]`
+(page `slot / block_size`, row `slot % block_size`), its `n` codes then the f32 scale at byte `n`.
+A negative or out-of-range slot is skipped. `n` is a multiple of 4, and the page and row pitches are
+four-byte aligned.
+
+`dsa_token_score` scores the remote tokens of each query row against that cache. With `win` the
+`window`, row `r` of position `p` scores tokens `t < p - window + 1`, the rest of its history being
+the window `mla_attn_sparse` reads anyway: `sum_h(max(q_h . k_t, 0) * q_scale_h * gate_h) *
+k_scale_t / sqrt(heads * n)`. `q` is E4M3 `[M, heads, n]` (or `[M*heads, n]`), `q_scale` f32
+`[M, heads]`, `gate` f32 `[M, heads]` (signed), `cache` as stored above through `bt[seqs, blocks]`,
+`positions[M]` and `cu[seqs+1]`; `heads` up to 64. `score` is f32 `[M, cols]`, `cols <= blocks *
+block_size`, and a token past the remote bound, on a missing page or in a row outside every
+sequence is `-inf`. `row_part` and `cu_part` are `dsa_score`'s: a run of a step's query rows, the
+bounds rebased to its first row.
+
+`dsa_token_select` turns the scores into the slots a row attends: the `topk` highest-scoring remote
+tokens (`t < p - window + 1`, the `scores` absent scoring every one 0), then the window
+`[p - window + 1, p]`, each as its physical slot `page * block_size + t % block_size` through
+`kv_bt[seqs, blocks]`. The ranking is by the f32's total order, a token with an unmapped page or a
+non-finite score never chosen, ties to the lower token, so the selection is the same whichever
+kernel runs it. `slots` is i32 `[M, >= topk + window]`, remote picks first, then the window, the
+tail `-1`; `length[M]` counts the live entries, 0 for a row
+outside every sequence. A row with fewer than `topk` remote candidates takes them all.
+
+`mla_attn_sparse` is `mla_attn`'s absorbed latent attention over `slots` instead of a block table:
+row `r` reads the first `length[r]` slots of its row (a negative or out-of-range slot is skipped),
+the cache `kv` `[pages, 1, block_size, >= latent_dim + rope_dim]`. A score is `scale * (q . latent +
+q_rope . rope)` (`q_rope` `[M, heads, rope_dim]`, required when `rope_dim` is nonzero), the value
+is the latent, and the optional `sinks` `[heads]` adds `exp(sink)` to the denominator. The softmax
+is f32, `out` rounds once, and a row with no live slot outputs zero. `kv_dtype` is `mla_attn`'s
+(`fp8_e4m3`, `bf16`, `f32`, `f16`; absent, the query's). ERNIE-5.5's D layers: 64 heads, latent 512,
+rope 64, `scale` 1/16 (from the 256-wide original head), `sinks` the bf16 `softmax_offset`.
 
 ## Draft heads
 

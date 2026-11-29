@@ -1050,8 +1050,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         chunk.clear();
         return false;
     };
-    res.on_close = [this, ticket, released](bool ok) {
-        if (!ok) ticket->cancel.store(true);
+    res.on_close = [this, ticket, released, finished](bool ok) {
+        if (!ok || !*finished) ticket->cancel.store(true);
         if (!*released) { *released = true; release(1); }
     };
     metrics_.observe_http(200);

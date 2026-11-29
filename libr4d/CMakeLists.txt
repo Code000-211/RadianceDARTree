@@ -124,6 +124,8 @@ set(R4D_UNITS
   "r4d_glm|"
   "r4d_dsa|"
   "r4d_mla|"
+  "r4d_hca|"
+  "r4d_ernie_dsa|"
   "r4d_kda|"
   # Mamba-2's selective state update (Nemotron-H), the KDA kernel's register layout.
   "r4d_ssd|"
@@ -166,12 +168,14 @@ set(R4D_UNITS
   # The int8 fragment-order GEMMs and the 8-bit lm_head. The scale group is fixed at 128 (256 at
   # IQ8R), and the entry points reject a mismatch.
   "r4d_logits_gemm_i8|"
+  "r4d_gemm_fp8a8|"
   "r4d_gemm_i8a8|"
   "r4d_gemm_iqr|"
   "r4d_gemm_iqr_p1|"
   "r4d_gemm_iqr_p2|"
   "r4d_gemm_iqr_p3|"
   "r4d_moe_iqr|"
+  "r4d_moe_mxfp4|"
   "r4d_iqr_embed|"
   "r4d_logits_vocab|"
   "r4d_quant_act_fp8|"

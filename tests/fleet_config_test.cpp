@@ -533,4 +533,175 @@ TEST(level_keys_are_options) {
     }
 }
 
+/* ------------------------------------------------------------------ virtual ids (§8.5) */
+
+namespace {
+const char* const kPair =
+    "models:\n"
+    "  flashnext: {model: /m/a.rad}\n"
+    "  qwen: {model: /m/b.rad}\n"
+    "  coding: {pool: [flashnext, qwen], aliases: [assist]}\n"
+    "groups:\n"
+    "  pair: {exclusive: [flashnext, qwen]}\n";
+}
+
+TEST(a_pooled_entry_is_a_virtual_id_not_a_model) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload(kPair, &fc), RAD_OK);
+    CHECK_EQ(fc.models.size(), 2u);
+    CHECK_EQ(fc.virtuals.size(), 1u);
+    if (fc.virtuals.size() != 1) return;
+    const fleet::VirtualEntry& v = fc.virtuals[0];
+    CHECK_EQ(v.name, "coding");
+    CHECK(v.members == std::vector<std::string>({"flashnext", "qwen"}));   /* preference order */
+    CHECK(v.aliases == std::vector<std::string>({"assist"}));
+    CHECK(fc.find("coding") == nullptr);                         /* not a model to the fleet */
+    /* A pool needs no group at all: routing and residency coupling are separate keys, and the
+     * members may sit in any groups, or none. */
+    fleet::FleetConfig p;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
+                   "  g: {model: /m/g.rad}\n  coding: {pool: [g, b, a]}\n"
+                   "groups:\n  pair: {exclusive: [a, b]}\n", &p),
+             RAD_OK);
+    CHECK_EQ(p.virtuals.size(), 1u);
+    if (!p.virtuals.empty())
+        CHECK(p.virtuals[0].members == std::vector<std::string>({"g", "b", "a"}));
+    /* A virtual id may be listed before the models it pools: the file is checked after the
+     * last entry, and routing reads names only when a request routes. */
+    fleet::FleetConfig f;
+    CHECK_EQ(yload("models:\n  coding: {pool: [m]}\n  m: {model: /m/m.rad}\n", &f), RAD_OK);
+    CHECK_EQ(f.virtuals.size(), 1u);
+    CHECK_EQ(f.models.size(), 1u);
+    /* Two virtual ids may pool the same models, in any order each. */
+    fleet::FleetConfig o;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
+                   "  one: {pool: [a, b]}\n  two: {pool: [b, a]}\n", &o), RAD_OK);
+    CHECK_EQ(o.virtuals.size(), 2u);
+}
+
+TEST(virtual_ids_that_could_never_route_are_refused) {
+    /* A pool is a non-empty list of ids. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: []}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: a}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a, a]}\n"));
+    /* Members are model ids: not unknown names, not aliases, not other virtual ids. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [nope]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, aliases: [x]}\n  v: {pool: [x]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a]}\n  w: {pool: [v]}\n"));
+    /* The entry configures no engine of its own. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {model: /m/v.rad, pool: [a]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], tp: 2}\n"));
+    /* An alias may not collide; a pool cannot be a default; group: names residency coupling
+     * now, not routing -- it is no key of a models: entry. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], aliases: [a]}\n"));
+    CHECK(refused("defaults: {pool: [a]}\nmodels:\n  a: {model: /m/a.rad}\n  v: {pool: [a]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n  v: {group: [a, b]}\n"
+                  "groups:\n  pair: {exclusive: [a, b]}\n"));
+    /* The aliases of a virtual id hold no ':' and no whitespace, as a model's aliases do; and
+     * a pool on an entry that names a model belongs to a virtual id, not to it. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], aliases: [\"x y\"]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, pool: [a]}\n"));
+    /* A pool is a list of ids: not a map, not a nested list, not an empty string. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: {a: 1}}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [[a]]}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [\"\"]}\n"));
+    /* A file of only virtual ids routes among nothing: there is no model in it to boot. */
+    CHECK(refused("models:\n  v: {pool: [w]}\n  w: {pool: [v]}\n"));
+    /* A group couples the residency of models; a virtual id has no residency of its own. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a]}\n"
+                  "groups:\n  g: {together: [v, a]}\n"));
+    /* Names collide across the kinds in both directions: a virtual id cannot take a model's
+     * alias for its name, and a model cannot take a virtual id's name for an alias. */
+    CHECK(refused("models:\n  a: {model: /m/a.rad, aliases: [x]}\n  x: {pool: [a]}\n"));
+    CHECK(refused("models:\n  x: {pool: [a]}\n  a: {model: /m/a.rad, aliases: [x]}\n"));
+}
+
+TEST(plan_room_keep_fixed_tiebreak_and_flex_claim_boundaries) {
+    /* Resident::keep blocks eviction even at lower priority and is named in *why. */
+    {
+        const std::vector<fleet::CardRoom> cards = { { 0, 100 } };
+        fleet::Resident r;
+        r.id = 0;
+        r.cards = { 0 };
+        r.charge = 900;
+        r.priority = 0;
+        r.keep = true;
+        r.idle_s = 100.0;
+        r.restore_s = 1.0;
+        fleet::RoomPlan plan;
+        std::string why;
+        CHECK(!fleet::plan_room(cards, { r }, /*tp=*/1, /*need=*/500, /*priority=*/10,
+                                /*forced=*/{}, /*prefer=*/{}, /*fixed=*/nullptr, &plan, &why));
+        CHECK(why.find("staying: #0") != std::string::npos);
+    }
+
+    /* fixed naming a card absent from cards returns false with clear reason. */
+    {
+        const std::vector<fleet::CardRoom> cards = { { 0, 1000 } };
+        const std::vector<int> fixed = { 3 };
+        fleet::RoomPlan plan;
+        std::string why;
+        CHECK(!fleet::plan_room(cards, {}, /*tp=*/1, /*need=*/500, /*priority=*/0,
+                                /*forced=*/{}, /*prefer=*/{}, &fixed, &plan, &why));
+        CHECK(why.find("not all available") != std::string::npos);
+    }
+
+    /* leaves_before clamps restore_s == 0.0 (no div-by-zero/NaN) and breaks ties by lower id. */
+    {
+        fleet::Resident a, b;
+        a.id = 1; a.cards = { 0 }; a.charge = 100; a.idle_s = 10.0; a.restore_s = 0.0;
+        b.id = 2; b.cards = { 0 }; b.charge = 100; b.idle_s = 10.0; b.restore_s = 0.0;
+        CHECK(fleet::leaves_before(a, b));
+        CHECK(!fleet::leaves_before(b, a));
+    }
+
+    /* flex_claim clamps kv_min_tokens > max_tokens, ignores kv < kv_one, and clamps experts_min. */
+    {
+        const int64_t MiB = 1LL << 20;
+        /* kv_min_tokens (200) > max_tokens (100): clamped to max_tokens -> need + (kv_ceiling - kv_one) = 1900. */
+        CHECK_EQ(fleet::flex_claim(/*need=*/1000, /*want=*/2000, /*kv_fixed=*/0,
+                                   /*kv_ceiling=*/1000, /*kv_one=*/100, /*max_tokens=*/100,
+                                   /*experts=*/0, /*expert_floor=*/0,
+                                   /*kv_min_tokens=*/200, /*experts_min_mib=*/-1),
+                 1900LL);
+        /* kv_ceiling (50) < kv_one (100): no negative delta -> stays at need (1000). */
+        CHECK_EQ(fleet::flex_claim(/*need=*/1000, /*want=*/2000, /*kv_fixed=*/0,
+                                   /*kv_ceiling=*/50, /*kv_one=*/100, /*max_tokens=*/100,
+                                   /*experts=*/0, /*expert_floor=*/0,
+                                   /*kv_min_tokens=*/10, /*experts_min_mib=*/-1),
+                 1000LL);
+        /* experts_min_mib (20) > experts (10 MiB): clamped to experts (10 MiB) -> need + 10 MiB. */
+        CHECK_EQ(fleet::flex_claim(/*need=*/10 * MiB, /*want=*/30 * MiB, /*kv_fixed=*/0,
+                                   /*kv_ceiling=*/0, /*kv_one=*/0, /*max_tokens=*/0,
+                                   /*experts=*/10 * MiB, /*expert_floor=*/0,
+                                   /*kv_min_tokens=*/-1, /*experts_min_mib=*/20),
+                 20 * MiB);
+    }
+}
+
+TEST(scheduler_max_in_flight_is_parsed_and_bounded) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload(
+        "scheduler:\n"
+        "  max-in-flight: 6\n"
+        "models:\n"
+        "  m:\n"
+        "    model: /tmp/m.gguf\n",
+        &fc), RAD_OK);
+    CHECK_EQ(fc.max_in_flight, 6);
+
+    CHECK(refused(
+        "scheduler:\n"
+        "  max-in-flight: 0\n"
+        "models:\n"
+        "  m:\n"
+        "    model: /tmp/m.gguf\n"));
+    CHECK(refused(
+        "scheduler:\n"
+        "  max-in-flight: 5000\n"
+        "models:\n"
+        "  m:\n"
+        "    model: /tmp/m.gguf\n"));
+}
+
 RAD_TEST_MAIN()

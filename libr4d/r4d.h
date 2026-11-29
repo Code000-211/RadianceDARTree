@@ -83,6 +83,10 @@ struct R4DArgs {
     // row, -2 for an ordinary causal row, else the row's parent's index within its sequence's rows
     // (-1 for the block's first). Read only by the O_TREE instances; null elsewhere.
     const int* spec_parent;
+    // The rotated int4 cache (O_I4R) only: which halves the store rotated, bit 0 K, bit 1 V
+    // (abi/rad_kv_i4r.h's ablation switch, RADIANCE_KV_I4R_ROTATE). The kernel rotates its query
+    // where K is rotated and the merge un-rotates the output where V is. Zero elsewhere.
+    int  i4r_rot;
 };
 
 // Rows of q and out. The split-KV scratch is laid out by dense query row, so the host sizing hook

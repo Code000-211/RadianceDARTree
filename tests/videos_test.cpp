@@ -1486,4 +1486,40 @@ TEST(a_unipc_model_reports_its_sampler_and_refuses_other_samplers) {
     }
 }
 
+TEST(nonfinite_and_extreme_aspect_ratios_are_refused) {
+    Videos v;
+    for (const char* ar : { "inf:1", "1:inf", "inf:inf", "nan:1", "1e309:1",
+                            "5:1", "0:1", "-16:9", "16:9x" }) {
+        json b = Videos::body();
+        b.erase("size");
+        b["target"] = { { "aspect_ratio", ar } };
+        CHECK_EQ(v.refused(b, 400), std::string("target"));
+    }
+    for (const json& se : { json(0), json(-1), json(256.5), json("abc") }) {
+        json b = Videos::body();
+        b.erase("size");
+        b["target"] = { { "short_edge", se } };
+        CHECK_EQ(v.refused(b, 400), std::string("target"));
+    }
+    CHECK(v.gen.got.empty());
+}
+
+TEST(stop_videos_cancels_inflight_jobs_cleanly_after_delete) {
+    Videos v;
+    v.gen.hold_completion = true;
+    const HttpResponse r1 = v.create(Videos::body());
+    const HttpResponse r2 = v.create(Videos::body());
+    REQUIRE_EQ(r1.status, 200);
+    REQUIRE_EQ(r2.status, 200);
+    const std::string id1 = str_at(json::parse(r1.body), "id");
+    REQUIRE(!id1.empty());
+    CHECK_EQ(v.f->srv->router().call("DELETE", "/v1/videos/" + id1).status, 200);
+
+    /* stop() must cancel all remaining jobs and join cleanly without concurrent join/terminate. */
+    v.f->srv->stop();
+    CHECK_EQ(v.f->srv->in_flight(), 0);
+    std::lock_guard<std::mutex> lk(v.gen.got_m);
+    for (const auto& req : v.gen.got) CHECK(req->ticket->cancel.load());
+}
+
 RAD_TEST_MAIN()

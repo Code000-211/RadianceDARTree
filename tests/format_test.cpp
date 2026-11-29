@@ -2703,4 +2703,40 @@ TEST(reopening_replaces_everything_the_previous_file_left) {
     CHECK_EQ(im.entries().size(), (size_t)1);
 }
 
+TEST(header_bit63_and_shape_plane_overflows_are_refused) {
+    const std::string p = write_model("overflows").path;
+    auto set_header = [](std::vector<uint8_t>& all, const RadFileHeader& h) { put(all, 0, h); };
+    const std::vector<Refusal> cases = {
+        { "bit-63 file_bytes wraps negative if cast signed", "-- truncated",
+          [&](std::vector<uint8_t>& all, const RadFileHeader& h) {
+              RadFileHeader x = h;
+              x.file_bytes = (1ULL << 63) | 4096ULL;
+              set_header(all, x);
+          } },
+        { "shape product overflows int64", "shape overflows int64",
+          [&](std::vector<uint8_t>& all, const RadFileHeader& h) {
+              auto e = dir_entry(all, h, 0);
+              e.rank = 3;
+              e.shape[0] = 1LL << 32;
+              e.shape[1] = 1LL << 32;
+              e.shape[2] = 1;
+              set_dir_entry(all, h, 0, e);
+          } },
+        { "block-rounded column count overflows int64", "its encoding over",
+          [&](std::vector<uint8_t>& all, const RadFileHeader& h) {
+              auto e = dir_entry(all, h, 3);
+              e.shape[1] = INT64_MAX;
+              set_dir_entry(all, h, 3, e);
+          } },
+        { "plane byte count overflows int64", "its encoding over",
+          [&](std::vector<uint8_t>& all, const RadFileHeader& h) {
+              auto e = dir_entry(all, h, 0);
+              e.shape[0] = 1LL << 60;
+              e.shape[1] = 16;
+              set_dir_entry(all, h, 0, e);
+          } },
+    };
+    expect_refusals(p, cases);
+}
+
 RAD_TEST_MAIN()

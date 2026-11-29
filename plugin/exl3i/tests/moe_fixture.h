@@ -83,6 +83,7 @@ static inline Routing make_routing(int64_t n_tok, int64_t top_k, int64_t n_exper
 
 struct Case {
     int m, h_rot;
+    const char* glu;       // gate_up activation (null omits key)
     double limit;          // gate_up's clip of the gated product, read only when has_limit is set
     int has_limit;         // 1: pass the `limit` key with that value (0: the key absent)
     int64_t W, D;          // expert width, hidden: gate_up [2 W, D], down [D, W]
@@ -152,6 +153,7 @@ static inline void build_op(const Case& c, int op, bool stacked, bool one_class,
              RAD_INT("top_k", c.rt.top_k), RAD_STR("dtype", c.rate), RAD_STR("codebook", o->cbn), RAD_INT("h_rot", c.h_rot) };
     if (gate_up) o->p.push_back(RAD_INT("a_rot", 0));
     if (gate_up && c.has_limit) o->p.push_back(RAD_F64("limit", c.limit));
+    if (gate_up && c.glu) o->p.push_back(RAD_STR("glu", c.glu));
     o->t.assign((size_t)at->n_opd, RadTensor{});
     o->t[(size_t)at->x] = x;
     o->t[(size_t)at->y] = y;

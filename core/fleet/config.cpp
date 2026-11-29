@@ -61,8 +61,9 @@ const Replaced kReplaced[] = {
 /* Flags given more than once on a command line; a YAML sequence repeats them. */
 const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
 
-/* The fleet's own keys on a model. `defaults:` may carry every one but aliases (read_model_keys). */
-const char* const kModelFleetKeys[] = { "aliases", "priority", "pin", "ttl", "flex", "park", "cards" };
+/* The fleet's own keys on a model. `defaults:` may carry every one but aliases, pool and cards
+ * (read_model_keys). */
+const char* const kModelFleetKeys[] = { "aliases", "pool", "priority", "pin", "ttl", "flex", "park", "cards" };
 
 const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models", "groups" };
 
@@ -349,6 +350,9 @@ private:
     int read_groups(const Item& sec, FleetConfig* out);
     int read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>* out);
     int read_fleet_key(const Item& it, ModelEntry* e);
+    /* A `models:` entry that names a `pool:` (docs/MULTIMODEL.md §8.5). */
+    int read_virtual(const Item& ent, const std::vector<Item>& own, FleetConfig* out,
+                     std::map<std::string, std::string>* taken);
     int build_model(const std::string& name, Node at, const std::vector<Item>& keys, ModelEntry* e);
 };
 
@@ -448,10 +452,11 @@ int Reader::read_scheduler(const Item& sec, FleetConfig* out) {
         else if (k == "keepalive")     s = duration(it, &out->keepalive_ms);
         else if (k == "stuck-exit")    s = duration(it, &out->stuck_exit_ms);
         else if (k == "warm-up")       s = boolean(it, &out->warm_up);
+        else if (k == "max-in-flight") s = integer(it, 1, 4096, &out->max_in_flight);
         else {
             return fail(it.node, "scheduler." + k + " is not a scheduler key" +
                                  suggest(k, { "load-timeout", "drain-timeout", "swap-hold", "keepalive",
-                                              "stuck-exit", "warm-up" }));
+                                              "stuck-exit", "warm-up", "max-in-flight" }));
         }
         if (s < 0) return s;
     }
@@ -511,6 +516,9 @@ int Reader::read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>
         const std::string& k = it.key;
         if (in(kModelFleetKeys, k)) {
             if (is_defaults && k == "aliases") return fail(it.node, "aliases name one model; they cannot be a default");
+            if (is_defaults && k == "pool")
+                return fail(it.node, "pool: names the models one virtual id routes among; it "
+                                     "cannot be a default");
             if (is_defaults && k == "cards")
                 return fail(it.node, "cards under defaults would pin every model; the top-level "
                                      "cards: names the cards the fleet uses");
@@ -520,6 +528,49 @@ int Reader::read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>
         if (!m.empty()) return fail(it.node, m);
         if (!flags_.count(k)) return fail(it.node, it.path + " is not a key" + suggest(k, model_key_names()));
     }
+    return RAD_OK;
+}
+
+int Reader::read_virtual(const Item& ent, const std::vector<Item>& own, FleetConfig* out,
+                         std::map<std::string, std::string>* taken) {
+    VirtualEntry v;
+    v.name = ent.key;
+    for (const Item& o : own) {
+        if (o.key == "aliases") {
+            ModelEntry tmp;
+            if (int s = read_fleet_key(o, &tmp); s < 0) return s;
+            for (const std::string& a : tmp.aliases)
+                if (!valid_name(a))
+                    return fail(o.node, o.path + ": alias '" + a + "' holds ':' or whitespace");
+            v.aliases = std::move(tmp.aliases);
+            continue;
+        }
+        if (o.key == "pool") {
+            if (!o.node.is_seq()) return fail(o.node, o.path + " takes a list of model ids");
+            for (Node m : o.node.children()) {
+                if (!scalar(m) || null_val(m)) return fail(m, o.path + " entries are model ids");
+                const std::string name = str(m.val());
+                if (name.empty()) return fail(m, o.path + " lists an empty id");
+                if (!valid_name(name))
+                    return fail(m, o.path + " '" + name + "' holds ':' or whitespace");
+                if (std::find(v.members.begin(), v.members.end(), name) != v.members.end())
+                    return fail(m, o.path + " lists " + name + " twice");
+                v.members.push_back(name);
+            }
+            continue;
+        }
+        return fail(o.node, o.path + " belongs to a model; '" + ent.key + "' names a pool, so it "
+                                     "is a virtual id and takes only aliases: and pool:");
+    }
+    if (v.members.empty())
+        return fail(ent.node, ent.path + ": a pooled entry names no pool to route among");
+    std::vector<std::string> ids{ v.name };
+    ids.insert(ids.end(), v.aliases.begin(), v.aliases.end());
+    for (const std::string& n : ids) {
+        auto [it, fresh] = taken->emplace(n, "'" + v.name + "' (its virtual id)");
+        if (!fresh) return fail(ent.node, ent.path + ": '" + n + "' already names " + it->second);
+    }
+    out->virtuals.push_back(std::move(v));
     return RAD_OK;
 }
 
@@ -725,6 +776,14 @@ int Reader::run(FleetConfig* out) {
                                   "(reserved for base:adapter) and no whitespace");
         std::vector<Item> own;
         if (int s = read_model_keys(ent, false, &own); s < 0) return s;
+        /* An entry naming a `pool:` is a virtual id: it configures no engine and routes among
+         * the pooled models (docs/MULTIMODEL.md §8.5). */
+        bool pooled = false;
+        for (const Item& o : own) pooled |= o.key == "pool";
+        if (pooled) {
+            if (int s = read_virtual(ent, own, out, &taken); s < 0) return s;
+            continue;
+        }
         std::vector<Item> merged;
         for (const Item& d : base)
             if (std::none_of(own.begin(), own.end(), [&](const Item& o) { return o.key == d.key; }))
@@ -744,6 +803,10 @@ int Reader::run(FleetConfig* out) {
         }
         out->models.push_back(std::move(e));
     }
+    /* A file of only virtual ids has nothing to load: every other part of the fleet reads
+     * models.front() at least (operator_ok does), so refuse the degenerate file at load. */
+    if (out->models.empty())
+        return fail(models->node, "models: configures no model; a virtual id needs a model to route to");
 
     /* A model's own cards are among the fleet's and are enough for its ranks. */
     for (const ModelEntry& e : out->models) {
@@ -773,6 +836,14 @@ int Reader::run(FleetConfig* out) {
                                      " are in both a together and an exclusive group");
             }
     }
+    /* Pool members are real models: find() resolves aliases too, so the name compare below
+     * refuses a member named by alias, and a member naming a virtual id or an unknown name
+     * resolves to no model at all. */
+    for (const VirtualEntry& v : out->virtuals)
+        for (const std::string& m : v.members)
+            if (const ModelEntry* me = out->find(m); !me || me->name != m)
+                return fail(doc, "models." + v.name + ".pool names '" + m +
+                                 "', which is not a model id");
     return RAD_OK;
 }
 
@@ -913,10 +984,15 @@ void print_reference(FILE* to) {
         "  keepalive: DURATION                  SSE comment interval while a request waits (10s)\n"
         "  stuck-exit: DURATION                 a device stuck this long ends the process (60s; 0 never)\n"
         "  warm-up: true|false                  fill free VRAM, then host RAM, with models at start (true)\n"
+        "  max-in-flight: N                     live concurrency cap (<= max-num-seqs; tunable via admin API)\n"
         "\ndefaults:                              any model key, merged under every model\n"
         "\nmodels:\n"
         "  NAME:                                the model id requests name\n"
         "    aliases: [NAME, ...]               more ids for this model\n"
+        "    pool: [ID, ...]                    no model file: a virtual id. A request naming it\n"
+        "                                       goes to whichever listed model is resident;\n"
+        "                                       when none is, the list is a preference order\n"
+        "                                       for what to load. Takes only aliases: beside it\n"
         "    priority: N                        higher keeps VRAM and takes flex from lower\n"
         "    pin: true|false                    never leaves VRAM\n"
         "    cards: all | [N, ...]              the cards this model may be placed on (all)\n"

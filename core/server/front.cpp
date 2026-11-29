@@ -261,13 +261,27 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
 }
 
 void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required, bool cvec_names) {
+                bool required, const std::vector<std::string>& members, bool cvec_names) {
     std::lock_guard<std::mutex> lk(mu_);
+    /* A name served before (a virtual id that a reload turned into a model, or the reverse)
+     * keeps its entry, and `members` restates what it is now: routing and registration land in
+     * the same lock hold, so no request sees the name between the two meanings. */
+    for (auto& p : entries_)
+        if (!p->removed && p->name == name) {
+            p->aliases = aliases;
+            p->wait_ms = wait_ms;
+            p->required = required;
+            p->members = members;
+            p->cvec_names = cvec_names;
+            changed_.notify_all();
+            return;
+        }
     auto e = std::make_unique<Entry>();
     e->name = name;
     e->aliases = aliases;
     e->wait_ms = wait_ms;
     e->required = required;
+    e->members = members;
     e->cvec_names = cvec_names;
     entries_.push_back(std::move(e));
 }
@@ -282,6 +296,24 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
             p->required = required;
             p->cvec_names = cvec_names;
         }
+}
+
+bool Front::is_virtual(const std::string& name) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& p : entries_)
+        if (!p->removed && (p->name == name ||
+                            std::find(p->aliases.begin(), p->aliases.end(), name) != p->aliases.end()))
+            return !p->members.empty();
+    return false;
+}
+
+std::vector<std::string> Front::virtual_members(const std::string& name) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& p : entries_)
+        if (!p->removed && (p->name == name ||
+                            std::find(p->aliases.begin(), p->aliases.end(), name) != p->aliases.end()))
+            return p->members;
+    return {};
 }
 
 void Front::remove(const std::string& name) {
@@ -381,7 +413,10 @@ bool Front::detach(const std::string& name, int wait_ms) {
 std::string Front::capabilities(const std::string& name) const {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
-        if (p->name == name && !p->removed) return p->caps;
+        if (p->name == name && !p->removed) {
+            Entry* t = routed_locked(p.get());
+            return t ? t->caps : std::string();
+        }
     return std::string();
 }
 
@@ -390,14 +425,18 @@ Front::Activity Front::activity(const std::string& name) const {
     Activity a;
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
-            a.state = p->state;
-            a.leases = p->leases;
-            a.waiting = p->waiting;
-            a.last_used_ns = p->last_used_ns;
-            a.uses = p->uses;
-            a.waits = p->waits;
-            a.wait_s = p->wait_s;
-            a.wait_le = p->wait_le;
+            /* A virtual name's activity is the member it currently routes to: what /admin/fleet
+             * and the dashboards show for it is what could actually serve it right now. */
+            const Entry* x = routed_locked(p.get());
+            if (!x) x = p.get();
+            a.state = x->state;
+            a.leases = x->leases;
+            a.waiting = x->waiting;
+            a.last_used_ns = x->last_used_ns;
+            a.uses = x->uses;
+            a.waits = x->waits;
+            a.wait_s = x->wait_s;
+            a.wait_le = x->wait_le;
         }
     return a;
 }
@@ -456,6 +495,7 @@ std::string Front::peek(const std::string& model, const std::string& path) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         e = resolve(model);
+        e = routed_locked(e);
         if (!e || e->removed || e->state != State::Open || !e->server) return std::string();
         hold = lease_quiet(e);
     }
@@ -489,11 +529,38 @@ Front::Entry* Front::resolve(const std::string& model) {
     return n == 1 ? only : nullptr;
 }
 
+Front::Entry* Front::routed_locked(Entry* e) const {
+    if (!e || e->members.empty()) return e;
+    Entry* loading = nullptr;
+    for (const std::string& m : e->members)
+        for (auto& p : entries_) {
+            if (p->removed || p->name != m) continue;
+            if (p->state == State::Open) return p.get();
+            if (!loading && p->state == State::Loading) loading = p.get();
+            break;
+        }
+    if (loading) return loading;
+    /* Nothing serves it yet: demand asks the first preference failure does not hold; when all
+     * are within their retry window, name the first anyway, so the refusal can carry its
+     * Retry-After. */
+    const uint64_t now = rad_mono_ns();
+    Entry* held = nullptr;
+    for (const std::string& m : e->members)
+        for (auto& p : entries_) {
+            if (p->removed || p->name != m) continue;
+            if (p->state != State::Failed || now >= p->retry_ns) return p.get();
+            if (!held) held = p.get();
+            break;
+        }
+    return held;
+}
+
 Front::Got Front::lease(const std::string& model, const std::string& path, int64_t wait_ms,
                         uint64_t* until_ns, Entry** out, std::shared_ptr<void>* held,
-                        HttpResponse* refusal, bool operator_ok) {
+                        HttpResponse* refusal, bool operator_ok, bool* via_virtual) {
     std::unique_lock<std::mutex> lk(mu_);
     *out = nullptr;
+    if (via_virtual) *via_virtual = false;
     Entry* e = resolve(model);
     if (!e) {
         std::string serving;
@@ -507,90 +574,142 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
         return Got::Refused;
     }
     /* A model not open: ask for it and wait (docs/MULTIMODEL.md §8.2). The entry's own timeout
-     * bounds the whole wait; `wait_ms` only a slice of it, for the keepalive. */
+     * bounds the whole wait; `wait_ms` only a slice of it, for the keepalive. A virtual name is
+     * not a server: it routes to a member (docs/MULTIMODEL.md §8.5), and re-routes on every
+     * wake-up, so a handover to a sibling is followed rather than waited through. */
+    Entry* virt = e->members.empty() ? nullptr : e;
+    if (via_virtual) *via_virtual = virt != nullptr;
+    Entry* t = routed_locked(e);
+    if (!t) {
+        *refusal = refuse(path, 503, "service_unavailable",
+                          "model '" + e->name + "' is virtual and names no member it could serve");
+        return Got::Refused;
+    }
     const uint64_t t0 = rad_mono_ns();
     uint64_t own = 0;
     if (!until_ns) until_ns = &own;
-    if (*until_ns == 0) *until_ns = t0 + (uint64_t)std::max<int64_t>(e->wait_ms, 0) * 1000000ull;
+    if (*until_ns == 0) *until_ns = t0 + (uint64_t)std::max<int64_t>(t->wait_ms, 0) * 1000000ull;
     const auto now = std::chrono::steady_clock::now();
     const auto limit = now + std::chrono::nanoseconds(*until_ns > t0 ? *until_ns - t0 : 0);
     const auto slice = wait_ms < 0 ? limit : std::min(limit, now + std::chrono::milliseconds(wait_ms));
-    ++e->waiting;
+    /* What a refusal names: the member, and for a virtual name the name the request carried. */
+    auto named = [&](const Entry* x) {
+        return virt ? virt->name + "' routes to '" + x->name : x->name;
+    };
+    ++t->waiting;
+    /* The virtual name the request came through is counted as waited on too: removing it (a
+     * reload that drops the id) then drains behind this wait, which keeps reading its members. */
+    if (virt) ++virt->waiting;
+    const int64_t seed_wait = t->wait_ms; /* whose timeout seeded *until_ns below */
     for (;;) {
-        if (e->removed) break;
-        if (e->state == State::Open) break;
-        if (e->state == State::Failed) {
-            if (rad_mono_ns() < e->retry_ns) break;
-            e->state = State::Cold;
+        if (t->removed) break;
+        if (t->state == State::Open) break;
+        if (t->state == State::Failed) {
+            if (rad_mono_ns() < t->retry_ns) break;
+            t->state = State::Cold;
         }
-        if ((e->state == State::Cold || e->state == State::Parked) && demand_) demand_(e->name);
+        if ((t->state == State::Cold || t->state == State::Parked) && demand_) demand_(t->name);
         if (stopping()) break;
-        if (changed_.wait_until(lk, slice) == std::cv_status::timeout) break;
+        const std::cv_status woke = changed_.wait_until(lk, slice);
+        if (virt) {
+            Entry* n = routed_locked(virt);
+            if (n && n != t && !n->removed) {
+                --t->waiting;
+                t = n;
+                ++t->waiting;
+                changed_.notify_all();
+            }
+        }
+        if (woke == std::cv_status::timeout) break;
     }
-    --e->waiting;
+    --t->waiting;
+    if (virt) --virt->waiting;
     changed_.notify_all();
-    if (e->removed) {
-        *refusal = refuse(path, 404, "not_found_error", "model '" + e->name + "' is no longer served here");
+    if (t->removed) {
+        *refusal = refuse(path, 404, "not_found_error",
+                          "model '" + named(t) + "' is no longer served here");
         return Got::Refused;
     }
-    if (e->state == State::Failed) {
+    if (t->state == State::Failed) {
         /* The failure prose quotes fetch errors and filesystem paths: operator-facing. A
          * stranger learns the model failed -- that is public anyway -- never why. */
         *refusal = refuse(path, 503, "service_unavailable",
-                          "model '" + e->name + "' could not be loaded" +
-                              (operator_ok ? ": " + e->why : std::string()));
-        const uint64_t t = rad_mono_ns();
+                          "model '" + named(t) + "' could not be loaded" +
+                              (operator_ok ? ": " + t->why : std::string()));
+        const uint64_t tr = rad_mono_ns();
         refusal->set_header("Retry-After",
-                            std::to_string(e->retry_ns > t ? (e->retry_ns - t) / 1000000000ull + 1 : 1));
+                            std::to_string(t->retry_ns > tr ? (t->retry_ns - tr) / 1000000000ull + 1 : 1));
         return Got::Refused;
     }
-    if (e->state != State::Open) {
+    if (t->state != State::Open) {
         if (std::chrono::steady_clock::now() < limit && !stopping()) return Got::Waiting;
         *refusal = refuse(path, 503, "service_unavailable",
-                          "model '" + e->name + "' is " + state_name(e->state) +
+                          "model '" + named(t) + "' is " + state_name(t->state) +
                               " and did not open within the load timeout; try again");
         refusal->set_header("Retry-After", "5");
         return Got::Refused;
     }
-    *out = e;
+    *out = t;
     /* A request may name an adapter within the model's name (`base:adapter`): the base's server
      * runs it and the base's lease covers it, but what is running is the named tail. A model's
      * own name carries no colon (the fleet's config reserves it), so a name that resolved
-     * through the colon rule carries the adapter as what stands after it. */
+     * through the colon rule carries the adapter as what stands after it. A virtual name carries
+     * no adapters of its own; the tail of `virtual:tail` reaches the routed member's server the
+     * way a base's tail reaches its own. */
     std::string adapter;
     {
         const size_t colon = model.find(':');
-        if (colon != std::string::npos && colon + 1 < model.size() &&
-            e->name == model.substr(0, colon))
-            adapter = model.substr(colon + 1);
+        if (colon != std::string::npos && colon + 1 < model.size()) {
+            const std::string base = model.substr(0, colon);
+            /* An alias of the virtual id carries a member's adapter exactly as the virtual
+             * name itself does: counted under the member, not under an adapter of its own. */
+            if (e->name == base ||
+                (virt && std::find(virt->aliases.begin(), virt->aliases.end(), base) !=
+                             virt->aliases.end()))
+                adapter = model.substr(colon + 1);
+        }
     }
-    *held = lease_entry(e, adapter);
-    /* The whole wait began where *until_ns was set, the entry's timeout before its end. */
-    const uint64_t began = *until_ns - (uint64_t)std::max<int64_t>(e->wait_ms, 0) * 1000000ull;
+    *held = lease_entry(t, adapter);
+    /* The whole wait began where *until_ns was set, the timeout of the member that seeded it
+     * before its end: after a handover this is still the one wait that started there. */
+    const uint64_t began = *until_ns - (uint64_t)std::max<int64_t>(seed_wait, 0) * 1000000ull;
     const double waited = (double)(rad_mono_ns() - std::min(began, rad_mono_ns())) * 1e-9;
-    ++e->waits;
-    e->wait_s += waited;
+    ++t->waits;
+    t->wait_s += waited;
     for (size_t k = 0; k < kWaitLe.size(); ++k)
-        if (waited <= kWaitLe[k]) ++e->wait_le[k];
+        if (waited <= kWaitLe[k]) ++t->wait_le[k];
     return Got::Leased;
 }
 
-/* `base:adapter` reaches the model's server as the adapter's own name, the spelling a one-model
- * process takes: in the query, the form field, or the body's top-level string, in place. */
-static void strip_base(HttpRequest* q, const std::string& model) {
+/* A request reaches its server naming it the way a process of one model spells it: `base:adapter`
+ * arrives as the adapter's own name, and a request that came through a virtual id (§8.5) as the
+ * member's own name -- or, with an adapter tail, as that tail. In place: the query, the form
+ * field, or the body's top-level string. `via_virtual` is the lease's verdict under the lock;
+ * this reads no entry, so a reload that flips the name afterward cannot redecide the request. */
+void Front::serve_as(HttpRequest* q, const std::string& model, const std::string& target,
+                     bool via_virtual) const {
     const size_t colon = model.find(':');
-    if (colon == std::string::npos) return;
-    const std::string adapter = model.substr(colon + 1);
+    const std::string tail = colon == std::string::npos ? std::string() : model.substr(colon + 1);
+    if (!via_virtual && colon == std::string::npos) return;
+    const std::string want = via_virtual && tail.empty() ? target : tail;
     auto it = q->query.find("model");
-    if (it != q->query.end()) { it->second = adapter; return; }
+    if (it != q->query.end()) { it->second = want; return; }
     for (FormPart& p : q->form)
-        if (p.name == "model") { p.data = adapter; return; }
+        if (p.name == "model") { p.data = want; return; }
     size_t b = 0, e = 0;
-    if (json_top_string(q->body, "model", &b, &e)) {
+    if (!json_top_string(q->body, "model", &b, &e)) return;
+    if (!via_virtual) {
+        /* The splice as it has always worked: the body's own bytes after a raw colon, escapes
+         * and all -- a name spelled with an escape where the colon would be is left alone. */
         const std::string raw = q->body.substr(b, e - b);
         const size_t c = raw.find(':');
         if (c != std::string::npos) q->body.replace(b, e - b, raw.substr(c + 1));
+        return;
     }
+    /* The virtual name was matched on decoded text; write the member's name (or the adapter
+     * tail) back escaped for the JSON string it stands in. */
+    const std::string esc = json(want).dump();
+    q->body.replace(b, e - b, esc.substr(1, esc.size() - 2));
 }
 
 /* The body asks for a streamed answer: its top-level `stream` is true. */
@@ -721,16 +840,21 @@ HttpResponse Front::forward(HttpRequest q) {
     const bool cvec_change = control_vector_change(q);
     if (dashboard_read(q) || validation || cvec_change) {
         Entry* r = nullptr;
+        bool via_virtual = false;
         std::shared_ptr<void> hold;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            r = resolve(model);
-            if (validation && (!r || (r->name != model &&
-                std::find(r->aliases.begin(), r->aliases.end(), model) == r->aliases.end())))
+            Entry* a = resolve(model);
+            if (validation && (!a || (a->name != model &&
+                std::find(a->aliases.begin(), a->aliases.end(), model) == a->aliases.end())))
                 return refuse(q.path, 404, "not_found_error", "unknown model");
+            via_virtual = a && !a->members.empty();
+            r = routed_locked(a);
             if (r && r->state != State::Open)
-                return refuse(q.path, 409, "model_not_open", "model '" + r->name + "' is " +
-                                  state_name(r->state) +
+                return refuse(q.path, 409, "model_not_open",
+                              "model '" +
+                                  (via_virtual ? a->name + "' routes to '" + r->name : r->name) +
+                                  "' is " + state_name(r->state) +
                                   (cvec_change ? "; a re-tune or deletion does not bring it back "
                                                  "(an upload does)"
                                                : "; this read does not bring it back"));
@@ -752,7 +876,10 @@ HttpResponse Front::forward(HttpRequest q) {
                     return kept;
                 }
             }
-            if (!validation) strip_base(&q, model);
+            /* The member's server is asked by the name it serves: a plain name keeps base's
+             * spelling exactly, `base:adapter` strip included (skipped for validation), and a name
+             * that came through a virtual id arrives as the member. */
+            if (!validation || via_virtual) serve_as(&q, model, r->name, via_virtual);
             HttpResponse resp = r->server->router().dispatch(std::move(q));
             if (sessions && resp.status == 200) {
                 std::lock_guard<std::mutex> lk(sessions_mu_);
@@ -772,16 +899,21 @@ HttpResponse Front::forward(HttpRequest q) {
      * operator asks, rule or no rule. */
     if (guarded_route(q) && operator_rule_ && !operator_rule_(q)) {
         std::lock_guard<std::mutex> lk(mu_);
-        Entry* r = resolve(model);
-        if (r && r->state != State::Open)
-            return refuse(q.path, 409, "model_not_open", "model '" + r->name + "' is " +
-                                                             state_name(r->state) +
-                                                             "; this request does not bring it back");
+        Entry* a = resolve(model);
+        Entry* r = routed_locked(a);
+        if (r && r->state != State::Open) {
+            const bool via_virtual = a && !a->members.empty();
+            return refuse(q.path, 409, "model_not_open",
+                          "model '" +
+                              (via_virtual ? a->name + "' routes to '" + r->name : r->name) +
+                              "' is " + state_name(r->state) +
+                              "; this request does not bring it back");
+        }
     }
     bool open = false, cvec_names = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        Entry* r = resolve(model);
+        Entry* r = routed_locked(resolve(model));
         open = !r || r->state == State::Open;
         cvec_names = r && r->cvec_names;
     }
@@ -794,9 +926,11 @@ HttpResponse Front::forward(HttpRequest q) {
     }
     /* A streaming request for a model that is not open gets its event stream at once. */
     if (keepalive_ms_ > 0 && wants_stream(q) && !open) return forward_waiting(std::move(q), model);
-    const Got g = lease(model, q.path, -1, nullptr, &e, &l, &refusal, caller_is_operator(q));
+    bool via_virtual = false;
+    const Got g = lease(model, q.path, -1, nullptr, &e, &l, &refusal, caller_is_operator(q),
+                        &via_virtual);
     if (g != Got::Leased) return refusal;
-    strip_base(&q, model);
+    serve_as(&q, model, e->name, via_virtual);
     HttpResponse r = e->server->router().dispatch(std::move(q));
     hold_until_close(r, l);
     return r;
@@ -830,8 +964,9 @@ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model) {
         }
         Entry* e = nullptr;
         HttpResponse refusal;
+        bool via_virtual = false;
         const Got g = lease(w->model, w->q.path, keepalive_ms_, &w->until, &e, &w->lease, &refusal,
-                            caller_is_operator(w->q));
+                            caller_is_operator(w->q), &via_virtual);
         if (g == Got::Waiting) {
             chunk = ": loading model " + w->model + "\n\n";
             return true;
@@ -841,7 +976,7 @@ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model) {
             w->done = true;
             return true;
         }
-        strip_base(&w->q, w->model);
+        serve_as(&w->q, w->model, e->name, via_virtual);
         w->inner = e->server->router().dispatch(std::move(w->q));
         if (!w->inner.streaming()) {
             /* The model answered whole (a refusal, most likely): one event carrying it. */
@@ -853,6 +988,7 @@ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model) {
         return true;
     };
     r.on_close = [w](bool ok) {
+        w->inner.next = nullptr;
         if (w->inner.on_close) w->inner.on_close(ok);
         w->inner.on_close = nullptr;
         w->lease.reset();
@@ -865,13 +1001,25 @@ void Front::forward_socket(const HttpRequest& q, WsConn& c) {
     Entry* e = nullptr;
     std::shared_ptr<void> l;
     HttpResponse refusal;
-    if (lease(model, q.path, -1, nullptr, &e, &l, &refusal, caller_is_operator(q)) != Got::Leased) {
+    bool via_virtual = false;
+    if (lease(model, q.path, -1, nullptr, &e, &l, &refusal, caller_is_operator(q),
+             &via_virtual) != Got::Leased) {
         c.close(1008, model.empty() ? "name a model with ?model=" : "model '" + model + "' is not served here");
         return;
     }
-    const SocketHandler* h = e->server->router().socket_for(q.path);
-    if (!h) { c.close(1008, "this model serves no " + q.path); return; }
-    (*h)(q, c);
+    /* A virtual id must ask its member for the socket by the member's own name; every other
+     * name reaches the server spelled as it arrived, exactly as before virtual ids existed. */
+    if (!via_virtual) {
+        const SocketHandler* h = e->server->router().socket_for(q.path);
+        if (!h) { c.close(1008, "this model serves no " + q.path); return; }
+        (*h)(q, c);
+        return;
+    }
+    HttpRequest named = q;
+    serve_as(&named, model, e->name, true);
+    const SocketHandler* h = e->server->router().socket_for(named.path);
+    if (!h) { c.close(1008, "this model serves no " + named.path); return; }
+    (*h)(named, c);
 }
 
 HttpResponse Front::models(const HttpRequest& q) {
@@ -883,32 +1031,66 @@ HttpResponse Front::models(const HttpRequest& q) {
         const std::string id = q.path.substr(11);
         Entry* e = nullptr;
         std::shared_ptr<void> l;
+        bool isv = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             Entry* r = resolve(id);
             if (!r)
                 return refuse(q.path, 404, "not_found_error", "no model '" + id + "' is served here");
-            if (r->state != State::Open) {
-                json card = {{"id", r->name}, {"object", "model"}, {"owned_by", "radiance"},
-                             {"state", state_name(r->state)}};
+            isv = !r->members.empty();
+            Entry* rt = routed_locked(r);
+            if (!rt || rt->state != State::Open) {
+                /* A virtual card is addressed by the name asked, alias included (the open
+                 * member's rewritten answer below does the same); a plain card keeps its id. */
+                json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "radiance"},
+                             {"state", rt ? state_name(rt->state) : state_name(State::Cold)}};
+                if (isv) {
+                    card["virtual"] = true;
+                    if (rt) card["routes_to"] = rt->name;
+                }
                 return HttpResponse::json_body(200, card.dump());
             }
-            e = r;
-            l = lease_quiet(r);
+            e = rt;
+            l = lease_quiet(rt);
         }
         HttpRequest one = q;
         const size_t colon = id.find(':');
-        one.path = "/v1/models/" + (colon != std::string::npos ? id.substr(colon + 1) : e->name);
-        return e->server->router().dispatch(std::move(one));
+        /* `base:adapter` asks the adapter by its own name; a plain name asks the member that
+         * answers, which for a virtual name is not the name that was used. */
+        const std::string proxied = colon != std::string::npos ? id.substr(colon + 1) : e->name;
+        one.path = "/v1/models/" + proxied;
+        HttpResponse resp = e->server->router().dispatch(std::move(one));
+        if (isv && resp.status == 200) {
+            /* The card stays addressed by the name that was asked, and keeps §8.5's markers
+             * whether or not a member happened to be open when it was fetched. */
+            json card = json::parse(resp.body, nullptr, false);
+            if (!card.is_discarded() && card.is_object() && card.value("id", std::string()) == proxied) {
+                card["id"] = id;
+                card["virtual"] = true;
+                card["routes_to"] = e->name;
+                resp.body = card.dump();
+            }
+        }
+        return resp;
     }
-    struct Row { Entry* e; std::shared_ptr<void> hold; std::string name; std::vector<std::string> aliases; State st; };
+    struct Row { Entry* e; std::shared_ptr<void> hold; std::string name; std::vector<std::string> aliases;
+                 State st; bool virt = false; std::string routes; };
     std::vector<Row> rows;
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& p : entries_) {
             if (p->removed) continue;
             Row r{p.get(), nullptr, p->name, p->aliases, p->state};
-            if (p->state == State::Open) r.hold = lease_quiet(p.get());
+            if (!p->members.empty()) {
+                /* A virtual name's card describes the member it currently routes to. */
+                r.virt = true;
+                if (Entry* t = routed_locked(p.get())) {
+                    r.st = t->state;
+                    r.routes = t->name;
+                } else
+                    r.st = State::Cold;
+            } else if (p->state == State::Open)
+                r.hold = lease_quiet(p.get());
             rows.push_back(std::move(r));
         }
     }
@@ -941,6 +1123,10 @@ HttpResponse Front::models(const HttpRequest& q) {
             const bool own = card.value("id", "") == row.name;
             if (own) {
                 card["state"] = state_name(row.st);
+                if (row.virt) {
+                    card["virtual"] = true;
+                    if (!row.routes.empty()) card["routes_to"] = row.routes;
+                }
                 for (const auto& [k, v] : extra.items()) card[k] = v;
             }
             data.push_back(card);
@@ -964,18 +1150,36 @@ HttpResponse Front::health(const HttpRequest& q) {
     if (auto it = q.query.find("model"); it != q.query.end()) {
         Entry* e = nullptr;
         std::shared_ptr<void> l;
+        bool via_virtual = false;
+        std::string asked;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            e = resolve(it->second);
-            if (!e) return refuse(q.path, 404, "not_found_error", "no model '" + it->second + "' is served here");
-            if (e->state != State::Open) {
-                json j = {{"status", state_name(e->state)}, {"model", e->name}};
-                if (e->state == State::Failed) j["error"] = e->why;
+            Entry* r = resolve(it->second);
+            if (!r) return refuse(q.path, 404, "not_found_error", "no model '" + it->second + "' is served here");
+            via_virtual = !r->members.empty();
+            asked = it->second;   /* the spelling asked for, alias included: §8.5 ties `via` to it */
+            e = routed_locked(r);
+            if (!e || e->state != State::Open) {
+                json j = {{"status", state_name(e ? e->state : State::Cold)},
+                          {"model", e ? e->name : r->name}};
+                if (via_virtual) j["via"] = asked;
+                if (e && e->state == State::Failed && caller_is_operator(q)) j["error"] = e->why;
                 return HttpResponse::json_body(503, j.dump());
             }
             l = lease_quiet(e);
         }
-        return e->server->router().dispatch(q);
+        HttpRequest named = q;
+        if (!via_virtual) return e->server->router().dispatch(named);
+        serve_as(&named, it->second, e->name, true);
+        HttpResponse resp = e->server->router().dispatch(named);
+        /* The answer came through a virtual route: say which id was asked, whatever the
+         * member's own answer holds. */
+        json j = json::parse(resp.body, nullptr, false);
+        if (resp.status == 200 && !j.is_discarded() && j.is_object()) {
+            j["via"] = asked;
+            resp.body = j.dump();
+        }
+        return resp;
     }
     /* The process: healthy once every model that must be loaded (pinned or preloaded) is, and
      * each of those says so. */
@@ -986,6 +1190,12 @@ HttpResponse Front::health(const HttpRequest& q) {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& p : entries_) {
             if (p->removed) continue;
+            if (!p->members.empty()) {
+                /* A virtual name reports the member it routes to; it is never required. */
+                Entry* t = routed_locked(p.get());
+                states[p->name] = state_name(t ? t->state : State::Cold);
+                continue;
+            }
             states[p->name] = state_name(p->state);
             if (!p->required) continue;
             if (p->state == State::Open) held.emplace_back(p.get(), lease_quiet(p.get()));

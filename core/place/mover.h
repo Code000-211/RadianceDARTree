@@ -587,19 +587,12 @@ public:
      * slots is filled in one call, hottest units first, since an empty slot wastes VRAM every
      * step. The turnover slots stay free for the engine's swaps; filled, they would cap the move
      * rate at the shadow slots. When fewer than the working plus turnover slots are free, the
-     * coldest lent units are dropped (an address change, never a copy).
-     *
-     * `turnover` false fills the turnover slots too, for a caller that proposes no swaps for a
-     * while; the next call with true drops them back out. The engine always passes true: it swaps
-     * behind every pass, a staged one included (Engine::tiering_dispatch). */
-    int balance(HeatEngine* heat, bool turnover = true);
+     * coldest lent units are dropped (an address change, never a copy). */
+    int balance(HeatEngine* heat);
 
     /* retire() then balance() for an idle rank, so a loan made while idle is filled before the
      * next request. Call only while the rank thread is parked. */
     int idle_tick(HeatEngine* heat);
-    /* Whether idle ticks keep the turnover slots filled, and donations wait, as balance(heat,
-     * false) does for a step. The engine never holds them (see balance). */
-    void hold_turnover(bool held) { hold_turnover_ = held; }
     /* The swaps the heat engine proposed this step (all classes), once a step before they are
      * issued: what the kept-free turnover follows under MoverConfig::turnover_adaptive, as a
      * running mean over about kTurnMean steps. */
@@ -838,7 +831,6 @@ private:
     std::vector<uint16_t>   copying_;
     /* balance()'s drop candidates, (heat, unit), kept between calls so a step allocates nothing. */
     std::vector<std::pair<float, int32_t>> drop_cand_;
-    bool hold_turnover_ = false;
     /* The running mean of swaps proposed a step (swap_demand), and the steps left for which a
      * promotion that found no free slab slot keeps every turnover slot free. */
     float   demand_mean_ = 0.0f;

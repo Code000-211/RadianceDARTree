@@ -1,0 +1,73 @@
+# ERNIE-5.5-Flash-Preview with an IQ8R trunk and byte-exact OCP MXFP4 routed experts.
+#
+# Every trunk linear is stored as IQ8R: int8 codes in -127..127 rotated 128 wide by the
+# unnormalised Walsh-Hadamard transform (transform=fwht128, 1/128 kept in the row scale), with one
+# u8 scale per (row, 256 of K) under one bf16 scale per row. Routed experts keep the official
+# release's OCP MXFP4 codes and E8M0 per-32 scales (W4A8, byte-exact as Baidu trained them).
+#
+# ============================== CALIBRATED GPTQ BUILD (NO FP8 PLUGIN NEEDED) ==============================
+#
+# 1. Bootstrap a quick RTN IQ8R container from the official MXFP4+FP8 release (or the hybrid dir
+#    from step 3) by replacing `gptq ... calib=$CALIB` with `rtn` (or passing a copy with `rtn`):
+#
+#      sed 's/gptq /rtn  /; s/ calib=\$CALIB//' data/recipes/ernie55-iq8r.recipe > /tmp/ernie55-iq8r-rtn.recipe
+#      rad-convert <ERNIE-5.5-Flash-Preview> --recipe /tmp/ernie55-iq8r-rtn.recipe -o ernie55-iq8r-rtn.rad
+#
+# 2. Record trunk input Hessians under --calib-dir using the RTN IQ8R container, then pack them
+#    into RADGRAM2 format with scripts/calib_st2gram.py:
+#
+#      rad-server --model ernie55-iq8r-rtn.rad --calib-corpus <corpus.bin> --calib-dir /tmp/ernie55-st
+#      python3 scripts/calib_st2gram.py /tmp/ernie55-st /tmp/ernie55-gram
+#
+# 3. Build a hybrid BF16-trunk + MXFP4-expert source directory (so GPTQ quantises from Baidu's BF16
+#    master trunk weights while preserving the shipped MXFP4 experts byte-for-byte) and convert:
+#
+#      python3 scripts/ernie55_iq8r_hybrid.py <ERNIE-5.5-Flash-Preview> <ERNIE-5.5-Flash-Preview-BF16> /tmp/ernie55-hybrid
+#      CALIB=/tmp/ernie55-gram rad-convert /tmp/ernie55-hybrid \
+#          --recipe data/recipes/ernie55-iq8r.recipe -o ernie55-iq8r.rad
+#
+#   - IQ8R: every trunk linear (attention q_a, q_up, kv, the DSA q_b / kv_a_lat / idx_wq_b, the
+#     eight wo_a groups, attn_gate, attn_output, layer 0's dense FFN, the shared expert, latent_in
+#     and latent_out, and the drafter's) fitted by GPTQ against the calibration Hessians of each
+#     linear's input. gemm_nt_q reads them at i8a8h, group 256, against had_quant_act_i8g codes.
+#     The drafter's linears have no Hessians here and are rounded to nearest on the same grid.
+#   - Unchanged: the MXFP4 routed experts (W4A8, as Baidu trained them), the bf16 router, kv_b,
+#     the compressor and indexer bf16 parts, the norms, hyper-connections, embedding and lm_head.
+#   - Exact BF16 casts: DSA kv_a_rope ([512, 576) rows) and kv_b_proj (read by mla_project in bf16).
+#
+# Inert on purpose: rad-convert's "read by no declared weight" warning names 13 release tensors
+# that no default serving path reads, so they are not written. Any other name on that line is news.
+#   - model.mtp.confidence_head.projection.weight: the DSpark drafter's confidence head, built
+#     by vLLM-ERNIE only under enable_confidence_head (default off, unset in config.json).
+#   - indexer.linear_gate.weight and indexer.flashindexer_bias of the six DSA layers 7, 14, 21,
+#     28, 35 and 42 (flashindexer/flashindexer.safetensors): vLLM-ERNIE's opt-in flashindexer,
+#     read only under enable_flashindexer (default off, unset in config.json).
+# A container converted without the drafter leaves every other model.mtp.* tensor unread as well.
+*attn_kv_a_rope.weight             cast dtype=bf16
+*attn_kv_b.weight                   cast dtype=bf16
+*.hc_attn.fn                        cast dtype=f32
+*.hc_ffn.fn                         cast dtype=f32
+output_hc.fn                        cast dtype=f32
+#
+# The bundled DSpark drafter (model.mtp.*, declared when the serve drafts): its stages' hc fns
+# match the rules above; markov_w1, stored [256, V], is transposed at convert (a derived weight is
+# stored by a rule), as is the drafter's own hc_head fn.
+dspark.output_hc.fn                 cast dtype=f32
+dspark.markov_w1                    cast dtype=bf16
+
+blk.*.attn_q_a.weight                gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_q_up.weight               gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_q_b.weight                gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_kv.weight                 gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_kv_a_lat.weight           gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_gate.weight               gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_idx_wq_b.weight           gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_wo_a.*.weight             gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_output.weight             gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_gate_up.weight             gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_down.weight                gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_gate_up_shexp.weight       gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_down_shexp.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_latent_in.weight           gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_latent_out.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+dspark.feature_proj.weight           gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB

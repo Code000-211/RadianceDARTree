@@ -515,9 +515,18 @@ int encode_image(const uint8_t* px, int32_t w, int32_t h, int32_t ch, const std:
         if (format == "jpeg")
             sws_setColorspaceDetails(sws, sws_getCoefficients(SWS_CS_DEFAULT), 1,
                                      sws_getCoefficients(SWS_CS_ITU601), 1, 0, 1 << 16, 1 << 16);
-        const uint8_t* sp[1] = { px };
-        const int sl[1] = { w * ch };
-        if (sws_scale(sws, sp, sl, 0, h, fr->data, fr->linesize) != h) {
+        AVFrame* sfr = av_frame_alloc();
+        if (!sfr) { fail("out of memory", RAD_E_NOMEM); break; }
+        sfr->format = src;
+        sfr->width = w;
+        sfr->height = h;
+        if (av_frame_get_buffer(sfr, 0) < 0) { av_frame_free(&sfr); fail("out of memory", RAD_E_NOMEM); break; }
+        const size_t row_bytes = (size_t)w * (size_t)ch;
+        for (int y = 0; y < h; ++y)
+            std::memcpy(sfr->data[0] + (size_t)y * (size_t)sfr->linesize[0], px + (size_t)y * row_bytes, row_bytes);
+        const int scaled = sws_scale(sws, sfr->data, sfr->linesize, 0, h, fr->data, fr->linesize);
+        av_frame_free(&sfr);
+        if (scaled != h) {
             fail("colour conversion failed", RAD_E_INVAL);
             break;
         }

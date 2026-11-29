@@ -51,6 +51,10 @@ int main() {
         std::printf("FAIL: the op names are not the stock ones\n");
         return 1;
     }
+    if (g->n_params != 15 || std::strcmp(g->params[14].key, "glu") != 0) {
+        std::printf("FAIL: gate_up slot 14 is not optional glu\n");
+        return 1;
+    }
     /* stock exl3_schema_at: s[0] = moe_exl3_gate_up, s[1] = moe_exl3_down */
     agree(*g, *exl3_schema_at(0), "moe_exl3_gate_up");
     agree(*d, *exl3_schema_at(1), "moe_exl3_down");

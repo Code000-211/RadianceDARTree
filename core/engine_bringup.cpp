@@ -1103,6 +1103,8 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     /* The engine always states the KV dtype. RAD_DT_INVALID (zero) remains valid in the ABI for
      * other callers and means the plugin's default. */
     bc.kv_dtype = cfg_.kv_cache_dtype == "i8" ? RAD_I8
+                : cfg_.kv_cache_dtype == "i4r" ? RAD_I4R
+                : cfg_.kv_cache_dtype == "i6r" ? RAD_I6R
                 : cfg_.kv_cache_dtype == "fp8" ? RAD_F8E4M3 : RAD_BF16;
     bc.tp_attn_rows = cfg_.tp_attn_rows;
     bc.weight_prefetch_off = cfg_.weight_prefetch ? 0 : 1;
@@ -1134,6 +1136,9 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.kv_resident_blocks = cfg_.kv_resident > 0 && cfg_.kv_resident < kStreamFloorTokens
                                 ? kStreamFloorTokens
                                 : cfg_.kv_resident;
+    /* --kv-host-tokens, only under a ring: the id space kv_resolve declares as `blocks`, which must
+     * be the residency map's length (KVStreamStore::context_blocks, kvstream_id_blocks). */
+    bc.kv_host_tokens = cfg_.kv_resident > 0 ? cfg_.kv_host_tokens : 0;
     /* A streamed-only op is declared only when the architecture streams and the flag asks
      * (kvstream_op_gated). */
     bc.kv_stream_ok = arch_probe_.kv_stream_ok;
@@ -1664,6 +1669,11 @@ int Engine::declare() {
         cvec_default_.store(false);
     }
 
+    /* --expert-profile, read before the declare: the planner ranks residency by it, and a plugin
+     * may derive its expert-parallel split from it (rad_expert_profile), which every rank must
+     * see alike. */
+    RAD_TRY(expert_profile_load());
+
     /* Declare once per rank (rank and world_size in RadBuildCtx; the plugin declares dimensions
      * already divided, spec §9), every rank concurrently on its own thread. Concurrency is
      * required: kernel init() runs during declare, and a collective's init is a rendezvous
@@ -1706,7 +1716,8 @@ int Engine::declare() {
                                                    return declare_sampler(ri, bb, lw);
                                                },
                                                nullptr, sources(), true,
-                                               cfg_.lora.enabled() ? &ld : nullptr);
+                                               cfg_.lora.enabled() ? &ld : nullptr,
+                                               &expert_profile_);
         });
     }
     /* A message is a step's bf16 residual rows, so the floor is a row count: a decode step has
@@ -1982,7 +1993,8 @@ void Engine::probe_arena_levels() {
                                                                                 true);
                                                      },
                                                      &r.program, sources(), true,
-                                                     cfg_.lora.enabled() ? &ld : nullptr);
+                                                     cfg_.lora.enabled() ? &ld : nullptr,
+                                                     &expert_profile_);
                     if (st < 0) why[k] = fmt("the sizing declare failed: %s", rad_strerror(st));
                     else if (plan_level(r.program, probe, want[l], &got[k], &why[k]) >= 0)
                         ok[k] = 1;
@@ -2199,12 +2211,16 @@ int Engine::plan() {
         }
         /* The pinned host pool is the experts' other home, less the file tier's staging, which
          * Planner::plan takes first. A host-placed embedding has its own room
-         * (Config::embedding_host_mib). */
+         * (Config::embedding_host_mib). With --weights-disk-tier on, routed experts past VRAM and
+         * the host pool stream from the container a layer at a time, so VRAM needs at most the
+         * file stager's two layer buffers (file_stage_vram), not every spilling expert. */
         for (size_t i = 0; i < facts.size(); ++i) {
             int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20);
             if (cfg_.weights_disk_tier)
                 room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
-            facts[i].expert_floor = expert_vram_floor(wfs[i], std::max<int64_t>(room, 0));
+            int64_t floor = expert_vram_floor(wfs[i], std::max<int64_t>(room, 0));
+            if (cfg_.weights_disk_tier) floor = std::min(floor, file_stage_vram(wfs[i]));
+            facts[i].expert_floor = floor;
         }
         /* Capped well below overflow, so the sums it joins stay defined: a store that large is
          * refused by name in configure_kv. Under --checkpoint-slots auto the store is sized in
@@ -2341,8 +2357,10 @@ int Engine::plan() {
                     int64_t room = cfg_.host_pool_mib * MiB;
                     if (cfg_.weights_disk_tier)
                         room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
-                    facts[i].expert_floor = expert_vram_floor_draft_hosted(
+                    int64_t floor = expert_vram_floor_draft_hosted(
                         wfs[i], std::max<int64_t>(room - align_up(wfs[i].draft_experts, MiB), 0));
+                    if (cfg_.weights_disk_tier) floor = std::min(floor, file_stage_vram(wfs[i]));
+                    facts[i].expert_floor = floor;
                     facts[i].experts = std::max<int64_t>(wfs[i].experts - wfs[i].draft_experts, 0);
                 }
                 RAD_INFO("placement: --draft-expert-placement host pins %s of drafter experts a "
@@ -2482,6 +2500,113 @@ int Engine::plan() {
                          ranks_[i]->device, (long long)add);
             }
         }
+        /* What each rank's host pool must hold: every weight resident, less its weights pool. */
+        auto overflow_mib = [&]() {
+            std::vector<int64_t> over(ranks_.size(), 0);
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                const int64_t cap = facts[i].statics + expert_vram_floor(wfs[i], 0);
+                int64_t diff = std::max<int64_t>(0, cap - rank_cfg_[i].vram_weights_mib * kMiB);
+                if (diff > 0 && cfg_.weights_disk_tier)
+                    diff += file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
+                over[i] = (diff + kMiB - 1) / kMiB;
+            }
+            return over;
+        };
+        /* A rank whose activation arena is smaller than the dearest rank's (an attention-zero rank
+         * plans no attention buffers) was charged the larger one by the common split. The
+         * difference is program arithmetic, not a reading, and goes to its weights pool, up to all
+         * of its weights resident: the same move as the KV re-split above. */
+        for (size_t i = 0; i < facts.size() && cfg_.placement == "expert_tiered"; ++i) {
+            const int64_t saved = std::max<int64_t>(vb.arena - facts[i].arena, 0) / kMiB;
+            const int64_t cap =
+                (facts[i].statics + expert_vram_floor(wfs[i], 0) + kMiB - 1) / kMiB;
+            const int64_t add = std::min(saved,
+                std::max<int64_t>(cap - rank_cfg_[i].vram_weights_mib, 0));
+            if (add <= 0) continue;
+            RAD_INFO("arena: rank %d's activation arena is %s where the dearest rank's is %s, so "
+                     "its weights pool grows %lld -> %lld MiB (every weight resident wants %lld "
+                     "MiB)", ranks_[i]->index, humanb(facts[i].arena).c_str(),
+                     humanb(vb.arena).c_str(), (long long)rank_cfg_[i].vram_weights_mib,
+                     (long long)(rank_cfg_[i].vram_weights_mib + add), (long long)cap);
+            rank_cfg_[i].vram_weights_mib += add;
+        }
+        /* ---- uneven worlds: each rank's own prefill staging ring ------------------------------
+         *
+         * The common split sized none (VramBudget::stage_per_rank): its floor was the dearest
+         * rank's against an even share of the host pool, which the block below re-splits by
+         * overflow. Here each rank sizes its ring against its own final weights pool. A rank with
+         * every expert on the card needs none; one that leaves experts off pays for its ring with
+         * expert residency, whose experts join its overflow, while the model's host pool has room
+         * for them after every rank's overflow (the split below then gives each rank exactly its
+         * own). The ring sits at the arena's top and is lent back to the slab at decode, as in an
+         * even world. */
+        std::vector<int64_t> rank_stage(ranks_.size(), 0);
+        if (vb.stage_per_rank) {
+            const std::vector<int64_t> over = overflow_mib();
+            int64_t room = cfg_.host_pool_mib * (int64_t)ranks_.size();
+            for (int64_t o : over) room -= o;
+            std::string rows;
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                const RankStage st = vram_budget_rank_stage(
+                    rank_cfg_[i].vram_weights_mib, facts[i].statics, facts[i].experts,
+                    facts[i].expert_layer_max, std::max<int64_t>(room, 0));
+                if (st.stage > 0) {
+                    RAD_INFO("prefill ring: rank %d leaves %s of its experts off the card, so its "
+                             "ring is two buffers of %s, out of its experts: its weights pool "
+                             "%lld -> %lld MiB, and its host pool holds %lld MiB more (%lld MiB of "
+                             "the model's --host-pool-mib left after it)",
+                             ranks_[i]->index, humanb(st.off_card).c_str(),
+                             humanb(st.stage / 2).c_str(), (long long)rank_cfg_[i].vram_weights_mib,
+                             (long long)st.weights_mib, (long long)st.pool_mib,
+                             (long long)(room - st.pool_mib));
+                    rank_cfg_[i].vram_weights_mib = st.weights_mib;
+                    rank_stage[i] = st.stage;
+                    room -= st.pool_mib;
+                } else if (st.no_room) {
+                    RAD_INFO("prefill ring: rank %d leaves %s of its experts off the card but gets "
+                             "no ring: the host pool has %lld MiB left after every rank's overflow, "
+                             "too little for the experts the ring would displace; a larger "
+                             "--host-pool-mib makes room", ranks_[i]->index,
+                             humanb(st.off_card).c_str(), (long long)std::max<int64_t>(room, 0));
+                } else if (facts[i].expert_layer_max > 0) {
+                    RAD_INFO("prefill ring: rank %d holds every expert on the card and needs none",
+                             ranks_[i]->index);
+                }
+                rows += fmt("%srank %d %s", i ? ", " : "", ranks_[i]->index,
+                            st.stage > 0 ? humanb(st.stage).c_str()
+                            : st.no_room ? "none (no host-pool room)" : "none (all resident)");
+            }
+            decide("prefill staging", rows,
+                   "an uneven world: each rank's ring is sized against its own pools, out of its "
+                   "own experts, which the host pool then holds");
+        }
+        /* Overflow-proportional host-pool re-split: when ranks hold unequal expert counts or
+         * per-card VRAM, move host-pool room from ranks whose weights fit in VRAM to peers that
+         * overflow. */
+        if (ranks_.size() > 1 && cfg_.host_pool_mib > 0 && cfg_.placement == "expert_tiered") {
+            const std::vector<int64_t> over = overflow_mib();
+            std::vector<int64_t> split;
+            if (vram_budget_host_pool_split(over, cfg_.host_pool_mib * (int64_t)ranks_.size(),
+                                            &split)) {
+                std::string msg;
+                for (size_t i = 0; i < ranks_.size(); ++i) {
+                    rank_cfg_[i].host_pool_mib = split[i];
+                    if (split[i] == 0 && over[i] == 0) rank_cfg_[i].weights_disk_tier = false;
+                    msg += fmt("%srank %zu %lld MiB", i ? ", " : "", i, (long long)split[i]);
+                }
+                RAD_INFO("host pool: re-split by per-rank overflow (%s)", msg.c_str());
+            }
+        }
+        /* Each rank's own ring, above every planned buffer, as the common one is placed above. */
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            if (rank_stage[i] <= 0) continue;
+            auto& r = ranks_[i];
+            int64_t dev = 0;
+            arena_plan_bytes(r->program, &dev, nullptr);
+            r->program.arena_stage_off   = align_up(dev, RAD_ALIGN_UNIT);
+            r->program.arena_stage_bytes = rank_stage[i];
+            r->program.arena_bytes       = r->program.arena_stage_off + rank_stage[i];
+        }
     }
 
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
@@ -2516,25 +2641,23 @@ int Engine::plan() {
             in.n_profile = (int64_t)file_->header().prof_count;
         }
         /* --expert-profile replaces the container's activation profile, which is prefill-heavy
-         * while decode-hot experts differ (--expert-pin-top keeps them resident). Loaded once, at
-         * the first rank's plan, so every rank ranks the same way. */
-        if (!cfg_.expert_profile.empty()) {
-            if (expert_profile_.empty() && ri == 0) {
-                int32_t trunk = -1;
-                const int pr = xs_profile_load(cfg_.expert_profile, &expert_profile_, &trunk);
-                if (pr < 0) return pr;
-                /* A profile from another model would rank its layers onto this one's. */
-                if (trunk >= 0 && trunk != (int32_t)meta_.n_layers) {
-                    RAD_ERR("--expert-profile: %s counts %d trunk layers and this model has %d: "
-                            "it was recorded on another model", cfg_.expert_profile.c_str(),
-                            (int)trunk, (int)meta_.n_layers);
-                    expert_profile_.clear();
-                    return RAD_E_INVAL;
-                }
-            }
-            if (!expert_profile_.empty()) {
-                in.profile   = expert_profile_.data();
-                in.n_profile = (int64_t)expert_profile_.size();
+         * while decode-hot experts differ (--expert-pin-top keeps them resident). Loaded once,
+         * before the declare (expert_profile_load), so every rank ranks the same way. */
+        if (!expert_profile_.empty()) {
+            in.profile   = expert_profile_.data();
+            in.n_profile = (int64_t)expert_profile_.size();
+        }
+        /* Both profiles number experts as the model does, and the planner keys a unit by its
+         * group expert, the rank's own index: under expert parallelism rank r's expert e is the
+         * model's base + e, or whatever the plugin's split made it. The container's directory
+         * names each unit's expert (as for --expert-stats), so the entries are renumbered into
+         * this rank's indices, and the experts it does not hold are dropped. */
+        std::vector<RadFileProfile> local_profile;
+        if (in.profile && in.n_profile > 0 && file_) {
+            const int rc = profile_to_local(r->program, in.profile, in.n_profile, &local_profile);
+            if (rc == RAD_OK) {
+                in.profile   = local_profile.data();
+                in.n_profile = (int64_t)local_profile.size();
             }
         }
         in.container = file_ != nullptr;
@@ -2565,11 +2688,11 @@ int Engine::plan() {
         }
         /* Every rank allocates its share of --host-pool-mib whole, so a re-split rank whose
          * weights all fit its grown pool still holds an empty host pool; log it. */
-        if (rc.vram_kv_mib < cfg_.vram_kv_mib && cfg_.host_pool_mib > 0 &&
+        if (rc.vram_kv_mib < cfg_.vram_kv_mib && rc.host_pool_mib > 0 &&
             r->plan.totals.bytes[(int)Tier::HostPinned] == 0)
             RAD_INFO("kv: rank %d's weights all fit its grown weights pool, so its pinned host pool "
-                     "holds no weights; its %lld MiB (its share of --host-pool-mib) stay allocated, as on "
-                     "every rank", r->index, (long long)cfg_.host_pool_mib);
+                     "holds no weights; its %lld MiB stay allocated, as configured", r->index,
+                     (long long)rc.host_pool_mib);
     }
     return RAD_OK;
 }
@@ -4139,6 +4262,46 @@ static int fill_from_sidecar(const RadFile& side, const RadFileEntry& se, const 
  * offsets depend on the rank index (rank 0 always starts at the plane's start, so it never
  * exercises the arithmetic), and an overrun would read the wrong weight. The load's walk and a
  * restore's refill (Engine::refill_weights) both plan through here. */
+int Engine::expert_profile_load() {
+    if (cfg_.expert_profile.empty() || !expert_profile_.empty()) return RAD_OK;
+    int32_t trunk = -1;
+    const int pr = xs_profile_load(cfg_.expert_profile, &expert_profile_, &trunk);
+    if (pr < 0) return pr;
+    /* A profile from another model would rank its layers onto this one's. */
+    if (trunk >= 0 && trunk != (int32_t)meta_.n_layers) {
+        RAD_ERR("--expert-profile: %s counts %d trunk layers and this model has %d: it was "
+                "recorded on another model", cfg_.expert_profile.c_str(), (int)trunk,
+                (int)meta_.n_layers);
+        expert_profile_.clear();
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
+int Engine::profile_to_local(const Program& prog, const RadFileProfile* prof, int64_t n,
+                             std::vector<RadFileProfile>* out) const {
+    out->clear();
+    /* (layer, model expert) -> the rank's index: every weight of a unit names one expert. */
+    std::map<std::pair<int32_t, int32_t>, int32_t> local;
+    for (size_t w = 1; w < prog.weights.size(); ++w) {
+        const WeightInfo& wi = prog.weights[w];
+        const int32_t l = wi.decl.group.layer, e = wi.decl.group.expert;
+        if (l < 0 || e < 0) continue;
+        const RadFileEntry* fe = file_ ? file_->find(wi.source) : nullptr;
+        if (!fe || fe->layer != l || fe->expert < 0) continue;
+        local.emplace(std::make_pair(l, (int32_t)fe->expert), e);
+    }
+    if (local.empty()) return RAD_E_NOTFOUND;
+    for (int64_t i = 0; i < n; ++i) {
+        auto it = local.find(std::make_pair(prof[i].layer, prof[i].expert));
+        if (it == local.end()) continue;
+        RadFileProfile p = prof[i];
+        p.expert = it->second;
+        out->push_back(p);
+    }
+    return RAD_OK;
+}
+
 static int plan_container_weight(RadFile& file, const RadFileEntry& ent, const Program& prog,
                                  size_t wi, const PlaneShare* sh, int rank, int device,
                                  uint8_t* dst0, bool dev, std::vector<LoadRun>& runs,
@@ -4622,7 +4785,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
                 sw.wi = i;
                 sw.device = r->device;
                 sw.dst = const_cast<uint8_t*>(at);
-                sw.dev = true;
+                sw.dev = !host_only;
                 sw.clip = &on;
                 total += sw.lay_out_planes(sh, w.n_sel);
                 std::vector<PlaneShare> shares(sh, sh + w.n_sel);
@@ -5507,6 +5670,7 @@ int Engine::start() {
     RAD_TRY(load_weights());
     RAD_TRY(configure_kv());
 
+    bool stage_logged = false;
     for (auto& r : ranks_) {
         LogRank lr(r->index);
         RAD_TRY(rad_dev_set(r->device));   /* allocates on the current device; see plan() */
@@ -5549,12 +5713,15 @@ int Engine::start() {
                                    base + r->program.arena_stage_off,
                                    r->arena_low_off >= 0 ? base + r->arena_low_off : nullptr,
                                    r->program.arena_stage_bytes, top_level + 1));
-            if (r->stager.enabled() && r->index == 0)
+            /* Once, from the first rank with a ring (an uneven world's ranks size their own). */
+            if (r->stager.enabled() && !stage_logged) {
+                stage_logged = true;
                 RAD_INFO("prefill staging: a %s ring at the top of the arena; a step of more "
                          "than %lld tokens copies the pooled experts of %zu routed layers onto "
                          "the card up to %d layers ahead of the layers that read them",
                          humanb(r->stager.ring_bytes()).c_str(), (long long)top_level,
                          r->stager.n_layers(), (int)PrefillStager::lead());
+            }
         }
         /* The file stager, wherever a routed expert is on the file tier (static or dynamic plan;
          * such a unit has no other address). Routing-aware reads take this
@@ -5637,11 +5804,15 @@ int Engine::start() {
     {
         const KVManager& kv = ranks_[0]->kv;
         int64_t bytes = 0, state = 0, tokens = 0;
+        /* What a token of context costs a card over every paged group (the attention cache at
+         * --kv-cache-dtype plus any other paged group, such as an indexer's keys). */
+        double per_tok = 0.0;
         for (const KVGroupPlan& p : kv.plans()) {
             bytes += kv.pool_bytes_carved(p.index);
             if (p.stateful()) state += kv.pool_bytes_carved(p.index);
             if (!p.paged() || (p.kind == RAD_KV_WINDOW && !p.runtime_win) || p.block_size <= 0)
                 continue;
+            per_tok += (double)p.bytes_per_block / (double)p.block_size;
             const int64_t t = p.n_blocks * p.block_size;
             if (tokens == 0 || t < tokens) tokens = t;
         }
@@ -5658,10 +5829,11 @@ int Engine::start() {
                                 : "nothing is lent: it is all the cache's"));
         if (bytes > 0)
             RAD_INFO("kv: the cache can grow to %s a card -- %lld tokens of context, %.1f sessions at "
-                     "%lld -- with every block it lends the experts taken back; %s of that is "
-                     "per-sequence state, and %s",
+                     "%lld, %.2f KiB a token at kv-cache-dtype %s -- with every block it lends the "
+                     "experts taken back; %s of that is per-sequence state, and %s",
                      humanb(bytes).c_str(), (long long)tokens,
                      mlen > 0 ? (double)tokens / (double)mlen : 0.0, (long long)mlen,
+                     per_tok / 1024.0, cfg_.kv_cache_dtype.c_str(),
                      humanb(state).c_str(),
                      lent > 0 ? fmt("up to %s is lent to the experts while no request holds it",
                                     humanb(lent).c_str()).c_str()
@@ -5982,7 +6154,7 @@ int Engine::load_vocab() {
         /* With tokenizer_config.json and chat_template.jinja: beside config.json in a model
          * repository, in a diffusers pipeline's processor/ or tokenizer/ folder. */
         const std::string tj = ckpt_->tok_dir() + "/tokenizer.json";
-        if (parse_tokenizer_json(tj.c_str(), vb) < 0) {
+        if (parse_tokenizer_json(tj.c_str(), vb, uses_qwen3_embedding_tokenizer(meta_)) < 0) {
             RAD_ERR("%s: no readable tokenizer.json in %s", cfg_.model.c_str(),
                     ckpt_->tok_dir().c_str());
             return RAD_E_FORMAT;

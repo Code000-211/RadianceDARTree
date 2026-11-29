@@ -225,6 +225,8 @@ static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool 
 }
 
 extern "C" int halo_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
+    // `ue8m0` (power-of-two scales, libr4d's MXFP8 activations): only the default, 0, is here.
+    if (halo_geti_or(a, "ue8m0", 0) != 0) return HALO_NO(RAD_E_UNSUPPORTED);
     return rad_quant_act_fp8(a, stream, false);
 }
 

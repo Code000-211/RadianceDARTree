@@ -13,9 +13,20 @@ struct ManifoldConn {
     struct Config {
         int64_t hc = 4, iterations = 20;
         double eps = 1e-6, hc_eps = 1e-6;
+        /* ERNIE-5.5 normalises the stream row by 1 / (sqrt(mean x^2) + eps), eps outside the root
+         * (GLM: rsqrt(mean + eps)). Declared only when set, so GLM's graph keeps its params. */
+        bool eps_outside = false;
+        /* Split a prefill's projection over the ranks (declare_split). Off for a plugin whose
+         * trunk is replicated with no collective (ernie55). */
+        bool split = true;
     };
     struct Src {
         const char *fn = nullptr, *scale = nullptr, *base = nullptr;
+        /* ERNIE-5.5's layout: `fn` is stored [hc * n, mix] (transposed), and the three scales are
+         * separate one-element tensors (alpha_pre, alpha_post, alpha_res), concatenated in that
+         * order into the [3] the op reads. `scale` is then unused. */
+        bool fn_transposed = false;
+        const char* scale_parts[3] = { nullptr, nullptr, nullptr };
     };
     struct Wire {
         rad_buf h = 0, x = 0, y = 0, out = 0;
@@ -40,7 +51,9 @@ struct ManifoldConn {
         g = geom;
         c = cfg;
         w = wire;
-        if (!b || !name || !src.fn || !src.scale || !src.base || g.n_embd < 1 || g.max_tok < 1 ||
+        const bool parts = src.scale_parts[0] && src.scale_parts[1] && src.scale_parts[2];
+        if (!b || !name || !src.fn || !(src.scale || parts) || !src.base || g.n_embd < 1 ||
+            g.max_tok < 1 ||
             c.hc < 2 || c.hc > 8 || c.iterations < 1 || c.iterations > 256 ||
             !std::isfinite(c.eps) || !std::isfinite(c.hc_eps) || c.eps <= 0 || c.hc_eps < 0 ||
             !w.h || !w.x || !w.y || !w.out || !w.post || !w.comb || w.h == w.out || w.h == w.x ||
@@ -49,8 +62,10 @@ struct ManifoldConn {
         const int64_t width = c.hc * g.n_embd, mix = c.hc * (c.hc + 2);
         const char *fn = nm.f("%s.fn", name), *scale = nm.f("%s.scale", name),
                    *base = nm.f("%s.base", name);
-        RAD_ARCH_TRY(map_copy(b, fn, src.fn));
-        RAD_ARCH_TRY(map_copy(b, scale, src.scale));
+        RAD_ARCH_TRY(src.fn_transposed ? map_transpose(b, fn, src.fn) : map_copy(b, fn, src.fn));
+        RAD_ARCH_TRY(parts ? map_concat(b, scale, { src.scale_parts[0], src.scale_parts[1],
+                                                    src.scale_parts[2] })
+                           : map_copy(b, scale, src.scale));
         RAD_ARCH_TRY(map_copy(b, base, src.base));
         // Mixing coefficients are F32 in the checkpoint; keep them replicated under TP.
         const rad_weight wf = w_fn = decl_w(b, fn, RAD_F32, { mix, width }, RAD_ACCESS_PER_TOKEN,
@@ -60,14 +75,23 @@ struct ManifoldConn {
         const rad_weight wb = w_base = decl_w(b, base, RAD_F32, { mix }, RAD_ACCESS_PER_TOKEN,
                                               RAD_SHARD_NONE, grp_layer(layer));
         if (!wf || !ws || !wb) return RAD_E_INVAL;
-        op_pre = rw(b,
-                    RAD_OP(b, "mhc_pre",
-                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                      RAD_INT("hc", c.hc), RAD_INT("iterations", c.iterations),
-                                      RAD_F64("eps", c.eps), RAD_F64("hc_eps", c.hc_eps),
-                                      RAD_STR("dtype", g.dtype)),
-                           RAD_WEIGHTS(wf, ws, wb)),
-                    { w.h }, { w.x, w.post, w.comb });
+        op_pre = c.eps_outside
+                     ? rw(b,
+                          RAD_OP(b, "mhc_pre",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                            RAD_INT("hc", c.hc), RAD_INT("iterations", c.iterations),
+                                            RAD_F64("eps", c.eps), RAD_F64("hc_eps", c.hc_eps),
+                                            RAD_INT("eps_outside", 1), RAD_STR("dtype", g.dtype)),
+                                 RAD_WEIGHTS(wf, ws, wb)),
+                          { w.h }, { w.x, w.post, w.comb })
+                     : rw(b,
+                          RAD_OP(b, "mhc_pre",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                            RAD_INT("hc", c.hc), RAD_INT("iterations", c.iterations),
+                                            RAD_F64("eps", c.eps), RAD_F64("hc_eps", c.hc_eps),
+                                            RAD_STR("dtype", g.dtype)),
+                                 RAD_WEIGHTS(wf, ws, wb)),
+                          { w.h }, { w.x, w.post, w.comb });
         if (!op_pre) return RAD_E_INVAL;
         RAD_ARCH_TRY(declare_split(b, nm, name));
         return defer_post ? RAD_OK : declare_post(b);
@@ -75,7 +99,7 @@ struct ManifoldConn {
     int declare_split(RadBuilder* b, Names& nm, const char* name) {
         const int64_t total = c.hc * g.n_embd / kChunk;
         split_rows = GlmTp::kSplitRows;
-        if (g.world < 2 || g.n_embd != 4096 || c.hc != 4 || total % g.world) {
+        if (!c.split || g.world < 2 || g.n_embd != 4096 || c.hc != 4 || total % g.world) {
             split_rows = 0;
             return RAD_OK;
         }

@@ -1850,6 +1850,9 @@ extern "C" int r3d_rad_rope(const RadArgs* a, RadStream s) {
     if (r3d_gets(a, "sections")) return R3D_NO(RAD_E_UNSUPPORTED);
     if (r3d_getf(a, "yarn_factor", 0.0) != 0.0) return R3D_NO(RAD_E_UNSUPPORTED);
     if (r3d_getf(a, "llama3_factor", 0.0) != 0.0) return R3D_NO(RAD_E_UNSUPPORTED);
+    /* ERNIE-5.5's rotated tail (rotary_offset) and inverse rotation: only 0 and 0 are here. */
+    if (r3d_geti_or(a, "rotary_offset", 0) != 0 || r3d_geti_or(a, "inverse", 0) != 0)
+        return R3D_NO(RAD_E_UNSUPPORTED);
     /* ref_rope's rope_ladder: absent and "rotary" measure the base ladder in rot, "head" in
      * head_dim; any other value is refused, since a mistyped ladder would give wrong angles. */
     long long den = rot;

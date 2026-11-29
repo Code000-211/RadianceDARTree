@@ -876,6 +876,9 @@ struct Geom {
     /* --kv-resident in tokens (RadBuildCtx::kv_resident_blocks), 0 when nothing streams: what
      * kv_resolve_declare states as the ring's depth. */
     int64_t kv_resident = 0;
+    /* --kv-host-tokens (RadBuildCtx::kv_host_tokens), 0 when not set: the streamed group's id
+     * space is this in whole blocks when that is under max_seqs x max_ctx (kv_resolve_declare). */
+    int64_t kv_host_tokens = 0;
     int     max_spec   = 0;
     /* Most rows the sampler can want in one step: one per sequence, or one per draft position per
      * sequence at a speculative verify. Bounds the logits buffer (at a 248K vocab, 63 MiB rather
@@ -930,6 +933,13 @@ struct Geom {
      * w_bf16 is. */
     bool    w_i8h = false;
     int64_t w_i8_group = 128;
+    /* ERNIE-5.5's int8 trunk: the scale group (256) of the IQ8R linears its container stores. The
+     * plugin reads it from one linear's encoding before declaring the shared activations, which
+     * carry rotated int8 codes (ActQ::declare_trunk). */
+    int64_t i8_group = 0;
+    /* True when serving a block-FP8 trunk container (e.g. ERNIE-5.5 native FP8+MXFP4 release)
+     * rather than IQ8R. */
+    bool    native_fp = false;
 
     int64_t q_dim()   const { return n_head * head_dim; }
     int64_t kv_dim()  const { return n_head_kv * head_dim; }
@@ -1057,9 +1067,27 @@ inline rad_op decl_all_reduce_exact(RadBuilder* b, const Geom& g, rad_buf x) {
 }
 
 /* The KV cache dtype: RadBuildCtx::kv_dtype (--kv-cache-dtype), or `dflt` when it is
- * RAD_DT_INVALID (not given). Every architecture in this tree passes RAD_BF16 as the default. */
+ * RAD_DT_INVALID (not given). Every architecture in this tree passes RAD_BF16 as the default.
+ *
+ * The rotated int4 and int6 caches (RAD_I4R, RAD_I6R, abi/rad_kv_i4r.h) have attention kernels at
+ * one geometry only, so they are refused here, by name, unless the plugin asks for them through
+ * rad_kv_cache_dtype_i4r: a group declared i4r or i6r that no attention row reads would fail at
+ * declare with no word of why. The refusal returns RAD_DT_INVALID, which rad_decl_kv_group refuses
+ * in turn. */
 static inline uint32_t rad_kv_cache_dtype(const RadBuildCtx* c, uint32_t dflt) {
+    if (c && (c->kv_dtype == RAD_I4R || c->kv_dtype == RAD_I6R)) {
+        const int six = c->kv_dtype == RAD_I6R;
+        fprintf(stderr, "radiance: --kv-cache-dtype %s: this model's attention has no rotated "
+                        "int%d cache (it is Qwen3.8-Flash-Next's, qwen4exp_fp8); i8 is the 8-bit cache "
+                        "every paged attention serves\n", six ? "i6r" : "i4r", six ? 6 : 4);
+        return RAD_DT_INVALID;
+    }
     return (c && c->kv_dtype != RAD_DT_INVALID) ? (uint32_t)c->kv_dtype : dflt;
+}
+/* rad_kv_cache_dtype for a plugin whose attention rows serve the rotated int4 and int6 caches. */
+static inline uint32_t rad_kv_cache_dtype_i4r(const RadBuildCtx* c, uint32_t dflt) {
+    if (c && (c->kv_dtype == RAD_I4R || c->kv_dtype == RAD_I6R)) return (uint32_t)c->kv_dtype;
+    return rad_kv_cache_dtype(c, dflt);
 }
 /* Divide, refusing (with a message naming `what`) rather than rounding, before any weight is
  * mapped. */
@@ -1322,6 +1350,7 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     g.max_seqs  = c->max_seqs;
     g.max_ctx   = c->max_ctx;
     g.kv_resident = c->kv_resident_blocks;
+    g.kv_host_tokens = c->kv_host_tokens;
     g.max_spec  = c->max_spec;
     g.max_logit_rows = c->max_seqs * (c->max_spec > 0 ? c->max_spec + 1 : 1);
     if (g.max_logit_rows > c->max_tok) g.max_logit_rows = c->max_tok;
@@ -1494,7 +1523,10 @@ inline void kv_stage_next(RadCtx* c, rad_kvgroup group, int layer) {
 
 /* The `kv_resolve` a streamed group's block declares. None of its geometry is free:
  *
- *   blocks      the block-id space a selection can name: max_seqs sequences of the context;
+ *   blocks      the block-id space a selection can name: max_seqs sequences of the context, or
+ *               --kv-host-tokens in whole blocks when that is fewer (core/kvstream/plan.h,
+ *               kvstream_id_blocks): the residency map and the mirror row are that long, and the
+ *               resolve refuses a map shorter than its declaration;
  *   slots       the ring --kv-resident carves, in whole blocks, raised to one decode step's
  *               selection (max_seqs x (1 + n_spec) x sel_pitch) as kvstream_ring raises it, and
  *               at most `blocks`; the resolve is issued with the pool's depth, so declaring the
@@ -1512,7 +1544,9 @@ inline rad_op kv_resolve_declare(RadBuilder* b, const Geom& g, rad_kvgroup kv, r
     if (!rad_op_declared(b, "kv_resolve") || !sel || !nsel || sel_pitch <= 0) return 0;
     const int64_t bs     = rad_kv_block_size(b, kv);
     const int64_t bbytes = rad_kv_layer_bytes(b, kv);
-    const int64_t blocks = bs > 0 ? g.max_seqs * ((g.max_ctx + bs - 1) / bs) : 0;
+    int64_t blocks = bs > 0 ? g.max_seqs * ((g.max_ctx + bs - 1) / bs) : 0;
+    if (bs > 0 && g.kv_host_tokens > 0 && (g.kv_host_tokens + bs - 1) / bs < blocks)
+        blocks = (g.kv_host_tokens + bs - 1) / bs;
     if (bs <= 0 || bbytes <= 0 || blocks <= 0) return 0;
     const int64_t ring  = g.kv_resident > 0 ? (g.kv_resident + bs - 1) / bs : 0;
     const int64_t step  = g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0)) * sel_pitch;

@@ -326,10 +326,14 @@ private:
         int32_t  host_slot = -1;
         bool     pending = false;
         bool     doomed  = false;   /* forget() arrived while pending */
+        bool     reborn  = false;   /* note_used() arrived while pending && doomed */
         bool     queued  = false;   /* in wb_q_: waiting for a copy */
         bool     clean_q = false;   /* in clean_q_: a drop the cache has not been asked about */
         bool     listed  = false;   /* on host_lru_; `it` is valid */
         std::vector<int32_t> blocks;
+        std::vector<int32_t> reborn_blocks;
+        uint64_t reborn_ns = 0;
+        int64_t  reborn_depth = 0;
         /* ---- the linear half ----
          * Snapshot store slot and token position, for the session view. `ck_slot` is -1 for most
          * records: one block in (interval / block_size) is a checkpoint position. */

@@ -20,7 +20,7 @@ namespace {
 struct Conn : WsConn {
     std::mutex m;
     std::condition_variable cv;
-    std::deque<std::string> in;
+    std::deque<std::pair<std::string, bool>> in;
     bool hung_up = false;
     bool closed = false;
     int  close_code = 0;
@@ -30,8 +30,8 @@ struct Conn : WsConn {
         std::unique_lock<std::mutex> lk(m);
         cv.wait(lk, [&] { return !in.empty() || hung_up || closed; });
         if (in.empty()) return false;
-        *msg = std::move(in.front());
-        *binary = false;
+        *msg = std::move(in.front().first);
+        *binary = in.front().second;
         in.pop_front();
         return true;
     }
@@ -51,7 +51,12 @@ struct Conn : WsConn {
     }
     void client(const json& j) {
         std::lock_guard<std::mutex> lk(m);
-        in.push_back(j.dump());
+        in.emplace_back(j.dump(), false);
+        cv.notify_all();
+    }
+    void client_binary(std::string b) {
+        std::lock_guard<std::mutex> lk(m);
+        in.emplace_back(std::move(b), true);
         cv.notify_all();
     }
     void hangup() {
@@ -308,7 +313,7 @@ TEST(a_deeply_nested_frame_is_refused_not_fatal) {
     const std::string deep = std::string(20000, '[') + std::string(20000, ']');
     {
         std::lock_guard<std::mutex> lk(s.conn.m);
-        s.conn.in.push_back(deep);
+        s.conn.in.emplace_back(deep, false);
         s.conn.cv.notify_all();
     }
     CHECK(!s.conn.wait_for("error").is_null());
@@ -382,6 +387,101 @@ TEST(the_speech_socket_wants_an_upgrade_and_an_audio_model) {
     CHECK_EQ(c.close_code, 1008);
     REQUIRE(!c.out.empty());
     CHECK(has(c.out.front().first, "audio generation model"));
+}
+
+TEST(sentence_backlog_and_pending_overflow_are_bounded) {
+    /* Case A: unterminated text exceeding kMaxPendingBytes (128 KiB) returns an error on "text"
+     * without closing the session. */
+    {
+        Stream s;
+        s.config();
+        s.text(std::string(130 * 1024, 'a'));
+        const json err = s.conn.wait_for("error");
+        REQUIRE(err.is_object());
+        CHECK_EQ(err.value("param", ""), std::string("text"));
+        CHECK(!s.conn.closed);
+
+        /* Session stays usable after dropping the oversized pending piece. */
+        s.text("Hello. ");
+        const json start = s.conn.wait_for("audio.start");
+        CHECK(start.is_object());
+    }
+
+    /* Case B: > 1024 queued sentences while synthesis is held triggers 1008 buffer overflow and
+     * cancels the active ticket cleanly. */
+    {
+        Stream s;
+        s.gen.hold = true;
+        s.config();
+        s.text("First. ");
+        REQUIRE(s.conn.wait_for("audio.start").is_object());
+        std::string flood;
+        flood.reserve(4096);
+        for (int i = 0; i < 1030; ++i) flood += "a. ";
+        s.text(flood);
+        const json err = s.conn.wait_for("error");
+        REQUIRE(err.is_object());
+        CHECK(err.value("message", "").find("too many queued sentences") != std::string::npos);
+        CHECK(s.conn.wait_closed());
+        CHECK_EQ(s.conn.close_code, 1008);
+        if (s.route.joinable()) s.route.join();
+        CHECK(s.gen.ticket_of(0)->cancel.load());
+        CHECK_EQ(s.f->srv->in_flight(), 0);
+    }
+}
+
+TEST(session_cap_stopping_and_binary_frames_are_refused) {
+    /* Binary frames produce an error without closing the session. */
+    {
+        Stream s;
+        s.conn.client_binary("\x01\x02\x03");
+        const json err = s.conn.wait_for("error");
+        REQUIRE(err.is_object());
+        CHECK(!s.conn.closed);
+    }
+
+    /* Session cap (1013) and server stopping (1001). */
+    FakeAudioGen gen;
+    gen.inf.max_lanes = 1;
+    gen.hold = true;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+        d.audio = &gen;
+        o.audio_model = true;
+    } });
+    const SocketHandler* h = f.srv->router().socket_for("/v1/audio/speech/stream");
+    REQUIRE(h != nullptr);
+
+    Conn c1;
+    std::thread t1([&] {
+        HttpRequest q; q.method = "GET"; q.path = "/v1/audio/speech/stream";
+        (*h)(q, c1);
+    });
+    for (int i = 0; i < 200 && f.srv->in_flight() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE_EQ(f.srv->in_flight(), 1);
+
+    /* Second concurrent session exceeds max_lanes=1 -> closed with 1013. */
+    Conn c2;
+    {
+        HttpRequest q; q.method = "GET"; q.path = "/v1/audio/speech/stream";
+        (*h)(q, c2);
+    }
+    CHECK(c2.closed);
+    CHECK_EQ(c2.close_code, 1013);
+
+    c1.hangup();
+    t1.join();
+    CHECK_EQ(f.srv->in_flight(), 0);
+
+    /* After stop(), new sessions are refused with 1001. */
+    f.srv->stop();
+    Conn c3;
+    {
+        HttpRequest q; q.method = "GET"; q.path = "/v1/audio/speech/stream";
+        (*h)(q, c3);
+    }
+    CHECK(c3.closed);
+    CHECK_EQ(c3.close_code, 1001);
 }
 
 RAD_TEST_MAIN()

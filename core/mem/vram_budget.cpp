@@ -25,6 +25,14 @@ int64_t to_mib_up(int64_t bytes) { return bytes > 0 ? (bytes + kMiB - 1) / kMiB 
 constexpr int64_t kDriverDrift = 16 * kMiB;
 }  /* namespace */
 
+/* One buffer of the prefill staging ring: a layer's share of the experts left off the card
+ * (`off` of `experts`), the most one step can see, RAD_ALIGN_UNIT-aligned. */
+static int64_t stage_buffer(int64_t off, int64_t experts, int64_t layer_max) {
+    const double f = (double)off / (double)experts;
+    return ((int64_t)std::ceil(f * (double)layer_max) + RAD_ALIGN_UNIT - 1) / RAD_ALIGN_UNIT *
+           RAD_ALIGN_UNIT;
+}
+
 /* The fraction of the paged (context) part of the ceiling the cache backs. The ceiling also
  * includes fixed recurrent and conv state (gigabytes per card on a hybrid model), which a ratio
  * over the whole ceiling would wrongly count as context. */
@@ -56,6 +64,24 @@ int64_t vram_budget_rank_spare_mib(const Config& cfg, const std::vector<VramFact
     for (size_t i = 0; i < per_rank.size(); ++i)
         least = std::min(least, rank_room(cfg, per_rank[i], i));
     return std::max<int64_t>((rank_room(cfg, per_rank[rank], rank) - least) / kMiB, 0);
+}
+
+/* The full-length sessions the ceiling prices: --max-num-seqs, or under a streamed
+ * --kv-host-tokens the sessions that budget holds (kvstream_id_blocks sizes the streamed group and
+ * its dense-read sibling for it, so the ceiling is the budget, not every sequence). */
+static bool ceiling_budgeted(const Config& cfg) {
+    return cfg.kv_streams && cfg.kv_host_tokens > 0 && cfg.max_ctx > 0 &&
+           cfg.kv_host_tokens < cfg.max_seqs * cfg.max_ctx;
+}
+static std::string ceiling_case(const Config& cfg) {
+    if (ceiling_budgeted(cfg))
+        return fmt("--kv-host-tokens %lld shared by %lld sequences of up to %lld tokens",
+                   (long long)cfg.kv_host_tokens, (long long)cfg.max_seqs, (long long)cfg.max_ctx);
+    return fmt("%lld sequences all at %lld tokens", (long long)cfg.max_seqs, (long long)cfg.max_ctx);
+}
+static double ceiling_sessions(const Config& cfg) {
+    if (ceiling_budgeted(cfg)) return (double)cfg.kv_host_tokens / (double)cfg.max_ctx;
+    return (double)cfg.max_seqs;
 }
 
 /* The resolver. `log` is false for vram_budget_trial, whose split may never be used, so its
@@ -92,6 +118,15 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     }
     b.lends = true;
     for (const VramFacts& f : per_rank) b.lends = b.lends && f.lends;
+    /* Ranks whose program-derived terms differ: an attention-zero rank, an uneven expert split.
+     * Measured terms (free VRAM, a queue's bytes) are left out, so equal ranks stay equal. */
+    bool uneven = false;
+    for (const VramFacts& f : per_rank) {
+        const VramFacts& g = per_rank[0];
+        uneven = uneven || f.experts != g.experts || f.expert_layer_max != g.expert_layer_max ||
+                 f.expert_floor != g.expert_floor || f.statics != g.statics ||
+                 f.kv_ceiling != g.kv_ceiling || f.arena != g.arena;
+    }
     /* One RAM ledger on a unified-memory device: the pinned host pools come off the same
      * bytes as the device pools. Every rank must agree the device is unified for the
      * charge to apply (the ranks share the host on one node). */
@@ -292,13 +327,19 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * the residency.
      *
      * The share is what the slab alone leaves off, the most a step can see: KV and arena loans only
-     * add residency. A layer larger than its share stages what fits and streams the rest. */
+     * add residency. A layer larger than its share stages what fits and streams the rest.
+     *
+     * An uneven world under expert_tiered sizes it per rank instead (VramBudget::stage_per_rank):
+     * the floor here is the dearest rank's against an even share of a host pool that is then
+     * re-split by overflow, so it would refuse every rank the ring, and a rank whose experts are
+     * all resident would be charged one it never fills. */
     bool stage_from_experts = false;
-    if (layer_max > 0 && b.expert_ceiling > b.experts && cfg.placement != "all_vram" &&
-        cfg.placement != "layer_offload") {
-        const double f = (double)(b.expert_ceiling - b.experts) / (double)b.expert_ceiling;
-        const int64_t one = ((int64_t)std::ceil(f * (double)layer_max) + RAD_ALIGN_UNIT - 1) /
-                            RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
+    if (layer_max > 0 && b.expert_ceiling > b.experts && cfg.placement == "expert_tiered" &&
+        uneven) {
+        b.stage_per_rank = true;
+    } else if (layer_max > 0 && b.expert_ceiling > b.experts && cfg.placement != "all_vram" &&
+               cfg.placement != "layer_offload") {
+        const int64_t one = stage_buffer(b.expert_ceiling - b.experts, b.expert_ceiling, layer_max);
         if (b.lends) {
             /* Expert residency above its host-pool floor pays first, so the cache keeps its
              * configured coverage; otherwise the cache pays. Either way the region is lent to the
@@ -327,21 +368,24 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * The real limit, that one max-length sequence fits, is checked in configure_kv
      * (core/engine_bringup.cpp). */
     if (log && b.kv_ceiling > 0 && cfg.max_ctx > 0)
-        RAD_INFO("kv: the pool backs %.0f%% of the worst case (%lld sequences all at %lld tokens), "
-                 "%.1f full-length sessions; a larger --host-pool-mib gives the cache more",
-                 100.0 * paged_share(b),
-                 (long long)cfg.max_seqs, (long long)cfg.max_ctx,
-                 (double)cfg.max_seqs * paged_share(b));
+        RAD_INFO("kv: the pool backs %.0f%% of the worst case (%s), %.1f full-length sessions; a "
+                 "larger --host-pool-mib gives the cache more",
+                 100.0 * paged_share(b), ceiling_case(cfg).c_str(),
+                 ceiling_sessions(cfg) * paged_share(b));
     /* Rounding the weights up claims up to a MiB the split did not hand out; take it back from
      * the cache so the headroom stays whole. */
     cfg.vram_weights_mib = to_mib_up(b.weights);
     const int64_t w_over = cfg.vram_weights_mib * kMiB - b.weights;
     cfg.vram_kv_mib      = to_mib(std::max<int64_t>(b.kv - w_over, 0));
-    /* A streamed plan's maps are charged in kv_one but reserved outside the paged split, so the MiB
-     * truncation would leave the pool short of the one conversation kv_one was sized for. Under
-     * streaming kv_one is a requirement, so it is rounded up. */
-    if (cfg.kv_streams && kv_one > 0 &&
-        b.kv >= kv_one && cfg.vram_kv_mib * kMiB < kv_one)
+    /* One --max-model-len sequence is a requirement, not a share. kv_one is the least whole MiB
+     * that pages it (KVManager::pool_mib_for_tokens), so the truncation above and the MiB the
+     * weights' round-up takes back leave a pool that holds the floor (b.kv == kv_one: no lender,
+     * or experts that want the whole card) a MiB short of it, and every paged group short of the
+     * context: ERNIE-5.5 at --max-model-len 32768, two sequences and no lender got 317 of its 318
+     * MiB and paged 32640 tokens in its compressed group, 32752 in its latent ones. A streamed
+     * plan's maps are charged in kv_one too. Rounded up, out of the headroom, as the weights' MiB
+     * is. */
+    if (kv_one > 0 && b.kv >= kv_one && cfg.vram_kv_mib * kMiB < kv_one)
         cfg.vram_kv_mib = to_mib_up(kv_one);
     /* A cache given its whole ceiling is rounded up to cover it, out of the headroom as the
      * weights' MiB is: truncated, a ceiling under a MiB would be an empty pool and one just over a
@@ -403,23 +447,22 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             ? " -- the whole expert plane is resident, so more would do nothing" : "",
         humanb(b.kv).c_str(), 100.0 * (double)b.kv / ela,
         (b.kv_ceiling > 0 && b.kv >= b.kv_ceiling)
-            ? fmt(" -- backs %lld sequences all at %lld tokens at once, which is the worst case and\n"
+            ? fmt(" -- backs %s at once, which is the worst case and\n"
                   "                                  more would be unusable",
-                  (long long)cfg.max_seqs, (long long)cfg.max_ctx).c_str()
+                  ceiling_case(cfg).c_str()).c_str()
             : (b.kv_ceiling > 0
                    /* Given as a session count, comparable with --max-num-seqs. Sessions, not
                     * running requests: prefix caching holds a finished sequence's blocks for the
                     * next turn, so multi-turn demand is live sessions. When they do not fit, the
                     * cache evicts prefixes and the next turn re-prefills its whole context
                     * (radiance:prefix_cache_evictions_total). */
-                   ? fmt(" -- %.0f%% backing of the %lld x %lld worst case: %.1f full-length\n"
+                   ? fmt(" -- %.0f%% backing of the worst case (%s): %.1f full-length\n"
                          "                                  sessions. With prefix caching a "
                          "finished sequence's blocks stay held\n"
                          "                                  for reuse, so the demand is live "
                          "sessions, not running requests",
-                         100.0 * paged_share(b),
-                         (long long)cfg.max_seqs, (long long)cfg.max_ctx,
-                         (double)cfg.max_seqs * paged_share(b)).c_str()
+                         100.0 * paged_share(b), ceiling_case(cfg).c_str(),
+                         ceiling_sessions(cfg) * paged_share(b)).c_str()
                    : ""),
         b.unusable > 0
             ? fmt("    unusable         %10s   neither side could take it: both are at their "
@@ -431,6 +474,11 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                   "                                  at the arena's top and lent back to the "
                   "slab while steps are small\n", humanb(b.stage).c_str(),
                   stage_from_experts ? "experts" : "cache").c_str()
+            : b.stage_per_rank
+            ? "    prefill staging    per rank   the ranks differ: each sizes its own ring out of "
+              "its own experts\n"
+              "                                  once its pools are final (the `prefill ring:` "
+              "lines)\n"
             : "",
         humanb(cfg.vram_weights_mib * kMiB).c_str(), "static + experts",
         humanb(cfg.vram_kv_mib * kMiB).c_str(), "the cache's share",
@@ -493,6 +541,27 @@ RankSplit vram_budget_rank_split(int64_t common_weights_mib, int64_t common_kv_m
     return s;
 }
 
+RankStage vram_budget_rank_stage(int64_t weights_mib, int64_t statics, int64_t experts,
+                                 int64_t layer_max, int64_t pool_room_mib) {
+    RankStage st;
+    st.weights_mib = weights_mib;
+    if (experts <= 0 || layer_max <= 0) return st;
+    const int64_t on_card = std::max<int64_t>(weights_mib * kMiB - statics, 0);
+    st.off_card = std::max<int64_t>(experts - on_card, 0);
+    if (st.off_card <= 0) return st;   /* every expert resident: nothing to stage */
+    const int64_t ring = 2 * stage_buffer(st.off_card, experts, layer_max);
+    /* Whole MiB, rounded up, so the weights pool plus the ring stay within the pool it had. */
+    const int64_t cut = (ring + kMiB - 1) / kMiB;
+    if (cut > pool_room_mib || cut * kMiB >= on_card) {
+        st.no_room = true;
+        return st;
+    }
+    st.stage       = ring;
+    st.weights_mib = weights_mib - cut;
+    st.pool_mib    = cut;
+    return st;
+}
+
 /* What a fleet grants against (docs/MULTIMODEL.md §6.3): the same fixed terms resolve() charges,
  * plus the floor or the ceiling of the two elastic shares. */
 void vram_budget_need(const std::vector<VramFacts>& per_rank, int64_t* need, int64_t* want) {
@@ -514,6 +583,45 @@ void vram_budget_need(const std::vector<VramFacts>& per_rank, int64_t* need, int
     /* MiB of rounding on each pool, as resolve() rounds them up out of the claim. */
     *need = fixed + std::min(floor, experts) + kv_one + 2 * kMiB;
     *want = fixed + experts + std::max(kv_ceiling, kv_one) + 2 * kMiB;
+}
+
+bool vram_budget_host_pool_split(const std::vector<int64_t>& overflow_mib, int64_t total_host_mib,
+                                 std::vector<int64_t>* out_mib) {
+    if (!out_mib || overflow_mib.size() <= 1 || total_host_mib <= 0) return false;
+    const size_t n = overflow_mib.size();
+    std::vector<int64_t> over(n, 0);
+    int64_t sum = 0;
+    bool same = true;
+    for (size_t i = 0; i < n; ++i) {
+        over[i] = std::max<int64_t>(0, overflow_mib[i]);
+        sum += over[i];
+        if (over[i] != over[0]) same = false;
+    }
+    if (same || sum == 0) return false;
+    if (sum <= total_host_mib) {
+        *out_mib = std::move(over);
+        return true;
+    }
+    out_mib->assign(n, 0);
+    int64_t used = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t share = (int64_t)(((__int128)total_host_mib * over[i]) / sum);
+        (*out_mib)[i] = std::min(over[i], share);
+        used += (*out_mib)[i];
+    }
+    int64_t rem = total_host_mib - used;
+    while (rem > 0) {
+        bool progressed = false;
+        for (size_t i = 0; i < n && rem > 0; ++i) {
+            if ((*out_mib)[i] < over[i]) {
+                ++(*out_mib)[i];
+                --rem;
+                progressed = true;
+            }
+        }
+        if (!progressed) break;
+    }
+    return true;
 }
 
 }  /* namespace rad */

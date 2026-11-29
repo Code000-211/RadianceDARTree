@@ -4,6 +4,7 @@
 #include "text/tokenizer_grapheme.h"
 #include "text/tokenizer_nfc.h"
 #include "text/tokenizer_regex.h"
+#include "text/tokenizer_ucd.h"
 #include "text/unicode_norm.h"
 #include "llama/src/unicode.h"
 
@@ -477,8 +478,15 @@ int TokEncoder::build(const VocabBuild& b, const std::vector<int32_t>& special) 
                 if (s.flags == kPreBert) RAD_TRY(compile(k_punctuation, "Bert", &st.re2));
             }
             if (s.kind == RAD_PRE_PUNCTUATION) RAD_TRY(compile(k_punctuation, "Punctuation", &st.re));
-            if (s.kind == RAD_PRE_DIGITS)
-                RAD_TRY(compile((s.flags & 1) ? k_digit : k_digit_runs, "Digits", &st.re));
+            if (s.kind == RAD_PRE_DIGITS) {
+                if (s.flags <= 1) {
+                    RAD_TRY(compile((s.flags & 1) ? k_digit : k_digit_runs, "Digits", &st.re));
+                } else if (s.flags > 4 || s.iarg <= 0) {
+                    RAD_ERR("vocab: Digits step has unsupported flags=%u group=%lld", s.flags,
+                            (long long)s.iarg);
+                    return RAD_E_UNSUPPORTED;
+                }
+            }
             if (s.kind == RAD_PRE_BYTELEVEL) {
                 bytelevel = true;
                 if (s.flags & 2) RAD_TRY(compile(k_gpt2_pattern, "ByteLevel", &st.re));
@@ -874,7 +882,10 @@ std::string step_describe(const VocabStep& s) {
                                                   : fmt("Whitespace(flags=%u)", s.flags);
         case RAD_PRE_PUNCTUATION:  return fmt("Punctuation(behavior=%lld)", (long long)s.iarg);
         case RAD_PRE_DIGITS:
-            return fmt("Digits(individual=%d)", (s.flags & 1) ? 1 : 0);
+            return s.flags == 2 ? fmt("Digits(group=%lld)", (long long)s.iarg)
+                 : s.flags == 3 ? fmt("Digits(group_head=%lld)", (long long)s.iarg)
+                 : s.flags == 4 ? fmt("Digits(group_chunk=%lld)", (long long)s.iarg)
+                                : fmt("Digits(individual=%d)", (s.flags & 1) ? 1 : 0);
         case RAD_PRE_BYTE_FALLBACK: return "ByteFallback";
         case RAD_PRE_END_OF_WORD:   return fmt("EndOfWordSuffix('%s')", s.arg0.c_str());
         case RAD_PRE_ADDED_NORMALIZED:
@@ -996,6 +1007,137 @@ void apply_split(Pieces& p, const TokRegex& re, int behavior, bool invert, Encod
         sc.found.clear();
         tok_split(re, v, behavior, invert, sc.found, sc.match);
         for (const TokSpan& f : sc.found) sc.next.push_back({ base + f.begin, base + f.end });
+    }
+    p.spans.swap(sc.next);
+    p.canonical = true;
+}
+
+bool is_nd(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return true;
+    if (cp < 0x80) return false;
+    const ucd::GcRun* lo = ucd::k_gc_runs;
+    const ucd::GcRun* hi = lo + ucd::k_gc_runs_n;
+    auto it = std::upper_bound(lo, hi, cp,
+                               [](uint32_t v, const ucd::GcRun& r) { return v < r.first; });
+    return it != lo && (it - 1)->gc == ucd::Nd;
+}
+
+size_t utf8_cp_at(std::string_view v, size_t i, uint32_t* cp) {
+    const uint8_t* p = (const uint8_t*)v.data();
+    const uint8_t b = p[i];
+    if (b < 0x80) { *cp = b; return 1; }
+    if (b < 0xE0) {
+        *cp = ((uint32_t)(b & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu);
+        return 2;
+    }
+    if (b < 0xF0) {
+        *cp = ((uint32_t)(b & 0x0Fu) << 12) | ((uint32_t)(p[i + 1] & 0x3Fu) << 6) |
+              (p[i + 2] & 0x3Fu);
+        return 3;
+    }
+    *cp = ((uint32_t)(b & 0x07u) << 18) | ((uint32_t)(p[i + 1] & 0x3Fu) << 12) |
+          ((uint32_t)(p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+    return 4;
+}
+
+/* ERNIE-5.5 digit-grouping Split variants (RAD_PRE_DIGITS flags 2..4):
+ *   flags 2: right-aligned groups of `group` across each maximal \p{Nd} run
+ *   flags 3: head remainder (1..group-1) split from trailing multiples of `group` if entire piece is \p{Nd}
+ *   flags 4: leading contiguous chunks of `group` \p{Nd} codepoints from offset 0 (\A|\G) */
+void apply_digits_group(Pieces& p, uint32_t flags, int64_t group, EncodeScratch& sc) {
+    if (!p.canonical) p.canonical = utf8_is_canonical(p.buf);
+    const bool whole = p.canonical;
+    const size_t G = (size_t)group;
+    sc.next.clear();
+    std::vector<uint32_t> nd_pos;
+    for (size_t k = 0; k < p.spans.size(); ++k) {
+        const TokSpan s = p.spans[k];
+        if (s.end == s.begin) continue;
+        uint32_t base = s.begin;
+        std::string_view v = p.at(s);
+        if (!whole && !utf8_is_canonical(v)) {
+            sc.canon.clear();
+            utf8_canonicalize(v, sc.canon);
+            base = (uint32_t)p.buf.size();
+            p.buf += sc.canon;
+            v = std::string_view(p.buf).substr(base, sc.canon.size());
+        }
+        const size_t n = v.size();
+        if (flags == 2) {
+            for (size_t i = 0; i < n; ) {
+                uint32_t cp = 0;
+                const size_t len = utf8_cp_at(v, i, &cp);
+                if (!is_nd(cp)) {
+                    const size_t start = i;
+                    i += len;
+                    while (i < n) {
+                        uint32_t cp2 = 0;
+                        const size_t len2 = utf8_cp_at(v, i, &cp2);
+                        if (is_nd(cp2)) break;
+                        i += len2;
+                    }
+                    sc.next.push_back({ base + (uint32_t)start, base + (uint32_t)i });
+                } else {
+                    nd_pos.clear();
+                    nd_pos.push_back((uint32_t)i);
+                    i += len;
+                    while (i < n) {
+                        uint32_t cp2 = 0;
+                        const size_t len2 = utf8_cp_at(v, i, &cp2);
+                        if (!is_nd(cp2)) break;
+                        nd_pos.push_back((uint32_t)i);
+                        i += len2;
+                    }
+                    nd_pos.push_back((uint32_t)i);
+                    const size_t L = nd_pos.size() - 1;
+                    const size_t rem = L % G;
+                    size_t idx = 0;
+                    if (rem > 0) {
+                        sc.next.push_back({ base + nd_pos[0], base + nd_pos[rem] });
+                        idx = rem;
+                    }
+                    while (idx < L) {
+                        sc.next.push_back({ base + nd_pos[idx], base + nd_pos[idx + G] });
+                        idx += G;
+                    }
+                }
+            }
+        } else if (flags == 3) {
+            nd_pos.clear();
+            bool all_nd = true;
+            for (size_t i = 0; i < n; ) {
+                uint32_t cp = 0;
+                const size_t len = utf8_cp_at(v, i, &cp);
+                if (!is_nd(cp)) { all_nd = false; break; }
+                nd_pos.push_back((uint32_t)i);
+                i += len;
+            }
+            const size_t L = nd_pos.size();
+            const size_t rem = all_nd ? (L % G) : 0;
+            if (all_nd && L > G && rem > 0) {
+                sc.next.push_back({ base, base + nd_pos[rem] });
+                sc.next.push_back({ base + nd_pos[rem], base + (uint32_t)n });
+            } else {
+                sc.next.push_back({ base, base + (uint32_t)n });
+            }
+        } else {
+            /* flags == 4: \A\p{Nd}{G}|\G\p{Nd}{G} */
+            size_t i = 0;
+            while (i < n) {
+                size_t j = i, count = 0;
+                while (count < G && j < n) {
+                    uint32_t cp = 0;
+                    const size_t len = utf8_cp_at(v, j, &cp);
+                    if (!is_nd(cp)) break;
+                    j += len;
+                    ++count;
+                }
+                if (count < G) break;
+                sc.next.push_back({ base + (uint32_t)i, base + (uint32_t)j });
+                i = j;
+            }
+            if (i < n) sc.next.push_back({ base + (uint32_t)i, base + (uint32_t)n });
+        }
     }
     p.spans.swap(sc.next);
     p.canonical = true;
@@ -1393,7 +1535,8 @@ int encode_normalized(const Vocab& v, const TokEncoder& e, std::vector<int32_t>&
                 apply_split(p, *st.re, (int)st.step.iarg, false, sc);
                 break;
             case RAD_PRE_DIGITS:
-                apply_split(p, *st.re, TOK_SPLIT_ISOLATED, false, sc);
+                if (st.step.flags >= 2) apply_digits_group(p, st.step.flags, st.step.iarg, sc);
+                else                    apply_split(p, *st.re, TOK_SPLIT_ISOLATED, false, sc);
                 break;
             case RAD_PRE_BYTE_FALLBACK:
                 /* Declares how an unknown piece is encoded, not a split; bpe_word handles it. */
@@ -1458,6 +1601,9 @@ int vocab_normalize(const std::vector<VocabStep>& steps, std::string* text) {
         if (s.kind == RAD_NORM_REPLACE && (s.flags & 1)) {
             std::string why;
             if (TokRegex::compile(s.arg0, &st.re, &why) < 0) return RAD_E_UNSUPPORTED;
+        } else if (s.kind == RAD_NORM_PRECOMPILED) {
+            st.pmap = std::make_unique<PrecompiledMap>();
+            if (st.pmap->load(s.arg0, nullptr) < 0) return RAD_E_FORMAT;
         }
         apply_norm(*text, st);
     }

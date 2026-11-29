@@ -121,7 +121,6 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
 bool PrefillStager::begin_pass(const RadBatch* b) {
     if (!b || b->draft_pass != 0) return false;
     armed_ = want_ != nullptr && enabled() && b->n_tok >= min_rows_;
-    staged_ = armed_;
     if (!armed_) {
         withdraw_early();
         return false;

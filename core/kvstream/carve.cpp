@@ -25,7 +25,9 @@ int64_t kvstream_dense_charged(const std::vector<KVGroupPlan>& plans, const KVSt
     int64_t bytes = 0;
     for (const auto& p : plans) {
         if (!kvstream_dense(p, plans, st)) continue;
-        bytes += align_up(kv_context_blocks(p.block_size, max_ctx, max_seqs) * p.bytes_per_block,
+        /* The sibling's id space (kvstream_id_blocks): under --kv-host-tokens both run out at the
+         * same token count. */
+        bytes += align_up(st.context_blocks(p, max_ctx, max_seqs) * p.bytes_per_block,
                           RAD_ALIGN_UNIT);
     }
     return bytes;
@@ -42,10 +44,11 @@ void kvstream_split_windows(const std::vector<KVGroupPlan>& plans, const KVStrea
     }
     /* The maps, which the probe cannot reserve yet, or the pool it sizes falls short by them. */
     *remaining -= kvstream_maps_charged(plans, st, max_ctx, max_seqs);
-    /* A dense-read group's floor is every sequence's context, fixed by the configuration. */
+    /* A dense-read group's floor is the streamed sibling's id space: every sequence's context, or
+     * --kv-host-tokens when that is smaller. Fixed by the configuration. */
     for (const auto& p : plans) {
         if (!kvstream_dense(p, plans, st)) continue;
-        const int64_t blocks = kv_context_blocks(p.block_size, max_ctx, max_seqs);
+        const int64_t blocks = st.context_blocks(p, max_ctx, max_seqs);
         *remaining -= align_up(blocks * p.bytes_per_block, RAD_ALIGN_UNIT);
         (*out)[p.index] = blocks;
     }
@@ -73,19 +76,23 @@ int kvstream_window_fit(const std::vector<KVGroupPlan>& plans, const KVStreamSto
     int64_t dense_groups = 0;
     for (const auto& p : plans) if (kvstream_dense(p, plans, st)) ++dense_groups;
     if (fixed + window_bytes + map_bytes + dense_bytes > budget) {
+        const std::string dense_at =
+            st.host_tokens() > 0 && st.host_tokens() < max_seqs * max_ctx
+                ? fmt("--kv-host-tokens %lld", (long long)st.host_tokens())
+                : fmt("%lld sequences x %lld tokens", (long long)max_seqs, (long long)max_ctx);
         RAD_ERR("the resident KV windows and dense-read groups do not fit vram_kv:\n"
                 "  resident windows   %10s  (%lld group(s) streaming)\n"
                 "  ring maps          %10s  (the streamed groups' residency maps)\n"
-                "  dense-read groups  %10s  (%lld group(s) at %lld sequences x %lld tokens)\n"
+                "  dense-read groups  %10s  (%lld group(s) at %s)\n"
                 "  linear/conv state  %10s  (%lld sequences)\n"
                 "  vram_kv            %10s\n"
                 "  short by           %10s\n"
-                "Lower --kv-resident (the ring) or --max-model-len / --max-num-seqs (the one-layer "
-                "stage and the dense-read floor), or give the cache more of the card: a smaller "
-                "--gpu-headroom-mib or a larger --host-pool-mib.",
+                "Lower --kv-resident (the ring) or --kv-host-tokens / --max-model-len / "
+                "--max-num-seqs (the one-layer stage and the dense-read floor), or give the cache "
+                "more of the card: a smaller --gpu-headroom-mib or a larger --host-pool-mib.",
                 humanb(window_bytes).c_str(), (long long)window_groups,
                 humanb(map_bytes).c_str(), humanb(dense_bytes).c_str(), (long long)dense_groups,
-                (long long)max_seqs, (long long)max_ctx, humanb(fixed).c_str(),
+                dense_at.c_str(), humanb(fixed).c_str(),
                 (long long)max_seqs, humanb(budget).c_str(),
                 humanb(fixed + window_bytes + map_bytes + dense_bytes - budget).c_str());
         return RAD_E_NOMEM;
@@ -98,7 +105,8 @@ int kvstream_apply(std::vector<KVGroupPlan>& plans, const KVStreamStore& st,
     for (auto& p : plans) {
         if (!p.paged()) continue;
         if (st.windowed(p.index) && !p.zero) {
-            /* The split gave a streamed group its window; its ids run over its context. */
+            /* The split gave a streamed group its window; its ids run over its context, or over
+             * --kv-host-tokens when that is smaller. */
             p.n_blocks = st.context_blocks(p, max_ctx, max_seqs);
             p.n_slots  = st.resident_blocks(p);
             /* A ring that covers the context never reaches here (kvstream_ring), so the group has a

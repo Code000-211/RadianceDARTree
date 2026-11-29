@@ -533,6 +533,7 @@ static int geometry(Geom& g, const RadModelMeta* meta, const RadBuildCtx* ctx, i
     /* Filled by hand here, not by geom_from: without it kv_resolve would declare the whole context as
      * the ring. */
     g.kv_resident = ctx->kv_resident_blocks;
+    g.kv_host_tokens = ctx->kv_host_tokens;
     g.max_logit_rows = std::min<int64_t>(g.max_tok, g.max_seqs * (g.max_spec + 1));
     if (ctx->max_out_rows > g.max_logit_rows) g.max_logit_rows = ctx->max_out_rows;
     g.eps = meta->rms_eps;

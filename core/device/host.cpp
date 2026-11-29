@@ -517,7 +517,9 @@ int h_event_record(RadEvent ev, RadStream st) {
     t.ev   = e;
     t.seq  = seq;
     event_retain(e);
-    return stream_push((HostStream*)st, t);
+    const int rc = stream_push((HostStream*)st, t);
+    if (rc < 0) event_release(e);
+    return rc;
 }
 
 int h_event_wait(RadStream st, RadEvent ev) {
@@ -539,7 +541,9 @@ int h_event_wait(RadStream st, RadEvent ev) {
     t.ev   = e;
     t.seq  = target;
     event_retain(e);
-    return stream_push((HostStream*)st, t);
+    const int rc = stream_push((HostStream*)st, t);
+    if (rc < 0) event_release(e);
+    return rc;
 }
 
 int h_event_query(RadEvent ev) {

@@ -672,9 +672,12 @@ private:
                 if (it == cur->end()) return nullptr;
                 cur = &*it;
             } else if (cur->is_array()) {
+                if (tok.empty() || tok[0] < '0' || tok[0] > '9' ||
+                    (tok.size() > 1 && tok[0] == '0'))
+                    return nullptr;
                 char* endp = nullptr;
                 const unsigned long long idx = std::strtoull(tok.c_str(), &endp, 10);
-                if (!endp || *endp != '\0' || tok.empty() || idx >= cur->size()) return nullptr;
+                if (!endp || *endp != '\0' || idx >= cur->size()) return nullptr;
                 cur = &cur->at((size_t)idx);
             } else {
                 return nullptr;

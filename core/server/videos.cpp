@@ -153,7 +153,7 @@ bool parse_ratio(const std::string& s, double* a, double* b) {
     *a = std::strtod(s.c_str(), &e);
     if (e != s.c_str() + c) return false;
     *b = std::strtod(s.c_str() + c + 1, &e);
-    return *e == '\0' && *a > 0 && *b > 0;
+    return *e == '\0' && std::isfinite(*a) && std::isfinite(*b) && *a > 0 && *b > 0;
 }
 
 /* The model's canvas for a ratio: the short edge, the area capped, both sides rounded to the
@@ -571,7 +571,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
              * cast defined. */
             se = (int64_t)std::min(v, 1e15);
         }
-        if (std::max(rw, rh) > (double)info.max_aspect * std::min(rw, rh))
+        if (!(std::max(rw, rh) <= (double)info.max_aspect * std::min(rw, rh)))
             return bad("target", "the aspect ratio may be at most " +
                                      std::to_string(info.max_aspect) + ":1 either way");
         canvas_for(rw, rh, se, info.max_area, info.size_multiple, &W, &H);
@@ -1270,14 +1270,18 @@ void Server::sweep_videos_locked(int64_t now) {
 
 void Server::stop_videos() {
     std::vector<std::shared_ptr<VideoJob>> all;
+    std::vector<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lk(videos_m_);
         all = videos_;
         all.insert(all.end(), videos_gone_.begin(), videos_gone_.end());
+        for (auto& j : all) {
+            j->ticket->cancel.store(true);
+            if (j->worker.joinable()) to_join.push_back(std::move(j->worker));
+        }
     }
-    for (auto& j : all) j->ticket->cancel.store(true);
-    for (auto& j : all)
-        if (j->worker.joinable()) j->worker.join();
+    for (auto& th : to_join)
+        if (th.joinable()) th.join();
 }
 
 /* The video object, OpenAI's shape. */

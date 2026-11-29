@@ -352,6 +352,16 @@ public:
         return builder_.build_encoder(parts, step, enc);
     }
 
+    /* Live concurrency cap (`scheduler.max-in-flight` / POST /admin/models/<name>/max-in-flight):
+     * moves the admission line within [1, cfg_.max_seqs] without resizing any startup pool.
+     * Already-running sequences finish; new admissions wait behind the cap. */
+    int64_t  max_seqs() const { return cfg_.max_seqs; }
+    int64_t  max_in_flight() const {
+        const int64_t v = max_in_flight_.load(std::memory_order_acquire);
+        return v > 0 ? v : cfg_.max_seqs;
+    }
+    int      set_max_in_flight(int64_t n);
+
     /* Drop every prefix-cache entry; returns how many, or RAD_E_UNSUPPORTED without a prefix
      * cache. Takes the step lock because the step path inserts into the map (live sequences hold
      * their own block references). See IScheduler::reset_prefix_cache. */
@@ -934,6 +944,7 @@ private:
      * the engine thread once a step, read by any thread without a lock. -1 when no step runs. */
     std::atomic<int>     open_phase_{-1};
     std::atomic<int64_t> open_start_ns_{0};
+    std::atomic<int64_t> max_in_flight_{0};
     /* When the last step ended. An idle engine runs no steps, so nothing adds time to the
      * throughput window; metrics() decays what it reports by this. */
     std::chrono::steady_clock::time_point last_step_at_ = std::chrono::steady_clock::now();

@@ -458,6 +458,8 @@ static inline float rad_load_f32(const void* base, uint32_t dtype, int64_t i) {
         case RAD_F8E5M2: return rad_fp8e5m2_to_f32(((const uint8_t*)base)[i]);
         case RAD_I8:     return (float)((const int8_t*)base)[i];
         case RAD_U8:     return (float)((const uint8_t*)base)[i];
+        case RAD_I4R:    return (float)((const uint8_t*)base)[i];   /* a cache row's bytes */
+        case RAD_I6R:    return (float)((const uint8_t*)base)[i];
         case RAD_I16:    return (float)((const int16_t*)base)[i];
         case RAD_I32:    return (float)((const int32_t*)base)[i];
         case RAD_U32:    return (float)((const uint32_t*)base)[i];
@@ -511,6 +513,8 @@ static inline void rad_store_f32(void* base, uint32_t dtype, int64_t i, float v)
         case RAD_F8E5M2: ((uint8_t*)base)[i]  = rad_f32_to_fp8e5m2(v); break;
         case RAD_I8:  ((int8_t*)base)[i]  = (int8_t)rad_round_even_sat(v, -128.0, 127.0); break;
         case RAD_U8:  ((uint8_t*)base)[i] = (uint8_t)rad_round_even_sat(v, 0.0, 255.0); break;
+        case RAD_I4R: ((uint8_t*)base)[i] = (uint8_t)rad_round_even_sat(v, 0.0, 255.0); break;
+        case RAD_I6R: ((uint8_t*)base)[i] = (uint8_t)rad_round_even_sat(v, 0.0, 255.0); break;
         case RAD_U16:
             ((uint16_t*)base)[i] = (uint16_t)rad_round_even_sat(v, 0.0, 65535.0);
             break;

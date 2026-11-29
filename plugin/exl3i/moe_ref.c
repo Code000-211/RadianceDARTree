@@ -39,6 +39,10 @@ static void gemv(const float* xr, const float* what, int64_t rows, int64_t cols,
 }
 
 static float silu(float g) { return g * (1.0f / (1.0f + expf(-g))); }
+/* Match libref's act_gelu_tanh (PyTorch gelu_tanh, Gemma gelu_pytorch_tanh) in the same operation order. */
+static float gelu_tanh(float g) {
+    return 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g)));
+}
 
 /* swiglu_clamped's clip (libref's ref_swiglu_clamped): the gate above only, the up side on both sides. A limit of
  * 0 clips nothing and hands both values back as they came. */
@@ -166,7 +170,7 @@ int exl3i_moe_ref_launch(const RadArgs* a, int op) {
                 }
                 for (int64_t n = 0; n < W; ++n) {
                     const float gc = clip_gate(acc[n], g.limit), uc = clip_up(acc[W + n], g.limit);
-                    hv[n] = h2f(f2h(silu(gc) * uc));
+                    hv[n] = h2f(f2h((g.glu ? gelu_tanh(gc) : silu(gc)) * uc));
                 }
                 uint16_t* out = (uint16_t*)y->data + i * yp;
                 if (dn) {

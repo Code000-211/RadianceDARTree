@@ -624,11 +624,17 @@ int contract_body(const RadArgs* a, RadStream stream) {
                     (long)x.stride[0]);
 }
 }
-extern "C" int halo_rad_mhc_pre(const RadArgs* a, RadStream stream) { return pre_body(a, stream); }
+/* `eps_outside` 1 (ERNIE-5.5's 1 / (sqrt(mean) + eps), libr4d's) is not served here; 0, the
+ * default rsqrt(mean + eps), is. */
+extern "C" int halo_rad_mhc_pre(const RadArgs* a, RadStream stream) {
+    if (halo_geti_or(a, "eps_outside", 0) != 0) return HALO_NO(RAD_E_UNSUPPORTED);
+    return pre_body(a, stream);
+}
 extern "C" int halo_rad_mhc_pre_partial(const RadArgs* a, RadStream stream) {
     return partial_body(a, stream);
 }
 extern "C" int halo_rad_mhc_pre_finish(const RadArgs* a, RadStream stream) {
+    if (halo_geti_or(a, "eps_outside", 0) != 0) return HALO_NO(RAD_E_UNSUPPORTED);
     return finish_body(a, stream);
 }
 extern "C" int halo_rad_mhc_post(const RadArgs* a, RadStream stream) { return post_body(a, stream); }

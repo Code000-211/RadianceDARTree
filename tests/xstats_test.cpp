@@ -291,6 +291,27 @@ TEST(the_profile_file_and_its_tmp_name_keep_their_contracts) {
         CHECK_EQ(nt, 2);
         CHECK_EQ(out.size(), 3u);   /* the zero-sum row contributes nothing */
     }
+    {   /* A draft head's layer (past n_trunk_layers) has no decode selections: it ranks by its
+         * draft-pass counts. A trunk layer without decode selections does not borrow them. */
+        std::vector<RadFileProfile> out;
+        CHECK_EQ(xs_profile_load(profile("{\"format\":\"radiance-expert-stats/1\","
+                                         "\"n_trunk_layers\":2,\"counts\":{"
+                                         "\"decode\":[[1,3],[0,0],[0,0]],"
+                                         "\"draft\":[[0,0],[5,5],[1,3]]}}"),
+                                 &out, nullptr),
+                 RAD_OK);
+        REQUIRE_EQ(out.size(), 4u);
+        CHECK_EQ(out[2].layer, 2);
+        CHECK_EQ(out[2].expert, 0);
+        CHECK(std::fabs(out[2].share - 0.25f) < 1e-6f);
+        CHECK(std::fabs(out[3].share - 0.75f) < 1e-6f);
+        for (const auto& p : out) CHECK(p.layer != 1);
+        /* A negative draft count is refused like a decode one. */
+        CHECK(xs_profile_load(profile("{\"format\":\"radiance-expert-stats/1\","
+                                      "\"n_trunk_layers\":1,\"counts\":{"
+                                      "\"decode\":[[1],[0]],\"draft\":[[0],[-2]]}}"),
+                              &out, nullptr) < 0);
+    }
     {   /* 2^32 + 2: read through int32 this lands on 2, and 2 layers is what the refusal
          * against would compare. */
         std::vector<RadFileProfile> out;

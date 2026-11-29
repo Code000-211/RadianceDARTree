@@ -167,6 +167,39 @@ std::vector<Case> build_cases() {
               HF("hc_eps", 1e-6), HI("chunk", 129), HS("dtype", dt) });
         add("mhc_post", { HI("M", 3), HI("n", 129), HI("hc", 4), HS("dtype", dt) });
         add("mhc_contract", { HI("M", 3), HI("n", 129), HI("hc", 4), HS("dtype", dt) });
+        add("mhc_pre", { HI("M", 3), HI("n", 129), HI("hc", 4), HI("iterations", 20),
+                         HF("eps", 1e-5), HF("hc_eps", 1e-6), HI("eps_outside", 1), HS("dtype", dt) });
+        add("mhc_head", { HI("M", 3), HI("n", 129), HI("hc", 4), HF("eps", 1e-6), HF("hc_eps", 1e-6),
+                          HI("eps_outside", 1), HS("dtype", dt) });
+        add("multimax", { HI("M", 4), HI("n", 259), HS("dtype", dt) });
+        add("router_ernie_topk", { HI("M", 5), HI("n_expert", 64), HI("top_k", 10), HI("norm", 1),
+                                   HS("dtype", dt) });
+        if (!std::strcmp(dt, "bf16")) {
+            add("vha_postmix", { HI("M", 4), HI("heads", 8), HI("head_dim", 64), HI("rank", 16),
+                                 HS("dtype", "bf16") });
+            add("hca_compress", { HI("M", 3), HI("n", 64), HI("ratio", 4), HI("rotary_dim", 16),
+                                  HI("rotary_offset", 48), HI("block_size", 4), HF("eps", 1e-6),
+                                  HF("theta", 160000.0), HF("scale", 1.0), HS("dtype", "bf16"),
+                                  HF("yarn_factor", 16.0), HF("yarn_low", 1.0),
+                                  HF("yarn_high", 32.0), HF("yarn_magnitude", 1.0) });
+            add("hca_attn", { HI("M", 5), HI("heads", 4), HI("latent_dim", 64), HI("ratio", 4),
+                              HI("window", 8), HI("block_size", 4), HF("scale", 0.125),
+                              HS("dtype", "bf16") });
+            /* A block drafter's form: the shared anchor window, with and without compressed
+             * entries (ratio 0 passes no comp_kv / comp_bt). */
+            for (int ratio : { 4, 0 })
+                add("hca_attn", { HI("M", 7), HI("heads", 4), HI("latent_dim", 64),
+                                  HI("ratio", ratio), HI("window", 8), HI("block_size", 4),
+                                  HF("scale", 0.125), HS("dtype", "bf16"), HI("anchor", 1) });
+            add("dsa_index_store", { HI("M", 5), HI("n", 64), HI("block_size", 4) });
+            add("dsa_token_score", { HI("M", 4), HI("n", 64), HI("heads", 8), HI("window", 4),
+                                     HI("block_size", 4), HI("seqs", 1), HS("dtype", "fp8_e4m3") });
+            add("dsa_token_select", { HI("M", 4), HI("topk", 8), HI("window", 4),
+                                      HI("block_size", 4), HI("seqs", 1) });
+            add("mla_attn_sparse", { HI("M", 4), HI("heads", 4), HI("latent_dim", 32),
+                                     HI("rope_dim", 16), HI("block_size", 4), HF("scale", 0.125),
+                                     HS("dtype", "bf16") });
+        }
         for (int norm : { 0, 1 })
             add("router_sigmoid_group_topk",
                 { HI("M", 5), HI("n_expert", 512), HI("top_k", 8), HI("n_group", 8),

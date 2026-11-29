@@ -109,6 +109,7 @@ int ref_mhc_pre(const RadArgs* a, RadStream) {
     const auto &h = a->t[0], &fn = a->t[1], &scale = a->t[2], &base = a->t[3];
     const auto &x = a->t[4], &post = a->t[5], &comb = a->t[6];
     const int64_t width = hc * n, mix = hc * (hc + 2);
+    const int64_t eps_outside = p_int(a, "eps_outside", 0);
     if (h.rank != 2) return RAD_E_SHAPE;
     const int64_t rows = h.shape[0];
     if (rows < 1 || !matrix(fn, mix, width) || fn.dtype != RAD_F32 ||
@@ -123,7 +124,9 @@ int ref_mhc_pre(const RadArgs* a, RadStream) {
             const float v = ldt(&h, hb + i * hs);
             sq += v * v;
         }
-        const float inv = 1.0f / std::sqrt(sq / (float)width + eps);
+        const float mean = sq / (float)width;
+        const float inv = eps_outside ? 1.0f / (std::sqrt(mean) + eps)
+                                      : 1.0f / std::sqrt(mean + eps);
         for (int64_t j = 0; j < mix; ++j) {
             float dot = 0;
             const int64_t fb = rowoff(&fn, j, width), fs = laststride(&fn);
@@ -184,6 +187,7 @@ int ref_mhc_pre_finish(const RadArgs* a, RadStream) {
     const auto &part = a->t[0], &h = a->t[1], &scale = a->t[2], &base = a->t[3];
     const auto &x = a->t[4], &post = a->t[5], &comb = a->t[6];
     const int64_t width = hc * n, mix = hc * (hc + 2), S = part_stride(hc), chunks = width / chunk;
+    const int64_t eps_outside = p_int(a, "eps_outside", 0);
     if (h.rank != 2) return RAD_E_SHAPE;
     const int64_t rows = h.shape[0];
     if (rows < 1 || !matrix(part, rows, chunks * S) || part.dtype != RAD_F32 ||
@@ -195,7 +199,9 @@ int ref_mhc_pre_finish(const RadArgs* a, RadStream) {
         const int64_t pb = rowoff(&part, r, chunks * S), ps = laststride(&part);
         float sq = 0;
         for (int64_t c = 0; c < chunks; ++c) sq += ldt(&part, pb + (c * S + mix) * ps);
-        const float inv = 1.0f / std::sqrt(sq / (float)width + eps);
+        const float mean = sq / (float)width;
+        const float inv = eps_outside ? 1.0f / (std::sqrt(mean) + eps)
+                                      : 1.0f / std::sqrt(mean + eps);
         for (int64_t j = 0; j < mix; ++j) {
             float dot = 0;
             for (int64_t c = 0; c < chunks; ++c) dot += ldt(&part, pb + (c * S + j) * ps);
@@ -312,5 +318,53 @@ int ref_mhc_collapse(const RadArgs* a, RadStream) {
                      ldt(&h, rowoff(&h, r, hc * n) + (j * n + i) * laststride(&h));
             stt(&x, rowoff(&x, r, n) + i * laststride(&x), v);
         }
+    return RAD_OK;
+}
+
+/* ERNIE-5.5 learned mHC output contraction:
+ *   inv = 1 / (sqrt(mean(h^2)) + eps)   [or rsqrt(mean + eps) when eps_outside=0]
+ *   p_m = sigmoid((h . fn[m]) * inv * scale[m] + base[m]) + hc_eps
+ *   x[i] = sum_m p_m * h[m, i] */
+int ref_mhc_head(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
+    const float eps = p_f32(a, "eps", 0), heps = p_f32(a, "hc_eps", 0);
+    const int64_t eps_outside = p_int(a, "eps_outside", 1);
+    if (n <= 0 || hc < 2 || hc > 8 || !std::isfinite(eps) || !std::isfinite(heps) ||
+        eps <= 0.0f || heps < 0.0f)
+        return RAD_E_SHAPE;
+    const auto &h = a->t[0], &fn = a->t[1], &scale = a->t[2], &base = a->t[3], &x = a->t[4];
+    if (h.rank != 2 || h.shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t rows = h.shape[0], width = hc * n;
+    if (!matrix(h, rows, width) || !matrix(fn, hc, width) || fn.dtype != RAD_F32 ||
+        scale.rank != 1 || scale.dtype != RAD_F32 || numel(&scale) != hc ||
+        base.rank != 1 || base.dtype != RAD_F32 || numel(&base) != hc || !matrix(x, rows, n))
+        return RAD_E_SHAPE;
+#pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < rows; ++r) {
+        float p[8];
+        const int64_t hb = rowoff(&h, r, width), hs = laststride(&h);
+        float sq = 0.0f;
+        for (int64_t i = 0; i < width; ++i) {
+            const float v = ldt(&h, hb + i * hs);
+            sq += v * v;
+        }
+        const float mean = sq / (float)width;
+        const float inv = eps_outside ? 1.0f / (std::sqrt(mean) + eps)
+                                      : 1.0f / std::sqrt(mean + eps);
+        const int64_t ss = laststride(&scale), bs = laststride(&base);
+        for (int64_t j = 0; j < hc; ++j) {
+            float dot = 0.0f;
+            const int64_t fb = rowoff(&fn, j, width), fs = laststride(&fn);
+            for (int64_t i = 0; i < width; ++i) dot += ldt(&h, hb + i * hs) * ldt(&fn, fb + i * fs);
+            p[j] = act_sigmoid(dot * inv * ldt(&scale, j * ss) + ldt(&base, j * bs)) + heps;
+        }
+        const int64_t xb = rowoff(&x, r, n), xs = laststride(&x);
+        for (int64_t i = 0; i < n; ++i) {
+            float v = 0.0f;
+            for (int64_t j = 0; j < hc; ++j) v += p[j] * ldt(&h, hb + (j * n + i) * hs);
+            stt(&x, xb + i * xs, v);
+        }
+    }
     return RAD_OK;
 }

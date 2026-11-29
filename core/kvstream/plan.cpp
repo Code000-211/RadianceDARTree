@@ -124,7 +124,9 @@ KVStreamOps kvstream_ops(const Program& prog, const KVGroupInfo* group) {
 KVStreamRing kvstream_ring_shape(const Config& cfg, int64_t ctx, int64_t block_size) {
     KVStreamRing out;
     const int64_t bs = block_size > 0 ? block_size : 1;
-    out.ctx_blocks  = kv_context_blocks(bs, ctx, cfg.max_seqs);
+    /* The id space, under --kv-host-tokens when given: the floor and the covering test below are
+     * against what the mirror holds, not against every sequence at full length. */
+    out.ctx_blocks  = kvstream_id_blocks(bs, ctx, cfg.max_seqs, cfg.kv_host_tokens);
     out.ring_blocks = cfg.kv_resident > 0 ? (cfg.kv_resident + bs - 1) / bs : 0;
     /* The floor, at most the context: a context under it streams nothing. */
     if (out.ring_blocks > 0) {
@@ -163,9 +165,26 @@ int64_t kvstream_prefix_host_off(Config& cfg) {
     return was;
 }
 
+int kvstream_host_tokens_check(const Config& cfg, int64_t ctx) {
+    if (cfg.kv_resident <= 0 || cfg.kv_host_tokens <= 0) return RAD_OK;
+    const int64_t step = cfg.max_tok > 0 ? cfg.max_tok : 1;
+    /* At or above every sequence's context the budget is the context (kvstream_id_blocks). */
+    const int64_t seqs = cfg.max_seqs > 0 ? cfg.max_seqs : 1;
+    if (cfg.kv_host_tokens >= ctx + step || cfg.kv_host_tokens >= seqs * ctx) return RAD_OK;
+    RAD_ERR("--kv-host-tokens %lld is below one --max-model-len %lld conversation plus one step of "
+            "--max-num-batched-tokens %lld (%lld tokens): the budget every sequence shares must "
+            "hold the longest one beside a step of another. Raise it, or lower --max-model-len",
+            (long long)cfg.kv_host_tokens, (long long)ctx, (long long)step,
+            (long long)(ctx + step));
+    return RAD_E_INVAL;
+}
+
 int kvstream_cap_probe(KVManager& probe, Config& cfg, const Program& prog, int64_t ctx) {
     cfg.kv_streams = false;
     if (cfg.kv_resident <= 0) return RAD_OK;
+    /* Before the budget is sized from it: a refusal here names the flag, where a pool sized for
+     * a budget under one conversation would be refused later for the wrong reason. */
+    RAD_TRY(kvstream_host_tokens_check(cfg, ctx));
     const int32_t g = kv_stream_group(probe, &prog);
     if (g < 0) return RAD_OK;
     const KVGroupPlan* p = probe.plan(g);

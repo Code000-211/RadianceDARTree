@@ -14,7 +14,11 @@ int ref_gemm_nt_f32(const RadArgs* a, RadStream) {
         x.shape[1] != k || w.shape[0] != n || w.shape[1] != k || y.shape[0] != x.shape[0] ||
         y.shape[1] != n)
         return RAD_E_SHAPE;
-    if (x.dtype != RAD_BF16 || w.dtype != RAD_F32 || y.dtype != RAD_F32) return RAD_E_DTYPE;
+    const char* wd = p_str(a, "w_dtype", "f32");
+    uint32_t wdt = RAD_F32;
+    if (std::strcmp(wd, "bf16") == 0) wdt = RAD_BF16;
+    else if (std::strcmp(wd, "f32") != 0) return RAD_E_DTYPE;
+    if (x.dtype != RAD_BF16 || w.dtype != wdt || y.dtype != RAD_F32) return RAD_E_DTYPE;
     if (!x.data || !w.data || !y.data) return RAD_E_INVAL;
 #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < x.shape[0]; ++r)
@@ -103,6 +107,48 @@ int ref_router_scored_topk(const RadArgs* a, RadStream) {
     else if (!std::strcmp(sc, "softmax")) score = Score::Softmax;
     else return RAD_E_UNSUPPORTED;
     return router_topk_scored(a, score);
+}
+
+/* ERNIE-5.5 dual-sigmoid split-feature routing with per-expert F32 scaling factors. */
+int ref_router_ernie_topk(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const auto &lg = a->t[0], &bias = a->t[1], &sc = a->t[2], &ids = a->t[3], &weights = a->t[4];
+    const int64_t ne = p_int(a, "n_expert", 0), k = p_int(a, "top_k", 0);
+    const bool norm = p_int(a, "norm", 0) != 0;
+    if (ne < 1 || ne > 512 || k < 1 || k > ne || lg.rank != 2 || lg.shape[0] < 1 ||
+        lg.shape[1] != 2 * ne || bias.rank != 1 || bias.shape[0] != ne ||
+        bias.dtype != RAD_F32 || sc.rank != 1 || sc.shape[0] != ne || sc.dtype != RAD_F32 ||
+        ids.dtype != RAD_I32 || ids.rank != 2 || weights.rank != 2 ||
+        ids.shape[0] != lg.shape[0] || weights.shape[0] != lg.shape[0] || ids.shape[1] != k ||
+        weights.shape[1] != k || !lg.data || !bias.data || !sc.data || !ids.data || !weights.data)
+        return RAD_E_SHAPE;
+    for (int64_t r = 0; r < lg.shape[0]; ++r) {
+        float scores[512], select[512], chosen[512];
+        int index[512];
+        const int64_t lb = rowoff(&lg, r, 2 * ne), ls = laststride(&lg);
+        for (int64_t e = 0; e < ne; ++e) {
+            scores[e] = act_sigmoid(ldt(&lg, lb + e * ls)) + act_sigmoid(ldt(&lg, lb + (ne + e) * ls));
+            select[e] = scores[e] + ldt(&bias, e * laststride(&bias));
+        }
+        float sum = 0;
+        for (int64_t j = 0; j < k; ++j) {
+            int best = -1;
+            for (int64_t e = 0; e < ne; ++e)
+                if (select[e] > -INFINITY && (best < 0 || select[e] > select[best])) best = (int)e;
+            if (best < 0) return RAD_E_SHAPE;
+            index[j] = best;
+            chosen[j] = scores[best];
+            sum += chosen[j];
+            select[best] = -INFINITY;
+        }
+        for (int64_t j = 0; j < k; ++j) {
+            const float base = norm ? chosen[j] / (sum + 1e-20f) : chosen[j];
+            const float es = ldt(&sc, (int64_t)index[j] * laststride(&sc));
+            st_int(ids.dtype, ids.data, rowoff(&ids, r, k) + j * laststride(&ids), index[j]);
+            stt(&weights, rowoff(&weights, r, k) + j * laststride(&weights), base * es);
+        }
+    }
+    return RAD_OK;
 }
 
 /* Group-limited noaux_tc routing (DeepSeek-V3's, Ling-3.0's): the experts fall into `n_group`

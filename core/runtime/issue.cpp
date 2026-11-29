@@ -951,7 +951,17 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                                           "the core cannot size an element it was never told about",
                                           i, (long long)o.offset));
             std::memset(&tt, 0, sizeof tt);
-            tt.data  = o.raw;
+            if (o.offset) {
+                int64_t delta = 0;
+                if (!byte_delta(rad_dtype_bits(o.dtype), o.offset, &delta))
+                    return abort_step_msg(h, RAD_E_ALIGN,
+                                          fmt("operand %d raw element offset %lld is not byte-aligned "
+                                              "for dtype %u", i, (long long)o.offset,
+                                              (unsigned)o.dtype));
+                tt.data = static_cast<char*>(o.raw) + delta;
+            } else {
+                tt.data = o.raw;
+            }
             tt.dtype = o.dtype;   /* RAD_DT_INVALID unless given; libref reads positions,
                                    * cu_seqlens and num_accepted through the tensor's dtype. */
             /* On a raw operand `cols` is the second extent, not a column slice (RAD_P_T2), e.g.
@@ -1444,7 +1454,13 @@ int Ctx::host_join_wait(bool drain) {
     ++n_host_syncs_;
     if (drain) {
         ++n_host_drains_;
-        return rad_stream_sync(cur_stream());
+        RAD_TRY(rad_stream_sync(cur_stream()));
+        host_touch_pending_[lane_] = false;
+        if (lane1_) {
+            RAD_TRY(rad_stream_sync(lane_ ? stream_ : lane1_));
+            host_touch_pending_[lane_ ^ 1] = false;
+        }
+        return RAD_OK;
     }
     for (int l = 0; l < 2; ++l) {
         if (!host_touch_pending_[l]) continue;

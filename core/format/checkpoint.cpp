@@ -118,22 +118,58 @@ static void flatten_json(const Json& j, const std::string& prefix, MetaOwn* out)
     }
 }
 
+/* Read a checkpoint JSON file through the container size and depth bounds so a malformed or
+ * oversized file never builds an unbounded DOM. */
+static int read_checkpoint_json(const std::string& path, Json* out, std::string* why = nullptr) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return RAD_E_NOTFOUND;
+    std::string text;
+    const int rst = read_text_file(path, text, kMaxContainerFile);
+    if (rst == RAD_E_FORMAT) {
+        if (why) *why = "file exceeds the 256 MiB container JSON limit";
+        return RAD_E_FORMAT;
+    }
+    if (rst != RAD_OK) {
+        if (why) *why = "cannot read file";
+        return RAD_E_IO;
+    }
+    bool over = false, deep = false;
+    Json j = Json::parse_container(text, &over, &deep);
+    if (over || deep) {
+        if (why) *why = Json::bound_why(over, deep);
+        return RAD_E_FORMAT;
+    }
+    if (j.is_discarded()) {
+        if (why) *why = "invalid JSON";
+        return RAD_E_FORMAT;
+    }
+    *out = std::move(j);
+    return RAD_OK;
+}
+
 /* A second config.json (a drafter's), flattened under a prefix only. No typed extraction, which
  * would size the trunk from the draft head; the plugin reads `draft.` keys from the free-form
  * table. No `text_config` aliasing either: a drafter is a text model, and aliasing would collide
  * with the target's bare keys. */
 int meta_merge_config_json(const std::string& dir, const std::string& prefix, MetaOwn* out) {
     const std::string path = dir + "/config.json";
-    std::ifstream f(path);
-    if (!f) {
+    Json j;
+    std::string why;
+    const int rc = read_checkpoint_json(path, &j, &why);
+    if (rc == RAD_E_NOTFOUND) {
         RAD_ERR("%s: no config.json. A draft checkpoint carries its own geometry there -- the "
                 "block size it was trained for, which trunk layers it reads, the selector's rank "
                 "-- and none of it is derivable from the target.", dir.c_str());
         return RAD_E_NOTFOUND;
     }
-    Json j;
-    try { f >> j; }
-    catch (const std::exception& e) { RAD_ERR("%s: %s", path.c_str(), e.what()); return RAD_E_FORMAT; }
+    if (rc != RAD_OK) {
+        RAD_ERR("%s: %s", path.c_str(), why.c_str());
+        return rc;
+    }
+    if (!j.is_object()) {
+        RAD_ERR("%s: not a JSON object", path.c_str());
+        return RAD_E_FORMAT;
+    }
     flatten_json(j, prefix, out);
     return RAD_OK;
 }
@@ -146,12 +182,12 @@ int meta_merge_config_json(const std::string& dir, const std::string& prefix, Me
  * `generation.` to avoid colliding with architecture keys such as `temperature` or `top_k`. */
 int meta_merge_generation_config(const std::string& dir, MetaOwn* out) {
     const std::string path = dir + "/generation_config.json";
-    std::ifstream f(path);
-    if (!f) return RAD_OK;               /* optional */
     Json j;
-    try { f >> j; }
-    catch (const std::exception& e) {
-        RAD_WARN("%s: %s; no sampling defaults are carried", path.c_str(), e.what());
+    std::string why;
+    const int rc = read_checkpoint_json(path, &j, &why);
+    if (rc == RAD_E_NOTFOUND) return RAD_OK;               /* optional */
+    if (rc != RAD_OK) {
+        RAD_WARN("%s: %s; no sampling defaults are carried", path.c_str(), why.c_str());
         return RAD_OK;
     }
     if (!j.is_object()) {
@@ -181,12 +217,12 @@ int meta_merge_preprocessor_configs(const std::string& dir, MetaOwn* out) {
     };
     for (const auto& f : kFiles) {
         const std::string path = dir + "/" + f.file;
-        std::ifstream in(path);
-        if (!in) continue;
         Json j;
-        try { in >> j; }
-        catch (const std::exception& e) {
-            RAD_WARN("%s: %s; it is not carried", path.c_str(), e.what());
+        std::string why;
+        const int rc = read_checkpoint_json(path, &j, &why);
+        if (rc == RAD_E_NOTFOUND) continue;
+        if (rc != RAD_OK) {
+            RAD_WARN("%s: %s; it is not carried", path.c_str(), why.c_str());
             continue;
         }
         if (j.is_object()) flatten_json(j, f.prefix, out);
@@ -196,16 +232,20 @@ int meta_merge_preprocessor_configs(const std::string& dir, MetaOwn* out) {
 
 int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     const std::string path = dir + "/config.json";
-    std::ifstream f(path);
-    if (!f) {
+    Json j;
+    std::string why;
+    const int rc = read_checkpoint_json(path, &j, &why);
+    if (rc == RAD_E_NOTFOUND) {
         RAD_ERR("%s: no config.json. A safetensors checkpoint carries its architecture and its "
                 "dimensions there; without it nothing can be sized.", dir.c_str());
         return RAD_E_NOTFOUND;
     }
-    Json j;
-    try { f >> j; }
-    catch (const std::exception& e) {
-        RAD_ERR("%s: %s", path.c_str(), e.what());
+    if (rc != RAD_OK) {
+        RAD_ERR("%s: %s", path.c_str(), why.c_str());
+        return rc;
+    }
+    if (!j.is_object()) {
+        RAD_ERR("%s: not a JSON object", path.c_str());
         return RAD_E_FORMAT;
     }
 
@@ -262,6 +302,8 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         /* Inkling 2's loop checkpoint (`inkling2_loop`) is the one plugin's model: its loop is
          * read from loop_config, the schedule the rest of the family runs. */
         if (out->arch == "inkling2loop") out->arch = "inkling2";
+        /* ERNIE-5.5 MoE (`ernie5_5_moe`) strips underscores to `ernie55moe`, served by `ernie55`. */
+        if (out->arch == "ernie55moe") out->arch = "ernie55";
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
@@ -574,14 +616,19 @@ int Checkpoint::add_shard(const std::string& p, const std::string& prefix,
                           const std::unordered_map<std::string, std::string>* owner) {
     shards_.push_back(std::make_unique<SafeTensorsFile>());
     RAD_TRY(shards_.back()->open(p));
-    const std::string file = p.substr(p.find_last_of('/') + 1);
     for (const auto& t : shards_.back()->tensors()) {
         /* The index decides which shard a tensor is read from: a directory merging two
          * checkpoints (a finetune's shards beside links to the base model's) holds some names
-         * twice. */
+         * twice. Match against the relative shard path (which may include a subdirectory). */
         if (owner) {
             auto it = owner->find(t.name);
-            if (it != owner->end() && it->second != file) continue;
+            if (it != owner->end()) {
+                const std::string& want = it->second;
+                const bool match = p == want ||
+                    (p.size() > want.size() && p[p.size() - want.size() - 1] == '/' &&
+                     p.compare(p.size() - want.size(), want.size(), want) == 0);
+                if (!match) continue;
+            }
         }
         if (index_.count(prefix + t.name)) {
             RAD_ERR("%s: '%s' is also in %s, and no index entry says which copy to read", p.c_str(),
@@ -660,15 +707,18 @@ int shard_list(const std::string& dir, const std::string& index, bool index_give
 /* A JSON file flattened under `prefix`; absent is not an error when `optional`. */
 static int meta_merge_json_file(const std::string& path, const std::string& prefix, bool optional,
                                 MetaOwn* out) {
-    std::ifstream f(path);
-    if (!f) {
+    Json j;
+    std::string why;
+    const int rc = read_checkpoint_json(path, &j, &why);
+    if (rc == RAD_E_NOTFOUND) {
         if (optional) return RAD_OK;
         RAD_ERR("%s: cannot read it", path.c_str());
         return RAD_E_NOTFOUND;
     }
-    Json j;
-    try { f >> j; }
-    catch (const std::exception& e) { RAD_ERR("%s: %s", path.c_str(), e.what()); return RAD_E_FORMAT; }
+    if (rc != RAD_OK) {
+        RAD_ERR("%s: %s", path.c_str(), why.c_str());
+        return rc;
+    }
     if (!j.is_object()) {
         RAD_ERR("%s: not a JSON object", path.c_str());
         return RAD_E_FORMAT;
@@ -1169,6 +1219,31 @@ int Checkpoint::open_safetensors(const std::string& path) {
     RAD_TRY(meta_from_config_json(md, &meta_));
     RAD_TRY(meta_merge_generation_config(md, &meta_));
     RAD_TRY(meta_merge_preprocessor_configs(md, &meta_));
+    /* Both Qwen3 retrieval releases advertise Qwen3ForCausalLM. Their sentence-transformers
+     * modules distinguish the task; preserve those contracts in .rad metadata. Never infer
+     * a retrieval task from the directory name or from model_type alone. */
+    if (meta_.arch == "qwen3") {
+        for (const auto& entry : {std::pair{"1_Pooling", "pooling"},
+                                  std::pair{"1_LogitScore", "logit_score"}}) {
+            const std::string file = md + "/" + entry.first + "/config.json";
+            Json j;
+            std::string why;
+            const int rc = read_checkpoint_json(file, &j, &why);
+            if (rc == RAD_E_NOTFOUND) continue;
+            if (rc != RAD_OK) {
+                RAD_ERR("%s: %s", file.c_str(), why.c_str());
+                return rc;
+            }
+            if (!j.is_object()) return RAD_E_FORMAT;
+            flatten_json(j, entry.second, &meta_);
+            const char* role = !std::strcmp(entry.second, "pooling") ? "embedding" : "rerank";
+            if (meta_.has("retrieval.type") && std::strcmp(meta_.get("retrieval.type"), role)) {
+                RAD_ERR("%s: conflicting retrieval modules", md.c_str());
+                return RAD_E_FORMAT;
+            }
+            meta_.set("retrieval.type", role);
+        }
+    }
     if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
     if (!is_file && !is_index) {
         RAD_TRY(add_companions());
@@ -1319,11 +1394,8 @@ int Checkpoint::add_torch_files() {
 /* Which published quantisation this is, from quantization_config alone; import_piece checks the
  * tensors weight by weight, refusing a file at the first weight that disagrees. */
 bool Checkpoint::detect_per_tensor() {
-    std::ifstream in(dir_ + "/hf_quant_config.json");
-    if (!in) return false;
     Json j;
-    try { in >> j; }
-    catch (const std::exception&) { return false; }
+    if (read_checkpoint_json(dir_ + "/hf_quant_config.json", &j) != RAD_OK) return false;
     if (!j.is_object() || !j.contains("model") || !j["model"].is_object() ||
         !j["model"].contains("parameter_groups") || !j["model"]["parameter_groups"].is_array())
         return false;
@@ -1431,7 +1503,17 @@ void Checkpoint::detect_import() {
         return false;
     };
     const std::string qm = qc("quant_method");
-    if (qm == "fp8") {
+    if (qm == "fp8" && qc("expert_dtype") == "mxfp4") {
+        /* ERNIE-5.5 mixed-precision checkpoint: MoE routed experts packed as I8 MXFP4 with
+         * F8_E8M0 `_scale_inv` (group 32), trunk/MTP weights as 128x128 block F8_E4M3 with
+         * F32 `_scale_inv` (exact pow2 in BF16). */
+        if (qc("fmt") == "e4m3" && qc("scale_fmt") == "ue8m0" &&
+            fp8_br_ == 128 && fp8_bc_ == 128)
+            import_ = Import::ErnieMx;
+        else
+            import_why_ = "fp8+mxfp4 checkpoint is not fmt=e4m3, scale_fmt=ue8m0 with "
+                          "128x128 weight_block_size, which ErnieMx reads";
+    } else if (qm == "fp8") {
         /* DeepSeek-V4's release: block-FP8 linears under `X.scale` e8m0 planes, and routed
          * experts packed two e2m1 codes a byte under an e8m0 scale per 32 of K. */
         if (qc("scale_fmt") == "ue8m0" && qc("expert_dtype") == "fp4" && fp8_br_ == 32 &&
@@ -1879,6 +1961,71 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         return RAD_OK;
     }
 
+    if (im == Import::ErnieMx) {
+        const SrcTensor* w = find(name);
+        if (!w) return RAD_E_NOTFOUND;
+        if (w->rad_dtype == RAD_I8) {
+            const SrcTensor* e = find(name + "_scale_inv");
+            if (!e) return RAD_E_NOTFOUND;
+            if (e->rad_dtype != RAD_E8M0 || w->shape.size() != 2 || e->shape.size() != 2 ||
+                w->shape[0] <= 0 || w->shape[1] <= 0 ||
+                e->shape[0] != w->shape[0] || e->shape[1] * 32 != w->shape[1] * 2)
+                return refuse(RAD_E_SHAPE, "'" + e->name + "' is not the [N, K/32] e8m0 scale "
+                                           "plane of '" + w->name + "'");
+            SrcTensor c = *w;
+            c.rad_dtype = RAD_FP4E2M1;
+            c.shape = { w->shape[0], w->shape[1] * 2 };
+            sliced_.push_back(std::move(c));
+            *codes = &sliced_.back();
+            *scale = e;
+            imported_[name] = { *codes, *scale };
+            return RAD_OK;
+        }
+        if (w->rad_dtype == RAD_F8E4M3) {
+            const SrcTensor* e = find(name + "_scale_inv");
+            if (!e) return RAD_E_NOTFOUND;
+            if (e->rad_dtype == RAD_BF16) return RAD_E_NOTFOUND; /* stock bf16 block scales */
+            if (e->rad_dtype != RAD_F32)
+                return refuse(RAD_E_FORMAT, "'" + e->name + "' is neither f32 nor bf16 block "
+                                            "scales of '" + w->name + "'");
+            if (w->shape.size() != 2 || e->shape.size() != 2 ||
+                w->shape[0] <= 0 || w->shape[1] <= 0)
+                return refuse(RAD_E_SHAPE, "'" + e->name + "' or '" + w->name +
+                                           "' is not a non-empty 2D matrix");
+            const int64_t want_r = (w->shape[0] + fp8_br_ - 1) / fp8_br_;
+            const int64_t want_c = (w->shape[1] + fp8_bc_ - 1) / fp8_bc_;
+            if (e->shape[0] != want_r || e->shape[1] != want_c)
+                return refuse(RAD_E_SHAPE, "'" + e->name + "' is not the [" +
+                                           std::to_string(want_r) + ", " + std::to_string(want_c) +
+                                           "] block scale plane of '" + w->name + "'");
+            const int64_t nsc = want_r * want_c;
+            auto raw = std::make_unique<uint8_t[]>((size_t)nsc * 2);
+            for (int64_t i = 0; i < nsc; ++i) {
+                float v;
+                std::memcpy(&v, (const uint8_t*)e->data + (size_t)i * 4, 4);
+                if (!std::isfinite(v))
+                    return refuse(RAD_E_FORMAT, "'" + e->name + "' holds a non-finite scale at "
+                                                "element " + std::to_string(i));
+                rad_store_f32(raw.get(), RAD_BF16, i, v);
+                if (rad_load_f32(raw.get(), RAD_BF16, i) != v)
+                    return refuse(RAD_E_FORMAT, "'" + e->name + "' holds F32 scale " +
+                                                std::to_string(v) + " at element " +
+                                                std::to_string(i) + ", which is not exact in bf16");
+            }
+            owned_.push_back(std::move(raw));
+            SrcTensor sv = *e;
+            sv.rad_dtype = RAD_BF16;
+            sv.data      = owned_.back().get();
+            sv.bytes     = nsc * 2;
+            *codes = w;
+            sliced_.push_back(std::move(sv));
+            *scale = &sliced_.back();
+            imported_[name] = { *codes, *scale };
+            return RAD_OK;
+        }
+        return RAD_E_NOTFOUND;
+    }
+
     if (im == Import::CtInt4) {
         /* CT-INT4: `X.weight` ships as X.weight_packed (i32 [N, K/8], eight codes per word from the
          * low bits, each the signed code plus 8) and X.weight_scale ([N, K/group]), and when
@@ -2248,14 +2395,15 @@ int Checkpoint::add_draft(const std::string& dir, const std::string& prefix) {
      * a drafter repository would merge the target's config and shards a second time, so it is
      * refused by name. */
     if (path_exists(dir + "/mtp.safetensors")) {
-        std::ifstream f(dir + "/config.json");
         Json j;
-        try { if (f) f >> j; }
-        catch (const std::exception& e) {
-            RAD_ERR("%s/config.json: %s", dir.c_str(), e.what());
-            return RAD_E_FORMAT;
+        std::string why;
+        const int rc = read_checkpoint_json(dir + "/config.json", &j, &why);
+        if (rc != RAD_OK && rc != RAD_E_NOTFOUND) {
+            RAD_ERR("%s/config.json: %s", dir.c_str(), why.c_str());
+            return rc;
         }
-        if (j.is_object() && j.contains("mtp_config") && j["mtp_config"].is_object()) {
+        if (rc == RAD_OK && j.is_object() && j.contains("mtp_config") &&
+            j["mtp_config"].is_object()) {
             RAD_ERR("%s is Inkling 2's release with its DSpark drafter (mtp.safetensors, "
                     "config.json's mtp_config), which is not served; pass incoai's "
                     "Inkling-2-Mini-DFlash2 directory as --draft-model "
@@ -2333,14 +2481,16 @@ struct LoraRule {
  * pattern matches a module wins. */
 static int lora_map_read(const std::string& file, std::vector<std::string>* strip,
                          std::vector<LoraRule>* rules) {
-    std::ifstream f(file);
-    if (!f) { RAD_ERR("lora: --lora-map %s cannot be read", file.c_str()); return RAD_E_NOTFOUND; }
     Json j;
-    try {
-        j = Json::parse(f);
-    } catch (const std::exception& e) {
-        RAD_ERR("lora: --lora-map %s: %s", file.c_str(), e.what());
-        return RAD_E_FORMAT;
+    std::string why;
+    const int rc = read_checkpoint_json(file, &j, &why);
+    if (rc == RAD_E_NOTFOUND) {
+        RAD_ERR("lora: --lora-map %s cannot be read", file.c_str());
+        return RAD_E_NOTFOUND;
+    }
+    if (rc != RAD_OK) {
+        RAD_ERR("lora: --lora-map %s: %s", file.c_str(), why.c_str());
+        return rc;
     }
     if (!j.is_object()) { RAD_ERR("lora: --lora-map %s is not a JSON object", file.c_str());
                           return RAD_E_FORMAT; }
@@ -2419,41 +2569,47 @@ int Checkpoint::add_lora(const std::string& path, double strength,
         if (st.open(f) != RAD_OK) return RAD_E_FORMAT;
         std::vector<Pair> pairs;
         std::map<std::string, size_t> by_module;
+        auto get_pair = [&](const std::string& mod) -> Pair& {
+            auto [it, ins] = by_module.emplace(mod, pairs.size());
+            if (ins) {
+                Pair p;
+                p.module = mod;
+                pairs.push_back(std::move(p));
+            }
+            return pairs[it->second];
+        };
+        auto ends_with = [](const std::string& s, const char* suf, size_t n) {
+            return s.size() > n && s.compare(s.size() - n, n, suf) == 0;
+        };
         for (const StTensor& t : st.tensors()) {
-            if (t.name.size() > 12 && t.name.compare(t.name.size() - 12, 12, ".dora.scalar") == 0) {
+            if (ends_with(t.name, ".dora.scalar", 12)) {
                 RAD_ERR("lora: '%s' is a DoRA adapter; only plain LoRA merges (a magnitude vector "
                         "has no place in a weight merge)", t.name.c_str());
                 return RAD_E_UNSUPPORTED;
             }
-            const char* suf = nullptr;
-            if (t.name.size() > 14 && t.name.compare(t.name.size() - 14, 14, ".lora_A.weight") == 0)
-                suf = ".lora_A.weight";
-            else if (t.name.size() > 18 &&
-                     t.name.compare(t.name.size() - 18, 18, ".lora_down.weight") == 0)
-                suf = ".lora_down.weight";
-            if (suf) {
-                Pair p;
-                p.module = t.name.substr(0, t.name.size() - std::strlen(suf));
-                p.a      = &t;
-                by_module[p.module] = pairs.size();
-                pairs.push_back(std::move(p));
-            } else if (t.name.size() > 14 &&
-                       t.name.compare(t.name.size() - 14, 14, ".lora_B.weight") == 0) {
-                auto it = by_module.find(t.name.substr(0, t.name.size() - 14));
-                if (it != by_module.end()) pairs[it->second].b = &t;
-            } else if (t.name.size() > 6 &&
-                       t.name.compare(t.name.size() - 6, 6, ".alpha") == 0) {
-                auto it = by_module.find(t.name.substr(0, t.name.size() - 6));
-                if (it != by_module.end()) pairs[it->second].al = &t;
-            }
+            if (ends_with(t.name, ".lora_A.weight", 14))
+                get_pair(t.name.substr(0, t.name.size() - 14)).a = &t;
+            else if (ends_with(t.name, ".lora_down.weight", 17))
+                get_pair(t.name.substr(0, t.name.size() - 17)).a = &t;
+            else if (ends_with(t.name, ".lora_B.weight", 14))
+                get_pair(t.name.substr(0, t.name.size() - 14)).b = &t;
+            else if (ends_with(t.name, ".lora_up.weight", 15))
+                get_pair(t.name.substr(0, t.name.size() - 15)).b = &t;
+            else if (ends_with(t.name, ".alpha", 6))
+                get_pair(t.name.substr(0, t.name.size() - 6)).al = &t;
         }
+        /* Drop entries that only carried an orphan .alpha with neither A nor B. */
+        pairs.erase(std::remove_if(pairs.begin(), pairs.end(),
+                                   [](const Pair& p) { return !p.a && !p.b; }),
+                    pairs.end());
         if (pairs.empty()) {
             RAD_ERR("lora: %s holds no .lora_A.weight / .lora_down.weight tensors", f.c_str());
             return RAD_E_NOTFOUND;
         }
         for (Pair& p : pairs) {
-            if (!p.b) {
-                RAD_ERR("lora: '%s' ships its A but no B", p.module.c_str());
+            if (!p.a || !p.b) {
+                RAD_ERR("lora: '%s' ships its %s but no %s", p.module.c_str(),
+                        p.a ? "A" : "B", p.a ? "B" : "A");
                 return RAD_E_FORMAT;
             }
             /* The targets: `<module>.weight`, else the same with a wrapper prefix stripped, else
@@ -3142,7 +3298,8 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         }
         /* A row piece (RAD_MAP_ROWS): rows [first, first + rows) of the codes, and of the
          * scale plane they cover. A block plane's rows are [K/br]-wide blocks, so a cut of
-         * the codes must fall on a block boundary there. */
+         * the codes must fall on a block boundary there (the last piece may end on a ragged
+         * tail at whole_rows, e.g. ERNIE-5.5's [512, 576) DSA kv_a_rope). */
         if (st && row_pieces && !imported_rows) {
             const SrcTensor* whole = st;
             const int64_t r0 = s1.index, nrows = s1.rows;
@@ -3156,12 +3313,13 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                 const int64_t srows = sc->shape.empty() ? 1 : sc->shape[0];
                 const int64_t blocks = br > 0 ? (whole_rows + br - 1) / br : 0;
                 if (srows == blocks && blocks != whole_rows) {
-                    if (r0 % br || nrows % br)
+                    if (r0 < 0 || nrows <= 0 || r0 + nrows > whole_rows ||
+                        r0 % br || (nrows % br && r0 + nrows != whole_rows))
                         return refuse(RAD_E_SHAPE, "rows [" + std::to_string(r0) + ", " +
                                                    std::to_string(r0 + nrows) + ") of '" +
                                                    std::string(s1.name) + "' do not fall on "
                                                    + std::to_string(br) + "-row scale blocks");
-                    sc = ck.rows(*sc, r0 / br, nrows / br, name.c_str());
+                    sc = ck.rows(*sc, r0 / br, (nrows + br - 1) / br, name.c_str());
                 } else if (srows == whole_rows) {
                     sc = ck.rows(*sc, r0, nrows, name.c_str());
                 } else {

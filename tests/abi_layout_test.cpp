@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 45 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 45, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 46 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 46, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -225,12 +225,13 @@ TEST(the_span_pass_field_is_appended_past_the_build_contexts_end) {
 }
 
 /* ABI 44: the prompt-lookup head-off flag takes span_pass_step's tail padding; the expert split
- * and the DSpark walk sit past the old 208-byte end. */
+ * and the DSpark walk sit past the old 208-byte end. ABI 46 appends kv_host_tokens at 224. */
 TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, draft_head_off), (size_t)204);
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)224);
+    CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)232);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape
@@ -241,7 +242,11 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
-    CHECK_EQ(sizeof(RadBatch), (size_t)504);
+    CHECK_EQ(offsetof(RadBatch, n_mm_aux), (size_t)504);
+    CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
+    CHECK_EQ(sizeof(RadBatch), (size_t)544);
+    CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
+    CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
 }
 
 /* Krea 2 reference attention: the generator batch's bias and per-span timestep pointers sit past

@@ -650,4 +650,49 @@ TEST(replace_inserts_the_content_verbatim) {
     CHECK(out == "-a-b-");
 }
 
+TEST(pattern_utf8_rejects_above_max_codepoint_and_overlong_sequences) {
+    const std::string_view bad[] = {
+        "\xf4\x90\x80\x80", /* U+110000 */
+        "\xe0\x80\xaf",     /* 3-byte overlong '/' */
+        "\xe0\x9f\xbf",     /* 3-byte overlong U+07FF */
+        "\xf0\x80\x80\x80", /* 4-byte overlong NUL */
+        "\xf0\x8f\xbf\xbf", /* 4-byte overlong U+FFFF */
+        "\xc0\x80",         /* 2-byte overlong NUL */
+        "\xc1\xbf",         /* 2-byte overlong U+007F */
+        "\xe4\xb8",         /* truncated 3-byte */
+        "\xf0\x9f\x98",     /* truncated 4-byte */
+    };
+    for (std::string_view pat : bad) {
+        std::unique_ptr<TokRegex> re;
+        std::string why;
+        CHECK_EQ(TokRegex::compile(pat, &re, &why), RAD_E_UNSUPPORTED);
+        CHECK(why.find("not UTF-8") != std::string::npos);
+    }
+    /* U+10FFFF is the maximum valid Unicode scalar value and must compile. */
+    auto max_ok = compile("\xf4\x8f\xbf\xbf");
+    CHECK(max_ok != nullptr);
+}
+
+TEST(deeply_nested_groups_classes_and_inline_flags_are_refused) {
+    std::string deep_groups = std::string(130, '(') + "a" + std::string(130, ')');
+    std::string deep_classes = std::string(130, '[') + "a" + std::string(130, ']');
+    std::string deep_flags;
+    for (int i = 0; i < 130; ++i) deep_flags += "(?i)a";
+
+    for (const std::string& pat : { deep_groups, deep_classes, deep_flags }) {
+        std::unique_ptr<TokRegex> re;
+        std::string why;
+        CHECK_EQ(TokRegex::compile(pat, &re, &why), RAD_E_UNSUPPORTED);
+        CHECK(why.find("nesting too deep") != std::string::npos);
+    }
+
+    /* Moderate nesting (well below the 128 cap) compiles and matches. */
+    auto ok_g = compile(std::string(32, '(') + "a" + std::string(32, ')'));
+    REQUIRE(ok_g != nullptr);
+    CHECK_EQ(ok_g->match_at("a", 0), 1);
+    auto ok_c = compile(std::string(32, '[') + "a" + std::string(32, ']'));
+    REQUIRE(ok_c != nullptr);
+    CHECK_EQ(ok_c->match_at("a", 0), 1);
+}
+
 RAD_TEST_MAIN()

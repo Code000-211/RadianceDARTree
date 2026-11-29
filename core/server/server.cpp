@@ -221,6 +221,7 @@ void Server::register_routes() {
     router_.get ("/get_tokenizer_info",  [this](const HttpRequest& q) { return handle_tokenizer_info(q); });
 
     router_.post_guarded("/reset_prefix_cache",  [this](const HttpRequest& q) { return handle_reset_prefix_cache(q); });
+    router_.post_guarded("/admin/max-in-flight", [this](const HttpRequest& q) { return handle_max_in_flight(q); });
 
     /* The dashboard, also at `/`, since that is what a person with the host and port types. */
     router_.get ("/",                    [this](const HttpRequest& q) { return handle_dashboard(q); });
@@ -1920,6 +1921,8 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, bool rerank) {
     for (size_t i = 0; i < ids.size(); ++i) {
         gens[i].id = ids[i];
         gens[i].sink->id = ids[i];
+    }
+    for (size_t i = 0; i < ids.size(); ++i) {
         if (!ids[i]) {
             cancel_all(gens, false);
             retire(gens);
@@ -2081,6 +2084,7 @@ std::optional<HttpResponse> Server::score_prompts(
     size_t submitted = 0;
     auto fail = [&](const std::string& why) {
         gens.resize(submitted);
+        cancel_all(gens, false);
         retire(gens);
         release(n);
         return error_response(err_internal(why), req.peer);
@@ -2099,6 +2103,8 @@ std::optional<HttpResponse> Server::score_prompts(
             Generation& g = gens[(size_t)first + k];
             g.id = ids[k];
             g.sink->id = ids[k];
+        }
+        for (size_t k = 0; k < ids.size(); ++k) {
             if (!ids[k]) {
                 early = std::make_unique<HttpResponse>(
                     fail("the scheduler refused question " + names[(size_t)first + k]));
@@ -2353,6 +2359,8 @@ HttpResponse Server::handle_laya(const HttpRequest& req) {
     for (size_t i = 0; i < ids.size(); ++i) {
         gens[i].id = ids[i];
         gens[i].sink->id = ids[i];
+    }
+    for (size_t i = 0; i < ids.size(); ++i) {
         if (!ids[i]) {
             cancel_all(gens, false);
             retire(gens);

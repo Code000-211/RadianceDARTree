@@ -2807,7 +2807,7 @@ int check_embedding_template(const IEmbedder* embed, bool overridden, std::strin
     if (overridden && embed &&
         (nemotron35_retrieval_meta(embed->metadata()) || is_reranker(embed))) {
         if (why)
-            *why = "Nemotron 3.5 uses its reference retrieval formatter; "
+            *why = "This model uses its reference retrieval formatter; "
                    "--override-chat-template is not supported for this model. "
                    "Use a system prefix or prompt_name.";
         return RAD_E_UNSUPPORTED;
@@ -3055,8 +3055,14 @@ int parse_embeddings_request(const std::string& body, const OaiDeps& d, const Oa
     return finish_inputs();
 }
 
+static bool qwen3_rerank_meta(const RadModelMeta* meta) {
+    return meta && meta->arch_id && !std::strcmp(meta->arch_id, "qwen3") &&
+           !std::strcmp(rad_meta_gets(meta, "retrieval.type", ""), "rerank");
+}
+
 bool is_reranker(const IEmbedder* embed) {
-    return embed && nemotron35_rerank_meta(embed->metadata());
+    return embed && (nemotron35_rerank_meta(embed->metadata()) ||
+                     qwen3_rerank_meta(embed->metadata()));
 }
 
 int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
@@ -3067,9 +3073,11 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
     }
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
+    const bool qwen3 = qwen3_rerank_meta(d.embed->metadata());
     for (auto it = b.begin(); it != b.end(); ++it)
         if (it.key() != "model" && it.key() != "query" && it.key() != "documents" &&
-            it.key() != "top_n" && it.key() != "return_documents" && it.key() != "use_activation") {
+            it.key() != "top_n" && it.key() != "return_documents" && it.key() != "use_activation" &&
+            !(qwen3 && it.key() == "instruction")) {
             *err = err_unsupported(it.key(), "this reranker serves query, documents and top_n "
                                              "without truncation, instructions or activation");
             return RAD_E_UNSUPPORTED;
@@ -3081,7 +3089,7 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         !get_bool(b, "use_activation", &activation, err))
         return RAD_E_INVAL;
     if (activation) {
-        *err = err_unsupported("use_activation", "this model returns raw relevance logits");
+        *err = err_unsupported("use_activation", "this model returns its native relevance score");
         return RAD_E_UNSUPPORTED;
     }
     if (out->top_n < 0) {
@@ -3097,9 +3105,12 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         *err = err_bad("documents", "expected a nonempty array of strings or content objects");
         return RAD_E_INVAL;
     }
-    int64_t cap = lim.max_ctx > 0 ? std::min<int64_t>(lim.max_ctx, 32768) : 32768;
+    const int64_t model_cap = qwen3 ? d.embed->metadata()->n_ctx_train : 32768;
+    int64_t cap = lim.max_ctx > 0 ? std::min<int64_t>(lim.max_ctx, model_cap) : model_cap;
     if (d.embed->max_input() > 0)
         cap = std::min(cap, d.embed->max_input());
+    std::string instruction = "Given a web search query, retrieve relevant passages that answer the query";
+    if (qwen3 && !get_str(b, "instruction", &instruction, err)) return RAD_E_INVAL;
     for (const auto& doc : b["documents"]) {
         json content, echo;
         if (doc.is_string()) {
@@ -3116,7 +3127,24 @@ int parse_rerank_request(const std::string& body, const OaiDeps& d, const OaiLim
         }
         const json messages = json::array({{{"role", "query"}, {"content", b["query"]}},
                                            {{"role", "document"}, {"content", content}}});
-        RAD_TRY(nemotron35_embedding_input(messages, d, lim, 0, "documents", out, err, true));
+        if (qwen3) {
+            if (!doc.is_string()) {
+                *err = err_bad("documents", "Qwen3 reranking requires text strings");
+                return RAD_E_INVAL;
+            }
+            if (!d.tok) return RAD_E_INVAL;
+            PromptInput p;
+            p.text = "<|im_start|>system\nJudge whether the Document meets the requirements based on "
+                     "the Query and the Instruct provided. Note that the answer can only be \"yes\" "
+                     "or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: " + instruction +
+                     "\n<Query>: " + b["query"].get<std::string>() + "\n<Document>: " +
+                     doc.get<std::string>() +
+                     "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            p.tokens = d.tok->encode(p.text, false, /*parse_special=*/true);
+            out->prompts.push_back(std::move(p));
+        } else {
+            RAD_TRY(nemotron35_embedding_input(messages, d, lim, 0, "documents", out, err, true));
+        }
         const int64_t n = (int64_t)out->prompts.back().tokens.size();
         if (n <= 0 || n > cap) {
             *err = err_bad("documents",
@@ -3781,12 +3809,14 @@ int anthropic_image(const json& block, const std::string& at, json* out, ApiErro
  *
  * The last row is not Anthropic's: the chat path's history penalties and min-p, under the chat
  * path's names, ranges and meaning, for clients that speak only this format to a model whose
- * card asks for them (Qwen's presence_penalty). */
+ * card asks for them (Qwen's presence_penalty), and the chat path's scheduling `priority`, so a
+ * client on this format can rank its requests as one on the chat path does. */
 const char* kAnthropicFields[] = {
     "model", "messages", "system", "max_tokens", "temperature", "top_p", "top_k", "stream",
     "stop_sequences", "tools", "tool_choice", "thinking", "metadata", "output_config",
     "output_format", "context_management", "thread",
     "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "repeat_last_n",
+    "priority",
 };
 
 /* Accepted and not acted on: none of them can change the answer here. Capacity and placement
@@ -4320,11 +4350,11 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
         if (one) o["parallel_tool_calls"] = false;
     }
 
-    /* `model` included, since the reply names it back as Anthropic's does. The penalties and
-     * min-p are the chat path's own fields, checked there. */
+    /* `model` included, since the reply names it back as Anthropic's does. The penalties,
+     * min-p and priority are the chat path's own fields, checked there. */
     for (const char* k : { "model", "max_tokens", "temperature", "top_p", "top_k", "stream",
                            "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty",
-                           "repeat_last_n" })
+                           "repeat_last_n", "priority" })
         if (b.contains(k)) o[k] = b.at(k);
     if (b.contains("stop_sequences")) o["stop"] = b.at("stop_sequences");
 

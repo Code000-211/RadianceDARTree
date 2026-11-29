@@ -381,7 +381,8 @@ private:
     int64_t                n_embd_ = 0;
     std::vector<void*>     mm_dev_;
     uint16_t*              mm_host_ = nullptr;
-    RadEvent               mm_ev_ = nullptr;
+    int32_t                mm_aux_count_ = 0;
+    std::vector<RadEvent>  mm_ev_; /* every rank reading auxiliary host staging */
     bool                   mm_ev_live_ = false;
     /* Encoder inputs: patches, their coordinates and segment boundaries, sized for the largest
      * declared pass (encoder passes run one at a time and share it). One copy per rank. */

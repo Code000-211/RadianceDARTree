@@ -50,7 +50,15 @@ constexpr uint32_t kGroup = 128;
 // SUB is the 128-column blocks one scale covers: 1, or 2 for IQ8R's 256-wide group (int8 only),
 // where a wave owns both blocks of a group, rotates each on its own (the rotation stays 128 wide)
 // and takes the amax over the pair. `nkb` counts scale groups.
-template <bool ROT, bool I8 = false, bool CHAIN = false, uint32_t SUB = 1>
+__device__ __forceinline__ float ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f; /* FLT_MIN -> normal exponent >= 1 */
+    const uint32_t bits = __float_as_uint(raw);
+    uint32_t e = (bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u);
+    if (e > 0x7f000000u) e = 0x7f000000u; /* max finite E8M0 exponent 254 (2^127) */
+    return __uint_as_float(e);
+}
+
+template <bool ROT, bool I8 = false, bool CHAIN = false, uint32_t SUB = 1, bool UE8M0 = false>
 __device__ __forceinline__ void quant_act_fp8_body(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
@@ -80,7 +88,9 @@ __device__ __forceinline__ void quant_act_fp8_body(
         }
         m = r4d_wave_max(m);
         constexpr float kTop = I8 ? 127.0f : 448.0f;
-        const float sc = m > 0.0f ? m * (1.0f / kTop) : 1.0f;
+        const float sc = m > 0.0f
+            ? (UE8M0 ? ue8m0_ceil(m * (1.0f / kTop)) : m * (1.0f / kTop))
+            : 1.0f;
         if (lane == 0) s[(size_t)row * s_ld + kb] = sc;
         const float inv = 1.0f / sc;
 #pragma unroll
@@ -111,15 +121,64 @@ __device__ __forceinline__ void quant_act_fp8_body(
     if (CHAIN) r4d_chain_done();
 }
 
+// Per-32 E4M3 quantiser (ERNIE-5.5 D0 mxfp8): four 8-lane sub-groups per wave so every active wave
+// keeps all 32 lanes converging on sub-group shuffles.
+template <bool UE8M0, bool CHAIN>
+__device__ __forceinline__ void quant_act_fp8_g32_body(
+    const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
+    if (CHAIN) r4d_chain_wait_vec();
+    const uint32_t row = blockIdx.x;
+    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
+    const uint32_t sub = lane >> 3, slane = lane & 7u;
+    const size_t xrow = (size_t)row * x_ld;
+    const size_t qrow = (size_t)row * q_ld;
+
+    for (uint32_t wbase = wave * 4u; wbase < nkb; wbase += kWaves * 4u) {
+        const uint32_t kb = wbase + sub;
+        const uint32_t c0 = kb * 32u + slane * 4u;
+        float v[4], m = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t c = c0 + (uint32_t)j;
+            v[j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
+            m = fmaxf(m, fabsf(v[j]));
+        }
+        m = fmaxf(m, __shfl_xor(m, 4, 32));
+        m = fmaxf(m, __shfl_xor(m, 2, 32));
+        m = fmaxf(m, __shfl_xor(m, 1, 32));
+        const float sc = m > 0.0f
+            ? (UE8M0 ? ue8m0_ceil(m * (1.0f / 448.0f)) : m * (1.0f / 448.0f))
+            : 1.0f;
+        if (slane == 0 && kb < nkb) s[(size_t)row * s_ld + kb] = sc;
+        const float inv = 1.0f / sc;
+        int pk = 0;
+        pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(v[0] * inv, -448.0f), 448.0f),
+                                             fminf(fmaxf(v[1] * inv, -448.0f), 448.0f), pk, false);
+        pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(v[2] * inv, -448.0f), 448.0f),
+                                             fminf(fmaxf(v[3] * inv, -448.0f), 448.0f), pk, true);
+        if (c0 < K) *(uint32_t*)(q + qrow + c0) = (uint32_t)pk;
+    }
+    if (CHAIN) r4d_chain_done();
+}
+
 #define R4D_QAF_PARAMS const uint16_t* __restrict__ x, uint8_t* __restrict__ q,                  \
     float* __restrict__ s, uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld
-template <bool ROT, bool I8 = false, uint32_t SUB = 1>
+template <bool ROT, bool I8 = false, uint32_t SUB = 1, bool UE8M0 = false>
 __global__ __launch_bounds__(kThreads) void quant_act_fp8_kernel(R4D_QAF_PARAMS) {
-    quant_act_fp8_body<ROT, I8, false, SUB>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+    quant_act_fp8_body<ROT, I8, false, SUB, UE8M0>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
 }
-template <bool ROT, bool I8 = false, uint32_t SUB = 1>
+template <bool ROT, bool I8 = false, uint32_t SUB = 1, bool UE8M0 = false>
 __global__ __launch_bounds__(kThreads) void r4dchain_quant_act_fp8(R4D_QAF_PARAMS) {
-    quant_act_fp8_body<ROT, I8, true, SUB>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+    quant_act_fp8_body<ROT, I8, true, SUB, UE8M0>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+}
+template <bool UE8M0>
+__global__ __launch_bounds__(kThreads) void quant_act_fp8_g32_kernel(R4D_QAF_PARAMS) {
+    quant_act_fp8_g32_body<UE8M0, false>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+}
+template <bool UE8M0>
+__global__ __launch_bounds__(kThreads) void r4dchain_quant_act_fp8_g32(R4D_QAF_PARAMS) {
+    quant_act_fp8_g32_body<UE8M0, true>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
 }
 #undef R4D_QAF_PARAMS
 
@@ -129,36 +188,57 @@ extern "C" int r4d_quant_act_fp8_group(void) { return (int)kGroup; }
 
 //   a  [M][K]                bf16, `x_ld` elements a row (0 = K)
 //   q  [M][K]                E4M3, `q_ld` bytes a row (0 = K), rounded up to 4
-//   s  [M][ceil(K/128)]      f32,  `s_ld` elements a row (0 = ceil(K/128))
+//   s  [M][ceil(K/grp)]      f32,  `s_ld` elements a row (0 = ceil(K/grp))
 //
 // `rot` runs the 128-wide Hadamard first and additionally requires K % 128 == 0 (see the kernel).
 // `wide` (int8 only): one scale per 256 columns (IQ8R), K a multiple of 256, `s` [M][K/256].
+// `g32` (E4M3 only): group size 32 (ERNIE-5.5 mxfp8); `ue8m0`: power-of-two ceil scaling.
 static int quant_act_fp8_launch(long a, long q, long s, int M, int K,
                                 int x_ld, int q_ld, int s_ld, RadStream stream, bool rot,
-                                bool i8 = false, bool chain = false, bool wide = false) {
+                                bool i8 = false, bool chain = false, bool wide = false,
+                                bool g32 = false, bool ue8m0 = false) {
     int emit_rc = RAD_OK;
     if (!a || !q || !s) return -1;
     if (M <= 0 || K <= 0) return -2;
     if (K % 4) return -3;              // a lane owns four columns; see the kernel
     if (rot && (K % (int)kGroup)) return -5;
     if (wide && (!i8 || K % (2 * (int)kGroup))) return -5;
+    if (g32 && (rot || i8 || wide)) return -5;
     if (!x_ld) x_ld = K;
     if (!q_ld) q_ld = K;
-    const int grp = wide ? 2 * (int)kGroup : (int)kGroup;
+    const int grp = g32 ? 32 : (wide ? 2 * (int)kGroup : (int)kGroup);
     const int nkb = (K + grp - 1) / grp;
     if (!s_ld) s_ld = nkb;
     /* The chained form at decode heights, where the row resolved with `chain`. */
     const bool ch = chain && M <= 64;
-#define R4D_QA(ROT_, I8_, SUB_)                                                               \
-    (ch ? R4D_EMIT(stream, (r4dchain_quant_act_fp8<ROT_, I8_, SUB_>), dim3((uint32_t)M),       \
+#define R4D_QA(ROT_, I8_, SUB_, UE_)                                                           \
+    (ch ? R4D_EMIT(stream, (r4dchain_quant_act_fp8<ROT_, I8_, SUB_, UE_>), dim3((uint32_t)M),  \
                    dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, \
                    (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)               \
-        : R4D_EMIT(stream, (quant_act_fp8_kernel<ROT_, I8_, SUB_>), dim3((uint32_t)M),         \
+        : R4D_EMIT(stream, (quant_act_fp8_kernel<ROT_, I8_, SUB_, UE_>), dim3((uint32_t)M),    \
                    dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, \
                    (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld))
-    if (wide)    emit_rc = rot ? R4D_QA(true, true, 2u) : R4D_QA(false, true, 2u);
-    else if (i8) emit_rc = rot ? R4D_QA(true, true, 1u) : R4D_QA(false, true, 1u);
-    else         emit_rc = rot ? R4D_QA(true, false, 1u) : R4D_QA(false, false, 1u);
+#define R4D_QA32(UE_)                                                                          \
+    (ch ? R4D_EMIT(stream, (r4dchain_quant_act_fp8_g32<UE_>), dim3((uint32_t)M),               \
+                   dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, \
+                   (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)               \
+        : R4D_EMIT(stream, (quant_act_fp8_g32_kernel<UE_>), dim3((uint32_t)M),                 \
+                   dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, \
+                   (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld))
+    if (g32)        emit_rc = ue8m0 ? R4D_QA32(true) : R4D_QA32(false);
+    else if (wide) {
+        if (ue8m0) return -5;
+        emit_rc = rot ? R4D_QA(true, true, 2u, false) : R4D_QA(false, true, 2u, false);
+    } else if (i8) {
+        if (ue8m0) return -5;
+        emit_rc = rot ? R4D_QA(true, true, 1u, false) : R4D_QA(false, true, 1u, false);
+    } else if (rot) {
+        if (ue8m0) return -5;
+        emit_rc = R4D_QA(true, false, 1u, false);
+    } else {
+        emit_rc = ue8m0 ? R4D_QA(false, false, 1u, true) : R4D_QA(false, false, 1u, false);
+    }
+#undef R4D_QA32
 #undef R4D_QA
     if (emit_rc != RAD_OK) return -4;
     return (hipGetLastError() != hipSuccess) ? -4 : 0;
@@ -186,20 +266,22 @@ static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool 
      * `q` and `sc` are written for the GEMM and stay rank 2. */
     if (x->rank < 2 || q->rank != 2 || sc->rank != 2) return R4D_NO(RAD_E_SHAPE);
     const long long M = x->shape[0], K = r4d_numel(x) / (x->shape[0] > 0 ? x->shape[0] : 1);
-    /* The group is fixed by the weight's scale grid: 128, or 256 for the int8 quantisers (IQ8R).
+    /* The group is fixed by the weight's scale grid: 128, 32 (E4M3 mxfp8), or 256 (IQ8R int8).
      * Any other declared group is refused. */
     const long long g0 = r4d_quant_act_fp8_group();
     const long long grp = r4d_geti_or(a, "group", g0);
     const bool wide = i8 && grp == R4D_I8_GROUP_WIDE;
-    if (grp != g0 && !wide) return R4D_NO(RAD_E_SHAPE);
+    const bool g32 = !rot && !i8 && grp == 32;
+    if (grp != g0 && !wide && !g32) return R4D_NO(RAD_E_SHAPE);
     const long long nkb = (K + grp - 1) / grp;
     if (q->shape[0] != M || q->shape[1] != K) return R4D_NO(RAD_E_SHAPE);
     if (sc->shape[0] != M || sc->shape[1] != nkb) return R4D_NO(RAD_E_SHAPE);
     const long long xp = r4d_row_pitch(x), qp = r4d_row_pitch(q), sp = r4d_row_pitch(sc);
     if (xp < 0 || qp < 0 || sp < 0) return R4D_NO(RAD_E_STRIDE);
+    const bool ue8m0 = !i8 && r4d_geti_or(a, "ue8m0", 0) != 0;
     const int e = quant_act_fp8_launch(r4d_addr(x), r4d_addr(q), r4d_addr(sc), (int)M, (int)K,
                                        (int)xp, (int)qp, (int)sp, stream, rot, i8,
-                                       r4d_geti_or(a, "chain", 0) != 0, wide);
+                                       r4d_geti_or(a, "chain", 0) != 0, wide, g32, ue8m0);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 

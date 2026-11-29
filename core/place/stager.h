@@ -128,9 +128,6 @@ public:
      * (Scheduler::set_stage_rows). */
     int64_t min_rows() const { return min_rows_; }
     size_t  n_layers() const { return layers_.size(); }
-    /* Whether the last trunk pass armed (copied its pooled experts through the ring). A draft
-     * pass leaves it unchanged. */
-    bool    staged() const { return staged_; }
     static constexpr int32_t lead() { return kLead; }
 
     bool begin_pass(const RadBatch* b) override;
@@ -189,9 +186,6 @@ private:
     int32_t  first_li_ = -1;           /* the pass's first routed layer */
 
     bool     armed_ = false;
-    /* armed_ as the last trunk pass's begin_pass set it; end_pass leaves it, since the engine
-     * asks after the pass has ended. */
-    bool     staged_ = false;
     bool     next_prefill_ = false;
     bool     first_op_ = false;        /* the pass has issued nothing yet */
     int32_t  next_ = 0;                /* the next layer to stage this pass */

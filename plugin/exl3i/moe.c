@@ -148,7 +148,7 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
         d->xr = x->data;
         d->xr_pitch = xp;
     }
-    if ((int64_t)T * d->xr_pitch * 2 + 4 * g.K >= ((int64_t)1 << 32)) return RAD_E_UNSUPPORTED;   /* the K loop's 32-bit offsets */
+    if ((int64_t)T * d->xr_pitch * 2 + 4 * g.K >= ((int64_t)1 << 31)) return RAD_E_UNSUPPORTED;   /* ars num_records is 0x7fffffff */
     d->T = (int32_t)T;
     d->n_tok = (int32_t)xrows;
     d->n_expert = (int32_t)g.n_expert;
@@ -162,6 +162,7 @@ static int fill(const RadArgs* a, int op, Exl3iMoe* q) {
     d->nslot = q->max_units;
     d->h_rot = gate_up ? g.h_rot : 0;   /* the epilogue's flag is gate_up's; down's is `rot` */
     d->limit = gate_up ? g.limit : 0.0f;   /* 0: the epilogue clips nothing */
+    d->glu = gate_up ? g.glu : 0;
     q->q.m = g.m;
     q->q.cb = g.cb;
     q->q.ksn = 1;

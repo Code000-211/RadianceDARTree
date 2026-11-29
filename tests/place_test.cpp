@@ -540,7 +540,7 @@ TEST(planner_reads_routed_experts_it_cannot_hold_from_the_container) {
     c.vram_weights_mib = 26;
     /* The file staging reserve (four slots of the widest unit plus the read windows) and room
      * for two pooled experts. */
-    const int64_t reserve = 4 * (MiB + MiB / 2) + RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES;
+    const int64_t reserve = file_stage_reserve(MiB + MiB / 2, true);
     c.host_pool_mib = (reserve + 3 * MiB) / MiB;
     c.weights_disk_tier = true;
 
@@ -577,6 +577,18 @@ TEST(planner_reads_routed_experts_it_cannot_hold_from_the_container) {
     /* Residents, shadow slots and the two buffers fit the VRAM budget, so the mover cannot
      * overrun the pool. */
     CHECK(p.totals.bytes[(int)Tier::VRAM] + p.slab_overhead + p.file_stage_vram <= p.vram_budget);
+    /* The budget's file-tier VRAM floor covers the two layer buffers even when every expert of the
+     * largest layer spills to SSD, and lets a plan with only statics + file_stage_vram succeed. */
+    WeightFootprint wf;
+    weight_footprint(f.prog, &wf, TablePlacement::Vram, TablePlacement::Disk, false, true);
+    const int64_t fsv = file_stage_vram(wf);
+    CHECK(fsv >= p.file_stage_vram);
+    CHECK(fsv < expert_vram_floor(wf, 0));
+    Config c_min = c;
+    c_min.vram_weights_mib = (wf.statics + fsv + MiB - 1) / MiB;
+    Plan p_min;
+    CHECK_OK(Planner(PlannerInput{&f.prog, &c_min, 0, 1, nullptr, 0}).plan(&p_min));
+    CHECK(p_min.fits());
     /* The prefetch ring is unused for these; the file stager has its own buffers. */
     for (const SlabClass& sc : p.classes) CHECK_EQ(sc.n_stage, (int64_t)0);
 
@@ -1383,7 +1395,7 @@ TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
     c.placement = "expert_tiered";
     c.deterministic = true;          /* no shadow slots, so residents are exactly the fill's */
     c.vram_weights_mib = 210;
-    c.host_pool_mib = (4 * 21 * MiB + RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES) / MiB + 1;
+    c.host_pool_mib = file_stage_reserve(21 * MiB, true) / MiB + 1;
     c.weights_disk_tier = true;
     PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
     Plan p;
@@ -1575,8 +1587,7 @@ TEST(the_file_stager_reads_a_layer_with_the_counts_its_own_router_wrote) {
     c.placement = "expert_tiered";
     c.deterministic = true;
     c.vram_weights_mib = 32;
-    c.host_pool_mib = (RAD_PLACE_FILE_STAGE_SLOTS * stride +
-                       RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES) / MiB + 1;
+    c.host_pool_mib = file_stage_reserve(stride, true) / MiB + 1;
     c.weights_disk_tier = true;
     PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
     Plan p;
@@ -1767,8 +1778,7 @@ TEST(a_full_pool_gives_back_its_coldest_unit_and_the_stager_reads_it_again) {
     Config c = base_config();
     c.placement = "expert_tiered";
     c.vram_weights_mib = 15;
-    const int64_t reserve = RAD_PLACE_FILE_STAGE_SLOTS * stride +
-                            RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES;
+    const int64_t reserve = file_stage_reserve(stride, true);
     c.host_pool_mib = (reserve + 4 * stride) / MiB + 1;
     c.weights_disk_tier = true;
     PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
@@ -1896,8 +1906,7 @@ TEST(a_read_ahead_never_takes_a_pooled_unit_of_the_layer_about_to_run) {
     Config c = base_config();
     c.placement = "expert_tiered";
     c.vram_weights_mib = 15;
-    const int64_t reserve = RAD_PLACE_FILE_STAGE_SLOTS * stride +
-                            RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES;
+    const int64_t reserve = file_stage_reserve(stride, true);
     c.host_pool_mib = (reserve + 4 * stride) / MiB + 1;
     c.weights_disk_tier = true;
     PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
@@ -2308,34 +2317,6 @@ TEST(the_turnover_slots_stay_free_and_are_rebuilt_by_drops) {
     CHECK_EQ(r.m.stats().d2h_bytes, d2h);                          /* nothing crossed the link */
     CHECK_EQ(resident_count(r.h, r.hf.plan), full - 2);
     CHECK_EQ(r.m.flex_used_bytes(), (slots - 4) * r.hf.plan.classes[0].stride);
-
-    /* A staging step fills them (it swaps nothing, and a unit left out is one its stager must
-     * copy). The next ordinary step drops the two coldest again. */
-    CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
-    r.work.run(r.compute);
-    CHECK_OK(r.m.balance(&r.h, /*turnover=*/false));
-    for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) {
-        CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
-        r.work.run(r.compute);
-        CHECK_OK(r.m.balance(&r.h, false));
-    }
-    CHECK_EQ(resident_count(r.h, r.hf.plan), full);
-    for (Deadline dl; (r.m.stats().dropped < 4 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
-        CHECK_OK(r.dispatch());
-    CHECK_EQ(resident_count(r.h, r.hf.plan), full - 2);
-    CHECK_EQ(r.m.stats().d2h_bytes, d2h);
-
-    /* While held, an idle tick fills them as a staging step does; once released, the next drops
-     * them. */
-    r.m.hold_turnover(true);
-    for (Deadline dl; (resident_count(r.h, r.hf.plan) < full || any_busy(r.h, r.hf.plan)) && !dl.passed();)
-        CHECK_OK(r.m.idle_tick(&r.h));
-    CHECK_EQ(resident_count(r.h, r.hf.plan), full);
-    r.m.hold_turnover(false);
-    for (Deadline dl; (r.m.stats().dropped < 6 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
-        CHECK_OK(r.m.idle_tick(&r.h));
-    CHECK_EQ(resident_count(r.h, r.hf.plan), full - 2);
-    CHECK_EQ(r.m.stats().d2h_bytes, d2h);
 }
 
 namespace {
@@ -2371,7 +2352,7 @@ int stamp_units(LoanRig& r, bool check, int* bad) {
 }
 /* A full loan, every unit stamped, then one swap whose budgeted victim finds the pool full: the
  * promotion lands in a working slot and the victim takes the host copy of a lent unit. */
-int donate_once(LoanRig& r, bool held = false) {
+int donate_once(LoanRig& r) {
     RAD_TRY(stamp_units(r, false, nullptr));
     RAD_TRY(r.m.set_loan(Mover::kLendKV, Loan::kAll));
     for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
@@ -2388,10 +2369,8 @@ int donate_once(LoanRig& r, bool held = false) {
     sw.demote = cold;
     r.h.set_busy(hot, true);
     r.h.set_busy(cold, true);
-    r.m.hold_turnover(held);
     RAD_TRY(r.m.issue(sw, &r.h));
     for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) RAD_TRY(r.dispatch());
-    if (held) return r.h.tier(hot) == Tier::VRAM && r.h.tier(cold) == Tier::VRAM ? RAD_OK : RAD_E_STATE;
     return r.h.tier(hot) == Tier::VRAM && r.h.tier(cold) != Tier::VRAM ? RAD_OK : RAD_E_STATE;
 }
 }  /* namespace */
@@ -2489,20 +2468,6 @@ TEST(a_recall_moves_a_donor_whose_slots_are_still_in_quarantine) {
     CHECK_EQ(r.m.loan_held(Mover::kLendKV), (int64_t)0);
     for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size(); ++u)
         CHECK(!r.loan.inside(r.addr(u)));
-    int bad = 0;
-    CHECK_OK(stamp_units(r, true, &bad));
-    CHECK_EQ(bad, 0);
-}
-
-/* No donation while the turnover slots are held (through a prompt and the steps after it): the
- * demotion is starved and the budgeted victim stays. */
-TEST(a_held_turnover_takes_no_host_copy) {
-    LoanRig r(24);
-    r.turnover = 2;
-    CHECK_OK(r.build());
-    CHECK_OK(donate_once(r, /*held=*/true));
-    CHECK_EQ(r.m.stats().donated, (uint64_t)0);
-    CHECK(r.m.stats().starved_pool >= 1);
     int bad = 0;
     CHECK_OK(stamp_units(r, true, &bad));
     CHECK_EQ(bad, 0);
@@ -3283,14 +3248,11 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     b.n_tok = 128;
     st.set_ring(st.ring_full());
 
-    /* No next step: the end leaves everything home. staged() is read after the pass ends, so it
-     * outlives end_pass. */
-    CHECK(!st.staged());
+    /* No next step: the end leaves everything home. */
     st.set_next_prefill(false);
     CHECK(st.begin_pass(&b));
     run_pass();
     CHECK_OK(st.end_pass(compute));
-    CHECK(st.staged());
     for (int l = 0; l < kL; ++l) CHECK(at_home(l));
 
     /* The next step continues: the first `lead` layers go out at the end. */
@@ -3301,11 +3263,10 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     for (int l = 0; l < kL; ++l) CHECK(l < lead ? in_ring(l) : at_home(l));
     for (int l = 0; l < lead; ++l) CHECK(copies_hold_the_pool(l));
 
-    /* A draft pass neither arms nor returns them, and leaves staged() as the trunk pass set it. */
+    /* A draft pass neither arms nor returns them. */
     RadBatch d = b;
     d.draft_pass = -1;
     CHECK(!st.begin_pass(&d));
-    CHECK(st.staged());
     for (int l = 0; l < lead; ++l) CHECK(in_ring(l));
 
     /* The next armed trunk pass reads them in place and does not restage them at its first op. */
@@ -3334,7 +3295,6 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     /* A trunk pass too small to arm returns everything home before resolving a table. */
     b.n_tok = 8;
     CHECK(!st.begin_pass(&b));
-    CHECK(!st.staged());
     for (int l = 0; l < kL; ++l) CHECK(at_home(l));
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
@@ -4897,6 +4857,59 @@ TEST(the_draft_floor_charges_only_the_trunk) {
     /* No drafter: the two floors agree. */
     wf.draft_experts = 0;
     CHECK_EQ(expert_vram_floor_draft_hosted(wf, 80), expert_vram_floor(wf, 80));
+}
+
+TEST(heat_engine_does_not_promote_non_resident_evictable_unit) {
+    HeatFixture hf;
+    HeatEngine h;
+    HeatParams hp;
+    hp.warmup_dispatches = 0;
+    CHECK_OK(h.init(hf.plan, hp));
+    REQUIRE(h.enabled());
+
+    /* Pick a pooled (non-resident) expert unit and mark it non-movable + evictable. */
+    int32_t u = -1, ex = -1;
+    for (int32_t e = 0; e < 8; ++e) {
+        const int32_t cand = hf.unit_of_expert(e);
+        if (cand >= 0 && hf.plan.units[(size_t)cand].tier != Tier::VRAM) {
+            u = cand;
+            ex = e;
+            break;
+        }
+    }
+    REQUIRE(u >= 0);
+
+    h.set_movable(u, false);
+    h.set_evictable(u, true);
+    const int32_t ids[] = { ex };
+    const int32_t counts[] = { 1000 };
+    for (int i = 0; i < 16; ++i) h.observe_ids(0, ids, counts, 1);
+    std::vector<Swap> sw;
+    h.step(&sw);
+    for (const Swap& s : sw) CHECK(s.promote != u);
+
+    /* Control: once marked movable again, the same hot unit is promoted. */
+    h.set_movable(u, true);
+    sw.clear();
+    h.step(&sw);
+    bool promoted = false;
+    for (const Swap& s : sw)
+        if (s.promote == u) promoted = true;
+    CHECK(promoted);
+}
+
+TEST(file_stage_reserve_budgets_zero_region_and_vram_floor_for_non_routed) {
+    const int64_t widest = 4 * MiB;
+    CHECK_EQ(file_stage_reserve(widest, /*routed=*/true),
+             RAD_PLACE_FILE_STAGE_SLOTS * widest +
+                 RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES +
+                 RAD_PLACE_FILE_ZERO_BYTES);
+    CHECK_EQ(file_stage_reserve(widest, /*routed=*/false),
+             RAD_PLACE_FILE_STAGE_SLOTS * widest);
+    WeightFootprint dense;
+    dense.layer_unit_max = widest;
+    dense.routed = false;
+    CHECK_EQ(file_stage_vram(dense), 0);
 }
 
 RAD_TEST_MAIN()

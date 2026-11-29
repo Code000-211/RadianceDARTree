@@ -123,6 +123,12 @@ struct VramBudget {
      * top of the activation arena (core/place/stager.h). Zero when every expert is resident or the
      * placement cannot move any. */
     int64_t stage = 0;
+    /* An uneven world under expert_tiered (the ranks' expert planes, static weights, cache or
+     * arena differ): the floor above is against an even share of the host pool, which
+     * Engine::plan then re-splits by each rank's overflow, and one rank's ring is not another's
+     * need. The common split sizes no ring (`stage` stays 0) and each rank sizes its own against
+     * its own terms once its pools are final (vram_budget_rank_stage). */
+    bool    stage_per_rank = false;
     int64_t weights = 0;              /* statics + experts: what vram_weights is set to */
     bool    unified = false;          /* a unified-memory device: one RAM ledger */
     int64_t host_pinned = 0;          /* pinned host pools charged to that ledger */
@@ -168,5 +174,31 @@ struct RankSplit {
 };
 RankSplit vram_budget_rank_split(int64_t common_weights_mib, int64_t common_kv_mib,
                                  int64_t need_kv_mib, int64_t weights_cap_bytes);
+
+/* An uneven world's prefill staging ring for one rank (VramBudget::stage_per_rank), against that
+ * rank's own final weights pool. A rank that holds every expert on the card needs no ring. One
+ * that leaves some off gets two buffers of one layer's share of them (`layer_max` scaled by the
+ * part off the card, each RAD_ALIGN_UNIT-aligned, as the common split sizes it), paid from its
+ * expert residency: the weights pool shrinks by the ring's whole MiB and the experts that held
+ * them join the rank's host-pool overflow. That is allowed only when the host pool has room for
+ * them, `pool_room_mib` being what the model's whole pool has left after every rank's overflow, so
+ * no expert is left without a home. Pure arithmetic, for Engine::plan and the tests. */
+struct RankStage {
+    int64_t stage       = 0;   /* ring bytes; 0 when the rank gets none */
+    int64_t weights_mib = 0;   /* the rank's weights pool after paying for it */
+    int64_t pool_mib    = 0;   /* experts moved to the host pool for it (whole MiB) */
+    int64_t off_card    = 0;   /* expert bytes this rank leaves off the card before the ring */
+    bool    no_room     = false;   /* experts are off the card, but the host pool cannot take more */
+};
+RankStage vram_budget_rank_stage(int64_t weights_mib, int64_t statics, int64_t experts,
+                                 int64_t layer_max, int64_t pool_room_mib);
+
+/* Split the model's total pinned host pool across ranks in proportion to each rank's VRAM weight
+ * overflow (`overflow_mib`). Returns false (leaving `out_mib` untouched) when ranks have equal
+ * overflow, total overflow is 0, fewer than two ranks exist, or `total_host_mib <= 0`. When total
+ * overflow fits inside `total_host_mib`, each rank gets its overflow (0 for ranks that fit in
+ * VRAM); otherwise `total_host_mib` is divided proportionally with exact sum. */
+bool vram_budget_host_pool_split(const std::vector<int64_t>& overflow_mib, int64_t total_host_mib,
+                                 std::vector<int64_t>* out_mib);
 
 }  /* namespace rad */

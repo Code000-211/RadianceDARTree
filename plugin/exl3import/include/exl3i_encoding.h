@@ -41,7 +41,11 @@
 #define EXL3I_ENCODING_H
 
 #include "rad_encoding.h"
+#if __has_include("exl3i_decode.h")
+#include "exl3i_decode.h"
+#else
 #include "../common/exl3i_decode.h"
+#endif
 
 #include <stdio.h>
 #include <string.h>

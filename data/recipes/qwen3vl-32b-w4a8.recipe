@@ -1,0 +1,6 @@
+# Qwen3-VL dense decoder from BF16, using the Gemma W4A8 grid.
+# The vision tower, Q/K norms, embedding and output head remain at source precision.
+blk.*.attn_qkv.weight    rtn codes=i4 group=128 scale=f16 rule=search
+blk.*.attn_output.weight rtn codes=i4 group=128 scale=f16 rule=search
+blk.*.ffn_gate_up.weight rtn codes=i4 group=128 scale=f16 rule=search
+blk.*.ffn_down.weight    rtn codes=i4 group=128 scale=f16 rule=search

@@ -259,7 +259,9 @@ int TuneCache::save(const std::string& home) const {
                   r->measured.empty() ? "-" : r->measured.c_str(), r->geom.c_str());
     }
 
-    if (::fflush(f) != 0 || ::fclose(f) != 0) {
+    const int flush_rc = ::fflush(f);
+    const int close_rc = ::fclose(f);
+    if (flush_rc != 0 || close_rc != 0) {
         RAD_ERR("%s: %s", tmp.c_str(), std::strerror(errno));
         ::unlink(tmp.c_str());
         return RAD_E_IO;

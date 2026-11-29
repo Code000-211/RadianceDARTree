@@ -448,6 +448,8 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
     srv["version"]            = opt_.version;
     srv["max_model_len"]      = opt_.max_ctx;
     srv["max_num_seqs"]       = opt_.max_seqs;
+    const int64_t live_mif    = deps_.sched ? deps_.sched->max_in_flight() : 0;
+    srv["max_in_flight"]      = live_mif > 0 ? live_mif : opt_.max_seqs;
     srv["queue_cap"]          = queue_depth_;
     /* null is `--default-max-tokens auto`: what the context leaves after the prompt. */
     srv["default_max_tokens"] = opt_.default_max_tokens > 0 ? json(opt_.default_max_tokens)
@@ -573,6 +575,52 @@ HttpResponse Server::handle_reset_prefix_cache(const HttpRequest& req) {
 
     json o;
     o["entries_dropped"] = n;
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(o));
+}
+
+HttpResponse Server::handle_max_in_flight(const HttpRequest& req) {
+    if (!deps_.sched)
+        return error_response(err_not_implemented("the server has no engine attached"), req.peer);
+    if (opt_.api_key.empty() && !local_operator(req))
+        return error_response(
+            err_forbidden("without --api-key, /admin/max-in-flight runs only from a loopback "
+                          "client naming this machine; start the server with --api-key to run "
+                          "it from elsewhere"),
+            req.peer);
+
+    bool over = false, deep = false;
+    const json body = parse_json_bounded(req.body, 0, &over, &deep);
+    if (over || deep || body.is_discarded() || !body.is_object() ||
+        !body.contains("max_in_flight") || !body["max_in_flight"].is_number_integer()) {
+        return error_response(
+            err_bad("max_in_flight", "body must be a JSON object with an integer `max_in_flight`"),
+            req.peer);
+    }
+    const int64_t want = body["max_in_flight"].get<int64_t>();
+    if (want < 1 || want > opt_.max_seqs) {
+        return error_response(
+            err_bad("max_in_flight",
+                    fmt("max_in_flight must be between 1 and max_num_seqs (%lld)",
+                        (long long)opt_.max_seqs)),
+            req.peer);
+    }
+    const int rc = deps_.sched->set_max_in_flight(want);
+    if (rc == RAD_E_UNSUPPORTED)
+        return error_response(err_not_implemented("this scheduler does not support max_in_flight"), req.peer);
+    if (rc < 0)
+        return error_response(
+            err_bad("max_in_flight",
+                    fmt("max_in_flight must be between 1 and max_num_seqs (%lld)",
+                        (long long)opt_.max_seqs)),
+            req.peer);
+
+    const SchedMetrics sm = deps_.sched->metrics();
+    json o;
+    o["max_in_flight"] = want;
+    o["max_num_seqs"]  = opt_.max_seqs;
+    o["running"]       = sm.running;
+    o["waiting"]       = sm.waiting;
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(o));
 }

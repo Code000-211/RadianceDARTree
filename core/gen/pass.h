@@ -37,10 +37,16 @@ struct IPassDriver {
     virtual int  done() = 0;
     /* Fail every request queued or in flight, and refuse new ones. */
     virtual void shutdown(const char* why, int status) = 0;
+    /* Sticky fatal status set when staging/upload fails inside next(), so gen_loop() stops
+     * instead of treating nullptr as idle and retrying forever. */
+    virtual int  fatal_status() const { return fatal_; }
 
     /* For /health, /stats and the dashboard. */
     virtual int64_t queued() const = 0;
     virtual int64_t running() const = 0;
+
+protected:
+    int fatal_ = RAD_OK;
 };
 
 }  /* namespace gen */

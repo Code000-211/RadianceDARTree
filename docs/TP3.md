@@ -56,8 +56,22 @@ its weights pool, up to all of its weights resident.
 - The condition is the cost, not the world: a rank is re-split only when its cache costs less per
   token than the most expensive rank's, which at TP2 and TP4 no rank does. A rank that qualifies
   but keeps the common split gives the reason on its `kv: rank N's cache costs ...` line.
-- The pinned host pool is not re-split: every rank allocates its whole share of `host-pool-mib`, and a
-  re-split rank whose weights all fit on the card logs that its pinned host pool holds no weights.
+- A rank whose activation arena is smaller than the dearest rank's (an attention-zero rank plans no
+  attention buffers) was charged the larger one by the common split; the difference goes to its
+  weights pool too, up to all of its weights resident (`arena: rank N's activation arena is ...`).
+- The pinned host pool is then re-split by each rank's overflow (`host pool: re-split by per-rank
+  overflow (...)`): a rank whose weights all fit gets none, and the others get what their weights
+  pools leave off the card, out of the model's whole `host-pool-mib`.
+- The prefill stager's ring is sized per rank (`VramBudget::stage_per_rank`). The common split's
+  expert floor is the dearest rank's against an even share of the host pool, which the re-split
+  above then replaces, so a common ring would be refused on every rank, and a rank holding every
+  expert would be charged one it never fills. Each rank instead sizes its ring against its own final
+  weights pool (`vram_budget_rank_stage`): none when every expert is on the card; otherwise two
+  buffers of one layer's share of the experts it leaves off, paid from its expert residency, whose
+  experts join its host-pool overflow while the model's pool has room for them after every rank's
+  overflow. Each rank logs `prefill ring: rank N ...`, and the decision receipt has a `prefill
+  staging` row. As in an even world the ring sits at the top of the arena and is lent back to the
+  slab at decode. TP2 and TP4 with equal ranks keep the common ring.
 
 The log line on the third rank:
 

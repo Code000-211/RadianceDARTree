@@ -1,0 +1,76 @@
+{%- macro ernie_content(c) -%}
+{%- if c is string -%}
+{{- c -}}
+{%- elif c is iterable -%}
+{%- for item in c -%}
+{%- if item is mapping and item.type == 'text' and item.text is defined -%}
+{{- item.text -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+{{- '<|ERNIE_MASK|><|ernie:im_start|>system\n' -}}
+{%- if messages and messages[0].role == 'system' -%}
+{{- '<ernie:system_setting>\n' + ernie_content(messages[0].content) + '\n</ernie:system_setting>\n' -}}
+{%- endif -%}
+{%- set thinking_off = (enable_thinking is defined and not enable_thinking) -%}
+{{- '<ernie:global_setting>' -}}
+{%- if not thinking_off -%}
+{%- set effort = reasoning_effort if (reasoning_effort is defined and reasoning_effort) else 'high' -%}
+{{- '\nreasoning_effort=' + effort -}}
+{%- endif -%}
+{%- if tools and not (parallel_tool_calls is defined and (parallel_tool_calls == false or parallel_tool_calls == 'false')) -%}
+{{- '\nparallel_tool_calls=True' -}}
+{%- endif -%}
+{{- '\n</ernie:global_setting>' -}}
+{%- if tools -%}
+{{- '\n<ernie:tool_list>\n' + (tools | tojson(ensure_ascii=False)) + '\n</ernie:tool_list>' -}}
+{%- endif -%}
+{{- '<|ernie:im_end|>\n' -}}
+{%- for m in messages -%}
+{%- if m.role == 'user' or (m.role == 'system' and not loop.first) -%}
+{{- '<|ernie:im_start|>' + m.role + '\n' + ernie_content(m.content) + '<|ernie:im_end|>\n' -}}
+{%- elif m.role == 'assistant' -%}
+{%- set raw_c = ernie_content(m.content) -%}
+{%- set reason = m.thoughts if (m.thoughts is defined and m.thoughts is string) else (m.reasoning_content if (m.reasoning_content is defined and m.reasoning_content is string) else '') -%}
+{%- set body = raw_c -%}
+{%- if not reason and '</ernie:think>' in raw_c -%}
+{%- set parts = raw_c.split('</ernie:think>') -%}
+{%- set first = parts[0] -%}
+{%- set reason = first.split('<ernie:think>')[-1] if '<ernie:think>' in first else first -%}
+{%- set body = parts[-1] -%}
+{%- endif -%}
+{{- '<|ernie:im_start|>assistant\n<ernie:think>' -}}
+{%- if not thinking_off and reason | trim -%}
+{{- reason -}}
+{%- endif -%}
+{{- '</ernie:think>' + body -}}
+{%- if m.tool_calls -%}
+{{- '<ernie:tool_call>\n' -}}
+{%- for tc in m.tool_calls -%}
+{%- set fn = tc.function if tc.function is defined else tc -%}
+{{- '<invoke name="' + fn.name + '">' -}}
+{%- if fn.arguments is mapping -%}
+{%- for k, v in fn.arguments.items() -%}
+{{- '<parameter name="' + k + '">' + (v if v is string else (v | tojson(ensure_ascii=False))) + '</parameter>' -}}
+{%- endfor -%}
+{%- endif -%}
+{{- '</invoke>\n' -}}
+{%- endfor -%}
+{{- '</ernie:tool_call>' -}}
+{%- endif -%}
+{{- '<|ernie:im_end|>\n' -}}
+{%- elif m.role == 'tool' -%}
+{%- if loop.first or messages[loop.index0 - 1].role != 'tool' -%}
+{{- '<|ernie:im_start|>tool' -}}
+{%- endif -%}
+{{- '\n<ernie:tool_output>' + ernie_content(m.content) + '</ernie:tool_output>' -}}
+{%- if loop.last or messages[loop.index0 + 1].role != 'tool' -%}
+{{- '<|ernie:im_end|>\n' -}}
+{%- endif -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|ernie:im_start|>assistant\n<ernie:think>' -}}
+{%- if thinking_off -%}{{- '</ernie:think>' -}}{%- endif -%}
+{%- endif -%}

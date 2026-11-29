@@ -19,8 +19,8 @@
 #      replay proves the installed tools serve from the out-of-tree home, so three cheap ops that
 #      every host library implements (a norm, the fp8 activation quantiser, a gated activation)
 #      are enough;
-#   5. with HIP_COMPILER given, the device libraries the tree built (libr4d, and exl3r4d and
-#      plugin/exl3i on a gfx1201 build) are built out of tree too, for HIP_TARGETS and at the
+#   5. with HIP_COMPILER given, the device libraries the tree built (libr4d, and plugin/exl3i on a
+#      gfx1201 build) are built out of tree too, for HIP_TARGETS and at the
 #      tree's RAD_HIP_VOPD_REPEATABLE (VOPD_REPEATABLE, default OFF; on LLVM 24 it decides whether
 #      VOPD pairs, so it changes the code), and compile to the tree's device code. A replay of a
 #      device library needs a card, and this test must not touch one a server is using; the same
@@ -62,15 +62,15 @@ dirs="libref libquant"
 [ -d "$S/libavx" ] && [ -f "$B/radiance_home/kernels/libavx.so" ] && dirs="$dirs libavx"
 # The device libraries: built out of tree only with the tree's HIP compiler, and left out of every
 # comparison below without it. Each declares the family it serves, so a tree built for one family
-# produces one of them: libr3d returns without a target when RAD_GPU_TARGETS holds no gfx11, exl3r4d
-# and plugin/exl3i without a gfx1201, and the checks below compare the two builds of the same list,
+# produces one of them: libr3d returns without a target when RAD_GPU_TARGETS holds no gfx11,
+# plugin/exl3i without a gfx12, and the checks below compare the two builds of the same list,
 # not a fixed list.
 # A device library by name; dir_of gives its directory under the source and build trees.
 dir_of() {
-  case "$1" in exl3r4d) echo exl3/kernels/exl3r4d ;; exl3i) echo plugin/exl3i ;; *) echo "$1" ;; esac
+  case "$1" in exl3i) echo plugin/exl3i ;; *) echo "$1" ;; esac
 }
 devlibs=""
-for d in libr4d libr3d exl3r4d exl3i; do
+for d in libr4d libr3d libhalo exl3i; do
   [ -f "$S/$(dir_of $d)/CMakeLists.txt" ] && [ -f "$B/radiance_home/kernels/$d.so" ] && devlibs="$devlibs $d"
 done
 devdirs=""
@@ -84,10 +84,6 @@ in_tree_home() {   # in_tree_home NAME -- the tree's build made plugin NAME, of 
 }
 
 small=""
-# radiance-exl3's host plugins (exl3/): the reference kernels and the quantiser.
-for d in exl3/kernels/exl3ref exl3/quantizers/exl3; do
-  [ -f "$S/$d/CMakeLists.txt" ] && dirs="$dirs $d"
-done
 for d in "$S"/arch/*/ "$S"/plugin/*/; do
   [ -f "$d/CMakeLists.txt" ] || continue
   # A plugin under plugin/ that the tree's build does not make (a source drop, built by hand) is

@@ -974,17 +974,29 @@ void Ctx::dump_profile() const {
  * path. */
 int Ctx::lane_init() {
     if (lane1_) return RAD_OK;
+    auto rollback = [&](int rc) -> int {
+        for (int i = 0; i < 2; ++i) {
+            if (lane_ev_[i]) { rad_event_destroy(lane_ev_[i]); lane_ev_[i] = nullptr; }
+        }
+        if (lane1_ && own_lane1_) rad_stream_destroy(lane1_);
+        lane1_ = nullptr;
+        own_lane1_ = false;
+        return rc;
+    };
     RAD_TRY(rad_dev_set(device_));
     RAD_TRY(rad_stream_create(&lane1_, 0));
     own_lane1_ = true;
     /* Local scope: a lane join only orders this card's two queues. */
-    for (int i = 0; i < 2; ++i)
-        if (!lane_ev_[i]) RAD_TRY(rad_event_create_local(&lane_ev_[i]));
+    for (int i = 0; i < 2; ++i) {
+        if (!lane_ev_[i]) {
+            if (const int rc = rad_event_create_local(&lane_ev_[i]); rc < 0) return rollback(rc);
+        }
+    }
     /* A new lane starts behind everything lane 0 has issued. Its first use is mid-step, where a
      * preceding rad_lane_join(0, 1) found no lane 1 and did nothing, so without this the first op
      * on the new stream could read lane 0's output before it is written. */
-    RAD_TRY(rad_event_record(lane_ev_[0], stream_));
-    RAD_TRY(rad_event_wait(lane1_, lane_ev_[0]));
+    if (const int rc = rad_event_record(lane_ev_[0], stream_); rc < 0) return rollback(rc);
+    if (const int rc = rad_event_wait(lane1_, lane_ev_[0]); rc < 0) return rollback(rc);
     return RAD_OK;
 }
 
@@ -1021,7 +1033,7 @@ int Ctx::lane_join(int from, int to) {
  * never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
  * `vl_mask`: an image span is never recorded.
  */
-static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 504,
+static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 544,
               "RadBatch changed: check that Ctx::pass_key reads every new field a pass depends on");
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
@@ -1031,6 +1043,7 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
      * issue the scatter only when they have some (and the second attention over a run read both
      * ways, n_bidi, only on such a pass). */
     if (b->enc || b->n_mm_rows > 0 || b->n_bidi > 0 || b->vl_mask) return 0;
+    /* Auxiliary vision planes are consumed only with media rows, excluded above. */
     /* A plugin with no pass-key callback cannot key a launch that splits its KV by the live
      * context, so a prefill or mixed pass of a program holding such a launcher is not recorded.
      * Its decode, verify and draft passes are: their launches get the keyed context bound in

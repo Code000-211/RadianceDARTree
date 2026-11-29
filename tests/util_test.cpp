@@ -26,6 +26,7 @@
 #include <mutex>
 #include <unistd.h>
 #include <string>
+#include <fstream>
 #include <thread>
 #include <vector>
 
@@ -603,6 +604,25 @@ TEST(concurrent_callers_share_the_row_pool) {
             seen.push_back(std::this_thread::get_id());
     });
     CHECK(seen.size() > 1);
+}
+
+TEST(read_text_file_enforces_cap_and_log_sanitize_strips_control_bytes) {
+    const std::string p = radtest::tmp_path("read_cap.txt");
+    {
+        std::ofstream f(p, std::ios::binary);
+        f << "hello!";
+    }
+    std::string out;
+    CHECK_EQ(read_text_file(p, out, 6), RAD_OK);
+    CHECK_EQ(out, std::string("hello!"));
+    out.clear();
+    CHECK_EQ(read_text_file(p, out, 5), RAD_E_FORMAT);
+    CHECK(out.empty());
+    CHECK_EQ(read_text_file(p + ".missing", out, 64), RAD_E_IO);
+
+    /* log_sanitize keeps printable ASCII, UTF-8, and tabs; replaces control/DEL with '?'. */
+    const std::string raw = std::string("ok\tcaf\xc3\xa9\n\r\x1b") + std::string(1, '\0') + "\x7f";
+    CHECK_EQ(log_sanitize(raw), std::string("ok\tcaf\xc3\xa9?????"));
 }
 
 RAD_TEST_MAIN()

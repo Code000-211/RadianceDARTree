@@ -645,20 +645,28 @@ int TierExec::report_pass(std::vector<TierJob>& jobs, const std::vector<char>& o
                           uint64_t now_ns) {
     if (!enabled_ || !leader_) return RAD_OK;
     bool quiet = false;
+    int qst = RAD_OK;
     for (size_t i = 0; i < jobs.size(); ++i) {
         TierJob& j = jobs[i];
         const bool good = i < ok.size() && ok[i];
         /* A failed promotion releases the leader's blocks once nothing queued against them can
-         * still land; after report() nothing names them again. */
+         * still land; after report() nothing names them again. If quiesce() fails, leave the
+         * blocks unreleased (in-flight DMAs may still target them) but still report every job so
+         * no record stays stuck pending in IdleTiers. */
         if (j.kind == TierJob::Kind::ToDevice && !good) {
-            if (!quiet) { RAD_TRY(quiesce()); quiet = true; }
-            for (size_t k = 0; k < gi_.size() && k < j.blocks.size(); ++k)
-                if (j.blocks[k] >= 0) kv_->release_block(gi_[k].g, j.blocks[k]);
-            j.blocks.clear();
+            if (!quiet && qst == RAD_OK) {
+                qst = quiesce();
+                if (qst == RAD_OK) quiet = true;
+            }
+            if (quiet) {
+                for (size_t k = 0; k < gi_.size() && k < j.blocks.size(); ++k)
+                    if (j.blocks[k] >= 0) kv_->release_block(gi_[k].g, j.blocks[k]);
+                j.blocks.clear();
+            }
         }
-        tiers_->report(j, good, now_ns);
+        tiers_->report(j, qst == RAD_OK && good, now_ns);
     }
-    return RAD_OK;
+    return qst;
 }
 
 bool TierExec::plan_promote(const BlockHash& key, TierJob* out) {

@@ -254,6 +254,7 @@ Json Json::parse_container(std::string_view text, bool* over, bool* deep) {
     Json j = parse_bounded(text, kContainerBudget, kContainerDepth, &o, &d);
     if (over) *over = o;
     if (deep) *deep = d;
+    if (o || d) return Json(value_t::discarded);
     return j;
 }
 

@@ -1,0 +1,34 @@
+# ERNIE-5.5-Flash-Preview (baidu, the MXFP4 + FP8 release) as stored: arch/ernie55.
+#
+#   rad-convert /srv/models/baidu/ERNIE-5.5-Flash-Preview -o ernie55-native.rad \
+#       --recipe data/recipes/ernie55-native.recipe
+#
+# Unmatched weights keep their stored encoding: the routed experts' MXFP4 codes and E8M0 scales
+# (W4A8, as Baidu trained them), and every block-FP8 linear, whose 128 x 128 scales are all exact
+# powers of two and so are stored as bf16 without rounding.
+#
+# Two weights change form, both exactly: an E4M3 code times a power-of-two scale is a bf16 value.
+#   - The rope rows [512, 576) of each DSA layer's kv_a_proj (a 64-row piece no FP8 GEMM row
+#     serves: their N must be a multiple of 128).
+#   - Each DSA layer's kv_b_proj, which mla_project absorbs and expands with in bf16.
+#
+# Inert on purpose: rad-convert's "read by no declared weight" warning names 13 release tensors
+# that no default serving path reads, so they are not written. Any other name on that line is news.
+#   - model.mtp.confidence_head.projection.weight: the DSpark drafter's confidence head, built
+#     by vLLM-ERNIE only under enable_confidence_head (default off, unset in config.json).
+#   - indexer.linear_gate.weight and indexer.flashindexer_bias of the six DSA layers 7, 14, 21,
+#     28, 35 and 42 (flashindexer/flashindexer.safetensors): vLLM-ERNIE's opt-in flashindexer,
+#     read only under enable_flashindexer (default off, unset in config.json).
+# A container converted without the drafter (--max-spec 0) leaves every other model.mtp.* tensor
+# unread as well.
+*attn_kv_a_rope.weight             cast dtype=bf16
+*attn_kv_b.weight                   cast dtype=bf16
+*.hc_attn.fn                        cast dtype=f32
+*.hc_ffn.fn                         cast dtype=f32
+output_hc.fn                        cast dtype=f32
+#
+# The bundled DSpark drafter (model.mtp.*, declared when the serve drafts): its stages' hc fns
+# match the rules above; markov_w1, stored [256, V], is transposed at convert (a derived weight is
+# stored by a rule), as is the drafter's own hc_head fn.
+dspark.output_hc.fn                 cast dtype=f32
+dspark.markov_w1                    cast dtype=bf16

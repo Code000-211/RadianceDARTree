@@ -80,12 +80,28 @@ static inline void fwht_row(float* v, int64_t n, int64_t g) {
 }
 
 /* ================================================================== the fp8 group
- * out[k0, k1) = v[k0, k1) / scale, clamped to +-top, with scale = amax / top (1 for an all-zero
- * group): `top` 448 is E4M3's finite range, 127 int8's. */
+ * The UE8M0 scale libref's ue8m0_ceil takes (libref/ref_common.h): `raw` rounded UP to a power of
+ * two by its bits, from FLT_MIN to 2^127, E8M0's finite range. */
+static inline float ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &raw, 4);
+    uint32_t e = (bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u);
+    if (e > 0x7f000000u) e = 0x7f000000u;
+    float sc = 1.0f;
+    std::memcpy(&sc, &e, 4);
+    return sc;
+}
+
+/* out[k0, k1) = v[k0, k1) / scale, clamped to +-top, with scale = amax / top (1 for an all-zero
+ * group), rounded up to a power of two when `ue8m0`: `top` 448 is E4M3's finite range, 127
+ * int8's. */
 static inline void fp8_group(const float* v, float* out, int64_t k0, int64_t k1, float* scale_out,
-                             float top = 448.0f) {
+                             float top = 448.0f, bool ue8m0 = false) {
     const float amax = row_amax(v + k0, k1 - k0);
-    const float sc = amax > 0.0f ? amax * (1.0f / top) : 1.0f;
+    const float sc = amax > 0.0f
+        ? (ue8m0 ? ue8m0_ceil(amax * (1.0f / top)) : amax * (1.0f / top))
+        : 1.0f;
     const float inv = 1.0f / sc;
     const vf vi = vf_set1(inv), hi = vf_set1(top), lo = vf_set1(-top);
     int64_t i = k0;

@@ -311,9 +311,8 @@ void HeatEngine::set_place(int32_t unit) {
      * candidate to leave the card: it ranks as off-device only, so a promotion can still target
      * it but a demotion cannot. */
     rank_as_[p] = busy_[u] ? 0u
-        : (!movable_[u] && !evictable_[u]) ? 0u
-        : (pinned_[u] && vram) ? 0u
-        : vram ? 2u : 1u;
+        : vram ? ((!movable_[u] && !evictable_[u]) || pinned_[u] ? 0u : 2u)
+        : (movable_[u] ? 1u : 0u);
     routed_as_[p] = vram ? 2u : 1u;
     miss_bytes_[p] = vram ? 0 : bytes_[u];
 }

@@ -18,7 +18,7 @@
 namespace {
 struct ProjectMeta {
     long xr, xh, wp, yr, yh;
-    int rows, heads;
+    int rows, heads, w_stride, w_offset;
 };
 /* Absorption streams adjacent latent columns; expansion reduces a contiguous weight row. R rows
  * a thread (absorb) or a wave (expand): each weight element is loaded once for R rows. Every row's
@@ -37,7 +37,7 @@ __global__ void project_absorb_rows(const uint16_t* x, const uint16_t* w, uint16
 #pragma unroll
     for (int r = 0; r < R; ++r) sum[r] = 0;
     for (int j = 0; j < HD; ++j) {
-        const float wv = bf16_to_f32(w[((long)head * 2 * HD + j) * m.wp + col]);
+        const float wv = bf16_to_f32(w[((long)head * m.w_stride + m.w_offset + j) * m.wp + col]);
 #pragma unroll
         for (int r = 0; r < R; ++r) sum[r] = fmaf(bf16_to_f32(xr[r][j]), wv, sum[r]);
     }
@@ -53,7 +53,7 @@ __global__ void project_expand_rows(const uint16_t* x, const uint16_t* w, uint16
     const uint16_t* xr[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) xr[r] = x + (long)min(r0 + r, m.rows - 1) * m.xr + head * m.xh;
-    const uint16_t* const wr = w + ((long)head * 2 * HD + HD + col) * m.wp;
+    const uint16_t* const wr = w + ((long)head * m.w_stride + m.w_offset + col) * m.wp;
     float sum[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) sum[r] = 0;
@@ -79,6 +79,8 @@ int project_body(const RadArgs* a, RadStream stream) {
     const bool absorb = mode && !std::strcmp(mode, "absorb"),
                expand = mode && !std::strcmp(mode, "expand");
     const long h = r4d_geti_or(a, "heads", 0), hd = r4d_geti_or(a, "head_dim", 0);
+    const long ws = r4d_geti_or(a, "w_stride", 2 * hd),
+               wo = r4d_geti_or(a, "w_offset", expand ? hd : 0);
     auto heads_view = [&](RadTensor& t, long width) {
         if (h > 0 && t.rank == 2 && t.shape[1] == h * width) {
             t.rank = 3;
@@ -92,17 +94,17 @@ int project_body(const RadArgs* a, RadStream stream) {
     heads_view(y, absorb ? 512 : hd);
     if (x.dtype != RAD_BF16 || w.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
     if (!x.data || !w.data || !y.data) return RAD_E_INVAL;
-    if ((!absorb && !expand) || h < 1 || h > 64 || (hd != 128 && hd != 256) ||
-        r4d_geti_or(a, "latent_dim", 0) != 512 || x.rank != 3 || w.rank != 2 || y.rank != 3 ||
-        x.shape[0] < 1 || x.shape[0] > 65535 || x.shape[1] != h ||
-        x.shape[2] != (absorb ? hd : 512) || w.shape[0] != h * 2 * hd || w.shape[1] != 512 ||
-        y.shape[0] != x.shape[0] || y.shape[1] != h || y.shape[2] != (absorb ? 512 : hd) ||
-        x.stride[2] != 1 || w.stride[1] != 1 || y.stride[2] != 1 || x.stride[1] < x.shape[2] ||
-        x.stride[0] < h * x.stride[1] || w.stride[0] < 512 || y.stride[1] < y.shape[2] ||
-        y.stride[0] < h * y.stride[1])
+    if ((!absorb && !expand) || h < 1 || h > 64 || (hd != 128 && hd != 192 && hd != 256) ||
+        r4d_geti_or(a, "latent_dim", 0) != 512 || ws < hd || wo < 0 || wo + hd > ws ||
+        x.rank != 3 || w.rank != 2 || y.rank != 3 || x.shape[0] < 1 || x.shape[0] > 65535 ||
+        x.shape[1] != h || x.shape[2] != (absorb ? hd : 512) || w.shape[0] != h * ws ||
+        w.shape[1] != 512 || y.shape[0] != x.shape[0] || y.shape[1] != h ||
+        y.shape[2] != (absorb ? 512 : hd) || x.stride[2] != 1 || w.stride[1] != 1 ||
+        y.stride[2] != 1 || x.stride[1] < x.shape[2] || x.stride[0] < h * x.stride[1] ||
+        w.stride[0] < 512 || y.stride[1] < y.shape[2] || y.stride[0] < h * y.stride[1])
         return RAD_E_SHAPE;
-    const ProjectMeta m{ x.stride[0], x.stride[1],     w.stride[0], y.stride[0],
-                         y.stride[1], (int)x.shape[0], (int)h };
+    const ProjectMeta m{ x.stride[0], x.stride[1], w.stride[0], y.stride[0], y.stride[1],
+                         (int)x.shape[0], (int)h, (int)ws, (int)wo };
     const auto* xp = (const uint16_t*)x.data;
     const auto* wp = (const uint16_t*)w.data;
     auto* yp = (uint16_t*)y.data;
@@ -120,6 +122,7 @@ int project_body(const RadArgs* a, RadStream stream) {
 #define MLA_PROJECT_ROWS(RR)                                                                       \
     do {                                                                                           \
         if (hd == 128) MLA_PROJECT_HD(RR, 128);                                                    \
+        if (hd == 192) MLA_PROJECT_HD(RR, 192);                                                    \
         MLA_PROJECT_HD(RR, 256);                                                                   \
     } while (0)
     if (R == 8) MLA_PROJECT_ROWS(8);
@@ -489,11 +492,16 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
         /* The scan and the causal span are the decode row's (attend_paged above): the row's
          * live tokens are the used span through its own query position. */
         const int at = t0 + tid;
-        int s = 0;
-        while (s + 1 < m.seqs && cu[s + 1] <= at) ++s;
-        const int qlen = cu[s + 1] - cu[s];
-        live[tid] = min(max(used[s] - qlen + (at - cu[s]) + 1, 0), m.blocks * m.bs);
-        seq_of[tid] = s;
+        if (at < m.rows) {
+            int s = 0;
+            while (s + 1 < m.seqs && cu[s + 1] <= at) ++s;
+            const int qlen = cu[s + 1] - cu[s];
+            live[tid] = min(max(used[s] - qlen + (at - cu[s]) + 1, 0), m.blocks * m.bs);
+            seq_of[tid] = s;
+        } else {
+            live[tid] = 0;
+            seq_of[tid] = -1;
+        }
     }
     v8f value[8];
 #pragma unroll
@@ -502,6 +510,7 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
     if (!tid) {
         passes = 0;
         for (int r = 0; r < 16; ++r) {
+            if (seq_of[r] < 0) continue;
             int seen = 0;
             for (int p = 0; p < passes; ++p) seen |= pass_seq[p] == seq_of[r];
             if (!seen) pass_seq[passes++] = seq_of[r];
@@ -517,7 +526,10 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
             /* The table slot each token names; an absent page reads as zero and scores minus
              * infinity, as the decode row skips it. */
             if (tid < 16) {
-                const int token = base + tid, page = bt[(long)s * m.bp + (token / m.bs) * m.bc];
+                const int token = base + tid, blk = token / m.bs;
+                const int page = token < span && blk < m.blocks
+                                     ? bt[(long)s * m.bp + (long)blk * m.bc]
+                                     : -1;
                 source[tid] = page >= 0 && page < m.pages
                                   ? (long)page * m.kp + (token % m.bs) * m.kt
                                   : -1;

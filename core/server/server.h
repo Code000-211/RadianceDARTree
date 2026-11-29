@@ -441,6 +441,7 @@ private:
     /* A video model's capabilities (videos.cpp). */
     static void video_caps(json& caps, const IVideoGen* gen);
     HttpResponse handle_reset_prefix_cache(const HttpRequest& req);
+    HttpResponse handle_max_in_flight(const HttpRequest& req);
 
     /* ------------------------------------------------------------------ dashboard.cpp */
     HttpResponse handle_dashboard(const HttpRequest& req);

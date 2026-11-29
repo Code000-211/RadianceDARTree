@@ -257,6 +257,17 @@ void speculative(Fn fn, const Stream& st, const char* what) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s libr4d.so [prefix]\n", argv[0]); return 77; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) { std::printf("no card visible: skipped\n"); return 77; }
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
+        if (std::strstr(argv[1], "libhalo") && !std::strstr(prop.gcnArchName, "gfx1151")) {
+            std::printf("card %s is not gfx1151: skipped\n", prop.gcnArchName); return 77;
+        }
+        if (std::strstr(argv[1], "libr4d") && std::strncmp(prop.gcnArchName, "gfx12", 5) != 0) {
+            std::printf("card %s is not gfx12: skipped\n", prop.gcnArchName); return 77;
+        }
+    }
     const std::string pfx = argc > 2 ? argv[2] : "r4d";
     void* h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!h) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }

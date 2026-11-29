@@ -33,6 +33,18 @@ inline int64_t kv_context_blocks(int64_t block_size, int64_t max_ctx, int64_t ma
     return seqs * ((ctx + block_size - 1) / block_size);
 }
 
+/* The streamed group's block-id space: its context (kv_context_blocks), or `host_tokens` in whole
+ * blocks when that is smaller (--kv-host-tokens). The budget is shared by every sequence, so the
+ * host mirror, the residency maps, the stage and the dense-read floor beside it are sized for the
+ * tokens the server keeps, not for every sequence at full length. 0 is no budget: the context. */
+inline int64_t kvstream_id_blocks(int64_t block_size, int64_t max_ctx, int64_t max_seqs,
+                                  int64_t host_tokens) {
+    const int64_t ctx = kv_context_blocks(block_size, max_ctx, max_seqs);
+    if (host_tokens <= 0 || block_size <= 0) return ctx;
+    const int64_t budget = (host_tokens + block_size - 1) / block_size;
+    return budget < ctx ? budget : ctx;
+}
+
 /* The group's one allocation: max(ring, stage) for `slots` resident blocks of `context_blocks`.
  * `slots >= context_blocks` is a group that does not stream: `slots` blocks of every layer. The
  * one-argument form is the carved plan's. A stateful group is its states. */
@@ -58,8 +70,10 @@ struct KVStreamRing {
     int64_t raised_blocks = 0; /* the depth a floor raised the flag to; 0 when not raised */
     int64_t floor_blocks = 0;  /* kStreamFloorTokens in blocks, at most the context */
     bool by_union = false;     /* the raise was the decode-step bound, not kStreamFloorTokens */
-    int64_t ctx_blocks  = 0;   /* max_seqs x ceil(ctx / block_size): the group's context */
-    /* A ring that covers the context does not stream: the group keeps the resident path, with no
+    /* The group's id space: max_seqs x ceil(ctx / block_size), or --kv-host-tokens in blocks when
+     * that is smaller (kvstream_id_blocks). */
+    int64_t ctx_blocks  = 0;
+    /* A ring that covers the id space does not stream: the group keeps the resident path, with no
      * mirror, maps, stage or resolve, and a null RadKVStream. */
     bool streams() const { return ring_blocks > 0 && ring_blocks < ctx_blocks; }
 };
@@ -111,6 +125,11 @@ void kvstream_ring(const Config& cfg, int64_t ctx, int64_t block_size, int64_t s
  * can be demoted to it. Returns the MiB turned off, 0 when nothing changed. Call after
  * kvstream_cap_probe, before anything is sized from --prefix-cache-mib. */
 int64_t kvstream_prefix_host_off(Config& cfg);
+
+/* Refuse --kv-host-tokens under one `ctx`-token conversation plus one step of
+ * --max-num-batched-tokens: the budget every sequence shares must hold the longest one beside a
+ * step of another. RAD_OK when the budget or --kv-resident is off. */
+int kvstream_host_tokens_check(const Config& cfg, int64_t ctx);
 
 /* Teach the budget probe the streamed plan (the ring from --kv-resident, the stage from the
  * context) before probe.ceiling(ctx), and set `cfg.kv_streams` when a group streams. A model with

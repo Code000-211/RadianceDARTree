@@ -567,7 +567,7 @@ HttpResponse Server::stream_speech(std::shared_ptr<gen::AudioTicket> ticket,
         return true;
     };
     res.on_close = [this, ticket, st](bool ok) {
-        if (!ok) ticket->cancel.store(true);
+        if (!ok || !st->finished) ticket->cancel.store(true);
         if (!st->released) { st->released = true; release(1); }
     };
     metrics_.observe_http(200);

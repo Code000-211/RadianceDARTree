@@ -493,6 +493,7 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
                 release_job](std::string& out) -> bool {
         out.clear();
         if (job->done_sent) return false;
+        if (self->stopping_.load()) return false;
         if (peer_closed && peer_closed()) return false;
         auto delta = [&](const std::string& d) {
             if (d.empty()) return;

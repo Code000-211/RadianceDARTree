@@ -858,8 +858,9 @@ int VideoDriver::upload() {
     for (size_t r = 0; r < ranks_.size(); ++r)
         for (int g = 0; g < R_N; ++g) {
             if (reg_[g].used <= 0) continue;
-            RAD_TRY(rad_memcpy_async((char*)dev_[r] + reg_[g].off, host_ + reg_[g].off,
-                                     reg_[g].used, ranks_[r].stream));
+            const int st = rad_memcpy_async((char*)dev_[r] + reg_[g].off, host_ + reg_[g].off,
+                                            reg_[g].used, ranks_[r].stream);
+            if (st < 0) { fatal_ = st; return st; }
         }
     return RAD_OK;
 }

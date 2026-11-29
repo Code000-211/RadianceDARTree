@@ -227,6 +227,71 @@ extern "C" int r4d_rad_layout_i8_block(const RadParam* p, int n_p, int operand,
     return i8_enc_layout(p, n_p, operand, enc, sel, pl, n, out);
 }
 
+namespace {
+enum { R4D_FP8_BLOCK = R4D_I8_GROUP };
+
+bool fp8_block_enc(const RadEncoding* e) {
+    return r4d_enc::affine(e, RAD_F8E4M3, RAD_BF16, R4D_FP8_BLOCK, R4D_FP8_BLOCK);
+}
+
+int fp8_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                   const int* sel, const RadTensor* pl, int n, RadLayout* out) {
+    if (!out || !pl) return RAD_E_INVAL;
+    FGeom g;
+    const int rc = fgeom(p, n_p, &g);
+    if (rc != RAD_OK) return rc;
+    if (operand != FL_B && operand != FL_BSCALE) return RAD_E_UNSUPPORTED;
+    if (!fp8_block_enc(enc)) return RAD_E_DTYPE;
+    const long long sn = (g.N + R4D_FP8_BLOCK - 1) / R4D_FP8_BLOCK;
+    if (operand == FL_BSCALE) {
+        if (!r4d_enc::selects(enc, sel, n, "scale") || !r4d_enc::dims(pl[0], sn, g.sk))
+            return RAD_E_SHAPE;
+        return RAD_E_UNSUPPORTED;                      /* the checkpoint's own bf16 plane */
+    }
+    if (!r4d_enc::selects(enc, sel, n, "codes") || !r4d_enc::dims(pl[0], g.N, g.K))
+        return RAD_E_SHAPE;
+    if (g.K % R4D_SUPER_K || g.N % r4d_fp8::kFragRows) return RAD_E_SHAPE;
+    ffill(out, "r4d.fp8.w.frag64", RAD_F8E4M3, g.N, g.K, r4d_fp8::frag_bytes(g.N, g.K));
+    return RAD_OK;
+}
+}  /* namespace */
+
+extern "C" int r4d_rad_layout_fp8_block(const RadParam* p, int n_p, int operand,
+                                        const RadEncoding* enc, const int* sel,
+                                        const RadTensor* pl, int n, RadLayout* out) {
+    return fp8_enc_layout(p, n_p, operand, enc, sel, pl, n, out);
+}
+
+extern "C" int r4d_rad_relayout_fp8_block(const RadParam* p, int n_p, int operand,
+                                          const RadEncoding* enc, const int* sel,
+                                          const RadTensor* pl, int n, void* dst,
+                                          int64_t dst_bytes) {
+    RadLayout L;
+    const int rc = fp8_enc_layout(p, n_p, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    const uint8_t* s = (const uint8_t*)pl[0].data;
+    uint8_t* d = (uint8_t*)dst;
+    frag_walk(pl[0].shape[0], pl[0].shape[1],
+              [&](int64_t at, int64_t from) { std::memcpy(d + at, s + from, 8); });
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_unrelayout_fp8_block(const RadParam* p, int n_p, int operand,
+                                            const RadEncoding* enc, const int* sel,
+                                            const void* src, int64_t src_bytes,
+                                            const RadTensor* pl, int n) {
+    RadLayout L;
+    const int rc = fp8_enc_layout(p, n_p, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    const uint8_t* s = (const uint8_t*)src;
+    uint8_t* d = (uint8_t*)pl[0].data;
+    frag_walk(pl[0].shape[0], pl[0].shape[1],
+              [&](int64_t at, int64_t from) { std::memcpy(d + from, s + at, 8); });
+    return RAD_OK;
+}
+
 /* gemm_nt_q_multi's weights: operand 6 + 2 i is slice i's codes and 7 + 2 i its scale
  * (oGemmNtQMulti in r4d_rows.cpp), each in gemm_nt_q's stored form at that slice's N, so a
  * weight the single linear also reads is stored once. */

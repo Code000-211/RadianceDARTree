@@ -56,9 +56,17 @@ public:
     /* The window in whole blocks; at least one, since a pool that holds nothing cannot run. */
     int64_t resident_blocks(const KVGroupPlan& p) const;
 
-    /* Blocks the group's context addresses (kv_context_blocks). The block table is already pitched
-     * for them, whether the pool backs them or not. */
+    /* Blocks the group's ids run over (kvstream_id_blocks): its context, or the host token budget
+     * when that is smaller. A block table is pitched for one sequence's context whatever this is;
+     * the ids it names are below it. Also the dense-read floor of a streamed group's sibling
+     * (kvstream/carve.h), so both run out at the same token count. */
     int64_t context_blocks(const KVGroupPlan& p, int64_t max_ctx, int64_t max_seqs) const;
+
+    /* --kv-host-tokens: the tokens every sequence together keeps in the streamed groups' mirrors
+     * (and in the dense-read floor beside them); 0, the default, is every sequence at full length.
+     * Set by KVManager::plan_groups. */
+    void    set_host_tokens(int64_t tokens) { host_tokens_ = tokens > 0 ? tokens : 0; }
+    int64_t host_tokens() const { return host_tokens_; }
 
     void set_map(int32_t group, const Map& m);
     const Map* map(int32_t group) const;
@@ -96,6 +104,7 @@ public:
 
 private:
     std::vector<int64_t> resident_tokens_;   /* by group handle: its pool's depth in tokens */
+    int64_t              host_tokens_ = 0;   /* set_host_tokens(); 0 is no budget */
     std::vector<Map>     maps_;              /* set_map(), by group handle */
     std::atomic<uint64_t> misses_{0};        /* note_traffic() */
     std::atomic<uint64_t> bytes_in_{0};

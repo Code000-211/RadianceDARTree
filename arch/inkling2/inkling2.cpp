@@ -44,6 +44,7 @@
 #include <arch/rad_block_hc.h>
 #include <arch/rad_block_inkling2_tower.h>
 #include <arch/rad_inkling2_chat.h>
+#include <rad_prefill_split.h>
 
 #include "inkling2_dflash2.h"
 
@@ -109,6 +110,7 @@ struct Layer {
     rad_op op_mlp_mix = 0, op_mlp_norm = 0, op_mlp_norm_ctl = 0, op_router = 0, op_topk = 0;
     rad_op op_mlp_norm_q8 = 0, op_mlp_norm_ctl_q8 = 0, op_router_scatter = 0;
     rad_op op_scatter = 0, op_egu = 0, op_situ = 0, op_edn = 0, op_gather = 0;
+    bool scatter_inv = false, gather_inv = false;  /* the sort writes `inv` for the gather */
     rad_op op_push = 0, op_resid = 0, op_push_copy = 0, op_resid_copy = 0, op_attn_add = 0, op_mlp_add = 0;
     /* the control vector's projection on the stream at this layer's output (HcProject; hc 1,
      * because the stream here is a plain bf16 residual and not a gated one). Unsteered layers
@@ -175,6 +177,7 @@ struct Model {
     rad_buf b_att = 0, b_sig = 0, b_attg = 0, b_ao = 0, b_ax = 0;
     rad_buf b_mx = 0, b_cym = 0, b_fm = 0, b_rl = 0, b_ids = 0, b_wts = 0;
     rad_buf b_sorted = 0, b_eoff = 0, b_ecnt = 0, b_gu = 0, b_act = 0, b_dn = 0, b_mo = 0, b_zc = 0;
+    rad_buf b_inv = 0;
     rad_buf b_yo = 0, b_yn = 0, b_hout = 0, b_logits = 0;
     rad_buf b_q8 = 0, b_s8 = 0, b_aq = 0, b_as = 0;   /* an IQR expert's int8 input and product */
     /* an int8 trunk's rotated activation codes: the three projection inputs and the gated output */
@@ -757,6 +760,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_sorted = decl_b(b, nm.f("sorted"), RAD_I32, {T * m.K});
     m.b_eoff = decl_b(b, nm.f("eoff"), RAD_I32, {m.E + 1});
     m.b_ecnt = decl_b(b, nm.f("ecnt"), RAD_I32, {m.E});
+    /* the gather's slot table, written by the sort so the gather need not rebuild it */
+    if (rad_op_declared(b, "moe_scatter_inv") && rad_op_declared(b, "moe_gather_inv"))
+        m.b_inv = decl_b(b, nm.f("inv"), RAD_I32, {T * m.K});
     m.b_gu  = decl_b(b, nm.f("gu"), RAD_BF16, {T * m.K, 2 * m.FW});
     m.b_act = decl_b(b, nm.f("act"), RAD_BF16, {T * m.K, m.FW});
     /* an IQR expert's routed input and SiTU product: int8 codes with an f32 scale per 128 */
@@ -1455,9 +1461,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                                      RAD_F64("route_scale", m.route_scale),
                                                                      RAD_STR("dtype", "f32")),
                                         RAD_WEIGHTS(L.w_bias)), {m.b_rl}, {m.b_ids, m.b_wts});
-            L.op_scatter = rw(b, RAD_OP(b, "moe_scatter", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_expert", m.E),
-                                                                RAD_INT("top_k", m.K)), RAD_NOWEIGHTS),
-                              {m.b_ids}, {m.b_sorted, m.b_eoff, m.b_ecnt});
+            {
+                const RadParam ps[] = { RAD_RANGE("M", 1, T), RAD_INT("n_expert", m.E), RAD_INT("top_k", m.K) };
+                if (m.b_inv)
+                    L.op_scatter = try_op("moe_scatter_inv", ps, 3, nullptr, 0, {m.b_ids},
+                                          {m.b_sorted, m.b_eoff, m.b_ecnt, m.b_inv});
+                L.scatter_inv = L.op_scatter != 0;
+                if (!L.op_scatter)
+                    L.op_scatter = rw(b, rad_decl_op(b, "moe_scatter", ps, 3, nullptr, 0), {m.b_ids},
+                                      {m.b_sorted, m.b_eoff, m.b_ecnt});
+            }
             {
                 const int64_t T_rs = std::min<int64_t>(T, 1024 / m.K);
                 if (T_rs >= 1) {
@@ -1467,6 +1480,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     const rad_weight w[] = { L.w_bias };
                     L.op_router_scatter = try_op("router_sigmoid_topk_scatter", ps, 6, w, 1,
                                                  {m.b_rl}, {m.b_ids, m.b_wts, m.b_sorted, m.b_eoff, m.b_ecnt});
+                    if (L.op_router_scatter && L.scatter_inv) rad_op_writes(b, L.op_router_scatter, &m.b_inv, 1);
                 }
             }
             if (L.ex_form == kExpBf16) {
@@ -1547,10 +1561,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                   {m.b_aq, m.b_as, m.b_sorted, m.b_eoff}, {m.b_dn});
                 }
             }
-            L.op_gather = rw(b, RAD_OP(b, "moe_gather", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", m.H),
-                                                              RAD_INT("top_k", m.K), RAD_STR("dtype", "bf16"),
-                                                              RAD_STR("act", "none")), RAD_NOWEIGHTS),
-                             {m.b_dn, m.b_wts, m.b_sorted}, {m.b_mo});
+            {
+                const RadParam ps[] = { RAD_RANGE("M", 1, T), RAD_INT("n", m.H), RAD_INT("top_k", m.K),
+                                        RAD_STR("dtype", "bf16"), RAD_STR("act", "none") };
+                if (L.scatter_inv)
+                    L.op_gather = try_op("moe_gather_inv", ps, 5, nullptr, 0, {m.b_dn, m.b_wts, m.b_inv}, {m.b_mo});
+                L.gather_inv = L.op_gather != 0;
+                if (!L.op_gather)
+                    L.op_gather = rw(b, rad_decl_op(b, "moe_gather", ps, 5, nullptr, 0), {m.b_dn, m.b_wts, m.b_sorted},
+                                     {m.b_mo});
+            }
             L.op_ar_m = all_reduce(m.b_mo);
             if (g.world > 1 && (!L.op_ar_o || !L.op_ar_m)) return RAD_E_UNSUPPORTED;
             L.op_mlp_add = ew("add", T, m.H, {m.b_s, m.b_zc}, m.b_s);
@@ -2087,10 +2107,14 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
     if (L.op_router_scatter && T * m.K <= 1024) {
         RAD_ISSUE_N(c, L.op_router_scatter, T, brows(m.b_rl, T), RAD_W(L.w_bias),
                     brows(m.b_ids, T), brows(m.b_wts, T), RAD_B(m.b_sorted), RAD_B(m.b_eoff),
-                    RAD_B(m.b_ecnt), RAD_NONE, RAD_NONE);
+                    RAD_B(m.b_ecnt), RAD_NONE, L.scatter_inv ? RAD_B(m.b_inv) : RAD_NONE);
     } else {
         RAD_ISSUE_N(c, L.op_topk, T, brows(m.b_rl, T), RAD_W(L.w_bias), brows(m.b_ids, T), brows(m.b_wts, T));
-        RAD_ISSUE_N(c, L.op_scatter, T, brows(m.b_ids, T), RAD_B(m.b_sorted), RAD_B(m.b_eoff), RAD_B(m.b_ecnt));
+        if (L.scatter_inv)
+            RAD_ISSUE_N(c, L.op_scatter, T, brows(m.b_ids, T), RAD_B(m.b_sorted), RAD_B(m.b_eoff),
+                        RAD_B(m.b_ecnt), RAD_B(m.b_inv));
+        else
+            RAD_ISSUE_N(c, L.op_scatter, T, brows(m.b_ids, T), RAD_B(m.b_sorted), RAD_B(m.b_eoff), RAD_B(m.b_ecnt));
     }
     if (L.ex_form == kExpBf16) {
         RAD_ISSUE_N(c, L.op_egu, T, brows(m.b_fm, T), RAD_WTAB(L.w_egu[0], m.E), RAD_B(m.b_sorted),
@@ -2112,8 +2136,8 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
                     RAD_WTAB(L.w_edn[1], h), RAD_WTAB(L.w_edns[1], h), brows(m.b_dn, T * m.K));
     }
     calib_ffn(c, m, L, ip, T);
-    RAD_ISSUE_N(c, L.op_gather, T, brows(m.b_dn, T * m.K), RAD_B(m.b_wts), RAD_B(m.b_sorted), RAD_NONE,
-                RAD_NONE, brows(m.b_mo, T));
+    RAD_ISSUE_N(c, L.op_gather, T, brows(m.b_dn, T * m.K), RAD_B(m.b_wts),
+                RAD_B(L.gather_inv ? m.b_inv : m.b_sorted), RAD_NONE, RAD_NONE, brows(m.b_mo, T));
     if (L.op_ar_m) RAD_ISSUE_N(c, L.op_ar_m, T * m.H, brows(m.b_mo, T), RAD_NONE);
     if (L.op_mconv_add) {
         issue_sconv_add(c, batch, L.op_mconv_add, L.w_mconv, m.cv_m, a, m.b_mo, m.b_s, m.b_s);
@@ -2217,6 +2241,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
  * opening with <|message_model|> (arch/rad_inkling2_chat.h). */
 static const RadChatFormat* chat_format(const RadModelMeta*) { return inkling2_chat_format(); }
 
+/* rad_arch_pass_key. attn_paged_rel's rows declare RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT: off its
+ * WMMA prefill path the split count follows the live KV maximum, which the core's key does not hold,
+ * so without a key here no prefill or mixed pass is recorded. A decode, verify or draft pass issues
+ * every launch at the keyed context bound (rad_builder.h). A mixed pass is keyed when every attention
+ * launch takes the WMMA path, whose grid has no split (rad_rel_wmma_prefill): one launch a layer over
+ * all n_tok rows and n_seq sequences, and the launch's longest query is at least max_q_len. Its key
+ * repeats while a decoding sequence holds the longest context. A prefill pass is not keyed: the
+ * core's key holds the context bucket, which moves with nearly every chunk below 128K, so its
+ * recordings would rarely play and would push the decode tapes out. */
+static uint64_t pass_key(const RadBatch* b) {
+    if (!b || b->phase == RAD_PHASE_PREFILL) return 0;
+    if (b->phase != RAD_PHASE_MIXED) return 1;
+    return rad_rel_wmma_prefill(b->max_q_len, b->n_tok, b->n_seq);
+}
+
 /* The tower's merge factor (4 patches per merged row) and the DFlash2 drafter's fixed depth (one
  * proposal per mask row). */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
@@ -2252,4 +2291,7 @@ RAD_ARCH_PLUGIN(inkling2, "inkling2", "", "0.1.0",
                 "calibration), a DFlash2 drafter; tensor parallel")
 RAD_ARCH_CHAT_FORMAT(inkling2)
 RAD_ARCH_PROBE(inkling2)
+extern "C" uint64_t rad_arch_pass_key(RadCtx*, const RadBatch* batch, const int32_t*) {
+    return inkling2::pass_key(batch);
+}
 #endif

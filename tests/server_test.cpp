@@ -4181,6 +4181,20 @@ TEST(messages_carry_the_penalties_and_min_p_to_the_sampler) {
     CHECK(g.sched.submitted.empty());
 }
 
+/* The chat path's scheduling priority, under its name and checks: a client on this format ranks
+ * its requests as one on the chat path does. */
+TEST(messages_carry_the_priority_to_the_scheduler) {
+    Fixture f;
+    f.sched.reply = "fine";
+    const HttpResponse r = post_messages(f, R"("priority":5)");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ((int)f.sched.seen.size(), 1);
+    CHECK_EQ(f.sched.seen[0].priority, 5);
+    Fixture g;
+    CHECK(anthropic_refusal(post_messages(g, R"("priority":"high")"), "priority"));
+    CHECK(g.sched.submitted.empty());
+}
+
 /* What cannot change the answer here is taken and not acted on: capacity and placement,
  * prompt-cache control, and the inputs of Anthropic's own classifiers and fallbacks. */
 TEST(messages_take_the_fields_that_change_nothing_here) {
@@ -7554,6 +7568,155 @@ TEST(a_request_may_stack_two_slots_in_order_and_holds_both) {
     CHECK_EQ(cv.slots.in_use("default"), 0);
     release = true;
     admin.join();
+}
+
+TEST(partial_submit_all_refusal_cancels_and_reaps_accepted_ids) {
+    struct PartialRefuseScheduler : FakeScheduler {
+        void submit_all(std::vector<Request>& rqs, std::vector<uint64_t>* ids) override {
+            ids->assign(rqs.size(), 0);
+            for (size_t i = 0; i < rqs.size(); ++i) {
+                if (i == 1) {
+                    sink_fail(rqs[i].sink, RAD_E_FULL, "full");
+                    (*ids)[i] = 0;
+                    continue;
+                }
+                const uint64_t id = next_id++;
+                (*ids)[i] = id;
+                std::lock_guard<std::mutex> lk(mu);
+                sinks[id] = static_cast<Sink*>(rqs[i].sink);
+            }
+        }
+        void cancel(uint64_t id) override {
+            Sink* sk = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                cancelled.push_back(id);
+                auto it = sinks.find(id);
+                if (it != sinks.end()) {
+                    sk = it->second;
+                    sinks.erase(it);
+                }
+            }
+            if (sk) sink_finish(sk, Finish::Cancelled);
+        }
+    };
+
+    /* Embeddings: items 0 and 2 accepted, item 1 refused -> both accepted ids cancelled & reaped. */
+    {
+        PartialRefuseScheduler sched;
+        FakeTokenizer tok;
+        FakeEmbedder emb;
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        d.embed = &emb;
+        ServerOptions o;
+        o.model_id = "emb";
+        o.max_ctx = 4096;
+        Server srv(d, o);
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/embeddings";
+        q.body = R"({"input":["a","b","c"]})";
+        const HttpResponse r = srv.router().dispatch(q);
+        CHECK_EQ(r.status, 500);
+        CHECK_EQ(srv.in_flight(), 0);
+        CHECK_EQ(sched.cancelled.size(), 2u);
+        CHECK(sched.sinks.empty());
+    }
+
+    /* Rerank: same partial submit_all refusal path. */
+    {
+        PartialRefuseScheduler sched;
+        FakeTokenizer tok;
+        RerankInfo rr;
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        d.embed = &rr;
+        ServerOptions o;
+        o.model_id = "rr";
+        o.max_ctx = 4096;
+        Server srv(d, o);
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/rerank";
+        q.body = R"({"query":"q","documents":["a","b","c"]})";
+        const HttpResponse r = srv.router().dispatch(q);
+        CHECK_EQ(r.status, 500);
+        CHECK_EQ(srv.in_flight(), 0);
+        CHECK_EQ(sched.cancelled.size(), 2u);
+        CHECK(sched.sinks.empty());
+    }
+}
+
+TEST(streamed_transcription_exits_promptly_on_server_stop) {
+    SpeechRig r;
+    r.sched.manual = true;
+    HttpResponse res = r.post({ audio_file(tone(8000)), field("stream", "true") });
+    REQUIRE(res.streaming());
+    CHECK_EQ(r.srv->in_flight(), 1);
+    r.srv->stop();
+    std::string chunk;
+    CHECK(!res.next(chunk));
+    res.next = nullptr;
+    if (res.on_close) res.on_close(true);
+    CHECK_EQ(r.srv->in_flight(), 0);
+    CHECK(r.sched.saw_cancel());
+}
+
+TEST(admin_max_in_flight_tunes_concurrency_live_and_validates_bounds) {
+    Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) {
+        o.max_seqs = 16;
+    } });
+    f.sched.max_seqs_limit = 16;
+    f.sched.max_in_flight_val.store(16);
+
+    /* /server_info echoes both max_num_seqs and max_in_flight. */
+    {
+        const HttpResponse r = f.get("/server_info");
+        CHECK_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["server"]["max_num_seqs"].get<int64_t>(), 16);
+        CHECK_EQ(j["server"]["max_in_flight"].get<int64_t>(), 16);
+    }
+
+    /* Lowering to 4 succeeds and reflects in /server_info. */
+    {
+        const HttpResponse r = f.post("/admin/max-in-flight", R"({"max_in_flight":4})");
+        CHECK_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["max_in_flight"].get<int64_t>(), 4);
+        CHECK_EQ(j["max_num_seqs"].get<int64_t>(), 16);
+        CHECK_EQ(f.sched.max_in_flight(), 4);
+        const json info = json::parse(f.get("/server_info").body);
+        CHECK_EQ(info["server"]["max_in_flight"].get<int64_t>(), 4);
+    }
+
+    /* Out-of-bounds values (0, > ceiling) and non-integer bodies return 400 naming the ceiling. */
+    {
+        const HttpResponse r0 = f.post("/admin/max-in-flight", R"({"max_in_flight":0})");
+        CHECK_EQ(r0.status, 400);
+        CHECK(has(r0.body, "16"));
+        const HttpResponse rhi = f.post("/admin/max-in-flight", R"({"max_in_flight":17})");
+        CHECK_EQ(rhi.status, 400);
+        CHECK(has(rhi.body, "16"));
+        const HttpResponse rbad = f.post("/admin/max-in-flight", R"({"max_in_flight":"4"})");
+        CHECK_EQ(rbad.status, 400);
+        CHECK_EQ(f.sched.max_in_flight(), 4);
+    }
+
+    /* Non-loopback keyless request is refused with 403. */
+    {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/admin/max-in-flight";
+        q.body = R"({"max_in_flight":2})";
+        q.peer = "192.0.2.10";
+        const HttpResponse r = f.srv->router().dispatch(q);
+        CHECK_EQ(r.status, 403);
+        CHECK_EQ(f.sched.max_in_flight(), 4);
+    }
 }
 
 RAD_TEST_MAIN()

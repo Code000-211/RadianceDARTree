@@ -1724,8 +1724,9 @@ int main(int argc, char** argv) {
     sink.w = &w;
 
     VocabBuild vb;
+    const bool use_post_processor_ids = uses_qwen3_embedding_tokenizer(meta.m);
     if (!tokjson.empty()) {
-        if (parse_tokenizer_json(tokjson.c_str(), vb) < 0) { w.abort(); return 1; }
+        if (parse_tokenizer_json(tokjson.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
     } else if (ck.is_gguf()) {
         /* GGUF has no declared chain, only the pre-tokeniser name llama.cpp derived by hashing the
          * original tokenizer.json. core/text reconstructs from the name where it can and refuses
@@ -1742,7 +1743,7 @@ int main(int argc, char** argv) {
     } else if (file_exists(ck.tok_dir() + "/tokenizer.json")) {
         const std::string tj = ck.tok_dir() + "/tokenizer.json";
         RAD_INFO("vocab    %s", tj.c_str());
-        if (parse_tokenizer_json(tj.c_str(), vb) < 0) { w.abort(); return 1; }
+        if (parse_tokenizer_json(tj.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
     } else {
         RAD_ERR("a safetensors checkpoint carries no vocab and there is no tokenizer.json beside "
                 "it. Pass --tokenizer tokenizer.json.");

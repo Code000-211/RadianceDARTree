@@ -62,16 +62,26 @@ AVX_KERNEL(gemm_nt_f32) {
         x.shape[1] != k || w.shape[0] != n || w.shape[1] != k || y.shape[0] != x.shape[0] ||
         y.shape[1] != n)
         return RAD_E_SHAPE;
-    if (x.dtype != RAD_BF16 || w.dtype != RAD_F32 || y.dtype != RAD_F32) return RAD_E_DTYPE;
+    /* `w_dtype`: the weights' dtype, f32 (the default) or bf16. */
+    const char* wd = p_str(a, "w_dtype", "f32");
+    uint32_t wdt = RAD_F32;
+    if (std::strcmp(wd, "bf16") == 0) wdt = RAD_BF16;
+    else if (std::strcmp(wd, "f32") != 0) return RAD_E_DTYPE;
+    if (x.dtype != RAD_BF16 || w.dtype != wdt || y.dtype != RAD_F32) return RAD_E_DTYPE;
     if (!x.data || !w.data || !y.data) return RAD_E_INVAL;
     AVX_PARALLEL_FOR_IF(x.shape[0] * n * k >= AVX_PAR_MIN)
     for (int64_t r = 0; r < x.shape[0]; ++r) {
         float* query = scratch_f32((size_t)k);
+        float* wrow = scratch_f32_b((size_t)k);
         for (int64_t j = 0; j < k; ++j) query[j] = ldt(&x, r * x.stride[0] + j * x.stride[1]);
         for (int64_t col = 0; col < n; ++col) {
             float sum = 0;
-            if (w.stride[1] == 1)
+            if (w.stride[1] == 1 && wdt == RAD_F32)
                 sum = dot(query, (const float*)w.data + col * w.stride[0], k);
+            else if (w.stride[1] == 1) {
+                row_to_f32(RAD_BF16, (const uint16_t*)w.data + col * w.stride[0], wrow, k);
+                sum = dot(query, wrow, k);
+            }
             else
                 for (int64_t j = 0; j < k; ++j)
                     sum += query[j] * ldt(&w, col * w.stride[0] + j * w.stride[1]);
@@ -358,6 +368,8 @@ AVX_KERNEL(mhc_pre) {
     int64_t n, hc, iters;
     float eps, heps;
     if (!pre_params(a, &n, &hc, &iters, &eps, &heps)) return RAD_E_SHAPE;
+    /* 1 normalises by 1 / (sqrt(mean x^2) + eps), libref's ERNIE-5.5 form. */
+    const bool eps_outside = p_int(a, "eps_outside", 0) != 0;
     const auto &h = a->t[0], &fn = a->t[1], &scale = a->t[2], &base = a->t[3];
     const auto &x = a->t[4], &post = a->t[5], &comb = a->t[6];
     if (h.rank != 2) return RAD_E_SHAPE;
@@ -371,7 +383,9 @@ AVX_KERNEL(mhc_pre) {
         float* hv = scratch;
         float* fw = hv + width;
         widen(h, r, width, hv);
-        const float norm = 1.0f / std::sqrt(dot(hv, hv, width) / (float)width + eps);
+        const float mean = dot(hv, hv, width) / (float)width;
+        const float norm = eps_outside ? 1.0f / (std::sqrt(mean) + eps)
+                                       : 1.0f / std::sqrt(mean + eps);
         float coeff[80];
         for (int64_t j = 0; j < mix; ++j) coeff[j] = fn_dot(hv, fn, j, width, 0, width, fw) * norm;
         finish_row(coeff, hv, scale, base, &x, post, comb, r, n, hc, iters, heps);
@@ -419,6 +433,7 @@ AVX_KERNEL(mhc_pre_finish) {
     if (!pre_params(a, &n, &hc, &iters, &eps, &heps)) return RAD_E_SHAPE;
     const int64_t chunk = p_int(a, "chunk", 0);
     if (chunk < 1 || (hc * n) % chunk) return RAD_E_SHAPE;
+    const bool eps_outside = p_int(a, "eps_outside", 0) != 0;
     const auto &part = a->t[0], &h = a->t[1], &scale = a->t[2], &base = a->t[3];
     const auto &x = a->t[4], &post = a->t[5], &comb = a->t[6];
     if (h.rank != 2) return RAD_E_SHAPE;
@@ -434,7 +449,9 @@ AVX_KERNEL(mhc_pre_finish) {
         const int64_t pb = rowoff(&part, r, chunks * S), ps = laststride(&part);
         float sq = 0;
         for (int64_t c = 0; c < chunks; ++c) sq += ldt(&part, pb + (c * S + mix) * ps);
-        const float norm = 1.0f / std::sqrt(sq / (float)width + eps);
+        const float mean = sq / (float)width;
+        const float norm = eps_outside ? 1.0f / (std::sqrt(mean) + eps)
+                                       : 1.0f / std::sqrt(mean + eps);
         float coeff[80];
         for (int64_t j = 0; j < mix; ++j) {
             float d = 0;

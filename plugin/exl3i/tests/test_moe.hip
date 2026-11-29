@@ -5,7 +5,7 @@
 //   test_moe EXL3I.so --bench    timing beside exl3i_dense at the same shape and rate (not a test)
 // Sections:
 //   A  values, device vs reference, per case: gate_up's h (h_rot 0), down's y fed the REFERENCE's h (down alone), and
-//      the device pair's y (h_rot 1: gate_up -> down on the device). TOLERANCE, not bytes: the device's input rotation
+//      the device pair's y (h_rot 1: gate_up -> down on the device), for both silu and gelu_tanh (`glu`). TOLERANCE, not bytes: the device's input rotation
 //      rounds once where the reference rounds twice (rotate128, exl3r4d_common.hip.h: ~4e-5 of elements differ by one
 //      fp16 ulp), its sums are the WMMA's order and the output rotation's tile order, not ascending k. Bounds, a case:
 //      h (f16, 11 bits): max |err| <= max |ref| / 256; y (bf16, 8 bits: ONE ulp at the top of a binade is 1/256 .. 1/128
@@ -256,6 +256,14 @@ static void test_values() {
         Case c = make_case(64, 128, 128, 4, 2, 4, 0, 1, 0, 256, 0);
         test_case("A all dropped", c);
     }
+    for (int m : {64, 40, 122}) {   // Gemma 4 experts: gelu_tanh(gate) * up, both forms
+        Case c = make_case(m, 128, 256, 4, 2, 1, 0);
+        c.glu = "gelu_tanh";
+        std::snprintf(nm, sizeof nm, "A m%d tok1 gelu_tanh", m);  test_case(nm, c);
+        c = make_case(m, 256, 256, 9, 8, 17, 0, 1, 3, 16, 2);
+        c.glu = "gelu_tanh";
+        std::snprintf(nm, sizeof nm, "A m%d tok17 gelu_tanh", m); test_case(nm, c);
+    }
     std::printf("A values: %ld cases, %ld sorted rows; max |err| / max |ref|: gate_up h %.3g, down y (reference h) %.3g, "
                 "device pair y %.3g (bounds: h 1/256 = 0.0039, y 1/128 = 0.0078, one bf16 ulp)\n", NCASE, NROWS, WORST[0], WORST[1], WORST[2]);
 }
@@ -319,6 +327,22 @@ static void test_refusals() {
     { DevOp q = g; q.t[EXL3I_GU_H].shape[1] = 256; expect("h width", q, RAD_E_SHAPE); }
     { DevOp q = g; q.scratch_bytes = 64; expect("scratch too small", q, RAD_E_SCRATCH); }
     { DevOp q = g; q.t[EXL3I_GU_A].dtype = RAD_F32; expect("a f32", q, RAD_E_DTYPE); }
+    { DevOp q = g; q.p.push_back(RAD_STR("glu", "gelu")); expect("glu gelu", q, RAD_E_DTYPE); }
+    {
+        void* dy = ar.get((size_t)(T * c.D) * 2);
+        HostOp hd;
+        const RadTensor ty = mat_t(dy, RAD_BF16, T, c.D);
+        build_op(c, EXL3I_MOE_DOWN, false, false, th, ty, &hd);
+        DevOp d;
+        if (build_dev(c, EXL3I_MOE_DOWN, false, false, th, ty, ar, &d, hd) != RAD_OK) { fail("C: down base build"); }
+        else {
+            DevOp q = d;
+            q.p.push_back(RAD_STR("glu", "silu"));
+            ++n;
+            const int rc = launch(PI.dn, q);
+            if (rc != RAD_E_INVAL) { char s[160]; std::snprintf(s, sizeof s, "C: down glu: rc %d, want %d", rc, RAD_E_INVAL); fail(s); }
+        }
+    }
     HIPCHECK(hipDeviceSynchronize());
     std::printf("C refusals: %d\n", n);
 }

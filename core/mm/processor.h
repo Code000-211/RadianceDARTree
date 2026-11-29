@@ -376,6 +376,8 @@ struct Item {
 
     /* [n_rows, n_embd] bf16, written by the engine after the encoder pass. */
     std::vector<uint16_t> embd;
+    /* Same row order as embd; preserved across encoder passes and prefill chunks. */
+    std::vector<std::vector<uint16_t>> aux_embd;
     bool encoded = false;
     /* Handed to the engine's encoder queue and not yet encoded. Scheduler thread only. */
     bool queued = false;

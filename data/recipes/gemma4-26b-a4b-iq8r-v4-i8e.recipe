@@ -1,0 +1,39 @@
+# gemma4-26b-a4b-df-iq8r-v4-i8e.recipe -- Gemma 4 26B-A4B with the DFlash drafter: the trunk and
+# the routed experts' gate_up and the drafter at eight bits, and nothing in E4M3. Requires a
+# checkpoint with the trunk padded to 2176.
+#
+#   rad-convert <gemma-4-26B-A4B-it-pad2176> --draft-model <gemma-4-26B-A4B-it-DFlash> \
+#       --recipe data/recipes/gemma4-26b-a4b-df-iq8r-v4-i8e.recipe -o gemma4-26b-a4b-dflash-iq8r-i8e.rad
+#
+#   - The trunk's attention and dense arms as rotated int8, codes in -127..127 with a bf16 scale
+#     per (row, 128 of K), each 128 of K rotated by the unnormalized Hadamard (`transform=fwht128`),
+#     quantised to 8 bits via GPTQ against calibration Hessians, and served at i8a8h. The dense arm's
+#     ffn_down 2112 columns do not tile into the 128-column scale, so a padded checkpoint must be used.
+#   - Every routed expert's gate/up projection as rotated int8: codes in -127..127 with a bf16
+#     scale per (row, 128 of K), each 128 of K rotated by the unnormalised Hadamard
+#     (`transform=fwht128`), round to nearest with a scale search. The grouped GEMM reads them at
+#     i8a8h against int8 codes of the experts' input that the rotating norm writes
+#     (rmsnorm_had_quant_i8g, moe_gemm_i8a8). They are nine tenths of the weight bytes.
+#   - The experts' down projection stays bf16: its K is the
+#     expert's 704 columns, which whole 128-column scale groups do not tile.
+#   - The drafter's seven linears and its copy of the tied head on the int8 grid its block serves
+#     (arch/common/rad_gemma4_dflash.h): int8 codes with an f16 scale per (row, 128 columns),
+#     read at w8a8 against an int8 activation with a scale a row.
+#
+# The trunk's norms, the router and the embedding stay bf16.
+
+blk.*.attn_qkv.weight                gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_q.weight                  gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_k.weight                  gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_output.weight             gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_gate_up.weight             gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_down.weight                gptq codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_gate_up_exps.*.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.fc.weight                     rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_q.weight           rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_k.weight           rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_v.weight           rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.attn_output.weight      rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.ffn_gate_up.weight      rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.blk.*.ffn_down.weight         rtn codes=i8 group=128 scale=f16 clamp=sym
+dflash.draft_head.weight             rtn codes=i8 group=128 scale=f16 clamp=sym

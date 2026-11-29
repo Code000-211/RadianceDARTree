@@ -3813,4 +3813,34 @@ TEST(a_top1_row_issues_no_candidate_cut) {
     for (const char* op : kCuts) CHECK(issued(op));
 }
 
+TEST(accept_tree_invalid_args_and_accept_cut_at_eog_boundaries) {
+    const int32_t d[3] = { 4, 5, 6 };
+    const int32_t t[4] = { 4, 5, 6, 7 };
+    int32_t out[4] = {}, path[3] = {}, n = -1;
+
+    CHECK_EQ(accept_tree(nullptr, nullptr, 3, t, out, path, &n), RAD_E_INVAL);
+    CHECK_EQ(accept_tree(d, nullptr, 3, nullptr, out, path, &n), RAD_E_INVAL);
+    CHECK_EQ(accept_tree(d, nullptr, 3, t, nullptr, path, &n), RAD_E_INVAL);
+    CHECK_EQ(accept_tree(d, nullptr, 3, t, out, nullptr, &n), RAD_E_INVAL);
+    CHECK_EQ(accept_tree(d, nullptr, 3, t, out, path, nullptr), RAD_E_INVAL);
+    CHECK_EQ(accept_tree(d, nullptr, -1, t, out, path, &n), RAD_E_INVAL);
+
+    /* Out-of-range parent indices fall back to chain parent j - 1. */
+    const int32_t bad_parent[3] = { -1, 9, 99 };
+    CHECK_OK(accept_tree(d, bad_parent, 3, t, out, path, &n));
+    CHECK_EQ(n, 3);
+    CHECK((std::vector<int32_t>(out, out + 4) == std::vector<int32_t>{ 4, 5, 6, 7 }));
+
+    /* accept_cut_at_eog cuts at the first EOG in [0..n_accepted]. */
+    auto is_eog = [](int32_t tok) { return tok == 99; };
+    const int32_t e0[4] = { 99, 1, 2, 3 };
+    const int32_t e2[4] = { 1, 2, 99, 3 };
+    const int32_t e3[4] = { 1, 2, 3, 99 };
+    const int32_t en[4] = { 1, 2, 3, 4 };
+    CHECK_EQ(accept_cut_at_eog(e0, 3, is_eog), 0);
+    CHECK_EQ(accept_cut_at_eog(e2, 3, is_eog), 2);
+    CHECK_EQ(accept_cut_at_eog(e3, 3, is_eog), 3);
+    CHECK_EQ(accept_cut_at_eog(en, 3, is_eog), 3);
+}
+
 RAD_TEST_MAIN()

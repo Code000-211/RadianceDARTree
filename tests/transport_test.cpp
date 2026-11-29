@@ -900,4 +900,123 @@ TEST(a_realtime_message_over_the_bound_closes_the_socket) {
     srv.reset();
 }
 
+TEST(streaming_response_destroys_next_before_on_close_over_socket) {
+    Router router;
+    std::atomic<bool> next_destroyed{ false };
+    std::atomic<bool> on_close_ran{ false };
+    std::atomic<bool> on_close_saw_destroyed{ false };
+    std::atomic<int> mode{ 0 }; /* 0: finite stream, 1: wait for client hangup */
+
+    router.add("GET", "/stream", [&](const HttpRequest&) {
+        next_destroyed = false;
+        on_close_ran = false;
+        on_close_saw_destroyed = false;
+        auto token = std::shared_ptr<int>(new int(1), [&](int* p) {
+            delete p;
+            next_destroyed.store(true);
+        });
+        auto count = std::make_shared<int>(0);
+        HttpResponse res;
+        res.content_type = "text/plain";
+        res.next = [token, count, &mode](std::string& out) -> bool {
+            if (mode.load() == 0) {
+                if ((*count)++ < 2) { out = "chunk\n"; return true; }
+                return false;
+            }
+            if ((*count)++ < 50) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                out = "tick\n";
+                return true;
+            }
+            return false;
+        };
+        res.on_close = [&](bool) {
+            on_close_saw_destroyed.store(next_destroyed.load());
+            on_close_ran.store(true);
+        };
+        return res;
+    });
+
+    TransportOptions opt;
+    opt.host = "127.0.0.1";
+    opt.port = 0;
+    opt.n_threads = 2;
+    HttpTransport tr;
+    std::thread th([&] { tr.serve(router, opt); });
+    for (int i = 0; i < 200 && tr.port() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(tr.port() > 0);
+
+    /* Case 1: full stream completion. */
+    {
+        const int fd = dial(tr.port(), 2);
+        REQUIRE(fd >= 0);
+        CHECK(send_all(fd, "GET /stream HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"));
+        const Reply rep = read_reply(fd);
+        ::close(fd);
+        CHECK_EQ(rep.status, 200);
+        CHECK(has(rep.body, "chunk\n"));
+        for (int i = 0; i < 200 && !on_close_ran.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(on_close_ran.load());
+        CHECK(on_close_saw_destroyed.load());
+    }
+
+    /* Case 2: early client hangup mid-stream. */
+    mode = 1;
+    {
+        const int fd = dial(tr.port(), 2);
+        REQUIRE(fd >= 0);
+        CHECK(send_all(fd, "GET /stream HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"));
+        char buf[64];
+        (void)::recv(fd, buf, sizeof buf, 0);
+        ::close(fd);
+        for (int i = 0; i < 400 && !on_close_ran.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(on_close_ran.load());
+        CHECK(on_close_saw_destroyed.load());
+    }
+
+    tr.stop();
+    th.join();
+}
+
+TEST(api_key_gate_sets_authenticated_on_exempt_routes_only_with_valid_key) {
+    Router router;
+    router.add("GET", "/health", [](const HttpRequest& req) {
+        return HttpResponse::json_body(200, req.authenticated ? R"({"auth":true})"
+                                                              : R"({"auth":false})");
+    });
+
+    TransportOptions opt;
+    opt.host = "127.0.0.1";
+    opt.port = 0;
+    opt.api_key = "k";
+    opt.n_threads = 2;
+    HttpTransport tr;
+    std::thread th([&] { tr.serve(router, opt); });
+    for (int i = 0; i < 200 && tr.port() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    REQUIRE(tr.port() > 0);
+
+    auto probe = [&](const std::string& extra_hdr) -> std::string {
+        const int fd = dial(tr.port(), 2);
+        if (fd < 0) return "";
+        CHECK(send_all(fd, "GET /health HTTP/1.1\r\nHost: t\r\nConnection: close\r\n" +
+                               extra_hdr + "\r\n"));
+        const Reply rep = read_reply(fd);
+        ::close(fd);
+        CHECK_EQ(rep.status, 200);
+        return rep.body;
+    };
+
+    CHECK(has(probe(""), R"("auth":false)"));
+    CHECK(has(probe("Authorization: Bearer wrong\r\n"), R"("auth":false)"));
+    CHECK(has(probe("Authorization: Bearer k\r\n"), R"("auth":true)"));
+    CHECK(has(probe("X-Api-Key: k\r\n"), R"("auth":true)"));
+
+    tr.stop();
+    th.join();
+}
+
 RAD_TEST_MAIN()

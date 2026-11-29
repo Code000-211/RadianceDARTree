@@ -383,6 +383,12 @@ typedef struct RadBatch {
      * `bias_vl` on those rows and by `bias` elsewhere. Null on a step with no image span, and the
      * gate then runs its unmasked select. Trailing, so ABI 43's checkpoint fields stay put. */
     const int32_t* vl_mask;
+    /* ---- appended in ABI 46 (auxiliary encoder features) ----
+     * Same rows/order/width as mm_embd, but real data on EVERY rank: a decoder
+     * adds these after a completed residual reduction, not before embedding AR.
+     * Count is zero without such an encoder; pointers are null without media rows. */
+    int32_t        n_mm_aux;
+    const void*    mm_aux[RAD_ENCODER_MAX_AUX];
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

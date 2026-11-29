@@ -5,7 +5,8 @@
  *
  * rad_block_attn_gated_q.h without its two family-specific features:
  *
- *   - No per-head q/k norm. Qwen3.5 norms each head before rotating; LLaMA and MiniCPM5 rotate
+ *   - Optional per-head q/k norm (Src::q_norm/k_norm), absent by default.
+ *     The plain path has no per-head q/k norm. Qwen3.5 norms each head before rotating; LLaMA and MiniCPM5 rotate
  *     the GEMM output directly.
  *   - No output gate. The attention output goes straight into the out-projection.
  *
@@ -37,6 +38,7 @@ struct AttnQ {
         rad_buf x    = 0;   /* [max_tok, n_embd]                   the residual stream */
         ActQ  h{};        /* [max_tok, n_embd]                   normed input, then the o output */
         rad_buf qkv  = 0;   /* [max_tok, q_dim + 2*kv_dim]         the fused projection */
+        rad_buf k    = 0;   /* optional contiguous keys for per-head Q/K normalization */
         rad_buf q    = 0;   /* [max_tok, q_dim]                    the query, CONTIGUOUS */
         ActQ  attn{};     /* [max_tok, q_dim]                    attention output */
     };
@@ -49,6 +51,8 @@ struct AttnQ {
         const char* k     = nullptr;
         const char* v     = nullptr;
         const char* o     = nullptr;
+        const char* q_norm = nullptr; /* both gains, or neither; Qwen3-style head norms */
+        const char* k_norm = nullptr;
     };
 
     Geom        g{};
@@ -67,6 +71,9 @@ struct AttnQ {
     rad_op     op_rope = 0, op_qlift = 0, op_attn = 0, op_kv_store = 0;
     rad_op     op_ar = 0, op_add = 0;
     bool       ar_out = false;
+    bool       head_norms = false;
+    rad_weight w_q_norm = 0, w_k_norm = 0;
+    rad_op op_klift = 0, op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad_kvgroup group,
                  int64_t rotary_dim, const Wire& wire, const Src& src,
@@ -120,7 +127,10 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
         RAD_ARCH_TRY(qkv.span_parts(b, lo, hi, tot, 3));
     }
 
-    if (n_rot > 0)
+    head_norms = src.q_norm && src.k_norm;
+    if ((src.q_norm != nullptr) != (src.k_norm != nullptr) || (head_norms && !w.k))
+        return RAD_E_INVAL;
+    if (n_rot > 0 && !head_norms)
         op_rope = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head, g.n_head_kv, n_rot, mode),
                      {w.qkv}, {w.qkv});
 
@@ -130,6 +140,36 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
      * at decode than splitting the projection (one more GEMM and one more rope). Remove it if the
      * kernels gain a q pitch. `cast` with from == to is this tree's row copy. */
     op_qlift = cast_op(b, g.max_tok, q_dim, g.dtype, g.dtype, w.qkv, w.q);
+
+    if (head_norms) {
+        /* A fused QKV row is pitched between tokens. Lift Q and K before flattening
+         * tokens x heads into the contiguous rows expected by per-head rmsnorm. */
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_norm.weight", l), src.q_norm));
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_k_norm.weight", l), src.k_norm));
+        w_q_norm = decl_w(b, nm.f("blk.%d.attn_q_norm.weight", l), RAD_F32,
+                          {g.head_dim}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+        w_k_norm = decl_w(b, nm.f("blk.%d.attn_k_norm.weight", l), RAD_F32,
+                          {g.head_dim}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+        op_klift = rw(b, RAD_OP(b, "cast",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", kv_dim),
+                                    RAD_STR("from", g.dtype), RAD_STR("to", g.dtype)),
+                         RAD_NOWEIGHTS), {w.qkv}, {w.k});
+        auto norm = [&](int64_t heads, rad_weight gain, rad_buf data) {
+            return rw(b, RAD_OP(b, "rmsnorm",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * heads),
+                                        RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
+                                        RAD_F64("wadd", 0.0), RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(gain)), {data}, {data});
+        };
+        op_q_norm = norm(g.n_head, w_q_norm, w.q);
+        op_k_norm = norm(g.n_head_kv, w_k_norm, w.k);
+        if (n_rot > 0) {
+            op_rope_q = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head, 0, n_rot, mode),
+                           {w.q}, {w.q});
+            op_rope_k = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head_kv, 0, n_rot, mode),
+                           {w.k}, {w.k});
+        }
+    }
 
     /* Declared before kv_store, which reads back the resolved `block_size` (rad_block_attn_gated.h
      * explains declare vs issue order). */
@@ -149,7 +189,8 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
                                     RAD_INT("block_size", rad_kv_block_size(b, kv)),
                                     RAD_STR("kv_dtype", g.kv_dtype)),
                          RAD_NOWEIGHTS),
-                     {w.qkv}, {});
+                     head_norms ? std::initializer_list<rad_buf>{w.qkv, w.k}
+                                : std::initializer_list<rad_buf>{w.qkv}, {});
 
     /* The out-projection's input quantiser; a plain `quant_act_fp8`, as there is no gate pass to
      * fold it into. Declared where the activation carries a code pair its producer writes: an int8
@@ -185,12 +226,22 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
      * leaves the value heads alone. */
     if (op_rope) RAD_ISSUE(c, op_rope, brows(w.qkv, T), rope_posmc(g, batch, T));
 
+    if (head_norms) {
+        RAD_ISSUE(c, op_qlift, bcol(w.qkv, 0, q_dim, T), brows(w.q, T));
+        RAD_ISSUE(c, op_klift, bcol(w.qkv, q_dim, kv_dim, T), brows(w.k, T));
+        RAD_ISSUE_N(c, op_q_norm, T * g.n_head, brows(w.q, T), RAD_W(w_q_norm), brows(w.q, T));
+        RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
+        if (op_rope_q) RAD_ISSUE(c, op_rope_q, brows(w.q, T), rope_posmc(g, batch, T));
+        if (op_rope_k) RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
+    }
+
     /* k and v are column slices of the fused row, at q_dim and q_dim + kv_dim. */
     RAD_ISSUE(c, op_kv_store,
-              bcol(w.qkv, q_dim, kv_dim, T), bcol(w.qkv, q_dim + kv_dim, kv_dim, T),
+              head_norms ? brows(w.k, T) : bcol(w.qkv, q_dim, kv_dim, T),
+              bcol(w.qkv, q_dim + kv_dim, kv_dim, T),
               praw(slot, RAD_I32, T), kv_cache(kv, layer));
 
-    RAD_ISSUE(c, op_qlift, bcol(w.qkv, 0, q_dim, T), brows(w.q, T));
+    if (!head_norms) RAD_ISSUE(c, op_qlift, bcol(w.qkv, 0, q_dim, T), brows(w.q, T));
 
     RAD_ISSUE_N(c, op_attn, batch->max_q_len,
                 brows(w.q, T), kv_cache(kv, layer),

@@ -22,6 +22,7 @@ To support the development of radiance: [Patreon](https://patreon.com/StillDeadC
 
 | model | container | get it | fleet file |
 |---|---|---|---|
+| Qwen3-VL 32B W4A8: writing and visual QA | `qwen3-vl-32b-instruct-abliterated-w4a8.rad` | [Convert](docs/QWEN3-VL.md) | [Fleet entry](docs/QWEN3-VL.md) |
 | Qwen3.8-Flash-Next: IQR-V4 experts, int8 trunk, MTP, vision | `qwen3.8-next-flash-iqr-v4.rad` (113 GiB) | [download](https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4) | `tp1.yaml`, `tp2.yaml` |
 | GLM-5.3-Flash: IQR-V4 experts, IQ8R trunk, int8 latent cache, four cards with the experts tiered to host memory | `glm53-flash-iqr-v4.rad` (159 GiB) | [download](https://huggingface.co/animusnull/glm-5.3-flash-iqr-v4) | `tp4.yaml` |
 | DeepSeek-V4.1-Flash 1017 uncensored (refusals removed): llama.cpp's blocks at 2.83 bits a weight (its DSpark drafter's MXFP4 experts are not served), exact fp8 cache, two or four cards with the experts tiered to host memory ([docs/ARCHITECTURES.md](docs/ARCHITECTURES.md#deepseek41-deepseek-v41-flash)) | `deepseek-v4.1-flash-1017-uncensored.rad` (134 GiB of experts) | [download](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1017-uncensored-rad) | — |
@@ -39,14 +40,9 @@ To support the development of radiance: [Patreon](https://patreon.com/StillDeadC
 | Spark X2.6 4B IQ8R: rotated int8 trunk, optional bf16 head, layers 0-11 kept bf16, optional DSpark | `spark-x2.6-4b-radiance-iq8r-diverse.rad` .. `spark-x2.6-4b-radiance-iq8r-bf16-head-dspark.rad` (4.5 to 6.6 GiB) | [download](https://huggingface.co/gostar77/spark-x2.6-4b-radiance) | — |
 | Hy-Memory-30B-A3B bf16 | `hy-memory-30b-a3b-bf16.rad` (56 GiB) | [download](https://huggingface.co/gostar77/hy-memory-30b-a3b-radiance) | — |
 | Hy-Memory-30B-A3B W4 GPTQ: attention, dense MLP and routed experts | `hy-memory-30b-a3b-w4-gptq-full-1m.rad` (15 GiB) | [download](https://huggingface.co/gostar77/hy-memory-30b-a3b-radiance) | — |
-| Gemma 4 31B: GPTQ int4 trunk, int8 activations, MTP, vision | `gemma4-31b-w4a8.rad` (20 GiB) | [download](https://huggingface.co/keptn/gemma4-31b-w4a8) | — |
-| Gemma 4 31B w5: GPTQ int5 trunk (a scale and a zero point per 128 weights), MTP, vision | `gemma4-31b-w5.rad` (23 GiB) | [download](https://huggingface.co/keptn/gemma4-31b-w5) | — |
-| Gemma 4 31B heretic-ara (refusals removed): GPTQ int4 trunk, int8 activations, MTP, vision | `gemma4-31b-heretic-ara-w4a8.rad` (20 GiB) | [download](https://huggingface.co/keptn/gemma4-31b-heretic-ara-w4a8) | — |
-| Gemma 4 31B: int8 trunk and lm_head (no calibration), MTP, vision | `gemma4-31b-i8g.rad` (33 GiB) | [download](https://huggingface.co/keptn/gemma4-31b-i8g) | — |
-| Gemma 4 31B heretic-ara (refusals removed): int8 trunk and lm_head (no calibration), MTP, vision | `gemma4-31b-heretic-ara-i8g.rad` (33 GiB) | [download](https://huggingface.co/keptn/gemma4-31b-heretic-ara-i8g) | — |
+| Gemma 4 31B EXL3-V3: 3.25 to 6.0 bits a weight (`mad` codebook), int8 `lm_head`, assistant head, vision, one, two or four cards (RDNA4) | `gemma4-31b-exl3-3.25bpw.rad` .. `gemma4-31b-exl3-6.0bpw.rad` (16.8 to 26.2 GiB) | [download](https://huggingface.co/keptn/gemma4-31b-exl3) | — |
 | Gemma 4 31B Q8: int8 trunk and lm_head (Q8_0's grid at group 128), int8 DFlash drafter, vision | `gemma4-31b-dense-q8-df.rad` (33 GiB) | [convert](#convert-a-checkpoint) | — |
-| Gemma 4 12B bf16: MTP, vision, audio | `gemma4-12b-bf16.rad` (25 GiB) | [download](https://huggingface.co/keptn/gemma4-12b-bf16) | — |
-| Gemma 4 12B int8 (i8a8): MTP, vision, audio | `gemma4-12b-i8g.rad` (14 GiB) | [download](https://huggingface.co/keptn/gemma4-12b-i8g) | — |
+| Gemma 4 12B EXL3-V3: 3.25 to 6.0 bits a weight (`mad` codebook), 4-bit embedding in host RAM, int8 `lm_head`, assistant head, vision, audio, one or two cards (RDNA4) | `gemma4-12b-exl3-3.25bpw.rad` .. `gemma4-12b-exl3-6.0bpw.rad` (6.2 to 9.7 GiB) | [download](https://huggingface.co/keptn/gemma4-12b-exl3) | — |
 | Qwen-Image 2.1 IQ8R: text to image and image edits | `qwen-image-2.1-iq8r.rad` (16 GiB) | [download](https://huggingface.co/StillDeadcode/radiance-qwen-image-2.1-iq8r) | `tp1.yaml`, `tp2.yaml` |
 | Qwen-Image 2.1 Turbo IQ8R: the same in 8 steps | `qwen-image-2.1-turbo-iq8r.rad` (16 GiB) | [download](https://huggingface.co/StillDeadcode/radiance-qwen-image-2.1-turbo-iq8r) | — |
 | Krea 2 Turbo IQ8R: text to image, one card | `krea-2-turbo-iq8r.rad` (16 GiB) | [download](https://huggingface.co/StillDeadcode/krea-2-turbo-radiance-iq8r) | — |
@@ -78,10 +74,13 @@ To support the development of radiance: [Patreon](https://patreon.com/StillDeadC
 | Recursive Flint (39.8B, about 2.5B active) IQ8R: rotated int8 trunk and experts, two cards | `flint-iq8r.rad` (38 GiB) | [download](https://huggingface.co/StillDeadcode/flint-iq8r) | — |
 | Ling-3.0-tiny IQ8R: rotated int8 trunk and experts, one card | `ling-3.0-tiny-iq8r.rad` (7.9 GiB) | [download](https://huggingface.co/StillDeadcode/ling-3.0-tiny-iq8r) | — |
 | NVIDIA Nemotron-3.5-Bolt-74B-A9B 2-bit: NVIDIA's IQ2_XXS experts and Q8_0 linears as stored, IQ8R Mamba projections, LiLiCorr drafter, one card | `nemotron74-2bit.rad` (26.66 GiB of weights) | [convert](data/recipes/nemotron74-nvidia-24gb-iq8r.recipe) | — |
+| NVIDIA Nemotron-3.5-Bolt-E4B EXL3-V3: 4.07 or 6.0 bits a weight (`mad` codebook), 5-bit PLE in host RAM, int8 `lm_head`, int8 DFlash drafter, vision, audio, one or two cards (RDNA4) | `nemotron-3.5-bolt-e4b-exl3-4.07bpw.rad` (7.5 GiB), `nemotron-3.5-bolt-e4b-exl3-6.0bpw.rad` (8.3 GiB) | [download](https://huggingface.co/keptn/nemotron-3.5-bolt-e4b-exl3) | — |
 | Nemotron 3.5 Embed 1B BF16: text and image embeddings, one card | the checkpoint as it ships | [NVIDIA checkpoint](https://huggingface.co/nvidia/Nemotron-3.5-Embed-1B-BF16) | — |
 | Nemotron 3.5 Embed 8B BF16: text and image embeddings, one card | the checkpoint as it ships | [NVIDIA checkpoint](https://huggingface.co/nvidia/Nemotron-3.5-Embed-8B-BF16) | — |
 | Nemotron 3.5 Rerank 8B BF16: text/image document relevance, one card | the checkpoint as it ships | [NVIDIA checkpoint](https://huggingface.co/nvidia/Nemotron-3.5-Rerank-8B-BF16) | `tp1.yaml`, `tp2.yaml` |
 | Qwen3-ASR 1.7B bf16: speech to text, `/v1/audio/transcriptions` and live over `/v1/realtime`, 30 languages, one card | the checkpoint as it ships (4.1 GiB) | [Qwen/Qwen3-ASR-1.7B-hf](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf) | `tp1.yaml`, `tp2.yaml` |
+| Qwen3-Embedding (0.6B, 4B, 8B) bf16: text embeddings, one card | the checkpoint as it ships | [Qwen checkpoint](https://huggingface.co/collections/Qwen/qwen3-embedding) | `tp1.yaml` |
+| Qwen3-Reranker (0.6B, 4B, 8B) bf16: text document relevance, one card | the checkpoint as it ships | [Qwen checkpoint](https://huggingface.co/collections/Qwen/qwen3-reranker) | `tp1.yaml` |
 | Inkling 2 Mini IQ4R-V4 + DFlash2: the experts IQR-V4's four-bit computed trellis (GPTQ against recorded Hessians), the attention and the head rotated int8, the embedding int8, incoai's DFlash2 drafter (four-bit computed trellis, down int8), the vision tower bf16; text and images, one or two cards (`draft-window: adaptive`) ([geometry](docs/ARCHITECTURES.md#inkling2-inkling-2-mini)) | `inkling-2-mini-iq4r-v4.rad` (14.43 GiB) | [download](https://huggingface.co/StillDeadcode/inkling-2-mini-iq4r-v4) · [convert](data/recipes/inkling2-mini-iq4r-v4.recipe) | — |
 
 **Not served by this version.** A container whose weights are block FP8, MXFP4, M2XFP4 or
@@ -103,12 +102,11 @@ mkdir -p /srv/models/rad && cd /srv/models/rad
 curl -LC - -O https://huggingface.co/StillDeadcode/minicpm5-2b-iq8r/resolve/main/minicpm5-2b-iq8r.rad
 ```
 
-The Gemma 4 container is keptn42's: GPTQ calibrated in transformers, with an int8 lm_head; its
-repository has the recipe and the calibration step. To convert Google's bf16 checkpoint yourself,
-`data/recipes/gemma4-31b-dense-bf16-w4a8.recipe` quantises without calibration (round-to-nearest
-with a scale search, bf16 lm_head); see [Convert a checkpoint](#convert-a-checkpoint). On two R9700s
-that container decodes at 103 tok/s on prose and 141 on code, against 112 and 150 for keptn42's,
-and accepts 0.46 of its drafts on prose against 0.50.
+The Gemma 4 and Nemotron-3.5-Bolt-E4B EXL3-V3 containers are keptn42's (codebook `mad`, RDNA4
+`exl3i` kernels; each repository has the recipes, speed and KL tables). To convert Google's bf16
+Gemma 4 31B checkpoint yourself without EXL3, `data/recipes/gemma4-31b-dense-bf16-w4a8.recipe`
+quantises without calibration (round-to-nearest with a scale search, bf16 lm_head); see
+[Convert a checkpoint](#convert-a-checkpoint).
 
 TranslateGemma 27B is converted from Google's bf16 checkpoint with
 `data/recipes/translategemma-27b-i8a8.recipe`, an int8 trunk rounded without calibration data.
@@ -155,8 +153,8 @@ card works best with Resizable BAR on (Above 4G Decoding and Resizable BAR in th
 without it the engine keeps kernel arguments in pinned host memory, and every dispatch reads them
 over the link. The image
 is [`stilldeadcode/radiance`](https://hub.docker.com/r/stilldeadcode/radiance), with its kernels
-built for `gfx1201` (RDNA4), `gfx11-generic` (RDNA3) and `gfx1151` (Strix Halo). Pull it, clone
-this repository for its compose files, then start one of them:
+built for `gfx1201` and `gfx12-generic` (RDNA4), `gfx11-generic` (RDNA3) and `gfx1151` (Strix
+Halo). Pull it, clone this repository for its compose files, then start one of them:
 
 ```sh
 docker pull stilldeadcode/radiance
@@ -268,12 +266,10 @@ here.
 | MiniMax-H3 and FastH3 | `tp: 2, vision-tower-placement: ram` |
 | MiniMax-Music3 | `tp: 2`, or `tp: 1` (20.5 GiB of weights on the card) |
 | Breeze-TTS-2 | `tp: 1` |
-| Gemma 4 31B (GPTQ int4) | `tp: 2, max-num-seqs: 8, max-model-len: 65536, kv-cache-dtype: i8, num-speculative-tokens: 3, max-num-batched-tokens: 2048, temp: 1.0, top-p: 0.95, top-k: 64` |
-| Gemma 4 31B w5, heretic-ara int4, int8 and heretic-ara int8 | `tp: 2, max-num-seqs: 8, max-model-len: 65536, kv-cache-dtype: i8, vision-tower-placement: ram, num-speculative-tokens: 3, max-num-batched-tokens: 2048, temp: 1.0, top-p: 0.95, top-k: 64` |
+| Gemma 4 31B EXL3-V3 | `tp: 2, max-num-seqs: 8, max-model-len: 262144, kv-cache-dtype: i8, vision-tower-placement: ram, num-speculative-tokens: 6, draft-window: adaptive, max-num-batched-tokens: 2048, temp: 1.0, top-p: 0.95, top-k: 64`; `tp: 1` (up to 4.89 bpw) or `tp: 4` |
 | Gemma 4 31B Q8 | `tp: 2, max-num-seqs: 8, max-model-len: 65536, kv-cache-dtype: i8, num-speculative-tokens: 0, max-num-batched-tokens: 2048, temp: 1.0, top-p: 0.95, top-k: 64` |
-| Gemma 4 12B bf16 | `tp: 2, max-num-seqs: 8, max-model-len: 65536, kv-cache-dtype: bf16, num-speculative-tokens: 3, max-num-batched-tokens: 2048, mm-max-patches: 1120, temp: 1.0, top-p: 0.95, top-k: 64, chat-template-kwargs: {"enable_thinking":false}` |
-| Gemma 4 12B int8 | `tp: 1, max-num-seqs: 8, max-model-len: 65536, kv-cache-dtype: bf16, num-speculative-tokens: 3, max-num-batched-tokens: 2048, mm-max-patches: 1120, temp: 1.0, top-p: 0.95, top-k: 64, chat-template-kwargs: {"enable_thinking":false}` |
-| NVIDIA-Nemotron-3.5-Bolt-E4B bf16, int8 and 4-bit, without the drafter | `tp: 2, max-num-seqs: 8, max-model-len: 65536, kv-cache-dtype: bf16, num-speculative-tokens: 0, mm-max-patches: 2520, vision-tower-placement: ram, temp: 1.0, top-p: 0.95, top-k: 64, chat-template-kwargs: {"enable_thinking":false}`; `tp: 1` on one card |
+| Gemma 4 12B EXL3-V3 | `tp: 1, max-num-seqs: 8, max-model-len: 262144, kv-cache-dtype: i8, vision-tower-placement: ram, num-speculative-tokens: 6, draft-window: adaptive, max-num-batched-tokens: 2048, temp: 1.0, top-p: 0.95, top-k: 64`; `tp: 2` on two cards |
+| NVIDIA-Nemotron-3.5-Bolt-E4B EXL3-V3 | `tp: 1, max-num-seqs: 8, max-model-len: 65536, kv-cache-dtype: i8, num-speculative-tokens: 7, temp: 1.0, top-p: 0.95, top-k: 64`; `tp: 2` on two cards |
 | TranslateGemma 27B | `tp: 2, max-num-seqs: 8, max-model-len: 16384, kv-cache-dtype: i8`, and `override-chat-template` naming `deploy/compose/gemma3.jinja` |
 | Unlimited-OCR | `tp: 1, max-num-seqs: 8, max-model-len: 32768, kv-cache-dtype: i8, gpu-headroom-mib: 96`, and `override-chat-template` naming `deploy/chat-templates/unlimited-ocr-parser.jinja` (`/chat-templates/unlimited-ocr-parser.jinja` in the compose files' container) |
 | Krea 2 Turbo and Raw, FLUX.3 [klein] and its base, Stable Diffusion XL | `tp: 1` |
@@ -322,10 +318,11 @@ answered its next request after 17 to 19 s, loaded from its container again.
 
 The Gemma 4 rows sample as the checkpoint's `generation_config` states, and a request switches
 thinking (`chat_template_kwargs`). `vision-tower-placement: ram` keeps the vision tower in host
-memory, so its VRAM goes to the KV cache. The 31B takes its full 262,144-token context at
-`max-model-len: 262144, max-num-seqs: 2`. The 12B keeps a bf16 cache because an 8-bit one costs it
-more than it saves; on Bolt-E4B an E4M3 cache cost 9x the KL and the int8 cache is unmeasured. The
-Bolt-E4B row serves without speculation because the published containers' drafters are block FP8.
+memory, so its VRAM goes to the KV cache. On one card, Gemma 4 31B EXL3-V3 holds up to 202,384
+tokens of context at 4.89 bpw and 6.0 bpw does not fit; two and four cards hold full 262,144-token
+context across 8 sequences. The Bolt-E4B EXL3-V3 container ships an int8 DFlash drafter trained on
+blocks of 8 (`num-speculative-tokens: 7`); older Bolt-E4B containers with a block-FP8 drafter need
+`num-speculative-tokens: 0`.
 
 EmbeddingGemma 2 takes an input in one step, so its `max-num-batched-tokens` is the longest input
 as well as the batch. A live Qwen3-ASR session holds one sequence, so its `max-num-seqs` is the

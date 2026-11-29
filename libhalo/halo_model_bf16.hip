@@ -29,6 +29,7 @@
 #include "halo_emit.h"
 #include "halo_common.h"
 #include "rad_yarn.h"
+#include "../libr4d/r4d_softmax2.h"
 #include "halo_fp8_wmma.h"
 #include "halo_chain.h"
 
@@ -1772,6 +1773,10 @@ extern "C" int halo_rad_scatter_rows_bf16(const RadArgs* a, RadStream stream) {
                                 stream) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
+extern "C" int halo_rad_softmax2(const RadArgs* a, RadStream stream) {
+    return launch_softmax2_f32(a, stream);
+}
+
 /* ------------------------------------------------------------------ cast (bf16 -> bf16) */
 /* A strided row copy, which is what `cast` reduces to when both ends are the same dtype. A
  * drafter conditioned on the trunk's intermediate hidden states must copy rows out of the residual
@@ -2232,6 +2237,9 @@ extern "C" int halo_rad_rope(const RadArgs* a, RadStream s) {
     const RadTensor* qkv = halo_opt(a, RP_QKV);
     const RadTensor* pos = halo_opt(a, RP_POS);
     if (!qkv || !pos) return HALO_NO(RAD_E_INVAL);
+    // ERNIE-5.5's rotated tail (rotary_offset) and inverse rotation: only 0 and 0 are here.
+    if (halo_geti_or(a, "rotary_offset", 0) != 0 || halo_geti_or(a, "inverse", 0) != 0)
+        return HALO_NO(RAD_E_UNSUPPORTED);
     if (qkv->dtype == RAD_F32) return halo_rad_encoder_rope(a, s);
     HALO_NEED(dt_bf16(qkv));
     HALO_NEED(dt_i32(pos));

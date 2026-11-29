@@ -49,6 +49,9 @@ struct HttpRequest {
     /* Steady-clock nanoseconds at which the whole body had arrived. The server's own time for
      * the request starts here, before parsing, so network time is excluded. -1 in-process. */
     int64_t     t_received_ns = -1;
+    /* True when --api-key is configured and the request presented a valid bearer token (also set
+     * on gate-exempt routes such as /health so handlers can distinguish authenticated callers). */
+    bool        authenticated = false;
 
     /* True once the peer is gone; absent in-process. A dropped connection is a cancellation
      * (spec §14), so every path that waits polls this. */

@@ -59,6 +59,7 @@ struct CalibFull {
         rad_op      op_gather = 0;     /* the columns of every rank into `gathered`; 0 when replicated */
         rad_op      op_gram = 0;       /* declared on the owner only */
         bool        owner = false;
+        int64_t     col0 = 0;          /* a replicated input's first column in `local` (a slice of a wider buffer) */
         rad_buf     q8 = 0, s8 = 0;    /* site_i8: the int8 codes and their f32 (row, 128) scales */
         uint32_t    domain = 0;        /* site_i8: the codes' rotation width, 0 for none */
         std::vector<float> tri;        /* the owner's accumulator, upper triangle packed */
@@ -68,6 +69,10 @@ struct CalibFull {
     const char* dir = nullptr;
     int         rank = 0, world = 1;
     int64_t     lo = 0, hi = 0;        /* layers recorded */
+    /* The ranks that record: layer l is recorded by rank l % own_world. 0 is every rank. A plugin
+     * with ranks that hold no activations of a block (ERNIE-5.5's attention-zero rank) states the
+     * ranks that do. */
+    int         own_world = 0;
     long long   target = 0, seen = 0;
     bool        written = false;
     rad_buf     gathered = 0;          /* [max_tok, widest split input] bf16 */
@@ -94,7 +99,7 @@ struct CalibFull {
 
     /* Whether this run records layer l. */
     bool records(int64_t l) const { return on && l >= lo && l < hi; }
-    int  owner_of(int64_t l) const { return (int)(l % world); }
+    int  owner_of(int64_t l) const { return (int)(l % (own_world > 0 ? own_world : world)); }
 
     /* From the build context: nothing unless --calib-dir is set. `widest_split` and `widest` are
      * the largest split input and the largest input of any recorded site, which size the gather
@@ -130,19 +135,27 @@ struct CalibFull {
     }
 
     /* One input of layer `layer` (-1: the lm_head's, recorded by rank 0). `local` is the rank's
-     * part, `k_local` its width; the input is split across ranks when k_local * world == K. */
+     * part, `k_local` its width; the input is split across ranks when k_local * world == K.
+     *
+     * `part_world` (a split input only): the ranks that hold a part, when fewer than the world
+     * (K == k_local * part_world). Every rank still joins the gather, the others with any buffer
+     * of k_local columns, and the Gram reads the first K columns of the gathered row.
+     * `col0` (a replicated input): the input is columns [col0, col0 + K) of the wider `local`. */
     int site(RadBuilder* b, const Geom& g, int64_t layer, std::string stem, std::string linears,
-             rad_buf local, int64_t k_local, int64_t K) {
+             rad_buf local, int64_t k_local, int64_t K, int part_world = 0, int64_t col0 = 0) {
         Site s;
         s.stem    = std::move(stem);
         s.linears = std::move(linears);
         s.local   = local;
         s.K       = K;
         s.k_local = k_local;
+        s.col0    = col0;
         s.owner   = (layer < 0 ? 0 : owner_of(layer)) == rank;
         const bool split = k_local != K;
         if (split) {
-            if (k_local * world != K || !gathered || K > gather_w) return RAD_E_INVAL;
+            if (k_local * (part_world > 0 ? part_world : world) != K || !gathered ||
+                k_local * world > gather_w)
+                return RAD_E_INVAL;
             s.op_gather = rw(b, RAD_OP(b, "all_gather",
                                  RAD_PARAMS(RAD_INT("world_size", world),
                                             RAD_RANGE("numel", k_local, g.max_tok * k_local),
@@ -195,9 +208,10 @@ struct CalibFull {
      * the Gram into it, copied to a free square, and the square handed to the worker. */
     void tap(RadCtx* c, size_t i, int64_t T) {
         Site& s = sites[i];
-        RadOperand a = brows(s.local, T);
+        RadOperand a = s.col0 ? bcol(s.local, s.col0, s.K, T) : brows(s.local, T);
         if (s.op_gather) {
-            RAD_ISSUE_N(c, s.op_gather, T * s.k_local, brows(s.local, T), bcol(gathered, 0, s.K, T));
+            RAD_ISSUE_N(c, s.op_gather, T * s.k_local, brows(s.local, T),
+                        bcol(gathered, 0, s.k_local * world, T));
             a = bcol(gathered, 0, s.K, T);
         }
         if (!s.owner) return;

@@ -239,6 +239,8 @@ public:
     void reap(uint64_t id) override { s_->reap(id); }
 
     int64_t reset_prefix_cache() override { return s_->reset_prefix_cache(); }
+    int64_t max_in_flight() const override { return s_->max_in_flight(); }
+    int     set_max_in_flight(int64_t n) override { return s_->set_max_in_flight(n); }
 
     /* The engine's LoRA slot names, indexed the same as ReqStat::lora_slot and the metrics'
      * loras array. Wired by the engine beside the other callbacks. */

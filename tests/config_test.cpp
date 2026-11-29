@@ -660,6 +660,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-cache-dtype", { "i8" } },
         { "--state-cache-dtype", { "f16" } },
         { "--kv-resident", { "65536" } },
+        { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
@@ -1056,15 +1057,27 @@ TEST(the_state_cache_dtype_is_f32_or_f16) {
     CHECK_EQ(parse({ "--state-cache-dtype" }, &c), RAD_E_INVAL);
 }
 
-TEST(the_kv_cache_dtype_is_one_of_three_names) {
+TEST(the_kv_cache_dtype_is_one_of_five_names) {
     Config c;
     CHECK_EQ(parse({ "--kv-cache-dtype", "bf16" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
     CHECK_EQ(parse({ "--kv-cache-dtype", "fp8" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("fp8"));
+    /* The rotated int4 cache parses everywhere; a plugin that does not serve it refuses it at
+     * declare (arch/common/rad_arch.h, rad_kv_cache_dtype; tests/arch_test.cpp). */
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i4r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i6r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
+    for (const char* bad : { "i4", "i6", "i5r" }) {
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", bad }, &c); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(err.find("bf16, i8, i6r, i4r or fp8") != std::string::npos);
+    }
     CHECK_EQ(parse({ "--kv-cache-dtype", "i8" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
-    /* Three values only: an "auto" resolving to bf16 would be a second name for the default, and
+    /* Five values only: an "auto" resolving to bf16 would be a second name for the default, and
      * each value should be unambiguous in a log. The packed caches are refused by name, with the
      * cache that serves in their place. */
     CHECK_EQ(parse({ "--kv-cache-dtype", "auto" }, &c), RAD_E_INVAL);
@@ -1096,6 +1109,21 @@ TEST(kv_resident_is_the_whole_switch_and_its_ring_is_whole_tokens) {
     CHECK_EQ(parse({ "--kv-resident", "0" }, &c), RAD_OK);
     CHECK_EQ(c.kv_resident, 0ll);
     CHECK_EQ(parse({ "--kv-resident", "-1" }, &c), RAD_E_INVAL);
+}
+
+/* --kv-host-tokens is whole tokens, 0 (every sequence at full length) by default; what it may be
+ * against --max-model-len is decided at startup, with the group in hand (kvstream_configure). */
+TEST(kv_host_tokens_is_whole_tokens_and_off_by_default) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.kv_host_tokens, 0ll);
+    Config c;
+    CHECK_EQ(parse({ "--kv-resident", "65536", "--kv-host-tokens", "1200000" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_host_tokens, 1200000ll);
+    CHECK_EQ(parse({ "--kv-host-tokens", "0" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_host_tokens, 0ll);
+    CHECK_EQ(parse({ "--kv-host-tokens", "-1" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--kv-host-tokens", "lots" }, &c), RAD_E_INVAL);
 }
 
 /* The embedding takes ram (default) or vram; the n-gram table takes auto (default), vram, ram or
@@ -1975,6 +2003,24 @@ TEST(the_suffix_selector_parses_beside_adaptive_depth_and_traversal) {
     CHECK(!c.draft_verify_block);
     CHECK_EQ(c.n_spec, 5);
     CHECK_EQ(c.draft_suffix_max, 7);
+}
+
+TEST(cross_flag_contradictions_for_cvec_lora_calib_and_empty_api_key_env) {
+    /* Control vector variant colliding with a LoRA adapter name is refused. */
+    CHECK_EQ(parse_fresh({ "--control-vector-variant", "a", "--lora", "a=/x" }), RAD_E_INVAL);
+
+    /* Calibration flag contradictions. */
+    CHECK_EQ(parse_fresh({ "--calib-corpus", "/c" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--calib-dir", "/d" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--calib-layers", "0:4" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--calib-corpus", "/c", "--calib-dir", "/d", "--kld-ref", "/r" }),
+             RAD_E_INVAL);
+
+    /* --api-key-env pointing to an empty environment variable is refused. */
+    setenv("RAD_TEST_EMPTY_API_KEY", "", 1);
+    Config c;
+    CHECK_EQ(parse({ "--api-key-env", "RAD_TEST_EMPTY_API_KEY" }, &c), RAD_E_INVAL);
+    unsetenv("RAD_TEST_EMPTY_API_KEY");
 }
 
 RAD_TEST_MAIN()

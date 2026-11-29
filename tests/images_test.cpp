@@ -919,4 +919,34 @@ TEST(krea_outfill_refuses_malformed_input_before_the_generator) {
              std::string("outfill"));
 }
 
+TEST(early_stream_stop_cancels_inflight_image_ticket_and_releases_slot) {
+    struct HeldImageGen : FakeImageGen {
+        std::shared_ptr<gen::Ticket> saved;
+        int submit(std::unique_ptr<gen::Request> r, std::string*) override {
+            saved = r->ticket;
+            got.push_back(std::move(r));
+            return RAD_OK;
+        }
+    } gen;
+
+    Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+        d.images = &gen;
+        o.image_model = true;
+    } });
+    HttpResponse res = f.post("/v1/images/generations", R"({"prompt":"x","stream":true})");
+    REQUIRE(res.streaming());
+    REQUIRE(gen.saved != nullptr);
+    CHECK_EQ(f.srv->in_flight(), 1);
+
+    /* Server stop ends res.next() early; even when transport calls on_close(true), the unfinished
+     * ticket must be cancelled and in_flight released. */
+    f.srv->stop();
+    std::string chunk;
+    while (res.next(chunk)) {}
+    res.next = nullptr;
+    if (res.on_close) res.on_close(true);
+    CHECK(gen.saved->cancel.load());
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
 RAD_TEST_MAIN()

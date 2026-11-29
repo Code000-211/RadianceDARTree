@@ -82,13 +82,14 @@ struct VisionTower {
      * and leaves `on` false, for a model whose config names a tower its weights may not have. */
     int declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ctx, Names& nm,
                 int64_t model_embd, int first_group, bool deepstack = false,
-                bool gate_weights = false, const char* prefix = "model.visual");
+                bool gate_weights = false, const char* prefix = "model.visual",
+                bool export_aux = false);
     void step(RadCtx* c, const RadBatch* batch) const;
 };
 
 inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* ctx,
                                 Names& nm, int64_t model_embd, int first_group, bool deepstack,
-                                bool gate_weights, const char* prefix) {
+                                bool gate_weights, const char* prefix, bool export_aux) {
     on = false;
     if (!present(m) || ctx->max_enc_patches <= 0) return RAD_OK;
 
@@ -323,6 +324,10 @@ inline int VisionTower::declare(RadBuilder* b, const RadModelMeta* m, const RadB
         e.max_patches = P;
         e.n_embd      = n_embd;
         e.out         = b_out;
+        if (export_aux) {
+            e.n_aux = n_ds;
+            for (int tap = 0; tap < n_ds; ++tap) e.aux_out[tap] = b_ds[tap];
+        }
         RAD_ARCH_TRY(rad_declare_encoder(b, &e));
         rad_note(b, "vision tower: %lld blocks of %lld (%lld heads x %lld), ff %lld, patch %lld x "
                     "%lld x %lld, merge %lld; %lld patches a pass -> %lld rows of %lld",

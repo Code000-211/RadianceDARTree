@@ -38,6 +38,7 @@ set(AVX_KERNEL_SRC
   avx_norm.cpp
   avx_hc.cpp
   avx_glm.cpp
+  avx_ernie.cpp
   avx_dsa.cpp
   avx_mla.cpp
   avx_quant.cpp

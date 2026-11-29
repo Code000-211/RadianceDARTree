@@ -57,7 +57,8 @@ norms, the assistant head and the vision tower are not EXL3 weights and stay on 
 `blk.<L>.ssm_in.weight` is REFUSED by name: this model's fused q\|k\|v\|a\|b is 10416 rows, not in 128s, so the
 architecture serves `ssm_qkv` (exl3) beside plain bf16 `ssm_a` / `ssm_b`. A layer may hold its a / b as one trellis
 instead (`ssm_ab`, recipe `blk.*.ssm_ab.weight exl3i src=$AB codebook=mad rate=4`): rows a, b, then a's first rows
-again up to 128. The MoE forms (`ffn_*_exps`) are kept for the `qwen4exp` architecture. A name that maps to
+again up to 128. The MoE forms (`ffn_*_exps`) map to `mlp.experts.<E>` for `qwen35moe` and `qwen4exp`.
+For Gemma 4 26B-A4B, they map to `layers.<L>.experts.<E>` when only that form exists in the level. A name that maps to
 nothing declines with `RAD_E_UNSUPPORTED` and the next recipe rule decides it.
 
 ## what it checks, and what it refuses

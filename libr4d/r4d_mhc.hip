@@ -217,8 +217,8 @@ __global__ __launch_bounds__(128) void mhc_partial_vec_kernel(const uint16_t* h,
 // `fn`, then mixes and collapses it.
 __global__ void mhc_pre_kernel(const uint16_t* h, const float* fn, const float* scale,
                                const float* base, uint16_t* x, float* post, float* comb, int n,
-                               int hc, int iterations, float eps, float heps, long hp, long fp,
-                               long xp, long pp, long cp) {
+                               int hc, int iterations, float eps, float heps, int eps_outside,
+                               long hp, long fp, long xp, long pp, long cp) {
     __shared__ float sums[8], inverse, coefficients[80], pre[8], c[64];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const long r = blockIdx.x;
@@ -234,7 +234,8 @@ __global__ void mhc_pre_kernel(const uint16_t* h, const float* fn, const float* 
     if (!tid) {
         float s = 0;
         for (int i = 0; i < 8; ++i) s += sums[i];
-        inverse = rsqrtf(s / (float)width + eps);
+        const float mean = s / (float)width;
+        inverse = eps_outside ? 1.0f / (sqrtf(mean) + eps) : rsqrtf(mean + eps);
     }
     __syncthreads();
     for (int j = wave; j < mix; j += 8) {
@@ -295,13 +296,14 @@ __global__ void mhc_pre_kernel(const uint16_t* h, const float* fn, const float* 
 template <class In>
 __device__ __forceinline__ float glm_warp_mix(int lane, long row, const float* scale,
                                               const float* base, float* post, float* comb,
-                                              int iterations, float eps, float heps, long pp,
-                                              long cp, const In& in) {
+                                              int iterations, float eps, float heps,
+                                              int eps_outside, long pp, long cp, const In& in) {
     float inverse = 0;
     if (!lane) {
         float ss = 0;
         for (int i = 0; i < 8; ++i) ss += *in.at(row, 24, i);
-        inverse = rsqrtf(ss / 16384.0f + eps);
+        const float mean = ss / 16384.0f;
+        inverse = eps_outside ? 1.0f / (sqrtf(mean) + eps) : rsqrtf(mean + eps);
     }
     inverse = __shfl(inverse, 0, 32);
     float dot = 0;
@@ -350,13 +352,15 @@ __device__ __forceinline__ float glm_warp_mix(int lane, long row, const float* s
 template <class In>
 __global__ __launch_bounds__(256) void mhc_pre_glm_wide_kernel(
     const uint16_t* h, const float* scale, const float* base, uint16_t* x, float* post, float* comb,
-    int iterations, float eps, float heps, long hp, long xp, long pp, long cp, In in) {
+    int iterations, float eps, float heps, int eps_outside, long hp, long xp, long pp, long cp,
+    In in) {
     __shared__ float spre[4];
     const int tid = threadIdx.x;
     const long row = blockIdx.x;
     if (tid < 32) {
         const float pre =
-            glm_warp_mix(tid, row, scale, base, post, comb, iterations, eps, heps, pp, cp, in);
+            glm_warp_mix(tid, row, scale, base, post, comb, iterations, eps, heps, eps_outside,
+                         pp, cp, in);
         if (tid < 4) spre[tid] = pre;
     }
     __syncthreads();
@@ -497,19 +501,21 @@ int emit_partials(RadStream stream, const RadTensor& h, const RadTensor& fn, Out
 template <class In>
 int emit_finish(RadStream stream, const RadTensor& h, const float* fn, long fp, const RadTensor& s,
                 const RadTensor& b, const RadTensor& x, const RadTensor& p, const RadTensor& c,
-                int n, int hc, int iters, float eps, float heps, long rows, bool split, In in) {
+                int n, int hc, int iters, float eps, float heps, int eps_outside, long rows,
+                bool split, In in) {
     /* The warp mix at every row count: byte-identical to the scalar one and a quarter of its time
      * at one to six rows. */
     if (split)
         return R4D_EMIT(stream, (mhc_pre_glm_wide_kernel<In>), dim3((unsigned)rows), dim3(256), 0,
                         (const uint16_t*)h.data, (const float*)s.data, (const float*)b.data,
                         (uint16_t*)x.data, (float*)p.data, (float*)c.data, iters, eps, heps,
-                        (long)h.stride[0], (long)x.stride[0], (long)p.stride[0], (long)c.stride[0],
-                        in);
+                        eps_outside, (long)h.stride[0], (long)x.stride[0], (long)p.stride[0],
+                        (long)c.stride[0], in);
     return R4D_EMIT(stream, mhc_pre_kernel, dim3((unsigned)rows), dim3(256), 0,
                     (const uint16_t*)h.data, fn, (const float*)s.data, (const float*)b.data,
                     (uint16_t*)x.data, (float*)p.data, (float*)c.data, n, hc, iters, eps, heps,
-                    (long)h.stride[0], fp, (long)x.stride[0], (long)p.stride[0], (long)c.stride[0]);
+                    eps_outside, (long)h.stride[0], fp, (long)x.stride[0], (long)p.stride[0],
+                    (long)c.stride[0]);
 }
 bool coefficients(const RadArgs* a, long* iters, float* eps, float* heps) {
     *iters = r4d_geti_or(a, "iterations", 0);
@@ -545,8 +551,9 @@ int pre_body(const RadArgs* a, RadStream stream) {
         const int rc = emit_partials(stream, h, fn, in, n, hc, 0, chunks, rows);
         if (rc < 0) return rc;
     }
+    const int eps_outside = (int)(r4d_geti_or(a, "eps_outside", 0) != 0);
     return emit_finish(stream, h, (const float*)fn.data, (long)fn.stride[0], s, b, x, p, c, n, hc,
-                       (int)iters, eps, heps, rows, split, in);
+                       (int)iters, eps, heps, eps_outside, rows, split, in);
 }
 int partial_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
@@ -581,8 +588,9 @@ int finish_body(const RadArgs* a, RadStream stream) {
         !matrix(p, RAD_F32, rows, hc) || !matrix(c, RAD_F32, rows, hc * hc))
         return RAD_E_SHAPE;
     const Dense in{ (float*)part.data, (long)part.stride[0], kPartStride, 0 };
-    return emit_finish(stream, h, nullptr, 0, s, b, x, p, c, n, hc, (int)iters, eps, heps, rows,
-                       true, in);
+    const int eps_outside = (int)(r4d_geti_or(a, "eps_outside", 0) != 0);
+    return emit_finish(stream, h, nullptr, 0, s, b, x, p, c, n, hc, (int)iters, eps, heps,
+                       eps_outside, rows, true, in);
 }
 int post_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 5) return RAD_E_INVAL;
@@ -621,6 +629,73 @@ int contract_body(const RadArgs* a, RadStream stream) {
                     0, (const uint16_t*)h.data, (uint16_t*)x.data, n, hc, (long)h.stride[0],
                     (long)x.stride[0]);
 }
+
+// ERNIE-5.5 learned mHC output contraction (SPEC §3):
+//   inv = 1 / (sqrt(mean(h^2)) + eps)   [or rsqrt(mean + eps) when eps_outside=0]
+//   p_m = sigmoid((h . fn[m]) * inv * scale[m] + base[m]) + hc_eps
+//   x[i] = bf16(sum_m p_m * h[m, i])
+__global__ __launch_bounds__(256) void mhc_head_kernel(
+    const uint16_t* h, const float* fn, const float* scale, const float* base, uint16_t* x,
+    int n, int hc, float eps, float heps, int eps_outside, long hp, long fp, long xp) {
+    __shared__ float sums[8], dots[8][8], p[8], inverse;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const long r = blockIdx.x;
+    const int width = hc * n;
+    float ss = 0.0f;
+    float d[8];
+    for (int j = 0; j < 8; ++j) d[j] = 0.0f;
+    for (int i = tid; i < width; i += 256) {
+        const float v = bf16_to_f32(h[r * hp + i]);
+        ss += v * v;
+        for (int j = 0; j < hc; ++j) d[j] += v * fn[(long)j * fp + i];
+    }
+    ss = warp_sum(ss);
+    if (!lane) sums[wave] = ss;
+    for (int j = 0; j < hc; ++j) {
+        const float w = warp_sum(d[j]);
+        if (!lane) dots[j][wave] = w;
+    }
+    __syncthreads();
+    if (!tid) {
+        float s = 0.0f;
+        for (int i = 0; i < 8; ++i) s += sums[i];
+        const float mean = s / (float)width;
+        inverse = eps_outside ? 1.0f / (sqrtf(mean) + eps) : rsqrtf(mean + eps);
+    }
+    __syncthreads();
+    if (tid < hc) {
+        float dot = 0.0f;
+        for (int i = 0; i < 8; ++i) dot += dots[tid][i];
+        const float z = dot * inverse * scale[tid] + base[tid];
+        p[tid] = (1.0f / (1.0f + expf(-z))) + heps;
+    }
+    __syncthreads();
+    for (int i = tid; i < n; i += 256) {
+        float v = 0.0f;
+        for (int j = 0; j < hc; ++j) v += p[j] * bf16_to_f32(h[r * hp + (long)j * n + i]);
+        x[r * xp + i] = f32_to_bf16(v);
+    }
+}
+
+int head_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    int n, hc;
+    if (!geometry(a, &n, &hc)) return RAD_E_SHAPE;
+    const float eps = (float)r4d_getf(a, "eps", 0), heps = (float)r4d_getf(a, "hc_eps", 0);
+    if (!std::isfinite(eps) || !std::isfinite(heps) || eps <= 0.0f || heps < 0.0f)
+        return RAD_E_SHAPE;
+    const int eps_outside = (int)(r4d_geti_or(a, "eps_outside", 1) != 0);
+    const auto &h = a->t[0], &fn = a->t[1], &s = a->t[2], &b = a->t[3], &x = a->t[4];
+    if (h.rank != 2 || h.shape[0] < 1 || h.shape[0] > 65535) return RAD_E_SHAPE;
+    const long rows = h.shape[0];
+    if (!matrix(h, RAD_BF16, rows, hc * n) || !matrix(fn, RAD_F32, hc, hc * n) ||
+        !vector(s, hc) || !vector(b, hc) || !matrix(x, RAD_BF16, rows, n))
+        return RAD_E_SHAPE;
+    return R4D_EMIT(stream, mhc_head_kernel, dim3((unsigned)rows), dim3(256), 0,
+                    (const uint16_t*)h.data, (const float*)fn.data, (const float*)s.data,
+                    (const float*)b.data, (uint16_t*)x.data, n, hc, eps, heps, eps_outside,
+                    (long)h.stride[0], (long)fn.stride[0], (long)x.stride[0]);
+}
 }
 extern "C" int r4d_rad_mhc_pre(const RadArgs* a, RadStream stream) { return pre_body(a, stream); }
 extern "C" int r4d_rad_mhc_pre_partial(const RadArgs* a, RadStream stream) {
@@ -632,4 +707,7 @@ extern "C" int r4d_rad_mhc_pre_finish(const RadArgs* a, RadStream stream) {
 extern "C" int r4d_rad_mhc_post(const RadArgs* a, RadStream stream) { return post_body(a, stream); }
 extern "C" int r4d_rad_mhc_contract(const RadArgs* a, RadStream stream) {
     return contract_body(a, stream);
+}
+extern "C" int r4d_rad_mhc_head(const RadArgs* a, RadStream stream) {
+    return head_body(a, stream);
 }

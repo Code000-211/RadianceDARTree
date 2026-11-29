@@ -16,6 +16,14 @@
 # One fresh server per arm, temperature 0, --deterministic, one request a server. Exit 0 only if
 # both arms served, the bytes match, the on arm staged in layer order and the pool report shows the
 # streamed configuration; 1 on a byte difference or missing staging; 2 if an arm failed.
+#
+# A host token budget (--kv-host-tokens) that forces block-id reuse: ROUNDS=2 sends two different
+# prompts one after the other to each server (each round's register opens with its own line, so the
+# second shares no prefix with the first), ON_EXTRA adds flags to the on arm only, and every round's
+# text is compared. With MAXLEN=65536 LINES=2000 ROUNDS=2 ON_EXTRA="--kv-host-tokens 67584" the
+# budget is the least startup accepts (the context and one step of 2048) and two ~60K prompts do not
+# fit it together, so the second is placed on ids the first held. KV_DTYPE picks the cache (i8; the
+# rotated i4r and i6r stream the same way).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,6 +39,9 @@ MAXLEN="${MAXLEN:-81920}"              # the prompt, the generated tokens and th
 # second half of the prefill must stage instead of resolving. Speculation stays 0 here: this script
 # measures the stage path, and a spec arm would only change the ring's raise arithmetic.
 RESIDENT="${RESIDENT:-32768}"
+ROUNDS="${ROUNDS:-1}"                  # prompts a server, one after another, each its own register
+ON_EXTRA="${ON_EXTRA:-}"               # flags for the on arm only, e.g. --kv-host-tokens 67584
+KV_DTYPE="${KV_DTYPE:-i8}"
 
 BIN="$BUILD/bin/radiance"
 export RADIANCE_HOME="$BUILD/radiance_home"
@@ -51,13 +62,15 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 gen_prompt() {
-  local n="$1" i first=$(( $1 + 1 )) last=$(( $1 + 10 ))
+  local n="$1" r="${2:-1}" i first=$(( $1 + 1 )) last=$(( $1 + 10 ))
+  [ "$r" -gt 1 ] && printf 'Register %d of the east wing, a separate volume. ' "$r"
   for ((i = 1; i <= n; i++)); do
     printf 'Record %d: the archivist checked the shelf, noted the catalogue number, and returned the volume to the east wing of the reading room. ' "$i"
   done
   printf 'Continue the register: write records %d through %d in the same form, one per line.' "$first" "$last"
 }
 gen_prompt "$LINES" > "$OUT/prompt.txt"
+for ((r = 2; r <= ROUNDS; r++)); do gen_prompt "$LINES" "$r" > "$OUT/prompt.r$r.txt"; done
 
 content_of() {
   awk '
@@ -89,7 +102,7 @@ run_arm() {
   ( exec env "${envs[@]}" "$ROOT/scripts/radiance-flags" "$BIN" --model "$MODEL" \
       --tp 2 --tp-wire exact \
       --max-num-seqs 1 --max-model-len "$MAXLEN" --placement expert_tiered --host-pool-mib 47304 \
-      --kv-cache-dtype i8 --prefix-cache-mib 4096 --vision-tower-placement ram \
+      --kv-cache-dtype "$KV_DTYPE" --prefix-cache-mib 4096 --vision-tower-placement ram \
       --num-speculative-tokens 0 --deterministic \
       $flags --host 127.0.0.1 --port "$PORT" --api-key test ) > "$log" 2>&1 &
   SERVER_PID=$!
@@ -111,8 +124,13 @@ run_arm() {
     cleanup; return 1
   fi
 
+  # Round 1 is the prompt and the files the checks below read; rounds 2.. go to $arm.rN.*.
+  local r pfx
+  for ((r = 1; r <= ROUNDS; r++)); do
+  pfx=""; [ "$r" -gt 1 ] && pfx=".r$r"
+  req="$OUT/$arm$pfx.req.json"; resp="$OUT/$arm$pfx.json"
   local prompt_text
-  prompt_text=$(cat "$OUT/prompt.txt")
+  prompt_text=$(cat "$OUT/prompt$pfx.txt")
   printf '{"model":"%s","temperature":0,"seed":%s,"max_tokens":%s,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"%s"}]}' \
     "qwen4exp" "$SEED" "$MAXTOK" "$prompt_text" > "$req"
   code=$(curl -s -m 1800 -o "$resp" -w '%{http_code}' \
@@ -123,16 +141,17 @@ run_arm() {
     grep -E "^(E |radiance: fatal)" "$log" | tail -12 >&2 || tail -12 "$log" >&2
     cleanup; return 1
   fi
-  content_of "$resp" > "$OUT/$arm.txt"
-  if [ ! -s "$OUT/$arm.txt" ]; then echo "FAIL $arm: empty completion text" >&2; cleanup; return 1; fi
+  content_of "$resp" > "$OUT/$arm$pfx.txt"
+  if [ ! -s "$OUT/$arm$pfx.txt" ]; then echo "FAIL $arm: empty completion text" >&2; cleanup; return 1; fi
 
   local ptok ctok cache
   ptok=$(grep -o '"prompt_tokens":[0-9]*' "$resp" | head -1 | cut -d: -f2)
   ctok=$(grep -o '"completion_tokens":[0-9]*' "$resp" | head -1 | cut -d: -f2)
   cache=$(grep -o '"cached_tokens":[0-9]*' "$resp" | head -1 | cut -d: -f2)
-  echo "   prompt_tokens=$ptok completion_tokens=$ctok cached_tokens=$cache"
-  echo "   sha256 $(sha256sum "$OUT/$arm.txt" | cut -d' ' -f1)  ($(wc -c < "$OUT/$arm.txt") bytes)"
-  echo "$ptok $ctok $cache" > "$OUT/$arm.counts"
+  echo "   round $r: prompt_tokens=$ptok completion_tokens=$ctok cached_tokens=$cache"
+  echo "   sha256 $(sha256sum "$OUT/$arm$pfx.txt" | cut -d' ' -f1)  ($(wc -c < "$OUT/$arm$pfx.txt") bytes)"
+  echo "$ptok $ctok $cache" > "$OUT/$arm$pfx.counts"
+  done
   cleanup
   return 0
 }
@@ -182,7 +201,7 @@ check_stage_order() {
 
 FAILED=0
 run_arm off || FAILED=1
-run_arm on "--kv-resident $RESIDENT" RADIANCE_KV_STAGE_TRACE=1 || FAILED=1
+run_arm on "--kv-resident $RESIDENT $ON_EXTRA" RADIANCE_KV_STAGE_TRACE=1 || FAILED=1
 
 if [ "$FAILED" -eq 0 ]; then
   if ! grep -q "kv streaming: prefill staging" "$OUT/on.log"; then
@@ -213,4 +232,7 @@ fi
 
 echo "== compare =="
 cmp "$OUT/off.txt" "$OUT/on.txt" || { echo "FAIL: the two arms differ" >&2; exit 1; }
-echo "PASS: byte-identical with a 32 768-token floor ring, prefill staged in layer order"
+for ((r = 2; r <= ROUNDS; r++)); do
+  cmp "$OUT/off.r$r.txt" "$OUT/on.r$r.txt" || { echo "FAIL: the two arms differ in round $r" >&2; exit 1; }
+done
+echo "PASS: byte-identical with a $RESIDENT-token ring ${ON_EXTRA:+($ON_EXTRA) }over $ROUNDS round(s), prefill staged in layer order"

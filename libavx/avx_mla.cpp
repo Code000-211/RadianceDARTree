@@ -12,6 +12,10 @@ AVX_KERNEL(mla_project) {
                   l = p_int(a, "latent_dim", 0);
     const char* mode = p_str(a, "mode", "");
     const bool absorb = !std::strcmp(mode, "absorb"), expand = !std::strcmp(mode, "expand");
+    /* Head `head` reads weight rows head * ws + wo + j (libref's ref_mla_project): the default is
+     * the [head, (K|V), latent] layout, K at offset 0 and V at head_dim. */
+    const int64_t ws = p_int(a, "w_stride", 2 * d);
+    const int64_t wo = p_int(a, "w_offset", expand ? d : 0);
     auto heads_view = [&](RadTensor& t, int64_t width) {
         if (h > 0 && width > 0 && t.rank == 2 && t.shape[1] == h * width) {
             t.rank = 3;
@@ -23,10 +27,10 @@ AVX_KERNEL(mla_project) {
     };
     heads_view(x, absorb ? d : l);
     heads_view(y, absorb ? l : d);
-    if ((!absorb && !expand) || h < 1 || d < 1 || l < 1 || x.rank != 3 || w.rank != 2 ||
-        y.rank != 3 || x.shape[0] < 1 || x.shape[1] != h || x.shape[2] != (absorb ? d : l) ||
-        w.shape[0] != h * 2 * d || w.shape[1] != l || y.shape[0] != x.shape[0] || y.shape[1] != h ||
-        y.shape[2] != (absorb ? l : d))
+    if ((!absorb && !expand) || h < 1 || d < 1 || l < 1 || ws < d || wo < 0 || wo + d > ws ||
+        x.rank != 3 || w.rank != 2 || y.rank != 3 || x.shape[0] < 1 || x.shape[1] != h ||
+        x.shape[2] != (absorb ? d : l) || w.shape[0] != h * ws || w.shape[1] != l ||
+        y.shape[0] != x.shape[0] || y.shape[1] != h || y.shape[2] != (absorb ? l : d))
         return RAD_E_SHAPE;
     if (x.dtype != RAD_BF16 || w.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
     if (!x.data || !w.data || !y.data) return RAD_E_INVAL;
@@ -40,7 +44,7 @@ AVX_KERNEL(mla_project) {
         for (int64_t col = 0; col < (absorb ? l : d); ++col) {
             const int64_t nk = absorb ? d : l;
             for (int64_t j = 0; j < nk; ++j) {
-                const int64_t wr = head * 2 * d + (absorb ? j : d + col), wc = absorb ? col : j;
+                const int64_t wr = head * ws + wo + (absorb ? j : col), wc = absorb ? col : j;
                 weights[j] = ldt(&w, wr * w.stride[0] + wc * w.stride[1]);
             }
             vf acc = vf_zero();

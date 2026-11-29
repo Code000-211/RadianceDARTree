@@ -304,6 +304,10 @@ public:
      * allocated), but it takes the scheduler's lock because a step may be inserting into the map. */
     virtual int64_t reset_prefix_cache() { return RAD_E_UNSUPPORTED; }
 
+    /* Live concurrency cap (`POST /admin/max-in-flight`, #667): 0 when not supported. */
+    virtual int64_t max_in_flight() const { return 0; }
+    virtual int     set_max_in_flight(int64_t) { return RAD_E_UNSUPPORTED; }
+
     /* Forgets one stored conversation (DELETE /sessions): every row carrying `label`, or with
      * `id` nonzero the row of that engine id; `keep_tokens` leaves the chain's start standing.
      * RAD_E_NOTFOUND when nothing matches (404), RAD_E_STATE while a request of that

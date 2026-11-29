@@ -48,7 +48,14 @@ inline int64_t scale_groups(int64_t n) { return (n + RAD_SCALE_GROUP - 1) / RAD_
 struct ActQ {
     rad_buf x = 0;   /* [max_tok, n]                bf16 */
     rad_buf q = 0;   /* [max_tok, n]                e4m3 */
-    rad_buf s = 0;   /* [max_tok, ceil(n/block)]    f32 */
+    rad_buf s = 0;   /* [max_tok, ceil(n/group)]    f32 */
+    /* The E4M3 pair's scale group: RAD_SCALE_GROUP (128), or 32 for an MXFP8 activation
+     * (ERNIE-5.5's routed experts, whose grouped MXFP4 GEMM reads `a_group` 32). Set before
+     * declare_qs; every producer and consumer of the pair takes it from cg(). */
+    int64_t group = RAD_SCALE_GROUP;
+    /* Power-of-two scales, ceil(log2(amax / 448)) (`quant_act_fp8`'s `ue8m0`), for MXFP8
+     * per-32 expert activations. */
+    bool    ue8m0 = false;
     /* Int8 codes of the same activation, for an int8 linear (LinearQ::i8): [max_tok, n] i8 and
      * an f32 scale per (row, block). Declared only for an int8 trunk (declare_qs's `i8`); written
      * by the linear's own quant_act_i8g from `x`, or by the producer when `q8_fed`. */
@@ -71,7 +78,7 @@ struct ActQ {
     rad_buf cq() const { return q8_fed ? q8 : q; }
     rad_buf cs() const { return q8_fed ? s8 : s; }
     /* The scale group of cs(). */
-    int64_t cg() const { return q8_fed ? g8 : (int64_t)RAD_SCALE_GROUP; }
+    int64_t cg() const { return q8_fed ? g8 : group; }
 
     /* Declares the codes: the E4M3 pair with `fp8_pair`, the int8 pair with `i8` (an int8 model's
      * activations need no E4M3 plane taking arena); `x` is set by the caller.
@@ -88,8 +95,9 @@ struct ActQ {
         if (g.w_bf16) { q = s = q8 = s8 = 0; return RAD_OK; }
         const int64_t m = rows > 0 ? rows : g.max_tok;
         if (fp8_pair) {
+            if (group <= 0) return RAD_E_INVAL;
             q = decl_b(b, nm.f("%s.q", name), RAD_F8E4M3, { m, n });
-            s = decl_b(b, nm.f("%s.s", name), RAD_F32,    { m, scale_groups(n) });
+            s = decl_b(b, nm.f("%s.s", name), RAD_F32,    { m, (n + group - 1) / group });
             if (!q || !s) return RAD_E_INVAL;
         }
         if (i8) {
@@ -119,7 +127,64 @@ struct ActQ {
         return declare_qs(b, nm, g, name, n, rows, i8, !q8_fed,
                           i8 ? i8_group : (int64_t)RAD_SCALE_GROUP);
     }
+
+    /* ERNIE-5.5 trunk inputs: rotated int8 pair for IQ8R (g.i8_group), or ue8m0 E4M3 pair for a
+     * block-FP8 trunk (g.native_fp). */
+    int declare_trunk(RadBuilder* b, Names& nm, const Geom& g, const char* name, int64_t n,
+                      int64_t rows = 0) {
+        if (!g.i8_group) {
+            if (!g.native_fp) {
+                fprintf(stderr, "radiance: ernie55 requires an IQ8R or block-FP8 trunk "
+                                "(Geom::i8_group and native_fp both unset for '%s')\n", name);
+                return RAD_E_UNSUPPORTED;
+            }
+            ue8m0 = true;
+            return declare_qs(b, nm, g, name, n, rows);
+        }
+        ue8m0 = false;
+        if (!rad_op_declared(b, "had_quant_act_i8g")) {
+            fprintf(stderr, "radiance: this container's trunk is IQ8R, which needs the int8 "
+                            "activation quantiser had_quant_act_i8g, and no loaded library "
+                            "declares it\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        return declare_pair(b, nm, g, name, n, rows, true, g.i8_group, "had_quant_act_i8g");
+    }
+    /* A trunk input a linear quantises itself from its bf16 plane (the product of a SiTU gate). */
+    int declare_trunk_self(RadBuilder* b, Names& nm, const Geom& g, const char* name, int64_t n,
+                           int64_t rows = 0) {
+        if (!g.i8_group) {
+            if (!g.native_fp) return RAD_E_UNSUPPORTED;
+            ue8m0 = true;
+            return declare_qs(b, nm, g, name, n, rows);
+        }
+        ue8m0 = false;
+        return declare_qs(b, nm, g, name, n, rows, true, false, g.i8_group);
+    }
 };
+
+/* Standalone activation quantiser with optional ue8m0 power-of-two scaling (for MXFP8 per-32
+ * expert inputs). */
+inline rad_op decl_quant_act_ex(RadBuilder* b, const char* op, int64_t rows, int64_t n,
+                                int64_t group, const char* dtype, bool ue8m0, rad_buf x,
+                                rad_buf q, rad_buf s) {
+    if (ue8m0 && std::strcmp(op, "quant_act_fp8") != 0) {
+        fprintf(stderr, "radiance: '%s' has no ue8m0 form\n", op);
+        return 0;
+    }
+    const RadParam ps[5] = { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_INT("group", group),
+                             RAD_STR("dtype", dtype), RAD_INT("ue8m0", 1) };
+    return rw(b, rad_decl_op(b, op, ps, ue8m0 ? 5 : 4, RAD_NOWEIGHTS), { x }, { q, s });
+}
+
+/* ERNIE-5.5 standalone trunk quantiser over `a.x` (rotated int8 or ue8m0 E4M3). */
+inline rad_op decl_trunk_quant(RadBuilder* b, int64_t rows, int64_t n, const ActQ& a) {
+    return a.q8_fed
+        ? decl_quant_act_ex(b, "had_quant_act_i8g", rows, n, a.cg(), "bf16", false, a.x,
+                            a.cq(), a.cs())
+        : decl_quant_act_ex(b, "quant_act_fp8", rows, n, a.cg(), "bf16", a.ue8m0, a.x,
+                            a.cq(), a.cs());
+}
 
 /* The fused attention prologue's row band, shared by the block issuing it, the rope table fill,
  * the QSA indexer reading that table, and the step deciding whether to fill it.
@@ -158,15 +223,13 @@ inline int QuantAct::declare(RadBuilder* b, const Geom& g, const ActQ& act, int6
     /* Nothing to quantise for a bf16 model: no op, and step() issues nothing. */
     if (g.w_bf16) { op = 0; return a.x ? RAD_OK : RAD_E_INVAL; }
     if (!a.x || !a.cq() || !a.cs() || n <= 0) return RAD_E_INVAL;
+    if (a.ue8m0 && a.q8_fed) return RAD_E_UNSUPPORTED;
     /* `dtype` is the input's (bf16); the op name gives the output format. An input fed at int8
      * codes is quantised by quant_act_i8g into its int8 pair, or by had_quant_act_i8g where they
      * are rotated (ActQ::q8_rot). */
-    op = rw(b, RAD_OP(b, a.q8_fed ? (a.q8_rot ? "had_quant_act_i8g" : "quant_act_i8g") : "quant_act_fp8",
-               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n),
-                          RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype)),
-               RAD_NOWEIGHTS),
-           { a.x }, { a.cq(), a.cs() });
-    return RAD_OK;
+    const char* qop = a.q8_fed ? (a.q8_rot ? "had_quant_act_i8g" : "quant_act_i8g") : "quant_act_fp8";
+    op = decl_quant_act_ex(b, qop, g.max_tok, n, a.cg(), g.dtype, a.ue8m0, a.x, a.cq(), a.cs());
+    return op ? RAD_OK : RAD_E_INVAL;
 }
 
 inline void QuantAct::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
@@ -401,6 +464,7 @@ struct NormQuant {
     rad_op     op_arn6 = 0;
     /* The ops write had_quant_act_i8g's rotated int8 codes into the int8 pair (ActQ::q8_rot). */
     bool       hi8 = false;
+    bool       plain = false; /* a consumer keeps BF16 or quantizes its own rows */
     Geom       gm{};
     /* The row width, for turning a row slice into element offsets. */
     int64_t    n = 0;
@@ -430,11 +494,28 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
     res = residual;
     gm = g;
     this->n = n;                    /* the parameter shadows the member; the member is the pitch */
+    plain = !a.cq() && !a.cs();
+    if (plain) {
+        /* No implicit residual or collective is lost: callers using this path
+         * must complete those junctions explicitly. */
+        if (!src || !a.x || !w || n <= 0 || residual || fuse_ar != kArNone)
+            return RAD_E_INVAL;
+        op = rw(b, RAD_OP(b, "rmsnorm",
+                    RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
+                               RAD_INT("n", n), RAD_F64("eps", g.eps),
+                               RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)), RAD_WEIGHTS(w)),
+                {src}, {a.x});
+        return op ? RAD_OK : RAD_E_INVAL;
+    }
     /* bf16 models of this family take block inputs from hc_read and declare no block norm; a
      * pre-norm bf16 model uses the bf16 blocks. */
     if (g.w_bf16) {
         fprintf(stderr, "radiance: a fused norm and quantiser was declared on a model whose "
                         "linears are bf16; its blocks take a prepared input instead\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    if (a.ue8m0) {
+        fprintf(stderr, "radiance: rmsnorm_quant_fp8 has no ue8m0 form\n");
         return RAD_E_UNSUPPORTED;
     }
     /* Rotated int8 codes (ActQ::q8_rot) come from the `_had_quant_i8g` twins, into the int8
@@ -499,6 +580,12 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
 /* step() below with the plain op, whatever the wire. */
 inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (rows <= 0) rows = T - r0;
+    if (plain) {
+        RAD_ISSUE_N(c, op, rows, brow_slice(src, r0, rows, n), RAD_W(w),
+                    brow_slice(a.x, r0, rows, n));
+        return;
+    }
+
     RAD_ISSUE_N(c, op, rows, brow_slice(src, r0, rows, n),
                 res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
                 brow_slice(a.q, r0, rows, n),
@@ -512,6 +599,12 @@ inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows
  * different summation order would run. */
 inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (rows <= 0) rows = T - r0;
+    if (plain) {
+        RAD_ISSUE_N(c, op, rows, brow_slice(src, r0, rows, n), RAD_W(w),
+                    brow_slice(a.x, r0, rows, n));
+        return;
+    }
+
     RAD_ISSUE_N(c, pick(rows), rows, brow_slice(src, r0, rows, n),
                 res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
                 brow_slice(hi8 ? a.q8 : a.q, r0, rows, n),
@@ -556,6 +649,12 @@ struct GateQuant {
      * quantises its input itself (an int8 linear's op_q). */
     bool silu_only = false;
 
+    /* act "situ" (ERNIE-5.5's SituAndMul): `op` is situ_mul over [gate|up] into the bf16 plane,
+     * and when not bf16/silu_only, `op_q` is quant_act_fp8 over it at the pair's group (and ue8m0
+     * for MXFP8 per-32 expert inputs). The constants are set before declare. */
+    bool   situ = false;
+    double situ_beta = 4.0, situ_linear_beta = 25.0;
+
     /* `step`: with `limit`, clip after the SiLU (`swiglu_step`, Ling-3.0) rather than before it
      * (`swiglu_clamped`, GLM-5.3). It has no fused quantiser, so the pair runs. */
     int  declare(RadBuilder* b, const Geom& g, rad_buf gate_up, const ActQ& act, int64_t n,
@@ -581,6 +680,30 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
     clamped_fused = false;
     if (!std::isfinite(limit) || limit < 0) return RAD_E_INVAL;
     ungated = std::strcmp(act_name, "relu2") == 0;
+    situ = std::strcmp(act_name, "situ") == 0;
+    if (situ) {
+        if (!gate_up || !a.x || n <= 0 || clipped || rot || a.q8_fed ||
+            !(situ_beta > 0) || !(situ_linear_beta > 0) || (!bf16 && (!a.q || !a.s))) {
+            fprintf(stderr, "radiance: a SiTU gate is situ_mul over [gate|up] into the bf16 plane, "
+                            "then quant_act_fp8 into an E4M3 pair; unclamped, unrotated, positive "
+                            "betas\n");
+            return RAD_E_INVAL;
+        }
+        const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
+        want_x = true;
+        op = rw(b, RAD_OP(b, "situ_mul",
+                   RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                              RAD_F64("gate_cap", situ_beta), RAD_F64("up_cap", situ_linear_beta),
+                              RAD_STR("dtype", g.dtype)),
+                   RAD_NOWEIGHTS),
+               { gate_up }, { a.x });
+        op_q = 0;
+        if (!op) return RAD_E_INVAL;
+        if (bf16) return RAD_OK;
+        op_q = decl_quant_act_ex(b, "quant_act_fp8", rows, n, a.cg(), g.dtype, a.ue8m0, a.x,
+                                 a.q, a.s);
+        return op_q ? RAD_OK : RAD_E_INVAL;
+    }
     if (ungated) {
         if (!gate_up || !a.x || n <= 0 || clipped || (!bf16 && (!a.cq() || !a.cs())) ||
             (rot && a.q8_fed))
@@ -684,6 +807,10 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                    RAD_NOWEIGHTS),
                { gate_up }, { a.x });
         return op ? RAD_OK : RAD_E_INVAL;
+    }
+    if (a.ue8m0) {
+        fprintf(stderr, "radiance: fused gated quantisers have no ue8m0 form\n");
+        return RAD_E_UNSUPPORTED;
     }
     if (!gate_up || !a.x || !a.cq() || !a.cs() || n <= 0) return RAD_E_INVAL;
     /* Rotated codes feed a four-bit expert, which reads E4M3 only. */
@@ -803,6 +930,10 @@ struct LinearQ {
      * activation like `bf16`: the type's name, and the values one block covers along K. */
     const char* ggml = nullptr;
     int64_t    ggml_block = 0;
+    /* Symmetric INT4/INT8 with F16 group scales, like the dense Gemma W4A8 grid.
+     * Its WMMA activation order and one F32 scale per row differ from i8a8h. */
+    bool       row_i8 = false;
+    rad_buf    row_q = 0, row_scale = 0;
     /* Block-fp8 weight whose scale plane is f32 rather than bf16 (GLM's checkpoints), read by
      * `gemm_nt_q` at dtype fp8a8f32. Read from the weight's encoding. */
     bool       f32_scale = false;
@@ -931,6 +1062,14 @@ inline int map_linear(RadBuilder* b, const char* wn, std::initializer_list<const
 
 /* The int8 weight LinearQ serves at i8a8: i8 codes, a bf16 scale per [1 x 128], no transform or
  * other plane (libr4d's i8 block layout hook). */
+inline bool linear_is_row_i8(const RadEncoding& e) {
+    const auto* scale = rad_enc_plane(&e, "scale");
+    return rad_enc_is(&e, "affine") && e.n_planes == 2 && !e.transform[0] &&
+           (e.plane[0].dtype == RAD_I4 || e.plane[0].dtype == RAD_I8) &&
+           e.plane[0].block[1] == 1 && scale && scale->dtype == RAD_F16 &&
+           scale->block[0] == 1 && scale->block[1] == RAD_SCALE_GROUP;
+}
+
 inline bool linear_is_w8(const RadEncoding& e) {
     if (!rad_enc_is(&e, "affine") || e.n_planes != 2 || e.transform[0]) return false;
     const RadEncPlane* sc = rad_enc_plane(&e, "scale");
@@ -1251,7 +1390,7 @@ inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* b
     /* llama.cpp's blocks are read against the bf16 plane, as a bf16 weight is. */
     const bool blocks = known && ggml_type_of(enc);
     reads_x = g.w_bf16 || plain || view || probed_i8 || blocks ||
-              (known && linear_is_w4(enc));
+              (known && (linear_is_w4(enc) || linear_is_row_i8(enc)));
     return RAD_OK;
 }
 
@@ -1326,7 +1465,9 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
     }
 
     if (known && !plain)
-        if (const char* gone = linear_retired(enc)) return linear_refuse_retired(sw, gone);
+        if (const char* gone = linear_retired(enc);
+            gone && !(g.native_fp && std::strcmp(gone, "block fp8") == 0))
+            return linear_refuse_retired(sw, gone);
 
     /* ---- bf16 weight, `gemm_nt` over `a.x`: every linear of a bf16 model, or one a quantised
      * container keeps at checkpoint precision (e.g. the QSA indexer's projection, whose top-k is a
@@ -1374,6 +1515,37 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
                    RAD_WEIGHTS(w)),
                { a.x }, { y });
         return op ? RAD_OK : RAD_E_INVAL;
+    }
+
+    if (known && linear_is_row_i8(enc)) {
+        if (stored || !a.x || N % 16 || K % RAD_SCALE_GROUP) return RAD_E_INVAL;
+        RowParts parts;
+        RAD_ARCH_TRY(parts.set(row_parts, 16, 1, base, "weight rows"));
+        w = decl_view(b, wn, nullptr, "codes", enc.plane[0].dtype, {N, K},
+                      access, shard, grp, parts.w, parts.n);
+        ws = decl_view(b, nm.f("%s.scale", base), wn, "scale", RAD_F16,
+                       {N, K / RAD_SCALE_GROUP}, access, shard, grp, parts.w, parts.n);
+        if (!w || !ws) return RAD_E_INVAL;
+        if (span_hi > 0) {
+            const bool col = shard == RAD_SHARD_COL;
+            if (col && (span_lo % RAD_SCALE_GROUP || span_hi % RAD_SCALE_GROUP))
+                return RAD_E_SHAPE;
+            RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
+            RAD_ARCH_TRY(rad_weight_shard_span(b, ws, col ? span_lo / RAD_SCALE_GROUP : span_lo,
+                                              col ? span_hi / RAD_SCALE_GROUP : span_hi));
+        }
+        const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
+        row_q = decl_b(b, nm.f("%s.row_q", base), RAD_I8, {rows, K});
+        row_scale = decl_b(b, nm.f("%s.row_scale", base), RAD_F32, {rows, 1});
+        op_q = rw(b, RAD_OP(b, "quant_act_i8",
+                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", K),
+                                  RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", g.dtype)),
+                       RAD_NOWEIGHTS), {a.x}, {row_q, row_scale});
+        op = decl_gemm_q(b, 1, rows, RAD_SCALE_GROUP,
+                         enc.plane[0].dtype == RAD_I4 ? "w4a8" : "w8a8",
+                         {w, ws}, {row_q, row_scale}, y);
+        row_i8 = true;
+        return row_q && row_scale && op_q && op ? RAD_OK : RAD_E_INVAL;
     }
 
     /* ---- int8 weight, `gemm_nt_q` at i8a8 over the input's `a.q8` / `a.s8`. The scale plane is
@@ -1643,6 +1815,14 @@ inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_
                             int64_t rows, int64_t y0) const {
     if (rows <= 0) rows = T - r0;
     const int64_t yr = y0 < 0 ? r0 : y0;
+    if (row_i8) {
+        RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K),
+                    brow_slice(row_q, 0, rows, K), brow_slice(row_scale, 0, rows, 1), RAD_NONE);
+        RAD_ISSUE_N(c, op, rows, brow_slice(row_q, 0, rows, K),
+                    brow_slice(row_scale, 0, rows, 1), RAD_W(w), RAD_W(ws),
+                    brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
+        return;
+    }
     if (bf16 || ggml) {
         RAD_ISSUE_N(c, op, rows, brow_slice(a.x, r0, rows, K), RAD_W(w), brow_slice(y, yr, rows, N));
         return;
@@ -2015,21 +2195,23 @@ struct CalibTap {
     /* gram_accum takes a, a_scale?, h: no scale for a bf16 input. */
     /* The zeroing goes on the rank's stream, lane 0's: a tap must be stepped on lane 0, as every
      * caller's is (the plugins that use a second lane turn it off under calibration). */
-    void step(RadCtx* c, rad_buf a, int64_t T, bool live) const {
-        if (!op || !live) return;
-        if (!zeroed) {
-            if (rad_memset_async(rad_buf_ptr(c, h), 0, K * K * 4, rad_stream(c)) < 0) {
-                rad_step_fail(c, "calibration: zeroing a Gram accumulator failed");
-                return;
-            }
-            zeroed = true;
+    bool ensure_zeroed(RadCtx* c) const {
+        if (zeroed) return true;
+        if (rad_memset_async(rad_buf_ptr(c, h), 0, K * K * 4, rad_stream(c)) < 0) {
+            rad_step_fail(c, "calibration: zeroing a Gram accumulator failed");
+            return false;
         }
+        zeroed = true;
+        return true;
+    }
+    void step(RadCtx* c, rad_buf a, int64_t T, bool live) const {
+        if (!op || !live || !ensure_zeroed(c)) return;
         RAD_ISSUE_N(c, op, T, brows(a, T), RAD_NONE, brows(h, K));
     }
     /* The rows [first, first + n) only: the routed arm issues row chunks, not whole buffers. */
     void step_rows(RadCtx* c, rad_buf a, int64_t first, int64_t n, int64_t pitch, bool live) const {
-        if (op && live)
-            RAD_ISSUE_N(c, op, n, brow_slice(a, first, n, pitch), RAD_NONE, brows(h, K));
+        if (!op || !live || !ensure_zeroed(c)) return;
+        RAD_ISSUE_N(c, op, n, brow_slice(a, first, n, pitch), RAD_NONE, brows(h, K));
     }
 };
 

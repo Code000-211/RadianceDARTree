@@ -106,6 +106,10 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
     max_seqs_ = cfg.max_seqs > 0 ? cfg.max_seqs : 1;
     max_ctx_  = cfg.max_ctx > 0 ? cfg.max_ctx : 0;
     max_tok_  = cfg.max_tok > 0 ? cfg.max_tok : 0;
+    /* --kv-host-tokens: the streamed groups' id space (and the dense-read floor beside them) is
+     * this many tokens shared by every sequence, not max_seqs full contexts. Inert unless a group
+     * is capped to a ring (cap_resident_tokens). */
+    stream_.set_host_tokens(cfg.kv_host_tokens);
 
     if (groups.empty()) {
         RAD_ERR("KV manager: no KV groups were declared; the architecture plugin declares at "
@@ -335,6 +339,10 @@ int64_t KVManager::ceiling(int64_t ctx) const {
         int64_t blocks = max_seqs_ * ((ctx + p.block_size - 1) / p.block_size);
         if (p.kind == RAD_KV_WINDOW && !p.runtime_win && p.window_blocks > 0)
             blocks = std::min(blocks, window_pool_cap(p));
+        /* A streamed group and the dense-read floor beside it address their id space, which
+         * --kv-host-tokens may hold under every sequence's context (kvstream_id_blocks). */
+        if (stream_.windowed(p.index) || kvstream_dense(p, plans_, stream_))
+            blocks = std::min(blocks, stream_.context_blocks(p, ctx, max_seqs_));
         need += kv_ceiling_bytes(p, blocks, stream_.resident_blocks(p));
     }
     /* The streamed groups' maps come out of this pool too (kvstream/carve.h). */
@@ -494,8 +502,12 @@ int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* block
     for (int32_t i : open) out[i] = remaining > 0 ? tokens / plans_[i].block_size : 0;
     for (int32_t i : zeros) out[i] = remaining > 0 ? zero_blocks(plans_[i], tokens) : 0;
     /* A dense-read group's floor is already charged; with no other open group the pool still pages
-     * one full-length sequence, which is what the report and the admission cap see. */
-    if (dense && open.empty() && remaining > 0) tokens = max_ctx_;
+     * one full-length sequence, which is what the report and the admission cap see, or under
+     * --kv-host-tokens the budget every sequence shares, which the floor was sized for. */
+    if (dense && open.empty() && remaining > 0) {
+        const int64_t host = stream_.host_tokens();
+        tokens = host > 0 && max_ctx_ > 0 ? std::min(host, max_seqs_ * max_ctx_) : max_ctx_;
+    }
     if (blocks) *blocks = std::move(out);
     return tokens;
 }
@@ -703,7 +715,7 @@ int KVManager::carve_into(Pool& kv_pool) {
                 const int rc = pool_->commit(stage_off_, stage_bytes_);
                 if (rc < 0) return rc;
             }
-            if (const int rc = flex_span(flex_floor_loan_, carved + 1, true); rc < 0) {
+            if (const int rc = flex_span(flex_floor_loan_, INT64_MAX, true); rc < 0) {
                 RAD_ERR("KV pool: the card would not back the cache's floor of %s",
                         humanb(flex_backed_).c_str());
                 return rc;

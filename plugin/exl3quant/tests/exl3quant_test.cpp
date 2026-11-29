@@ -408,7 +408,7 @@ void test_exl3i_mad() {
 
 /* ------------------------------------------------------------------ exl3i, the MoE level (per expert, exllamav3's output layout) */
 
-std::string DIRMOE;
+std::string DIRMOE, DIRMOE_G4;
 std::vector<char> TRM_GU[2][4][2], TRM_DN[2][4];   /* [layer][expert] gate | up / down trellises */
 std::vector<char> TRM_MTP_GU[2], TRM_MTP_DN;        /* the MTP twin expert's gate | up / down */
 std::vector<char> TRM_MTP_MLP[3];                   /* the head's dense gate | up | down */
@@ -420,16 +420,16 @@ std::vector<char> TRM_MTP_FC, TRM_MTP_QG;           /* the head's fused fc, and 
  * the classes the rule does not import: the shared expert's projections (dense mlp twins the rule's dense
  * arm could read -- but no recipe weight maps there, so they are skipped), the MTP twin's experts (the
  * refusal must be by name, not by absence) and one visual tower tensor (no mapped name, skipped). */
-void build_level_moe(std::string* dir) {
+void build_level_moe(std::string* dir, bool gemma4 = false) {
     st_all.clear(); st_off = 0;
     *dir = std::tmpnam(nullptr);
     std::string save = DIR; DIR = *dir;
     if (std::system(("mkdir -p '" + *dir + "' 2>&1").c_str()) != 0) { std::fprintf(stderr, "mkdir\n"); exit(2); }
     put_str("config.json", "{ \"quantization_config\": { \"quant_method\": \"exl3\" }, \"text_config\": { \"num_hidden_layers\": 2 } }");
     put_str("stamp.json", "[{\"stamp\": \"x\", \"args\": {\"codebook\": \"mad\"}}]");
-    auto key = [](int l, int e, const char* proj) {
-        return "model.language_model.layers." + std::to_string(l) + ".mlp.experts." + std::to_string(e) +
-               "." + proj;
+    auto key = [gemma4](int l, int e, const char* proj) {   /* Gemma 4 26B-A4B: no mlp. */
+        return "model.language_model.layers." + std::to_string(l) + (gemma4 ? ".experts." : ".mlp.experts.") +
+               std::to_string(e) + "." + proj;
     };
     uint32_t seed = 100;
     for (int l = 0; l < 2; ++l)
@@ -738,6 +738,43 @@ void test_exl3i_r16() {
     for (const std::string* d : {&DIRR, &DIRR_BAD}) std::remove((*d + "/R16.npy").c_str());
 }
 
+/* Test Gemma 4 26B-A4B layout: per-expert trellises under layers.<L>.experts.<E> (exllamav3 gemma4
+ * BlockSparseMLP keys, no mlp.). Verify every expert resolves its projections and layer 1 expert 2
+ * decodes its own tiles. */
+void test_exl3i_moe_gemma4() {
+    build_level_moe(&DIRMOE_G4, true);
+    Opts o = base(DIRMOE_G4);
+    o.s("codebook", "mad");
+    RadEncoding e;
+    int m = 0, cb = 0, stk = 0;
+    int64_t r = 0, c = 0;
+    bool all = true;
+    for (int ly = 0; ly < 2; ++ly)
+        for (int ex = 0; ex < 4; ++ex)
+            all = all &&
+                 enc_i(("blk." + std::to_string(ly) + ".ffn_gate_up_exps." + std::to_string(ex) + ".weight").c_str(),
+                       256, 256, o, &e) == RAD_OK &&
+                 exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 64 && stk == 1 &&
+                 enc_i(("blk." + std::to_string(ly) + ".ffn_down_exps." + std::to_string(ex) + ".weight").c_str(),
+                       256, 128, o, &e) == RAD_OK &&
+                 exl3i_encoding_read(&e, &m, &cb, &stk, &r, &c) == RAD_OK && m == 64 && !stk;
+    check(all, "exl3i moe gemma4: all 8 experts encode from layers.<L>.experts.<E>");
+    check(enc_i("blk.1.ffn_gate_up_exps.2.weight", 256, 256, o, &e) == RAD_OK, "exl3i moe gemma4: layer 1 expert 2 encodes");
+    std::vector<std::vector<char>> p1;
+    check(quant_i(e, "blk.1.ffn_gate_up_exps.2.weight", 256, 256, o, &p1) == RAD_OK,
+          "exl3i moe gemma4: layer 1 expert 2 imports");
+    const auto g = what_from_source(TRM_GU[1][2][0], 256, 128, 64, EXL3I_CB_MAD);
+    const auto u = what_from_source(TRM_GU[1][2][1], 256, 128, 64, EXL3I_CB_MAD);
+    Exl3iView v{};
+    v.rows = 256; v.cols = 256; v.m = 64; v.cb = EXL3I_CB_MAD;
+    v.record = reinterpret_cast<const uint32_t*>(p1[EXL3I_PLANE_RECORD].data());
+    std::vector<float> got((size_t)256 * 256);
+    check(exl3i_decode_what_rows(&v, 0, 256, got.data()) == 0 &&
+          std::vector<float>(got.begin(), got.begin() + 128 * 256) == g &&
+          std::vector<float>(got.begin() + 128 * 256, got.end()) == u,
+          "exl3i moe gemma4: layer 1 expert 2's own source tiles");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -760,9 +797,10 @@ int main(int argc, char** argv) {
     test_exl3i();
     test_exl3i_mad();
     test_exl3i_moe();
+    test_exl3i_moe_gemma4();
     test_exl3i_r16();
 
-    for (const std::string* d : {&DIRI, &DIRMOE, &DIRR, &DIRR_BAD, &DIRM[0], &DIRM[1], &DIRM[2], &DIRM[3], &DIRM[4], &DIRM[5]}) {
+    for (const std::string* d : {&DIRI, &DIRMOE, &DIRMOE_G4, &DIRR, &DIRR_BAD, &DIRM[0], &DIRM[1], &DIRM[2], &DIRM[3], &DIRM[4], &DIRM[5]}) {
         std::remove((*d + "/config.json").c_str());
         std::remove((*d + "/stamp.json").c_str());
         std::remove((*d + "/model.safetensors").c_str());

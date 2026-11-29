@@ -34,7 +34,10 @@
  *   blk.<L>.attn_q.weight     ->  self_attn.q_proj            (q alone: Gemma 4 has no output gate)
  *   blk.<L>.attn_o.weight     ->  self_attn.o_proj
  *   blk.<L>.ffn_gate_up.weight stacks mlp.gate_proj | mlp.up_proj as for Qwen's MLP. A Gemma 4
- *   global layer (k == v) has no v_proj, hence no blk.<L>.attn_v.weight.
+ *   global layer (k == v) has no v_proj, hence no blk.<L>.attn_v.weight. Gemma 4 26B-A4B places
+ *   routed experts directly under the layer at model.language_model.layers.<L>.experts.<E>
+ *   (no mlp.). exllamav3 keeps each model's names, so prefix_for selects the form from the level
+ *   index.
  *   blk.<L>.ssm_in.weight is REFUSED by name: 10416 rows at this model is not in 128s, so the
  *   architecture serves ssm_qkv exl3 beside plain a/b (the GDN ops' optional gate/beta operands).
  *   blk.<L>.ffn_down_exps.<E>.weight
@@ -173,9 +176,21 @@ int prefix_for(const char* weight, const Name& nm, exl3::Source* s, char* prefix
         std::snprintf(prefix, n,
                       std::strncmp(nm.part[0], "mlp.", 4) == 0 ? "mtp.layers.0" : "mtp");
     else if (nm.kind == Name::kMoE) {   /* one expert's projections, at the checkpoint's MoE path (design 3.1) */
-        if (nm.layer < s->n_layers())
+        if (nm.layer < s->n_layers()) {
+            /* Default to Qwen 3.5 MoE naming, or use Gemma 4 naming (no mlp.) when found. If neither
+             * exists, keep Qwen naming so resolve_i reports the missing trellis. */
             std::snprintf(prefix, n, "model.language_model.layers.%d.mlp.experts.%lld", nm.layer,
                           nm.expert);
+            char g4[160];
+            std::snprintf(g4, sizeof g4, "model.language_model.layers.%d.experts.%lld", nm.layer,
+                          nm.expert);
+            exl3::Tensor t;
+            std::string why;
+            const int fq = s->find(std::string(prefix) + "." + nm.part[0] + ".trellis", &t, &why);
+            const int fg = fq == 0 ? s->find(std::string(g4) + "." + nm.part[0] + ".trellis", &t, &why) : 0;
+            if (fq < 0 || fg < 0) { say(weight, why); return RAD_E_FORMAT; }
+            if (fg == 1) std::snprintf(prefix, n, "%s", g4);
+        }
         else if (nm.layer == s->n_layers()) {
             /* The MTP twin: the head's own routed experts ride the ordinary layer-parallel naming
              * at the source's layer count. The selection key stays the name, so a

@@ -22,8 +22,8 @@ if(NOT COMMAND rad_add_plugin)
   set(EXL3I_STANDALONE ON)
   # Against an installed radiance only: in the tree the plugin compiles against the tree's own abi/ headers, and
   # RADIANCE_ABI_VERSION is what find_package(radiance) defines.
-  if(NOT RADIANCE_ABI_VERSION EQUAL 44)
-    message(FATAL_ERROR "exl3i is written against radiance ABI 44; the radiance found is ABI ${RADIANCE_ABI_VERSION}")
+  if(NOT RADIANCE_ABI_VERSION EQUAL 46)
+    message(FATAL_ERROR "exl3i is written against radiance ABI 46; the radiance found is ABI ${RADIANCE_ABI_VERSION}")
   endif()
   set(EXL3I_TESTS ON)
 else()

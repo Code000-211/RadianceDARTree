@@ -152,6 +152,7 @@ struct SlabClass {
  * the copy out under 2 ms) for 128 MiB pinned, charged to --host-pool-mib. */
 #define RAD_PLACE_FILE_WINDOWS 4
 #define RAD_PLACE_FILE_WINDOW_BYTES ((int64_t)32 << 20)
+#define RAD_PLACE_FILE_ZERO_BYTES ((int64_t)8 << 20)
 
 /* Heat engine move budget: swaps per step per slab class. HeatParams::moves_per_step defaults to
  * it and the free slots below are sized from it, since a swap without a free slot does not happen.
@@ -418,6 +419,12 @@ inline int64_t tower_pin_bytes(const WeightFootprint& wf, TablePlacement embeddi
  * RAD_PLACE_FILE_STAGE_SLOTS of the widest per-layer unit, plus the read windows when a routed
  * layer can stream from the container. Shared by Planner::plan and the budget. */
 int64_t file_stage_reserve(int64_t widest, bool routed);
+
+/* VRAM the file stager's two routed-layer buffers need at worst (every expert of the largest
+ * routed layer on the file tier), matching Plan::file_stage_vram. Caps `expert_floor` when
+ * --weights-disk-tier is on, since experts past VRAM and the host pool stream from the container
+ * instead of needing resident VRAM. */
+int64_t file_stage_vram(const WeightFootprint& wf);
 
 /* Expert bytes the card must hold when `host_room` bytes of the pinned pool are free for experts:
  * what the pool cannot take, the spare slab slots, and one unit of first-fit slack on each side

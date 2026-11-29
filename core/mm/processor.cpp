@@ -629,12 +629,12 @@ int smart_resize_image(int64_t h, int64_t w, int32_t factor, int64_t min_px, int
 int smart_resize_video(int64_t t, int64_t h, int64_t w, int32_t tfactor, int32_t factor,
                        int64_t min_px, int64_t max_px, int64_t* oh, int64_t* ow, std::string* why) {
     if (t < tfactor) { if (why) *why = "too few frames"; return RAD_E_INVAL; }
+    if (h <= 0 || w <= 0) { if (why) *why = "the video has no size"; return RAD_E_INVAL; }
     if (h < factor || w < factor) {
         const double s = std::max((double)factor / (double)h, (double)factor / (double)w);
         h = (int64_t)((double)h * s);
         w = (int64_t)((double)w * s);
     }
-    if (h <= 0 || w <= 0) { if (why) *why = "the video has no size"; return RAD_E_INVAL; }
     if ((double)std::max(h, w) / (double)std::min(h, w) > 200.0) {
         if (why) *why = "the video's aspect ratio is over 200:1";
         return RAD_E_INVAL;
@@ -2060,7 +2060,7 @@ int uocr_mode(const VisionConfig& c, const ImageMode& mode, bool* crop, int32_t*
     if (is / c.patch != 64 && is / c.patch != 40)
         return no("the DeepEncoder serves base grids 64 and 40 (image_size 1024 or 640); "
                   "image_size " + std::to_string(is) + " is neither");
-    if (mode.base_size > 0 && mode.base_size != bs)
+    if (mode.base_size > 0 && mode.base_size != is)
         return no("the base mode pads a page to image_size, not base_size");
     *crop = false; *base_size = bs; *image_size = is;
     return RAD_OK;
@@ -2842,7 +2842,7 @@ int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::strin
     if (c.family == Family::Gemma4) return video_gemma4(v, out, why);
     if (c.family == Family::Radio) return video_radio(v, out, why);
     if (c.family == Family::MuseGlimmer) return video_muse(v, out, why);
-    if (c.family == Family::Glm5Next || c.family == Family::Pixtral) {
+    if (c.family != Family::QwenVL) {
         if (why) *why = "this model's processor takes pictures, not video";
         return RAD_E_UNSUPPORTED;
     }
@@ -3107,8 +3107,8 @@ std::vector<int64_t> muse_sample_cb(const VideoInfo& info, const void* user) {
 
 int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
                      std::string* why) const {
-    if (cfg_.family == Family::Lfm2 || cfg_.family == Family::Glm5Next ||
-        cfg_.family == Family::Pixtral || cfg_.family == Family::Inkling2) {
+    if (cfg_.family != Family::QwenVL && cfg_.family != Family::Gemma4 &&
+        cfg_.family != Family::Radio && cfg_.family != Family::MuseGlimmer) {
         if (why) *why = "this model's processor takes pictures, not video";
         return RAD_E_UNSUPPORTED;
     }

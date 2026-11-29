@@ -171,7 +171,7 @@ struct Model {
     bool    i8 = false, i8t = false;
     bool    fuse_norm = false;
     int64_t g8 = RAD_SCALE_GROUP, g8t = RAD_SCALE_GROUP;
-    LinearQ    qkv0{}, tgu0{};
+    /* Probed in declare() on m.dit[0].qkv and m.te[0].gate_up before declare_te/declare_dit. */
     std::vector<DitLayer> dit;
 
     /* ---- the decoder */
@@ -546,9 +546,10 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                           RAD_F64("wadd", 1.0)),
                                RAD_WEIGHTS(L.w_n2)),
                      { m.b_tx }, { m.b_th });
-        RAD_ARCH_TRY(L.gate_up.probe(b, nm, g, nm.f("te.blk.%d.ffn_gate_up", li),
-                                     { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, li),
-                                       nm.ckpt("%s.%d.mlp.up_proj.weight", pre, li) }));
+        if (li > 0)
+            RAD_ARCH_TRY(L.gate_up.probe(b, nm, g, nm.f("te.blk.%d.ffn_gate_up", li),
+                                         { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, li),
+                                           nm.ckpt("%s.%d.mlp.up_proj.weight", pre, li) }));
         /* The feed-forward width `g.n_ff` is this rank's, so at more than one rank the pair is a
          * row shard of two parts -- the container's [gate | up] concatenation is cut in half and
          * each half evenly, `row_parts` naming THIS RANK'S rows of each part (the loader walks
@@ -843,10 +844,11 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                           RAD_INT("gated", l > 0 ? 1 : 0), RAD_STR("dtype", "bf16")),
                                RAD_WEIGHTS(L.w_n1)),
                      { m.b_ao, m.b_h, m.b_mod }, { m.b_hm });
-        RAD_ARCH_TRY(L.qkv.probe(b, nm, g, nm.f("dit.blk.%d.attn_qkv", li),
-                                 { nm.ckpt("%s.%d.proj.q.weight", pre, li),
-                                   nm.ckpt("%s.%d.proj.k.weight", pre, li),
-                                   nm.ckpt("%s.%d.proj.v.weight", pre, li) }));
+        if (li > 0)
+            RAD_ARCH_TRY(L.qkv.probe(b, nm, g, nm.f("dit.blk.%d.attn_qkv", li),
+                                     { nm.ckpt("%s.%d.proj.q.weight", pre, li),
+                                       nm.ckpt("%s.%d.proj.k.weight", pre, li),
+                                       nm.ckpt("%s.%d.proj.v.weight", pre, li) }));
         RAD_ARCH_TRY(L.qkv.declare(b, nm, g, nm.f("dit.blk.%d.attn_qkv", li), 3 * qd, D,
                                    RAD_SHARD_ROW, grp_layer(grp),
                                    { nm.ckpt("%s.%d.proj.q.weight", pre, li),
@@ -1229,8 +1231,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- what the container holds: bf16 or rotated int8. The first DiT projection
      * states it for the DiT's linears and the trunk's first feed-forward for the trunk's, so the
      * two networks need not agree (the text refiner between them is bf16 in every container). */
+    m.dit.resize((size_t)gd.n_layer);
+    m.te.resize((size_t)m.gt.n_layer);
     {
-        LinearQ& probe = m.qkv0;
+        LinearQ& probe = m.dit[0].qkv;
         RAD_ARCH_TRY(probe.probe(b, nm, gd, "dit.blk.0.attn_qkv",
                                  { nm.ckpt("transformer.layers.0.proj.q.weight"),
                                    nm.ckpt("transformer.layers.0.proj.k.weight"),
@@ -1243,7 +1247,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.i8) m.g8 = linear_w8h_group(e);
     }
     {
-        LinearQ& probe = m.tgu0;
+        LinearQ& probe = m.te[0].gate_up;
         RAD_ARCH_TRY(probe.probe(b, nm, m.gt, "te.blk.0.ffn_gate_up",
                                  { nm.ckpt("language_model.layers.0.mlp.gate_proj.weight"),
                                    nm.ckpt("language_model.layers.0.mlp.up_proj.weight") }));

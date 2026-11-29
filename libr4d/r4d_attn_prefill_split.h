@@ -143,14 +143,15 @@ static inline int64_t r4d_prefill_scratch(const RadArgs* a, int head_dim, long l
 // recomputes the kernel's partition; one wave a row from VECMIN rows (JPB rows a block), else the
 // LDS-tree form, on the decode launchers' terms. SPAN, since the launch may cover part of a step's
 // rows (ArPieces' pieces, a mixed step's prefill half).
-template <int HEAD_DIM, int JPB, int VECMIN>
+// ROT: the partials are in the rotated int4 cache's basis (O_I4R); the merge un-rotates each row.
+template <int HEAD_DIM, int JPB, int VECMIN, int ROT = 0>
 static inline int r4d_prefill_combine(const R4DArgs* a, int splits, int tile, hipStream_t s) {
     const int jobs3 = r4d_q_total(*a) * a->q_heads;
     if (splits <= 64 && jobs3 >= VECMIN)
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_kernel<HEAD_DIM, 4, 0, JPB, 0, 1>),
+        hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_kernel<HEAD_DIM, 4, 0, JPB, 0, 1, ROT>),
                            dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, tile);
     else
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<HEAD_DIM, 4, 0, 0, 1>), dim3(jobs3),
+        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<HEAD_DIM, 4, 0, 0, 1, ROT>), dim3(jobs3),
                            dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, tile);
     const hipError_t e = hipGetLastError();
     return e == hipSuccess ? 0 : -100 - (int)e;

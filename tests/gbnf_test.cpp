@@ -1908,4 +1908,112 @@ TEST(json_schema_walks_write_only_valid_instances) {
     CHECK(finished > 60);
 }
 
+TEST(gbnf_lazy_trigger_word_and_token_activation_and_rollback) {
+    auto bv = bpe_like(61, 800);
+    REQUIRE(bv != nullptr);
+    const std::string gbnf = "root ::= \"<call>\" \"ok\"\n";
+
+    /* lazy=true with no trigger words and no trigger tokens is refused. */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        CHECK_EQ(GbnfGrammar::create(gbnf, "root", &bv->v, true, {}, {}, &g, &err), RAD_E_INVAL);
+    }
+
+    /* lazy=true with trigger_words: prose stays awaiting trigger, split trigger activates it,
+     * and rollback restores awaiting_trigger(). */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &bv->v, true, { "<call>" }, {}, &g, &err),
+                   RAD_OK);
+        CHECK(g->awaiting_trigger());
+
+        const int32_t tok_z = bv->by_piece.at("z");
+        const int32_t tok_o = bv->by_piece.at("o");
+        const int32_t tok_k = bv->by_piece.at("k");
+        const int32_t tok_lt = bv->by_piece.at("<");
+
+        /* While awaiting trigger, arbitrary tokens are admitted. */
+        std::vector<uint32_t> m((size_t)((bv->v.n_tokens() + 31) / 32), 0);
+        g->fill_mask(m.data(), (int64_t)m.size());
+        CHECK(has(m, tok_z));
+
+        /* Accepting prose keeps awaiting_trigger() true. */
+        CHECK_OK(g->accept_token(tok_z));
+        CHECK(g->awaiting_trigger());
+
+        /* Push state, feed "<call>" byte by byte, verify trigger fires and grammar enforces "ok". */
+        g->push_state();
+        for (char ch : std::string("<call>")) {
+            const int32_t tid = bv->by_piece.at(std::string(1, ch));
+            CHECK_OK(g->accept_token(tid));
+        }
+        CHECK(!g->awaiting_trigger());
+        m.assign(m.size(), 0);
+        g->fill_mask(m.data(), (int64_t)m.size());
+        CHECK(has(m, tok_o));
+        CHECK(!has(m, tok_z));
+
+        /* Rollback restores awaiting_trigger(). */
+        g->rollback();
+        CHECK(g->awaiting_trigger());
+        m.assign(m.size(), 0);
+        g->fill_mask(m.data(), (int64_t)m.size());
+        CHECK(has(m, tok_z));
+        CHECK(has(m, tok_lt));
+
+        /* Re-trigger and finish "ok". */
+        for (char ch : std::string("<call>"))
+            CHECK_OK(g->accept_token(bv->by_piece.at(std::string(1, ch))));
+        CHECK(!g->awaiting_trigger());
+        CHECK_OK(g->accept_token(tok_o));
+        CHECK_OK(g->accept_token(tok_k));
+        CHECK(g->complete());
+    }
+
+    /* lazy=true with trigger_tokens activates on that token id. */
+    {
+        const int32_t trig = bv->by_piece.at("!");
+        const int32_t tok_o = bv->by_piece.at("o");
+        const int32_t tok_z = bv->by_piece.at("z");
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        REQUIRE_EQ(GbnfGrammar::create("root ::= \"!\" \"ok\"\n", "root", &bv->v, true, {},
+                                       { trig }, &g, &err),
+                   RAD_OK);
+        CHECK(g->awaiting_trigger());
+        CHECK_OK(g->accept_token(tok_z));
+        CHECK(g->awaiting_trigger());
+        CHECK_OK(g->accept_token(trig));
+        CHECK(!g->awaiting_trigger());
+        std::vector<uint32_t> m((size_t)((bv->v.n_tokens() + 31) / 32), 0);
+        g->fill_mask(m.data(), (int64_t)m.size());
+        CHECK(has(m, tok_o));
+        CHECK(!has(m, tok_z));
+    }
+}
+
+TEST(gbnf_refuses_malformed_syntax_and_left_recursion) {
+    auto bv = bpe_like(61, 800);
+    REQUIRE(bv != nullptr);
+    const struct { const char* gbnf; int want; } cases[] = {
+        { "root ::= root \"a\" | \"b\"\n", RAD_E_UNSUPPORTED },
+        { "root ::= a\na ::= b \"x\"\nb ::= a | \"y\"\n", RAD_E_UNSUPPORTED },
+        { "other ::= \"a\"\n", RAD_E_NOTFOUND },
+        { "root ::= missing\n", RAD_E_FORMAT },
+        { "root ::= \"unterminated\n", RAD_E_FORMAT },
+        { "root ::= [a-z\n", RAD_E_FORMAT },
+        { "", RAD_E_FORMAT },
+    };
+    for (const auto& c : cases) {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        const int rc = GbnfGrammar::create(c.gbnf, "root", &bv->v, false, {}, {}, &g, &err);
+        CHECK(rc < 0);
+        CHECK(!err.empty());
+        if (c.want == RAD_E_UNSUPPORTED || c.want == RAD_E_NOTFOUND) CHECK_EQ(rc, c.want);
+    }
+}
+
 RAD_TEST_MAIN()

@@ -142,6 +142,10 @@ void Engine::print_startup_report(int status) {
     std::vector<diag::ConfigRow> rows = diag::config_rows(cfg_);
     std::vector<diag::Decision> derived;
     diag::merge(&rows, decisions_, &derived);
+    if (cfg_.max_seqs > 0)
+        derived.push_back({ "max-in-flight", std::to_string(max_in_flight()),
+                            fmt("live concurrency cap (ceiling --max-num-seqs %lld)",
+                                (long long)cfg_.max_seqs) });
     const diag::Facts f = hardware_facts(false);
     const diag::RunFacts r = run_facts(status < 0);
     const std::vector<diag::Finding> found = diag::check(f, r);
@@ -177,6 +181,10 @@ std::string Engine::diagnostics_json() const {
     std::vector<diag::ConfigRow> rows = diag::config_rows(cfg_);
     std::vector<diag::Decision> derived;
     diag::merge(&rows, decisions_, &derived);
+    if (cfg_.max_seqs > 0)
+        derived.push_back({ "max-in-flight", std::to_string(max_in_flight()),
+                            fmt("live concurrency cap (ceiling --max-num-seqs %lld)",
+                                (long long)cfg_.max_seqs) });
     diag::Facts f;
     {
         std::lock_guard<std::mutex> lk(diag_mu_);

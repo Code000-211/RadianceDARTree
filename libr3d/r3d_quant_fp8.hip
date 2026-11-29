@@ -664,6 +664,8 @@ extern "C" int r3d_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
     const RadTensor* q  = r3d_opt(a, QAF_Q);
     const RadTensor* sc = r3d_opt(a, QAF_S);
     if (!x || !q || !sc) return R3D_NO(RAD_E_INVAL);
+    // `ue8m0` (power-of-two scales, libr4d's MXFP8 activations): only the default, 0, is here.
+    if (r3d_geti_or(a, "ue8m0", 0) != 0) return R3D_NO(RAD_E_UNSUPPORTED);
     R3D_NEED(dt_bf16(x));
     R3D_NEED(dt_e4m3(q));
     R3D_NEED(dt_f32(sc));

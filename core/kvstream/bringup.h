@@ -29,6 +29,8 @@ struct KVStreamSetup {
     int64_t     ring_blocks = 0;       /* the carved ring, in blocks */
     int64_t     block_size = 0;        /* the group's page, in tokens */
     int64_t     ctx_blocks = 0;        /* the group's id space, in blocks */
+    int64_t     host_tokens = 0;       /* the id space in tokens when --kv-host-tokens holds it
+                                          under context_tokens; 0 when it does not */
     int64_t     stage_blocks = 0;      /* the stage view's depth in blocks; 0 when none */
 };
 
@@ -55,7 +57,10 @@ bool kvstream_op_gated(const RadBuildCtx& ctx, const char* op);
  *   - A core dtype other than int8, bf16 or E4M3 is refused: the streamed store has rows for
  *     those only.
  *   - A ring below the decode-step bound or kStreamFloorTokens is raised, with one warning.
- *     --kv-resident itself is left as given; `out` holds both numbers for the report. */
+ *     --kv-resident itself is left as given; `out` holds both numbers for the report.
+ *   - --kv-host-tokens sizes the id space (kvstream_id_blocks). Below `ctx` plus one step of
+ *     --max-num-batched-tokens it is refused; without --kv-resident, or under a ring that covers
+ *     it (nothing streams), it is ignored with one warning. */
 int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroupInfo>& groups,
                        const Program& prog, KVStreamSetup* out);
 
@@ -63,10 +68,10 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
 void kvstream_host_add(KVStreamHostUse* use, const KVManager& kv);
 
 /* The host-RAM gate for the mirrors, checked once before any rank pins one. A mirror is one full
- * context of the group per sequence per rank, the largest host allocation after the experts'
- * pool, so it is checked against everything still to be pinned after it (`still`). A refusal
- * names --max-model-len and --max-num-seqs, which size it; --host-pool-mib sizes the experts' pool
- * and cannot make room here. */
+ * context of the group per sequence per rank (or --kv-host-tokens of it in all), the largest host
+ * allocation after the experts' pool, so it is checked against everything still to be pinned after
+ * it (`still`). A refusal names --kv-host-tokens, --max-model-len and --max-num-seqs, which size
+ * it; --host-pool-mib sizes the experts' pool and cannot make room here. */
 int kvstream_host_gate(const KVStreamHostUse& use, int n_ranks, int64_t still, int64_t headroom);
 
 /* After the carve: fill the maps on a bring-up stream and drain it. */

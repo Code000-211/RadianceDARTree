@@ -1,0 +1,3 @@
+# Qwen3 retrieval FFN only. Preserve the attention projections, token table, norms and score rows.
+blk.*.gate_up.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search

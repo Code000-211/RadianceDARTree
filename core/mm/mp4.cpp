@@ -122,6 +122,7 @@ struct Mp4Writer::Impl {
     AVStream*        as = nullptr;
     SwsContext*      sws = nullptr;
     AVFrame*         vf = nullptr;
+    AVFrame*         src_vf = nullptr;
     AVFrame*         af = nullptr;
     AVPacket*        pkt = nullptr;
     int32_t          w = 0, h = 0;
@@ -142,6 +143,7 @@ struct Mp4Writer::Impl {
         avcodec_free_context(&ac);
         sws_freeContext(sws);
         av_frame_free(&vf);
+        av_frame_free(&src_vf);
         av_frame_free(&af);
         av_packet_free(&pkt);
     }
@@ -335,11 +337,25 @@ int Mp4Writer::add_frames(const uint8_t* rgb, int32_t n, std::string* why) {
         return RAD_E_STATE;
     }
     const int64_t frame_bytes = (int64_t)p.w * p.h * 3;
+    const size_t row_bytes = (size_t)p.w * 3;
+    if (!p.src_vf) {
+        p.src_vf = av_frame_alloc();
+        if (!p.src_vf) return RAD_E_NOMEM;
+        p.src_vf->format = AV_PIX_FMT_RGB24;
+        p.src_vf->width = p.w;
+        p.src_vf->height = p.h;
+        if (av_frame_get_buffer(p.src_vf, 0) < 0) {
+            av_frame_free(&p.src_vf);
+            return RAD_E_NOMEM;
+        }
+    }
     for (int32_t i = 0; i < n; ++i) {
         if (av_frame_make_writable(p.vf) < 0) return RAD_E_NOMEM;
-        const uint8_t* src[1] = { rgb + i * frame_bytes };
-        const int stride[1] = { p.w * 3 };
-        sws_scale(p.sws, src, stride, 0, p.h, p.vf->data, p.vf->linesize);
+        const uint8_t* fsrc = rgb + i * frame_bytes;
+        for (int32_t y = 0; y < p.h; ++y)
+            std::memcpy(p.src_vf->data[0] + (size_t)y * (size_t)p.src_vf->linesize[0],
+                        fsrc + (size_t)y * row_bytes, row_bytes);
+        sws_scale(p.sws, p.src_vf->data, p.src_vf->linesize, 0, p.h, p.vf->data, p.vf->linesize);
         p.vf->pts = p.next_frame++;
         const int e = avcodec_send_frame(p.vc, p.vf);
         if (e < 0) {

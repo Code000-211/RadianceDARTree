@@ -15,7 +15,7 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE minimaxh3_limits_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test)
 
 # fixture_test tests tools/kfixture.cpp and tools/opshapes.cpp (the seeded draw, the reduction and
 # the on-disk recording) directly, kbench_test tools/kbench_core.cpp (rad-kbench's rules), and
@@ -466,6 +466,7 @@ if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libhalo))
     set_tests_properties(sconv_device_test_card PROPERTIES
       LABELS gpu
       RUN_SERIAL TRUE
+      SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
       ENVIRONMENT "${RAD_TEST_CARD_ENV}")
   endif()
@@ -476,6 +477,7 @@ if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libhalo))
     set_tests_properties(sconv_device_test_halo_card PROPERTIES
       LABELS gpu
       RUN_SERIAL TRUE
+      SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
       ENVIRONMENT "${RAD_TEST_CARD_ENV}")
   endif()
@@ -493,6 +495,7 @@ if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libhalo))
     set_tests_properties(l2clip_device_test_card PROPERTIES
       LABELS gpu
       RUN_SERIAL TRUE
+      SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
       ENVIRONMENT "${RAD_TEST_CARD_ENV}")
   endif()
@@ -503,6 +506,7 @@ if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libhalo))
     set_tests_properties(l2clip_device_test_halo_card PROPERTIES
       LABELS gpu
       RUN_SERIAL TRUE
+      SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
       ENVIRONMENT "${RAD_TEST_CARD_ENV}")
   endif()
@@ -583,11 +587,6 @@ if(TARGET libr4d)
   target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_LIBR4D=1)
   add_dependencies(plugin_test libr4d)
 endif()
-# shipped_plugins_test loads the EXL3 device library beside the reference where the build makes it
-# (exl3/kernels/exl3r4d, gfx1201 targets only).
-if(TARGET exl3r4d)
-  target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_EXL3R4D=1)
-endif()
 
 # spechub_wiring_test dlopens the built spechub plugin and checks how its rows are classified: the
 # device rows must be production kernels and the host oracle rows must stay reference. It needs the
@@ -597,7 +596,10 @@ if(TARGET spechub)
   target_compile_definitions(spechub_wiring_test PRIVATE
     RAD_SPECHUB_LIB="${RAD_PLUGIN_OUT}/kernels/spechub.so")
   if(RAD_HIP_FOUND)
-    target_compile_definitions(spechub_wiring_test PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
+    get_target_property(_spechub_arch spechub HIP_ARCHITECTURES)
+    if(_spechub_arch)
+      target_compile_definitions(spechub_wiring_test PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
+    endif()
   endif()
   add_dependencies(spechub_wiring_test spechub)
   # spechub_device_test runs the plugin's device verify rows against their host rows on a card
@@ -623,7 +625,7 @@ endif()
 # binaries as children, so they depend on them and on every plugin the checkpoints select
 # (llama_fp8 for convert_test's --set of an fp8 quantization_config).
 set(RAD_E2E_DEPS radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 lfm2_bf16 gemma4 gemma4_bf16
-                 llama_dense_fp8 llama_fp8 qwenimage21)
+                 llama_dense_fp8 llama_fp8 qwenimage21 qwen3_embed qwen3_embed_ffn_iq8r)
 if(TARGET libavx)
   list(APPEND RAD_E2E_DEPS libavx)
 endif()
@@ -681,7 +683,7 @@ endif()
 # arch_test and nemotronh_test read libref's vocabulary from $RADIANCE_HOME/kernels to check that
 # each architecture declares on it, and glm5next_test the loaded libraries' op schemas, so libref is
 # built before them.
-foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test nemotronh_test)
+foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
   endif()
@@ -856,7 +858,7 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_inkling.hip ${R4D_DIR}/r4d_ds41_ggml_mr.hip
                 ${R4D_DIR}/r4d_ds41_walk.hip)
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres
-                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk)
+                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -901,7 +903,7 @@ else()
                 ${R4D_EMU}/test_vit.cpp ${R4D_EMU}/test_sconv.cpp
                 ${R4D_EMU}/test_l2clip.cpp ${R4D_EMU}/test_rel.cpp ${R4D_EMU}/test_attnres.cpp
                 ${R4D_EMU}/test_inkling.cpp ${R4D_EMU}/test_ds41mr.cpp
-                ${R4D_EMU}/test_ds41walk.cpp)
+                ${R4D_EMU}/test_ds41walk.cpp ${R4D_EMU}/test_kvr.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
       if(src MATCHES "\\.hip$")
@@ -938,7 +940,7 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk)
+  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -950,7 +952,7 @@ if(R4D_EMU_BUILT)
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
                        r4d_emu_dsa r4d_emu_lili r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_attnres
-                       r4d_emu_inkling r4d_emu_ds41mr
+                       r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The DSpark walk (both kernel forms, 1-4 shards, the key gather's admission): a few minutes on the emulator.
   set_tests_properties(r4d_emu_ds41walk PROPERTIES LABELS "r4d_emu" TIMEOUT 900)
@@ -1121,6 +1123,24 @@ set_tests_properties(ops_doc PROPERTIES
   TIMEOUT ${RAD_TEST_TIMEOUT}
   ENVIRONMENT "ROCR_VISIBLE_DEVICES=99")
 
+# Every kernel library built here must declare each op it shares with another the same way: the
+# loader refuses a whole library at its first disagreeing schema (core/plugin/loader.cpp), and
+# libr3d and libhalo are only loaded beside the others where a build has gfx11 targets (the image
+# builds all five). tests/kernel_schema_sync.sh diffs every one this build produced at once.
+set(RAD_SCHEMA_SYNC_PLUGINS)
+foreach(p libref libavx libr4d libr3d libhalo glm spechub lora_plain exl3i)
+  if(TARGET ${p})
+    list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/${p}.so)
+  endif()
+endforeach()
+add_test(NAME kernel_schema_sync
+         COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/kernel_schema_sync.sh $<TARGET_FILE:rad-schemas>
+                 ${RAD_SCHEMA_SYNC_PLUGINS})
+set_tests_properties(kernel_schema_sync PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT ${RAD_TEST_TIMEOUT}
+  ENVIRONMENT "ROCR_VISIBLE_DEVICES=99")
+
 # docs/KERNELS.md is generated by rad-kbench and merged by hand; a partial merge can leave a
 # library's "rows not reached" header from one run above a table from another. The counts must
 # agree with each other and with the headline; cheap.
@@ -1196,11 +1216,10 @@ if(RAD_HIP_FOUND AND RAD_HIP_RUNTIME)
   set(RAD_OOT_ENV "ROCM_PATH=${RAD_OOT_ROCM}" "HIP_PATH=${RAD_OOT_ROCM}"
                   "PATH=${RAD_OOT_ROCM}/bin:${RAD_OOT_ROCM}/lib/llvm/bin:$ENV{PATH}")
 endif()
-if(RAD_HIP_FOUND AND TARGET libr4d)
-  get_target_property(RAD_OOT_R4D_ARCH libr4d HIP_ARCHITECTURES)
-  string(REPLACE ";" "\\;" RAD_OOT_R4D_ARCH "${RAD_OOT_R4D_ARCH}")
+if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo OR TARGET exl3i))
+  string(REPLACE ";" "\\;" RAD_OOT_ALL_ARCH "${RAD_GPU_TARGETS}")
   set(RAD_OOT_COMPILER "${CMAKE_HIP_COMPILER}")
-  set(RAD_OOT_TARGETS "${RAD_OOT_R4D_ARCH}")
+  set(RAD_OOT_TARGETS "${RAD_OOT_ALL_ARCH}")
 endif()
 add_test(NAME oot_plugins
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/oot_plugins.sh

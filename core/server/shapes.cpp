@@ -297,13 +297,17 @@ void Server::sweep_shapes_locked(int64_t now) {
 
 void Server::stop_shapes() {
     std::vector<std::shared_ptr<ShapeJob>> all;
+    std::vector<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lk(shapes_m_);
         all = shapes_;
+        for (auto& j : all) {
+            j->ticket->cancel.store(true);
+            if (j->worker.joinable()) to_join.push_back(std::move(j->worker));
+        }
     }
-    for (auto& j : all) j->ticket->cancel.store(true);
-    for (auto& j : all)
-        if (j->worker.joinable()) j->worker.join();
+    for (auto& th : to_join)
+        if (th.joinable()) th.join();
 }
 
 HttpResponse Server::handle_shape_send(const HttpRequest& req) {
@@ -326,15 +330,17 @@ HttpResponse Server::handle_shape_send(const HttpRequest& req) {
     if (const int st = deps_.shapes->submit(std::move(a.req), &why); st < 0)
         return error_response(st == RAD_E_INVAL ? err_bad("image", why) : err_overloaded(why),
                               req.peer);
+    auto model_lease = deps_.front ? deps_.front->hold_active_job(this) : nullptr;
     {
         std::lock_guard<std::mutex> lk(shapes_m_);
         sweep_shapes_locked(unix_now());
         shapes_.push_back(j);
         if (deps_.background) deps_.background->fetch_add(1);
         try {
-            j->worker = std::thread([this, j] {
+            j->worker = std::thread([this, j, model_lease = std::move(model_lease)]() mutable {
                 shape_work(j);
                 if (deps_.background) deps_.background->fetch_sub(1);
+                model_lease.reset();
             });
         } catch (const std::exception& e) {
             /* No worker will ever finish the job: take it back out, as it was never queued. */

@@ -1368,8 +1368,8 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
     if (A.cu) { tokb = A.cu[s]; qlen = A.cu[s + 1] - tokb; }
     else      { tokb = s * (int)A.q_len; qlen = (int)A.q_len; }
     const int ctx = A.seqused[s];
-    /* The launch keeps qlen * gqa within the block's 128 columns. */
-    const int npos = imin(kWBQ, imax(0, qlen) * gqa);
+    /* The launch keeps qlen * gqa within the block's VT / 2 columns. */
+    const int npos = imin(VT / 2, imax(0, qlen) * gqa);
     if (npos <= 0) return;
 
     const int tok0 = tokb;
@@ -1957,9 +1957,10 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
 
     if (fast_ok) {
         const long long esz = i8 ? 1 : 2;
-        long long qmax = cu ? rad_args_geti_or(a, "q_len", rows) : q_len;
+        long long qmax = cu ? rows : q_len;
         if (qmax <= 0 || qmax > rows) qmax = rows;
 
+        const bool dr16_aligned = rad_ptr_aligned(rr->data, 16) && ((A.r_rs | A.r_hs) % 8) == 0;
         const bool wmma_aligned =
             rad_ptr_aligned(q->data, 16) && rad_ptr_aligned(o->data, 16) &&
             rad_ptr_aligned(kv->data, 16) && ((A.q_rs | A.q_hs | A.o_rs | A.o_hs) % 8) == 0 &&
@@ -1978,7 +1979,7 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
             }
             if (ntw > 0 && ntw <= 0x7fffffff) {
                 A.tps = (int)tps;
-                const bool dr16 = (d_rel == 16);
+                const bool dr16 = (d_rel == 16) && dr16_aligned;
                 if (i8) {
                     if (dr16) HALO_KLAUNCH(HALO_KNAME(rel_wmma_kernel<true, true>),
                                           dim3((unsigned)ntw, (unsigned)nh), dim3(kWThreads),
@@ -2037,7 +2038,7 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
 #if HALO_REL_WMMA_VERIFY
             if (packed) {
                 const dim3 g((unsigned)n_seq, (unsigned)kv_heads, (unsigned)ns);
-                const bool dr16 = d_rel == 16;
+                const bool dr16 = d_rel == 16 && dr16_aligned;
                 if (i8) {
                     if (dr16) launch_vfy<true, true>(chain, g, hs, A, qmax * gqa);
                     else      launch_vfy<true, false>(chain, g, hs, A, qmax * gqa);

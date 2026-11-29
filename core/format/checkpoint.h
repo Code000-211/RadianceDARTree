@@ -30,6 +30,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -102,6 +103,12 @@ struct MetaOwn {
      * last of them and before reading `m`. */
     void finish();
 };
+
+/* Qwen3 embeddings pool over the token appended by the Hugging Face post-processor. */
+inline bool uses_qwen3_embedding_tokenizer(const RadModelMeta& meta) {
+    return meta.arch_id && std::string_view(meta.arch_id) == "qwen3" &&
+           std::string_view(rad_meta_gets(&meta, "retrieval.type", "")) == "embedding";
+}
 
 int meta_from_config_json(const std::string& dir, MetaOwn* out);
 /* quantization_config's quant_method and fmt as the plugin descriptor ("fp8_e4m3"), "" without. */
@@ -183,8 +190,11 @@ public:
      * compressed-tensors' pack-quantized int4 (symmetric, or asymmetric with a zero point), a
      * release with an nvfp4-pack-quantized group, and one whose groups are all float-quantized FP8
      * (detect_import). ModelOpt: NVIDIA ModelOpt's NVFP4, FP8, or both per layer
-     * (MIXED_PRECISION). In an Nvfp4, CtFp8 or ModelOpt release every weight without the NVFP4
-     * tensors reads stock, so FP8 and bf16 linears beside the NVFP4 ones read by their own form.
+     * (MIXED_PRECISION). ErnieMx: ERNIE-5.5 mixed precision (I8 MXFP4 routed experts with E8M0
+     * `_scale_inv` per 32 of K; 128x128 block F8_E4M3 trunk/MTP weights with F32 `_scale_inv`
+     * converted losslessly to BF16). In an Nvfp4, CtFp8, ModelOpt or ErnieMx release every weight
+     * without the quantised planes reads stock, so FP8 and bf16/f32 linears beside them read by
+     * their own form.
      * Gguf: a GGUF holding llama.cpp block types (K-, I- and legacy quants): every such tensor is
      * imported block for block as the affine planes libquant's `ggml` quantiser writes for the
      * same blocks (libquant/lq_ggml_planes.h); its float tensors read as they are.
@@ -198,8 +208,8 @@ public:
      * describe the tool, not a served format. */
     /* PerTensor: hf_quant_config.json's per-tensor parameter groups (Inkling 2's release), which
      * decide each tensor's form and take precedence over config.json's quantization_config. */
-    enum class Import { None, Gptq, QuarkMx, CtInt4, ParoMx, ParoM2, ParoI5, ParoI4, Nvfp4, CtFp8,
-                        ModelOpt, PerTensor, Gguf, Fp8Mx };
+    enum class Import { None, Gptq, QuarkMx, ErnieMx, CtInt4, ParoMx, ParoM2, ParoI5, ParoI4,
+                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx };
     Import imports() const { return import_; }
     /* The form `name` is read in: a drafter merged by add_draft ships its own quantisation (a
      * ModelOpt NVFP4 drafter beside a bf16 target), so names under its prefix take that one. */

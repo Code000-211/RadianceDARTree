@@ -54,6 +54,10 @@ using ojson = Json;
 constexpr size_t kMaxQueuedBytes = 16u << 20;
 /* An utterance's text not yet spoken: a client that never ends a sentence is refused past it. */
 constexpr size_t kMaxPendingBytes = 128u << 10;
+/* Complete sentences waiting for synthesis: bounded so a fast producer cannot grow RAM without
+ * limit while the vocoder speaks one sentence at a time. */
+constexpr size_t kMaxQueuedSentences = 1024;
+constexpr size_t kMaxQueuedSentenceBytes = 4u << 20;
 
 ojson event(const char* type) {
     ojson o;
@@ -90,6 +94,7 @@ struct Server::SpeechSession {
 
     std::string pending;                 /* the utterance's text not yet a sentence */
     std::deque<std::string> sentences;   /* complete, not yet spoken */
+    size_t  sentences_bytes = 0;         /* bytes held across `sentences` */
     bool    done_asked = false;          /* input.done: the utterance ends once spoken */
     int64_t utterance = 0;
     int64_t sentence = 0;                /* the utterance's next sentence index */
@@ -270,9 +275,19 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
         s.configured = true;
     };
 
-    auto take = [&](bool final) {
-        for (std::string& u : take_text_units(&s.pending, s.split, final))
+    /* Returns true when the sentence backlog overflowed and the session was closed. */
+    auto take = [&](bool final) -> bool {
+        for (std::string& u : take_text_units(&s.pending, s.split, final)) {
+            if (s.sentences.size() >= kMaxQueuedSentences ||
+                s.sentences_bytes + u.size() > kMaxQueuedSentenceBytes) {
+                error("too many queued sentences waiting to be spoken");
+                ws.close(1008, "buffer overflow");
+                return true;
+            }
+            s.sentences_bytes += u.size();
             s.sentences.push_back(std::move(u));
+        }
+        return false;
     };
 
     /* Returns true when the session is over. */
@@ -310,7 +325,7 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
             return false;
         }
         if (type == "input.done") {
-            take(true);
+            if (take(true)) return true;
             s.done_asked = true;
             return false;
         }
@@ -325,8 +340,7 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
             return false;
         }
         s.pending += t;
-        take(false);
-        return false;
+        return take(false);
     };
 
     /* ---- a sentence: begun, its chunks sent as they come in order, and ended */
@@ -342,6 +356,7 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
     };
     auto begin = [&]() {
         const std::string text = std::move(s.sentences.front());
+        s.sentences_bytes -= text.size();
         s.sentences.pop_front();
         s.cur = SpeechSession::Current{};
         s.cur.index = s.sentence++;

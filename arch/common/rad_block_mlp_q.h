@@ -127,7 +127,7 @@ inline int MlpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, cons
      * IQR weight whose input and output are the rotated int8 trunk's fed pairs, to 16 rows. Other
      * gate_up encodings, and a clamped (swiglu_limit) product, take the pair. */
     const bool fold_ok = swiglu_limit <= 0 && !gate_up.f32_scale;
-    if (fold_ok && !gate_up.bf16 && !gate_up.w4 && !gate_up.i8)
+    if (fold_ok && !gate_up.bf16 && !gate_up.w4 && !gate_up.i8 && !gate_up.row_i8)
         op_gated = decl_gated_fold(b, g.max_tok, gate_up.N, gate_up.K, gate_up.w, gate_up.ws,
                                    { w.h.q, w.h.s },
                                    gq_ffn.want_x

@@ -320,6 +320,7 @@ and runs.
 | `lfm3_bf16` | LiquidAI LFM3 in bf16 (LFM3-1.7B) |
 | `embgemma2` | EmbeddingGemma 2, an embedding model (§5.6) |
 | `nomicbert` | nomic-embed-text-v2-moe, an embedding model (§5.6) |
+| `qwen3_embed`, `qwen3_embed_ffn_iq8r` | Qwen3-Embedding and Qwen3-Reranker (0.6B, 4B and 8B), BF16 text retrieval at TP1; experimental FFN-only IQ8R variant (`gate_up` and `ffn_down`) ([conversion, requests and IQ8R](QWEN3-RETRIEVAL.md)) |
 | `nemotron35_embed` | Nemotron 3.5 Embed 1B/8B and Rerank 8B, BF16 text/image retrieval at TP1 (§5.6) |
 | `qwenimage21` | Qwen-Image 2.1 and 2.1-Turbo, an image model (§5.6) |
 | `krea2` | Krea 2 Raw and Turbo, an image model from text (§5.6) |
@@ -1148,6 +1149,32 @@ agreement 87.14%, fp8 0.151 and 87.10%. These compare whole containers, not cach
 Single-stream decode was 61.8 / 62.0 tok/s for i8 / fp8; the i8 GPU reader was within 0.23% of
 libref. The matched BetterBench results and test paths are in [plugin/glm/README.md](../plugin/glm/README.md).
 
+`kv-cache-dtype: i4r` is the rotated int4 cache, Qwen3.8-Flash-Next's alone (`qwen4exp_fp8`; every
+other plugin refuses it at startup, naming `i8`): K and V each rotated by a fixed signed Hadamard
+transform of the head (`H D / sqrt(head_dim)`, after RoPE) and stored as 4-bit codes with one f16
+scale per token and head, `head_dim + 4` bytes a token and head, half of `i8`'s. A code `c` stands
+for `(c + 0.5) * scale`, and the scale is the least-error of sixteen clipping candidates. The
+rotation spreads the keys' few large channels over the whole head, which is what makes one scale a
+head enough at four bits. An attention over the cache rotates its query once and un-rotates its
+output once a row (the transform is orthogonal), so nothing is inverted per token; the store,
+the folded prologue store, the streamed store, the prefill, decode, verify and sparse (QSA)
+attention all read it, in libr4d (head_dim 256, 4-token pages), libref and libavx. The QSA
+indexer's keys and the delta-net state keep their widths. At four ranks a Flash-Next token costs
+4.11 KiB a card against `i8`'s 7.36 (the attention cache's 6.55 KiB becomes 3.30; the indexer's
+0.81 stays), 1.79x the tokens in VRAM and in the host tier; the startup `kv:` line states the cost.
+It is a real quantisation, coarser than `i8`; measure it on your traffic before serving it.
+
+`kv-cache-dtype: i6r` is the same cache at 6 bits, between the two: the same rotation, scales and
+readers, 64 levels a code (`-32..31`), `1.5 * head_dim + 4` bytes a token and head (388 at 256,
+three quarters of `i8`'s 516). At four ranks a Flash-Next token costs 5.74 KiB a card, 1.28x `i8`'s
+tokens; on Gaussian heads its error is about a sixteenth of `i4r`'s (relative mean square error
+0.075% against 1.07%), still above `i8`'s 0.005%. A code's low four bits sit where `i4r`'s codes
+do and its top two in a plane after them (a dword a sixteen-element chunk), so the kernels read
+the same aligned words as at `i4r` plus one dword a chunk.
+`RADIANCE_KV_I4R_ROTATE=k` (keys only) or `=none` (plain int4, the same layout) is an ablation
+switch for measurements, read by every library in the process; a cache written under one setting is
+meaningless under another, so it is never changed on a running engine.
+
 **Many sequences.** Every model here serves `max-num-seqs` up to 32. A sequence holds only the
 blocks its tokens occupy, but two costs exist per sequence regardless:
 
@@ -1222,11 +1249,27 @@ RAM, and the VRAM it gave up went to the expert slab.
   At or above `max-num-seqs` x `max-model-len` the ring covers the context and nothing streams.
 - Cost: the ring at the cache's per-token bytes for every layer (6.05 KiB a token a rank at i8 on
   two ranks: 194 MiB at 32 768), the prefill stage, one layer of the retained context (516 B a token
-  a rank), and the host copy of `max-num-seqs` x `max-model-len` tokens per rank. The VRAM pool
-  is the larger of ring and stage, not their sum.
+  a rank), and the host copy of `max-num-seqs` x `max-model-len` tokens per rank (or
+  `kv-host-tokens`, below). The VRAM pool is the larger of ring and stage, not their sum.
 - Models: Qwen3.8-Flash-Next (`qwen4exp_fp8`) with a bf16 or i8 cache and GLM-5.3-Flash
   (`glm5next`) with a bf16 or fp8 one. Anywhere else the key is ignored with one warning and
   every block stays on the card.
+- `kv-host-tokens: N` sizes the host copy for N tokens shared by every sequence instead of
+  `max-num-seqs` x `max-model-len`: many sequences with a long `max-model-len` would otherwise ask
+  for more pinned RAM than the host has (32 x 409 600 tokens of Flash-Next is about 335 GiB over
+  four ranks). The indexer's block keys, which stay on the card, are sized for the same N, as is the
+  prefill stage (together about 1.3 KiB of VRAM a token a rank at `tp: 2`). When the N tokens are in
+  use, a request that needs more takes them back from the prefix cache, oldest first, and then
+  preempts the lowest-priority running request, as a full VRAM pool does. N must be at least
+  `max-model-len` plus one step of `max-num-batched-tokens`, or startup refuses it; without
+  `kv-resident`, or at or under the ring (nothing streams), it is ignored with one warning.
+
+  ```yaml
+      max-model-len: 409600
+      max-num-seqs: 32
+      kv-resident: 32768
+      kv-host-tokens: 1200000   # ~30 GiB of host copy over four ranks instead of ~335
+  ```
 - The prefix cache's host tier (`prefix-cache-mib`) is turned off while a group streams; prefix
   hits still work from VRAM (§4.8).
 - The startup receipt's `kv streaming:` lines name the ring, the stage and the host copy;
@@ -2877,6 +2920,7 @@ purpose:
 | `state-cache-dtype: T` | f32 | `f32` or `f16`: the recurrent (delta-net) state cache; f16 halves the state memory and is lossy, `qwen35` plugins only (§4.4) |
 | `host-pool-mib: N` | 0 | pinned host tier for weights, in all: the ranks of a model pin equal shares of it (N / `tp` each) |
 | `kv-resident: N` | 0 (off) | stream the sparse attention group's KV from pinned host memory, keeping a ring of N tokens on the card. Raised to 32 768 and to one decode step's selection; a ring that covers the context streams nothing. Ignored with a warning on an architecture that cannot stream (§4.4.1, [KV-STREAMING.md](KV-STREAMING.md)) |
+| `kv-host-tokens: N` | 0 (`max-num-seqs` x `max-model-len`) | with `kv-resident`: the tokens every sequence together keeps in the streamed group's host copy (and in the indexer beside it). At least `max-model-len` plus one step of `max-num-batched-tokens`; when they are in use the prefix cache gives way, then the lowest-priority request is preempted. Ignored with a warning without `kv-resident` or under a ring that covers it (§4.4.1) |
 | `memory.host-headroom-mib: N` | 4096 | host RAM left free for the system when startup pins host memory, kept for the unpooled allocations, staging and page cache (§4.3). A snapshot store's floor takes back the shortfall from it, down to 1 GiB, rather than come up with none (`checkpoint-slots`, §4.8) |
 | `embedding-placement: WHERE` | ram | `ram` or `vram`: the token embedding pinned in host memory beside `host-pool-mib` and read in place, or on the card (§4.3) |
 | `ngram-placement: WHERE` | auto | `auto`, `vram`, `ram` or `disk`: an n-gram table on the card, as a copy in RAM made at load and read by the card, or read from the container (§4.3); `ram=DIR` shares the RAM copy between engines, `disk=DIR` reads the table from its own file in `DIR` |
@@ -3751,6 +3795,7 @@ each field is read, taken without effect, or refused by name.
 | `tools`, `tool_choice` | client tools; server tools (`web_search_…`, `code_execution_…`) are refused. `tool_choice` as an object (`auto`, `any`, `tool`, `none`, `disable_parallel_tool_use`) or a string (`"auto"`, `"none"`, `"any"`); `any` is the chat path's `required` (§5.4) |
 | `max_tokens`, `temperature`, `top_p`, `top_k`, `stop_sequences`, `stream` | as on the chat path; `max_tokens` is optional there too |
 | `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `repeat_last_n` | not Anthropic's: the chat path's fields with its ranges and meaning (§5.7), for clients that speak only this format. The penalties count a token's occurrences in the last `repeat_last_n` tokens of prompt and reply (64 by default, `repeat-last-n`), as llama.cpp does |
+| `priority` | not Anthropic's: the chat path's scheduling priority (an integer, 0 by default; a higher one is admitted first and preempted last), for clients that speak only this format. Anything but an integer is refused by name |
 | `thinking` | `enabled` (its `budget_tokens` is the chat request's `thinking_token_budget`), `adaptive`, `disabled`, `between_tools` (off). `display` and `block_binding` are taken: the reasoning comes back whole, with an empty `signature` |
 | `output_config` | `effort` (`low`, `medium`, `high`, `xhigh`, `max`) is the chat request's `reasoning_effort`, which the template reads in its own level names: a level it does not take is refused with the ones it does, and `reasoning-effort-map` renames them (§4.9). `format` (`{"type": "json_schema", "schema": ...}`, or the older top-level `output_format`) is a `response_format` (§5.5). `task_budget` is taken |
 | `context_management` | validated; the conversation is served as sent, and the answer says so: `"context_management": {"applied_edits": []}`, on `message_delta` in a stream |
@@ -4989,7 +5034,7 @@ is the part of a log to paste into an issue. Its sections:
   warning is also printed as a `W` line of its own.
 
 ```
-I STARTUP REPORT -- radiance 2.3.0
+I STARTUP REPORT -- radiance 2.4.0
 I CONFIGURATION -- every option, the value in force, and where it came from
 I   --model                            /models/flashnext.rad                       [models.flashnext.model]
 I   --tp                               2                                           [models.flashnext.tp]

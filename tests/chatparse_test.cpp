@@ -3015,4 +3015,119 @@ TEST(the_content_header_is_declared_through_the_abi_struct) {
     CHECK_EQ(reply_parse(*rp, " to=user<|message|>Hi").content, std::string("to=user<|message|>Hi"));
 }
 
+TEST(deepseek41_loose_dsml_streams_call_events_and_matches_one_shot) {
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(rad::arch::deepseek41_chat_format(), &f, &why));
+    const json tools = json::parse(R"([
+      {"type":"function","function":{"name":"skill_view","parameters":{"type":"object",
+       "properties":{"file_path":{"type":"string"}},"required":["file_path"]}}},
+      {"type":"function","function":{"name":"read_file","parameters":{"type":"object",
+       "properties":{"limit":{"type":"integer"}},"required":["limit"]}}}])");
+    ReplyOptions ro;
+    ro.tools = &tools;
+    ro.generation_prompt = "</think>";
+    const auto chat = parser_of(f, ro);
+    REQUIRE(chat != nullptr);
+    const std::string D = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+    const std::string reply =
+        "Looking at the template.\n"
+        "<skill_view\">\n"
+        "<" + D + " parameter name=\"file_path\" string=\"true\">/home/don/x</" + D + " parameter>\n"
+        "</invoke>\n"
+        "<" + D + " invoke name=\"read_file\">\n"
+        "<" + D + " parameter name=\"limit\" string=\"false\">40</" + D + " parameter>\n"
+        "</invoke>\n"
+        "</calls>";
+    const ReplyMessage expected = reply_parse(*chat, reply);
+    REQUIRE_EQ(expected.calls.size(), 2u);
+
+    for (size_t step : { reply.size(), size_t(4), size_t(1) }) {
+        auto s = chat->open();
+        std::vector<ReplyEvent> ev;
+        for (size_t i = 0; i < reply.size(); i += step)
+            s->feed(std::string_view(reply).substr(i, std::min(step, reply.size() - i)), &ev);
+        s->finish(&ev);
+
+        std::vector<ReplyCall> from_events;
+        for (const ReplyEvent& e : ev) {
+            if (e.kind == ReplyEvent::CallBegin) {
+                REQUIRE_EQ(e.call, (uint32_t)from_events.size());
+                ReplyCall c;
+                c.name = e.text;
+                from_events.push_back(std::move(c));
+            } else if (e.kind == ReplyEvent::CallArgs) {
+                REQUIRE(e.call < from_events.size());
+                from_events[e.call].arguments += e.text;
+            } else if (e.kind == ReplyEvent::CallEnd) {
+                REQUIRE(e.call < from_events.size());
+                from_events[e.call].closed = true;
+            }
+        }
+        REQUIRE_EQ(from_events.size(), 2u);
+        for (size_t i = 0; i < 2; ++i) {
+            CHECK_EQ(from_events[i].name, expected.calls[i].name);
+            CHECK_EQ(from_events[i].arguments, expected.calls[i].arguments);
+            CHECK(from_events[i].closed);
+        }
+        CHECK_EQ(s->message().calls.size(), expected.calls.size());
+    }
+}
+
+TEST(deepseek41_loose_dsml_mixed_closers_and_typed_fallback) {
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(rad::arch::deepseek41_chat_format(), &f, &why));
+    const json tools = json::parse(R"([
+      {"type":"function","function":{"name":"edit","parameters":{"type":"object",
+       "properties":{"a":{"type":"string"},"b":{"type":"array"},"c":{"type":"string"}}}}}])");
+    ReplyOptions ro;
+    ro.tools = &tools;
+    ro.generation_prompt = "</think>";
+    const auto chat = parser_of(f, ro);
+    REQUIRE(chat != nullptr);
+    const std::string D = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+
+    /* Arg 1 closed by </|DSML| parameter>, arg 2 closed by </parameter>, arg 3 invalid JSON
+     * with string="false" falls back to JSON string quoting. */
+    const std::string reply =
+        "<" + D + " invoke name=\"edit\">\n"
+        "<" + D + " parameter name=\"a\" string=\"true\">first</" + D + " parameter>\n"
+        "<parameter name=\"b\" string=\"false\">[1,2]</parameter>\n"
+        "<parameter name=\"c\" string=\"false\">not-json</parameter>\n"
+        "</invoke>\n"
+        "<" + D + " invoke name=\"edit\">\n"
+        "<" + D + " parameter name=\"a\" string=\"true\">second</" + D + " parameter>\n"
+        "</invoke>\n"
+        "<" + D + " invoke name=\"edit\">\n"
+        "<parameter name=\"a\" string=\"true\">third</parameter>\n"
+        "</invoke>\n"
+        "</calls>";
+    const ReplyMessage m = reply_parse(*chat, reply);
+    REQUIRE_EQ(m.calls.size(), 3u);
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"a\":\"first\",\"b\":[1,2],\"c\":\"not-json\"}"));
+    CHECK_EQ(m.calls[1].arguments, std::string("{\"a\":\"second\"}"));
+    CHECK_EQ(m.calls[2].arguments, std::string("{\"a\":\"third\"}"));
+}
+
+TEST(reply_stream_finish_is_idempotent_and_ignores_post_finish_feed) {
+    ChatFormat f;
+    std::shared_ptr<const ReplyParser> p = object_format(false, &f);
+    REQUIRE(p != nullptr);
+    auto s = p->open();
+    std::vector<ReplyEvent> ev1, ev2, ev3;
+    s->feed("Hi.[TOOL_CALLS]ping[ARGS]{\"x\":1}", &ev1);
+    s->finish(&ev1);
+    const ReplyMessage snap = s->message();
+    REQUIRE_EQ(snap.calls.size(), 1u);
+
+    s->finish(&ev2);
+    s->feed(" trailing [TOOL_CALLS]ping[ARGS]{\"x\":2}", &ev3);
+    CHECK(ev2.empty());
+    CHECK(ev3.empty());
+    CHECK_EQ(s->message().content, snap.content);
+    CHECK_EQ(s->message().calls.size(), snap.calls.size());
+    CHECK_EQ(s->message().calls[0].arguments, snap.calls[0].arguments);
+}
+
 RAD_TEST_MAIN()

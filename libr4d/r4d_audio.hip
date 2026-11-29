@@ -1506,7 +1506,8 @@ extern "C" int r4d_rad_encoder_rope(const RadArgs* a, RadStream s) {
     if (r4d_geti_or(a, "head_dim", 0) != 64 || r4d_geti_or(a, "rotary_dim", 64) != 64 ||
         nh < 1 || nh > 64 || nk != nh || !mode || std::strcmp(mode, "neox") || p->rank != 1 ||
         r4d_gets(a, "sections") || r4d_getf(a, "yarn_factor", 0) != 0 ||
-        r4d_getf(a, "llama3_factor", 0) != 0) return R4D_NO(RAD_E_UNSUPPORTED);
+        r4d_getf(a, "llama3_factor", 0) != 0 || r4d_geti_or(a, "rotary_offset", 0) != 0 ||
+        r4d_geti_or(a, "inverse", 0) != 0) return R4D_NO(RAD_E_UNSUPPORTED);
     long long rx = 0;
     const auto xp = r4d_rows_pitch(x, 3 * nh * 64, &rx), rows = r4d_numel(p);
     if (xp < 0 || !r4d_contig(p)) return R4D_NO(RAD_E_STRIDE);

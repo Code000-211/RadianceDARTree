@@ -443,6 +443,8 @@ AVX_KERNEL(quant_act_fp8) {
     if (g <= 0 || g > n) g = n;
     const int64_t ngrp = (n + g - 1) / g;
     if (numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    /* `ue8m0` 1: each scale rounded up to a power of two (MXFP8's E8M0 scales). */
+    const bool ue8m0 = p_int(a, "ue8m0", 0) != 0;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -452,7 +454,7 @@ AVX_KERNEL(quant_act_fp8) {
         for (int64_t gi = 0; gi < ngrp; ++gi) {
             const int64_t k0 = gi * g, k1 = (k0 + g < n) ? k0 + g : n;
             float sc;
-            fp8_group(v, out, k0, k1, &sc);
+            fp8_group(v, out, k0, k1, &sc, 448.0f, ue8m0);
             stt(s, rowoff(s, r, ngrp) + gi * laststride(s), sc);
         }
         out_row(q, rowoff(q, r, n), n, out);

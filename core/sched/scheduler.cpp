@@ -474,6 +474,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     completed_.reserve((size_t)cfg.max_seqs);
     committed_.reserve((size_t)cfg.max_seqs);
     by_id_.reserve((size_t)cfg.max_seqs * 2);
+    max_in_flight_.store(cfg.max_seqs, std::memory_order_relaxed);
     hit_blocks_.resize(prog.kv_groups.size());
     for (auto& v : hit_blocks_) v.reserve(64);
     return RAD_OK;
@@ -521,6 +522,13 @@ uint64_t Scheduler::wake_seq() {
 void Scheduler::wait_idle(uint64_t seen, std::chrono::microseconds max) {
     std::unique_lock<std::mutex> lk(wake_mu_);
     wake_cv_.wait_for(lk, max, [&] { return wake_n_ != seen; });
+}
+
+int Scheduler::set_max_in_flight(int64_t n) {
+    if (n < 1 || n > cfg_.max_seqs) return RAD_E_INVAL;
+    max_in_flight_.store(n, std::memory_order_release);
+    wake();
+    return RAD_OK;
 }
 
 void Scheduler::wake() {
@@ -1052,7 +1060,8 @@ int Scheduler::cancel(uint64_t id) {
     auto it = by_id_.find(id);
     if (it == by_id_.end()) return RAD_E_NOTFOUND;
     SchedReq& s = *reqs_[(size_t)it->second];
-    if (s.req->state == ReqState::Finished || s.req->state == ReqState::Cancelled)
+    if (s.req->state == ReqState::Finished || s.req->state == ReqState::Cancelled ||
+        s.req->state == ReqState::Failed)
         return RAD_OK;
 
     /* Blocks go back now (spec §14), unless a step in flight or a drafter snapshot still names
@@ -2025,17 +2034,31 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
             if (!kv_->can_ever_fit(s.seq_len() + 1))
                 ;   /* fall through: ensure_from() reports the shortfall */
             else if (running_.empty() && took_.empty()) {
-                /* Nothing is running, so the next step will not free a block or a slot. A hit
-                 * kept from the previous bounce (n_computed > 0) can be what can_grow refuses;
-                 * drop it once. Still short: refuse, and the step loop fails this request
-                 * instead of parking every waiter behind kAdmitWait. */
-                if (r.n_computed > 0) undo_hit(s);
-                (void)kv_->release_idle_states();
+                /* Nothing is running, so the next step will not free a block or a slot. The
+                 * rounds above reclaim at most kEvictRounds x kEvictBlocks entries, less than a
+                 * long prompt needs from a cache that fills a large pool (a 370K-token prompt is
+                 * 92K four-token entries); with nothing running nothing waits on this thread, so
+                 * the cache gives way until the prompt fits or it holds nothing more to give.
+                 * A hit kept from the previous bounce (n_computed > 0) can be what can_grow
+                 * refuses; drop it once and reclaim again. Still short: refuse, and the step
+                 * loop fails this request instead of parking every waiter behind kAdmitWait. */
+                const auto drain = [&] {
+                    while (!fresh_prefill_can_fit(s) && cfg_.prefix_cache && pc_ &&
+                           pc_->evict(kEvictBlocks) > 0) {}
+                };
+                drain();
+                if (!fresh_prefill_can_fit(s) && r.n_computed > 0) {
+                    undo_hit(s);
+                    drain();
+                }
+                if (!fresh_prefill_can_fit(s)) (void)kv_->release_idle_states();
                 if (!fresh_prefill_can_fit(s)) {
                     idle_refuse_ = true;
                     return RAD_E_NOMEM;
                 }
             } else {
+                if (s.ckpt_src >= 0) undo_hit(s);
+                if (cfg_.prefix_cache) pc_->hold(r);
                 room_wait_ = true;
                 return kAdmitWait;
             }
@@ -2435,10 +2458,11 @@ const RadBatch* Scheduler::step() {
     /* Keyed on the flag, not on whether this model has intervals to span: the engine told the
      * plugin that a step wider than shared_tok is one sequence (RadBuildCtx::max_mixed_tok),
      * whatever the geometry turned out to be. */
+    const int64_t admit_cap = max_in_flight();
     if (cfg_.prefill_span > 1) {
         bool lone = false;
         const bool admit_possible = !waiting_.empty() && !free_cards_.empty() &&
-                                    (int64_t)running_.size() < cfg_.max_seqs;
+                                    (int64_t)running_.size() < admit_cap;
         const bool after_finish = finished_beside_;
         finished_beside_ = false;
         if (!running_.empty() && !admit_possible && !after_finish) {
@@ -2497,11 +2521,11 @@ const RadBatch* Scheduler::step() {
         }
     }
     const int64_t admit_room = std::min<int64_t>(
-        (int64_t)free_cards_.size(), cfg_.max_seqs - (int64_t)running_.size());
+        (int64_t)free_cards_.size(), std::max<int64_t>(0, admit_cap - (int64_t)running_.size()));
     const int64_t mixed_target_waits = mixed_target_active_
-        ? std::min<int64_t>((int64_t)waiting_.size(), std::max<int64_t>(0, admit_room)) : 0;
+        ? std::min<int64_t>((int64_t)waiting_.size(), admit_room) : 0;
     const bool admit_waits = share_step && !waiting_.empty() && !free_cards_.empty() &&
-                             (int64_t)running_.size() < cfg_.max_seqs;
+                             (int64_t)running_.size() < admit_cap;
     /* The first prefill chunk held back this step (its index in plan_.e before the sort) and what
      * it would have taken: whatever the work it made room for did not use goes back to it. */
     int32_t capped_at = -1;
@@ -2584,7 +2608,8 @@ const RadBatch* Scheduler::step() {
              * behind the step before, so a miss costs nothing but that draft). A function of the
              * committed text alone, so the choice never reads a draw; the rows it verifies carry no
              * coupled state (Request::draft_suffix below), so each is the target's plain draw. */
-            if (cfg_.draft_suffix && r.may_speculate) {
+            const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
+            if (cfg_.draft_suffix && can_spec) {
                 int32_t buf[RAD_SCHED_MAX_SPEC];
                 const int np = suffix_propose(s, buf);
                 if (np > 0) {
@@ -2595,7 +2620,7 @@ const RadBatch* Scheduler::step() {
                 }
             }
             if (suffix) ngram = true;
-            else if (!r.may_speculate) s.n_draft = 0;
+            else if (!can_spec) s.n_draft = 0;
             else if (s.n_draft == 0) {
                 /* As the only drafter under the adaptive window, the lookup is the head: its
                  * proposal is cut to the sequence's own window. */
@@ -2756,7 +2781,8 @@ const RadBatch* Scheduler::step() {
         size_t at = 0;
         bool reclaimed_idle_states = false;
         while (at < waiting_.size() &&
-               (int64_t)plan_.e.size() < cfg_.max_seqs && budget > 0) {
+               (int64_t)running_.size() < admit_cap &&
+               (int64_t)plan_.e.size() < admit_cap && budget > 0) {
             /* A step planned for one prefill holds that one (span_now_ above). */
             if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) break;
             int32_t slot = waiting_[at];
@@ -2781,7 +2807,8 @@ const RadBatch* Scheduler::step() {
              * admission into a refusal. */
             const int64_t areserve =
                 share_step && !s.req->embed && at + 1 < waiting_.size() &&
-                (int64_t)plan_.e.size() + 1 < cfg_.max_seqs && free_cards_.size() > 1
+                (int64_t)running_.size() + 1 < admit_cap &&
+                (int64_t)plan_.e.size() + 1 < admit_cap && free_cards_.size() > 1
                     ? share_tok : 0;
             admit_full_ = 0;
             admit_next_step_ = false;
@@ -2791,7 +2818,7 @@ const RadBatch* Scheduler::step() {
                 ? std::min<int64_t>(
                     (int64_t)waiting_.size() - (int64_t)at - 1,
                     std::min<int64_t>(
-                        cfg_.max_seqs - (int64_t)plan_.e.size() - 1,
+                        admit_cap - (int64_t)plan_.e.size() - 1,
                         (int64_t)free_cards_.size() - 1))
                 : 0;
             const int as = admit_one(s, budget, areserve,
@@ -3067,6 +3094,7 @@ const RadBatch* Scheduler::step() {
             s.entry = -1;
             if (e.ckpt_restore < 0 || !s.req) continue;
             undo_hit(s);
+            drop_card(s);
             s.running = false;
             s.req->state = ReqState::Waiting;
             queue_erase(running_, s.slot);
@@ -3902,7 +3930,7 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
         /* A runtime-window (R-SWA) sequence is never drafted for: its rollback refuses (the ring
          * rewrites slots KVManager::rollback cannot unwind), so a rejected draft would only warn
          * and waste the draft compute. This is the gate kv.cpp's rollback comment states. */
-        bool can_draft = may_draft && e.produces_token && !kv_->has_runtime_window(r.id);
+        bool can_draft = may_draft && e.produces_token && r.may_speculate && !kv_->has_runtime_window(r.id);
 
         /* Lookahead KV: round k writes the head's K and V at head + k - 1, past the committed end,
          * so blocks must exist up to the furthest head acceptance could leave. The next verify
@@ -4193,8 +4221,9 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
          * end is draft_lo, non-zero only after a prefix-cache hit that left a hole. On the card
          * the anchor is the card's, and a request that may not speculate is left out here rather
          * than at set_draft, since the step issued ahead verifies what this pass proposes. */
-        const bool have_tok = on_card ? e.produces_token && r.may_speculate
-                                      : e.produces_token && !r.output.empty() && r.n_computed >= 1;
+        const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
+        const bool have_tok = on_card ? e.produces_token && can_spec
+                                      : e.produces_token && can_spec && !r.output.empty() && r.n_computed >= 1;
         /* Where this sequence's draft cache starts once the context pass has run: its own floor,
          * or for a sequence that never had one, this step's first row (0 for an ordinary prefill,
          * the hit length after a prefix-cache hit). The binding query row is the lowest, at

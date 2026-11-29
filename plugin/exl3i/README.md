@@ -35,14 +35,14 @@ Not in this plugin: the int4-activation (A4) path and the V1 / V2 f16 kernels.
 The gate/up and the down projection of a routed mixture of experts whose weights are exl3i records -- the same record,
 `suh` / `suh.1` / `svh` planes and rates as a trunk weight, so `exl3quant` / `exl3import` make an expert exactly as they
 make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down plain). The contract is
-`../exl3import/include/exl3i_moe_abi.h` (interface version 4): radiance-exl3's two ops (routing by `sorted_tok` /
+`../exl3import/include/exl3i_moe_abi.h` (interface version 5): radiance-exl3's two ops (routing by `sorted_tok` /
 `expert_offset`, one weight TABLE a plane a parity class, `h_rot`) on the STOCK op names and schema
 (exl3/include/exl3_abi.h) -- the `dtype` slot carries the format's rate (exl3i_rate_parse; a stock value is refused),
 `codebook` is `mad`, `a_rot` = 0, `bi` / `xring` 0 only -- so the stock and the exl3i libraries load into one registry.
 
 | row | domain | what it does |
 |-----|--------|--------------|
-| `exl3i_moe_gate_up` | device | units pass, then a workgroup a (unit, 128 output columns): token rows gathered, x `suh` / `suh.1`, rotated; both halves decoded in registers; f16 WMMA; output rotation x `svh`; `h = f16(silu(gate) * up)`, both sides clipped to `limit` with `limit > 0`; with `h_rot = 1` rotated by down's `suh` |
+| `exl3i_moe_gate_up` | device | units pass, then a workgroup a (unit, 128 output columns): token rows gathered, x `suh` / `suh.1`, rotated; both halves decoded in registers; f16 WMMA; output rotation x `svh`; `h = f16(glu(gate) * up)` (`silu` default or `gelu_tanh` via `glu`), both sides clipped to `limit` with `limit > 0`; with `h_rot = 1` rotated by down's `suh` |
 | `exl3i_moe_down` | device | the same over the sorted `h` rows (read as given with `h_rot = 1`), bf16 `y` |
 | `ref_moe_exl3i_gate_up`, `ref_moe_exl3i_down` | host | the references (`moe_ref.c`): the contract step for step, the oracle's decode |
 
@@ -60,9 +60,8 @@ make a trunk linear (gate_up stacked: gate rows then up rows with `suh.1`; down 
   order): `test_moe` bounds `h` at max |ref| / 256 and `y` at one bf16 ulp of the largest output (max |ref| / 128).
 - **Not carried over from the exl3r4d MoE library** (each would be its own port): the `a_rot = 1` form
   (`moe_exl3_prep_gu` writes it; the rows refuse `a_rot = 1`), the fused `moe_exl3_gate_up_down`, the `_mod4` four-class
-  forms and classes of different width (the intra-expert width split for TP2 / TP4), the persistent / counter launches
-  and the staged K loops, the T2 two-pass form for long runs, and glu (the shared schema has no slot for it; gate_up is
-  silu). `bi` and `xring` exist in the shared schema; the rows refuse a nonzero value.
+  forms and classes of different width (the intra-expert width split for TP2 / TP4), the persistent / counter launches,
+  the staged K loops, and the T2 two-pass form for long runs. `bi` and `xring` exist in the shared schema; the rows refuse a nonzero value.
 - **Tensor parallelism: experts whole on their rank.** At W ranks the routed block gives rank r the experts
   `[r E / W, (r + 1) E / W)` whole (expert parallel; E / W must be even for the two parity tables), each rank runs these
   ops over its own tables, and the block's all-reduce sums the ranks' gathered outputs; no rank holds a slice of an

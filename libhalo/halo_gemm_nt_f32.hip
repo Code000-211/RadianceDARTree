@@ -38,6 +38,9 @@ extern "C" int halo_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
     const RadTensor* W = halo_opt(a, 1);
     const RadTensor* Y = halo_opt(a, 2);
     if (!X || !W || !Y) return HALO_NO(RAD_E_INVAL);
+    // `w_dtype` bf16 (libr4d's bf16-weight form) is not served here; f32, the default, is.
+    if (const char* wd = halo_gets(a, "w_dtype"))
+        if (std::strcmp(wd, "f32") != 0) return HALO_NO(RAD_E_UNSUPPORTED);
     if (X->dtype != RAD_BF16 || W->dtype != RAD_F32 || Y->dtype != RAD_F32)
         return HALO_NO(RAD_E_DTYPE);
     const char* dt = halo_gets(a, "dtype");

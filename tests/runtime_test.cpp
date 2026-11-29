@@ -3534,4 +3534,56 @@ TEST(the_loader_reads_which_kernels_fetch_their_own_rows) {
     CHECK(plain > 0);
 }
 
+TEST(raw_operand_applies_element_offset_and_rejects_unaligned_subbyte_offset) {
+    Fixture f;
+    rad_op op = f.add_op("rope", "M", { 8192 }, { k_pre }, { "pre" }, nullptr, {});
+    CHECK_OK(f.start());
+
+    uint16_t raw_buf[16] = {};
+    g_rec.clear();
+    CHECK_OK(f.step(4, 0, [&](Ctx& c) {
+        const RadOperand o[1] = { { RAD_OPK_RAW, RAD_BF16, 0, raw_buf, /*offset=*/4, 8, 4 } };
+        CHECK_OK(c.issue(op, o, 1, RAD_N_BATCH));
+    }));
+    REQUIRE_EQ(g_rec.size(), 1u);
+    CHECK_EQ(g_rec[0].t[0].data, (void*)((char*)raw_buf + 8));
+
+    /* A 4-bit raw operand with an odd element offset is not byte-aligned and aborts with RAD_E_ALIGN. */
+    uint8_t packed[16] = {};
+    int rc = RAD_OK;
+    (void)f.step(4, 1, [&](Ctx& c) {
+        const RadOperand o[1] = { { RAD_OPK_RAW, RAD_I4, 0, packed, /*offset=*/1, 8, 4 } };
+        rc = c.issue(op, o, 1, RAD_N_BATCH);
+    });
+    CHECK_EQ(rc, RAD_E_ALIGN);
+    CHECK(std::string(f.ctx.step_error()).find("offset") != std::string::npos);
+}
+
+TEST(host_join_wait_drain_syncs_lane1_before_host_op_reads_device_buffer) {
+    ord_setup();
+    Fixture f;
+    f.P.scratch_regions = 2;
+    rad_buf db = f.add_buffer("dev_val", RAD_I32, 4, 1, 0);
+    rad_op wr = f.add_op("rope", "M", { 8192 }, { k_late_write }, { "late_write" }, nullptr, {});
+    rad_op hst = host_op(f, k_host_read, "host_read");
+    f.P.ops[wr].bands[0].dom[RAD_DOMAIN_DEVICE].scratch_bytes = 0;
+    CHECK_OK(f.start());
+    REQUIRE_EQ(f.ctx.set_op_domain(hst, RAD_DOMAIN_HOST), RAD_OK);
+
+    for (int round = 0; round < 3; ++round) {
+        *g_ord_value = 5000 + round;
+        dev_put(f, f.ctx.buf_ptr(db), -7);
+        g_ord_seen = -1;
+        CHECK_OK(f.step(4, round, [&](Ctx& c) {
+            const RadOperand o[1] = { RAD_B(db) };
+            CHECK_OK(c.set_lane(1));
+            CHECK_OK(c.issue(wr, o, 1, RAD_N_BATCH));
+            CHECK_OK(c.set_lane(0));
+            CHECK_OK(c.issue(hst, o, 1, RAD_N_BATCH));
+        }));
+        CHECK_EQ(g_ord_seen, 5000 + round);
+        CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    }
+}
+
 RAD_TEST_MAIN_HOST_KARGS()

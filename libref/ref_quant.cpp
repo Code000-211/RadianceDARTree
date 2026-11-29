@@ -358,6 +358,7 @@ int ref_quant_act_fp8(const RadArgs* a, RadStream) {
     if (g <= 0 || g > n) g = n;
     const int64_t ngrp = (n + g - 1) / g;
     if (numel(s) < rows * ngrp) return RAD_E_SHAPE;
+    const bool ue8m0 = p_int(a, "ue8m0", 0) != 0;
 
     REF_PAR_FOR(rows * n)
     for (int64_t r = 0; r < rows; ++r) {
@@ -366,7 +367,7 @@ int ref_quant_act_fp8(const RadArgs* a, RadStream) {
         for (int64_t gi = 0; gi < ngrp; ++gi) {
             const int64_t k0 = gi * g, k1 = (k0 + g < n) ? k0 + g : n;
             const float sc = q8_group([&](int64_t i) { return ldt(x, xb + (k0 + i) * xs); },
-                                       k1 - k0, 448.0f, q, qb + k0 * qs, qs);
+                                       k1 - k0, 448.0f, q, qb + k0 * qs, qs, ue8m0);
             stt(s, rowoff(s, r, ngrp) + gi * laststride(s), sc);
         }
     }

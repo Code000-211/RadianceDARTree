@@ -324,9 +324,10 @@ struct StringSink {
  * Interprets the declared normalizer / pre_tokenizer / decoder chain (spec §12). Returns RAD_OK
  * or a negative RAD_E_*, notably RAD_E_UNSUPPORTED, with the component named in the log, for a
  * component that has no RadVocabStep form. Such a chain is refused, never approximated. */
-int parse_tokenizer_json(const char* path, VocabBuild& out);
+int parse_tokenizer_json(const char* path, VocabBuild& out, bool use_post_processor_ids = false);
 /* Same, from an in-memory buffer, for a tokenizer.json that arrived some other way. */
-int parse_tokenizer_json_buf(std::string_view json, const char* origin, VocabBuild& out);
+int parse_tokenizer_json_buf(std::string_view json, const char* origin, VocabBuild& out,
+                             bool use_post_processor_ids = false);
 
 /* The vocabulary of a model that reads no text (container metadata `radiance.text` = none: a
  * picture-to-shape generator): one control token, which no request reaches, since such a program

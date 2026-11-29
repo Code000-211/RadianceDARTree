@@ -296,7 +296,8 @@ int Engine::advance_all(int mode, int round, bool from_proposal, int rows) {
             a.src_pitch = (dd.proposal && dd.proposal_pitch > 0) ? dd.proposal_pitch : 1;
             /* A tree drafter's parents, at the proposal's pitch (rad_drafter_tree). */
             if (tree_ && mode == ADV_BTAKE) {
-                a.par = static_cast<const int32_t*>(rk.ctx.buf_ptr(tree_parents_));
+                const rad_buf par = rk.program.drafter_parents;
+                a.par = static_cast<const int32_t*>(par ? rk.ctx.buf_ptr(par) : nullptr);
                 if (!a.par) {
                     RAD_ERR("drafter '%s': rank %zu has no parents buffer", drafter_.name, i);
                     return RAD_E_STATE;

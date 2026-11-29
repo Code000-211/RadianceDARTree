@@ -974,7 +974,7 @@ static bool loose_call_open(std::string_view s, size_t at, const std::vector<Too
 /* The argument tag after `at`: `<... parameter name="ARG" string="true|false">value</parameter>`.
  * The value is returned with its tag removed; `is_text` follows the tag's `string` attribute. */
 static bool loose_argument(std::string_view s, size_t at, size_t end, std::string& name,
-                           std::string& value, bool& is_text) {
+                           std::string& value, bool& is_text, size_t& next_arg) {
     const size_t p = s.find("parameter", at);
     if (p == std::string_view::npos || p >= end) return false;
     const size_t q = s.find("name=\"", p);
@@ -984,10 +984,16 @@ static bool loose_argument(std::string_view s, size_t at, size_t end, std::strin
     name.assign(s.substr(q + 6, e - (q + 6)));
     const size_t close = s.find('>', e);
     if (close == std::string_view::npos || close >= end) return false;
-    size_t tail = s.find("</parameter", close + 1);
-    if (tail == std::string_view::npos)
-        tail = s.find("</" + std::string(kDsml) + " parameter", close + 1);
-    if (tail == std::string_view::npos || tail > end) return false;
+    const size_t tail1 = s.find("</parameter", close + 1);
+    const size_t tail2 = s.find("</" + std::string(kDsml) + " parameter", close + 1);
+    size_t tail = std::string_view::npos;
+    if (tail1 != std::string_view::npos && tail1 <= end) tail = tail1;
+    if (tail2 != std::string_view::npos && tail2 <= end &&
+        (tail == std::string_view::npos || tail2 < tail))
+        tail = tail2;
+    if (tail == std::string_view::npos) return false;
+    const size_t gt = s.find('>', tail);
+    next_arg = (gt == std::string_view::npos || gt >= end) ? end : gt + 1;
     is_text = true;
     const size_t type = s.find("string=\"", e);
     if (type != std::string_view::npos && type < close) {
@@ -1029,7 +1035,8 @@ static bool parse_loose_dsml(ReplyMessage& msg, const std::vector<Tool>& tools) 
         while (true) {
             std::string aname, avalue;
             bool is_text = true;
-            if (!loose_argument(s, arg, call_end, aname, avalue, is_text)) break;
+            size_t next_arg = call_end;
+            if (!loose_argument(s, arg, call_end, aname, avalue, is_text, next_arg)) break;
             if (!first_arg) args += ',';
             args += json_quote(aname);
             args += ':';
@@ -1040,11 +1047,8 @@ static bool parse_loose_dsml(ReplyMessage& msg, const std::vector<Tool>& tools) 
                 else args += json_quote(avalue);
             }
             first_arg = false;
-            const size_t gt = s.find('>', s.find("</parameter", arg) == std::string_view::npos
-                                            ? s.find("</" + std::string(kDsml) + " parameter", arg)
-                                            : s.find("</parameter", arg));
-            if (gt == std::string_view::npos) break;
-            arg = gt + 1;
+            if (next_arg <= arg) break;
+            arg = next_arg;
         }
         args += '}';
         ReplyCall c;
@@ -3593,7 +3597,15 @@ struct ReplyStream::Impl {
         /* The grammar opens a call only at name_prefix; an unconstrained DeepSeek reply can write
          * the typed tags without it. Recover that reply here, after content has been read, so a
          * finished message carries structured calls rather than markup. */
-        if (P.calls && msg.calls.empty()) parse_loose_dsml(msg, P.tools);
+        if (P.calls && msg.calls.empty() && parse_loose_dsml(msg, P.tools)) {
+            for (size_t i = 0; i < msg.calls.size(); ++i) {
+                event(ReplyEvent::CallBegin, (uint32_t)i, msg.calls[i].name);
+                if (!msg.calls[i].arguments.empty())
+                    event(ReplyEvent::CallArgs, (uint32_t)i, msg.calls[i].arguments);
+                event(ReplyEvent::CallEnd, (uint32_t)i, {});
+            }
+            sent_a = msg.calls.back().arguments.size();
+        }
         if (cur >= 0) publish(cur, true);
         publish(0, true);
         publish(1, true);

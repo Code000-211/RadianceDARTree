@@ -819,6 +819,15 @@ struct FakeScheduler : IScheduler {
     int refuse_status = RAD_E_INVAL;
     const char* refuse_why = "the scheduler refused the request";
     server::SchedMetrics m;
+    int64_t max_seqs_limit = 64;
+    std::atomic<int64_t> max_in_flight_val{64};
+
+    int64_t max_in_flight() const override { return max_in_flight_val.load(); }
+    int set_max_in_flight(int64_t n) override {
+        if (n < 1 || n > max_seqs_limit) return RAD_E_INVAL;
+        max_in_flight_val.store(n);
+        return RAD_OK;
+    }
 
     std::mutex mu;
     std::vector<uint64_t> submitted;

@@ -1321,6 +1321,42 @@ int ref_logit_softcap(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ multimax */
+/* ERNIE-5.5 piecewise polynomial logit activation computed in f32:
+ *   y = x + t0*ReLU(r0 - x) + t1*ReLU(x - r1) + t2*ReLU(r2 - x)^2 + t3*ReLU(x - r3)^2
+ * Safe when y aliases x (in-place). */
+int ref_multimax(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *r = &a->t[1], *t = &a->t[2], *y = &a->t[3];
+    if (!x->data || !r->data || !t->data || !y->data) return RAD_E_INVAL;
+    if (numel(r) != 4 || numel(t) != 4) return RAD_E_SHAPE;
+    const int64_t n = p_int(a, "n", numel(y));
+    if (n <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || numel(x) < rows * n) return RAD_E_SHAPE;
+
+    const float r0 = ldt(r, offlin(r, 0)), r1 = ldt(r, offlin(r, 1));
+    const float r2 = ldt(r, offlin(r, 2)), r3 = ldt(r, offlin(r, 3));
+    const float t0 = ldt(t, offlin(t, 0)), t1 = ldt(t, offlin(t, 1));
+    const float t2 = ldt(t, offlin(t, 2)), t3 = ldt(t, offlin(t, 3));
+
+    REF_PAR_FOR(rows * n * 4)
+    for (int64_t row = 0; row < rows; ++row) {
+        const int64_t xb = rowoff(x, row, n), yb = rowoff(y, row, n);
+        const int64_t xs = laststride(x), ys = laststride(y);
+        for (int64_t i = 0; i < n; ++i) {
+            const float v = ldt(x, xb + i * xs);
+            const float d0 = std::max(0.0f, r0 - v);
+            const float d1 = std::max(0.0f, v - r1);
+            const float d2 = std::max(0.0f, r2 - v);
+            const float d3 = std::max(0.0f, v - r3);
+            const float out = v + t0 * d0 + t1 * d1 + t2 * d2 * d2 + t3 * d3 * d3;
+            stt(y, yb + i * ys, out);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ scale */
 /* y = x * s, s a [1] weight broadcast over all of x: Gemma 4's per-layer residual scalar (llama.cpp
  * `out_scale`). `mul` broadcasts a row and `scale_rows` one scalar per row; this is one scalar per

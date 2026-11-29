@@ -10,8 +10,9 @@
 #   docker/build.sh -s HOST               HEAD, built on and kept by HOST
 #   docker/build.sh -r COMMIT             another commit
 #   docker/build.sh -t 'gfx1200;gfx1201'  other GPU architectures (default
-#                                         'gfx1201;gfx11-generic;gfx1151')
-#   docker/build.sh -j 8                  fewer compile jobs, for a host that is also serving
+#                                         'gfx1201;gfx12-generic;gfx11-generic;gfx1151')
+#   docker/build.sh -j 8                  compile jobs (default: one per core, capped at one per 3 GB
+#                                         of the builder's available memory)
 #   docker/build.sh -J 4                  fewer tests at a time (default: the compile jobs)
 #   docker/build.sh -B 5                  multiply every test's CPU budget, for a host slower per
 #                                         thread than the one the budgets were set on
@@ -25,7 +26,7 @@ cd "$(dirname "$0")/.."
 
 REV=HEAD
 HOST=
-TARGETS='gfx1201;gfx11-generic;gfx1151'
+TARGETS='gfx1201;gfx12-generic;gfx11-generic;gfx1151'
 JOBS=
 TEST_JOBS=
 BUDGET_SCALE=
@@ -45,6 +46,21 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+# A device-kernel translation unit takes 2-3 GB under hipcc, and the llvm stage's compiles are
+# similar: one job per core runs a 32-thread host with 16 GB out of memory, and the kernel's OOM
+# kill surfaces only as a failed step. Unless -j says otherwise, cap the jobs at one per 3 GB of
+# the builder's MemAvailable (this host, or HOST's with -s).
+if [ -z "$JOBS" ]; then
+    PROBE='echo $(nproc) $(awk "/^MemAvailable:/ {print int(\$2 / 3145728)}" /proc/meminfo)'
+    if [ -n "$HOST" ]; then set -- $(ssh "$HOST" "$PROBE"); else set -- $(sh -c "$PROBE"); fi
+    CORES=${1:-1}; BYMEM=${2:-1}
+    [ "$BYMEM" -ge 1 ] || BYMEM=1
+    if [ "$BYMEM" -lt "$CORES" ]; then
+        JOBS=$BYMEM
+        echo "docker/build.sh: $JOBS compile jobs (3 GB each of the builder's available memory; -j to override)"
+    fi
+fi
 
 SHA=$(git rev-parse --short=12 "$REV^{commit}")
 VERSION=$(git show "$SHA:CMakeLists.txt" | sed -n 's/^project(radiance VERSION \([0-9.]*\).*/\1/p')

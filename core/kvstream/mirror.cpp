@@ -64,7 +64,7 @@ int64_t KVStreamStore::resident_blocks(const KVGroupPlan& p) const {
 
 int64_t KVStreamStore::context_blocks(const KVGroupPlan& p, int64_t max_ctx,
                                       int64_t max_seqs) const {
-    return kv_context_blocks(p.block_size, max_ctx, max_seqs);
+    return kvstream_id_blocks(p.block_size, max_ctx, max_seqs, host_tokens_);
 }
 
 void KVStreamStore::set_map(int32_t group, const Map& m) {

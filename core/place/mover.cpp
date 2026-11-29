@@ -94,6 +94,7 @@ Mover::~Mover() {
         if (stage_) rad_dev_free(stage_, RAD_MEM_HOST_PINNED);
         if (file_vram_) rad_dev_free(file_vram_, RAD_MEM_DEVICE);
         if (windows_) rad_dev_free(windows_, RAD_MEM_HOST_PINNED);
+        if (zero_region_) rad_dev_free(zero_region_, RAD_MEM_HOST_PINNED);
     }
     /* The pageable region is always ours: Pools has no pageable pool, since pageable memory is
      * not a device-visible budget and nothing else contends for it. */
@@ -333,12 +334,12 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
          * through a dummy (a scale plane re-read, a dropped slot) sees zeros, which dequantise
          * finite -- pointing it at the staging buffer's base handed it real weight bytes whose
          * reinterpretation produced NaNs. */
-        zero_region_ = (char*)reserve("file-tier dummy region", 8 << 20, RAD_MEM_HOST_PINNED);
+        zero_region_ = (char*)reserve("file-tier dummy region", RAD_PLACE_FILE_ZERO_BYTES, RAD_MEM_HOST_PINNED);
         if (!zero_region_) {
             RAD_ERR("mover: no pinned memory for the file tier's dummy region");
             return RAD_E_NOMEM;
         }
-        std::memset(zero_region_, 0, 8 << 20);
+        std::memset(zero_region_, 0, RAD_PLACE_FILE_ZERO_BYTES);
     }
 
     /* ---- the file tier's cache cycle (stage_file_units) -------------------------------------
@@ -804,9 +805,47 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
     const size_t staged0 = rd->staged.size(), skipped0 = rd->skipped.size(),
                  promoted0 = rd->promoted.size();
     const int64_t used0 = rd->used;
+    auto rollback = [&](int rc) -> int {
+        for (int32_t rec : frec_) {
+            Move& m = moves_[(size_t)rec];
+            if (m.unit >= 0 && (size_t)m.unit < unit_.size()) {
+                const int32_t u = m.unit;
+                UnitState& us = unit_[(size_t)u];
+                ClassPools& cp = pools_[(size_t)us.klass];
+                if (copying_[(size_t)u] > 0) --copying_[(size_t)u];
+                if (m.kind == Move::Kind::Admit) {
+                    if (m.slab_slot >= 0) cp.slab.add_free(m.slab_slot);
+                    us.slab_slot = -1;
+                    us.hot = false;
+                } else if (m.kind == Move::Kind::Deposit) {
+                    if (m.pool_slot >= 0) cp.pool.add_free(m.pool_slot);
+                    us.pool_slot = -1;
+                    const MoveUnit& mu = plan_->units[(size_t)u];
+                    if (mu.layer >= 0 && (size_t)mu.layer < layer_file_.size())
+                        layer_file_[(size_t)mu.layer] += align_up(us.bytes, RAD_ALIGN_UNIT);
+                }
+                us.tier = Tier::SSD;
+                us.site = Site::DeviceStaged;
+                if (heat_) {
+                    heat_->set_tier(u, Tier::SSD);
+                    heat_->set_movable(u, false);
+                    heat_->set_evictable(u, false);
+                    heat_->set_busy(u, false);
+                }
+                republish(u);
+            }
+            m.clear();
+        }
+        frec_.clear();
+        rd->staged.resize(staged0);
+        rd->skipped.resize(skipped0);
+        rd->promoted.resize(promoted0);
+        rd->used = used0;
+        return rc;
+    };
     int64_t off = rd->used, hot_bytes = 0;
     for (int32_t u : units) {
-        if (u < 0 || (size_t)u >= unit_.size()) return RAD_E_INVAL;
+        if (u < 0 || (size_t)u >= unit_.size()) return rollback(RAD_E_INVAL);
         UnitState& us = unit_[(size_t)u];
         if (us.tier != Tier::SSD || us.slab_slot >= 0 || us.klass < 0) continue;
         const MoveUnit& mu = plan_->units[(size_t)u];
@@ -933,7 +972,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
         if (off + need > cap) {
             RAD_ERR("file stager: a routed layer's file-tier units need more than the %s buffer "
                     "the plan sized for the largest one", humanb(cap).c_str());
-            return RAD_E_SCRATCH;
+            return rollback(RAD_E_SCRATCH);
         }
         for (size_t k = 0; k < mu.weights.size(); ++k) {
             const WeightInfo& w = prog_->weights[mu.weights[k]];
@@ -1048,26 +1087,31 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
             if (piece == e.bytes) { ++i; piece = 0; }
             if (take < left) break;                     /* the window is full */
         }
-        if (cps.empty()) return RAD_E_STATE;            /* a window that takes nothing cannot end */
+        if (cps.empty()) return rollback(RAD_E_STATE);  /* a window that takes nothing cannot end */
 
         const auto t0 = std::chrono::steady_clock::now();
         for (const Seg& s : segs) {
-            RAD_TRY(file_.read((uint64_t)s.fs, s.fe - s.fs, win + s.ws, W - s.ws));
+            const int rc = file_.read((uint64_t)s.fs, s.fe - s.fs, win + s.ws, W - s.ws);
+            if (rc < 0) return rollback(rc);
             ++stats_.ssd_preads;
         }
         stats_.ssd_read_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now() - t0).count();
         for (const Cp& c : cps) {
             dev_page_invalidate(c.dst, c.bytes);
-            RAD_TRY(rad_memcpy_async(c.dst, win + c.wo, c.bytes, mover_));
+            const int rc = rad_memcpy_async(c.dst, win + c.wo, c.bytes, mover_);
+            if (rc < 0) return rollback(rc);
         }
-        RAD_TRY(rad_event_record(win_ev_[(size_t)w], mover_));
+        if (const int rc = rad_event_record(win_ev_[(size_t)w], mover_); rc < 0) return rollback(rc);
         win_rec_[(size_t)w] = 1;
     }
-    RAD_TRY(rad_event_record(done, mover_));
+    if (const int rc = rad_event_record(done, mover_); rc < 0) return rollback(rc);
     /* The hot-cache admissions and deposits are copies like the staged units': their records
      * land behind them, so retire() finishes a move when its bytes are in its slot. */
-    for (int32_t rec : frec_) RAD_TRY(rad_event_record(moves_[(size_t)rec].ev, mover_));
+    for (int32_t rec : frec_) {
+        if (const int rc = rad_event_record(moves_[(size_t)rec].ev, mover_); rc < 0)
+            return rollback(rc);
+    }
     rd->copied = true;
 
     ++stats_.ssd_layers;
@@ -1126,6 +1170,7 @@ int Mover::issue(const Swap& s, HeatEngine* heat) {
             ++stats_.demotions;
             ++stats_.dropped;                    /* a copyless demotion, like a lent unit's drop */
             if (heat) {
+                heat->set_evictable(unit, false);
                 heat->set_tier(unit, Tier::SSD);
                 heat->set_busy(unit, true);
             }
@@ -1401,10 +1446,6 @@ int Mover::drop(int32_t unit, HeatEngine* heat) {
 int64_t Mover::donor_slot(size_t klass, int32_t layer, HeatEngine* heat) {
     ClassPools& cp = pools_[klass];
     if (cp.n_donated >= cp.n_turn) return -1;
-    /* Not while the turnover slots are held (hold_turnover): a donation releases a starved swap,
-     * two copies on the transfer stream. A decode run reaches the donor count within a few steps
-     * anyway. */
-    if (hold_turnover_) return -1;
     DonorRank& d = donors_[klass];
     if (d.at != dispatch_) {
         d.at = dispatch_;
@@ -1581,7 +1622,7 @@ int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
     return RAD_OK;
 }
 
-int Mover::balance(HeatEngine* heat, bool turnover) {
+int Mover::balance(HeatEngine* heat) {
     if (!plan_ || !plan_->dynamic) return RAD_OK;
 
     for (size_t c = 0; c < pools_.size(); ++c) {
@@ -1651,7 +1692,7 @@ int Mover::balance(HeatEngine* heat, bool turnover) {
         } else {
             cp.turn_now = cp.n_turn;
         }
-        const int64_t turn = turnover ? cp.turn_now : 0;
+        const int64_t turn = cp.turn_now;
         int64_t short_by = cp.n_work + turn - (cp.slab.n_free() + pending);
         if (short_by > 0) {
             drop_cand_.clear();
@@ -1718,7 +1759,7 @@ void Mover::swap_demand(int64_t proposed) {
 int Mover::idle_tick(HeatEngine* heat) {
     if (!plan_ || !plan_->dynamic) return RAD_OK;
     RAD_TRY(retire(heat));
-    return balance(heat, !hold_turnover_);
+    return balance(heat);
 }
 
 int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
@@ -1862,8 +1903,19 @@ int Mover::drop_slab(HeatEngine* heat, std::vector<std::pair<const void*, int64_
             us.site = Site::DeviceZeroCopy;
         } else if (us.hot || ((size_t)u < file_ok_.size() && file_ok_[(size_t)u])) {
             /* The container is its copy, and the file stager reads it back when routing needs it
-             * (a hot-cache unit, or one the stager covers). */
+             * (a hot-cache unit, or one the stager covers). Native budgeted units are not yet
+             * counted in layer_file_, so only drop them while the layer still fits file_cap_. */
+            const bool was_hot = us.hot;
+            if (!was_hot) {
+                const int32_t layer = plan_->units[(size_t)u].layer;
+                const int64_t need = align_up(us.bytes, RAD_ALIGN_UNIT);
+                if (layer < 0 || (size_t)layer >= layer_file_.size() ||
+                    layer_file_[(size_t)layer] + need > file_cap_)
+                    continue;
+                layer_file_[(size_t)layer] += need;
+            }
             us.tier = Tier::SSD;
+            us.site = Site::DeviceStaged;
             us.hot = false;
         } else {
             continue;   /* its only copy is this slot */
@@ -1873,6 +1925,10 @@ int Mover::drop_slab(HeatEngine* heat, std::vector<std::pair<const void*, int64_
         republish(u);
         ++stats_.dropped;
         if (heat) {
+            if (us.tier == Tier::SSD) {
+                heat->set_movable(u, false);
+                heat->set_evictable(u, false);
+            }
             heat->set_tier(u, us.tier);
             heat->set_busy(u, false);
         }
@@ -1991,6 +2047,7 @@ int Mover::retire(HeatEngine* heat) {
                 us.site = Site::Device;
                 ++stats_.promotions;
                 if (heat) {
+                    heat->set_evictable(m.unit, true);
                     heat->set_tier(m.unit, Tier::VRAM);
                     heat->set_busy(m.unit, false);
                 }
@@ -2070,6 +2127,14 @@ std::string Mover::report() const {
                         (unsigned long long)stats_.demotions,
                         (unsigned long long)stats_.prefetched,
                         (double)stats_.h2d_bytes * gib, (double)stats_.d2h_bytes * gib);
+    /* The prefill stager's copies (stage_units), which the h2d total above includes; `staged`
+     * above counts the next-layer prefetch's units. */
+    if (stats_.stage_layers)
+        s += fmt("  prefill stager: %llu layer passes staged, %llu units (%.2f GiB) in %llu copies; "
+                 "%llu units found no room in the ring and were read in place\n",
+                 (unsigned long long)stats_.stage_layers, (unsigned long long)stats_.staged_units,
+                 (double)stats_.staged_bytes * gib, (unsigned long long)stats_.stage_copies,
+                 (unsigned long long)stats_.stage_overflow);
     /* Supply counters: they separate a mover at its budget from one that never got to spend it. */
     s += fmt("  %llu found no free move record, %llu starved of a slab slot, %llu of a pool "
              "slot; %llu slots quarantined\n",

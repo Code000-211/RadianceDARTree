@@ -61,6 +61,7 @@ struct Case {
     bool scratch = false;
     int dr = 16;          /* d_rel: 16 takes the kernels' WMMA bias, other widths the scalar one */
     int want_splits_halo = -2;  /* libhalo's count where its split rule differs; -2: want_splits */
+    int q_bound = 0;      /* frozen band ceiling for ragged Q, if different from live */
 };
 
 /* Every operand of one case on the host: the same values feed both plugins. */
@@ -178,7 +179,7 @@ int launch(const Case& c, const Data& d, const Bufs& b, int (*fn)(const RadArgs*
 
     Params P;
     const int qmax = *std::max_element(c.qlen.begin(), c.qlen.end());
-    P.i("q_len", c.cu ? qmax : c.qlen[0]);
+    P.i("q_len", c.q_bound ? c.q_bound : c.cu ? qmax : c.qlen[0]);
     P.i("head_dim", HD); P.i("gqa", c.gqa); P.i("block_size", BS); P.i("causal", 1);
     P.i("window", c.window); P.s("q_dtype", "bf16"); P.s("kv_dtype", c.i8 ? "i8" : "bf16");
     P.i("n_head", d.nh); P.i("max_seqs", d.n_seq); P.i("d_rel", DR); P.i("extent", E);
@@ -235,11 +236,23 @@ int main(int argc, char** argv) {
     const bool no_packed = argc > 4 && std::strcmp(argv[4], "--no-packed") == 0;
     int ndev = 0;
     if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) { std::printf("no card visible: skipped\n"); return 77; }
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
+        if (std::strstr(argv[1], "libhalo") && !std::strstr(prop.gcnArchName, "gfx1151")) {
+            std::printf("card %s is not gfx1151: skipped\n", prop.gcnArchName); return 77;
+        }
+        if (std::strstr(argv[1], "libr4d") && std::strncmp(prop.gcnArchName, "gfx12", 5) != 0) {
+            std::printf("card %s is not gfx12: skipped\n", prop.gcnArchName); return 77;
+        }
+    }
 
     void* hr4d = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     void* href = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
     if (!hr4d || !href) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
 
+    /* Variants 2 and 3 of the compact band take more splits than the pinned 8. */
+    const char* ve = std::getenv("RADIANCE_REL_VARIANT");
+    const int adaptive_splits = ve && std::atoi(ve) >= 2 ? -1 : 8;
     const std::vector<Case> cases = {
         { "decode 1500 keys, gqa 3, full (extent 1024)", { 1 }, { 1500 }, 1, 3, 0, E },
         { "decode 1500 keys, gqa 3, window 1024", { 1 }, { 1500 }, 1, 3, 1024, E },
@@ -280,6 +293,38 @@ int main(int argc, char** argv) {
         /* Over 64 columns: the packed verify's largest block where a library sizes it to them. */
         { "packed verify 12 rows, gqa 8 (96 columns), split", { 12 }, { 3000 }, 1, 8, 0, E,
           true, true, 0, 0, 3000, 262144, 32, -1, true },
+        /* Use a decode context bucket with unequal live spans to exercise the four-way merge. */
+        { "packed long verify, 8 x 8 rows, i8", std::vector<int>(8, 8),
+          { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
+          true, true, 0, 0, 45000, 262144, 32, 4, true },
+        { "long adaptive verify, 1 to 3 rows, i8", { 1, 2, 3, 3, 1, 2, 2, 3 },
+          { 199, 173, 252, 128, 160, 178, 197, 233 }, 8, 3, 0, E,
+          true, true, 0, 0, 45000, 262144, 32, adaptive_splits, true, 16, -1, 8 },
+        /* The compact band at realistic lengths (a span over 8192, 8 sequences x 8 KV heads, gqa 3),
+         * for every RADIANCE_REL_VARIANT: contexts well past the bias extent, one- and two-wave
+         * rows, a ragged tail and a context ending inside a tile. Run once a variant; the split count
+         * is not pinned because variants 2 and 3 change it. */
+        { "compact band, 8 x Q2 over 12000-14000 keys, i8", std::vector<int>(8, 2),
+          { 12000, 12500, 13000, 13500, 14000, 12100, 12700, 13300 }, 8, 3, 0, E,
+          true, true, 0, 0, 14000, 262144, 32, -1, true, 16, -1, 8 },
+        { "compact band, ragged Q1..Q8 over 9000-16400 keys, i8", { 1, 2, 3, 4, 5, 6, 7, 8 },
+          { 9000, 11111, 16400, 10001, 15999, 12345, 9999, 14321 }, 8, 3, 0, E,
+          true, true, 0, 0, 16400, 262144, 32, -1, true, 16, -1, 8 },
+        /* One and two sequences over long spans: the rows RADIANCE_REL_COMPACT_MIN=1 moves onto the compact
+         * band (and, with RADIANCE_REL_VARIANT, onto the direct kernel). Unset, they take the paths they always
+         * did; Q2 and Q3 stay on the decode kernel either way. */
+        { "one conversation, Q8 over 60000 keys, i8", { 8 }, { 60000 }, 8, 3, 0, E,
+          true, true, 0, 0, 60000, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q5 over 95003 keys, i8", { 5 }, { 95003 }, 8, 3, 0, E,
+          true, true, 0, 0, 95003, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q2 over 30000 keys, i8", { 2 }, { 30000 }, 8, 3, 0, E,
+          true, true, 0, 0, 30000, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q3 over 47111 keys, i8", { 3 }, { 47111 }, 8, 3, 0, E,
+          true, true, 0, 0, 47111, 262144, 32, -1, true, 16, -1, 8 },
+        { "one conversation, Q8 over 40001 keys, i8, even rows", { 8 }, { 40001 }, 8, 3, 0, E,
+          true, false, 0, 0, 40001, 262144, 32, -1, true },
+        { "two conversations, Q3 and Q8 over 50000 and 20011 keys, i8", { 3, 8 }, { 50000, 20011 }, 8, 3, 0, E,
+          true, true, 0, 0, 50000, 262144, 32, -1, true, 16, -1, 8 },
     };
 
     int fails = 0;

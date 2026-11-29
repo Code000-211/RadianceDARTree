@@ -127,6 +127,17 @@ void run_case(Fn fn, const char* what, int64_t M, int64_t n, int64_t g, int64_t 
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s libr4d.so [entry]\n", argv[0]); return 77; }
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) { std::printf("no card visible: skipped\n"); return 77; }
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
+        if (std::strstr(argv[1], "libhalo") && !std::strstr(prop.gcnArchName, "gfx1151")) {
+            std::printf("card %s is not gfx1151: skipped\n", prop.gcnArchName); return 77;
+        }
+        if (std::strstr(argv[1], "libr4d") && std::strncmp(prop.gcnArchName, "gfx12", 5) != 0) {
+            std::printf("card %s is not gfx12: skipped\n", prop.gcnArchName); return 77;
+        }
+    }
     /* The entry defaults to libr4d's; libhalo's (halo_rad_l2_clip) is the same contract. */
     const char* entry = argc > 2 ? argv[2] : "r4d_rad_l2_clip";
     void* h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);

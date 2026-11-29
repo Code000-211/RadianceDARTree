@@ -234,8 +234,7 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
 
 /* Whether the card has the DMA queue the pipelined path needs. */
 bool dma_stage(Ctx* c) {
-    static const bool on = rad_xp_supported(c->device()) != 0;
-    return on;
+    return rad_xp_supported(c->device()) != 0;
 }
 
 /* The one list in flight per rank thread: the layer it fills and the ride it waits on. */
@@ -245,6 +244,10 @@ struct StagePipe {
     int      group = -1;
     void*    mark = nullptr;
     int64_t  bytes = 0;        /* what that list was told to move, for the pass's counter */
+    ~StagePipe() {
+        if (mark) rad_ride_release(mark, nullptr, 0);
+        if (done) rad_event_destroy(done);
+    }
 };
 thread_local StagePipe g_pipe;
 /* The layer's ranges, rebuilt for each list: rad_xp_list writes them into its ring at once. */

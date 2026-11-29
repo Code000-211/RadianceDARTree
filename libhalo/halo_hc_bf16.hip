@@ -370,10 +370,10 @@ enum { HCR_H = 0, HCR_W, HCR_DOWN, HCR_UP, HCR_INJW, HCR_X, HCR_INJ, HCR_Q, HCR_
 
 
 static int hc_common(const RadArgs* a, const RadTensor* h, long long* rows, long long* n,
-                     long long* hc, long long* hrow, int min_hc = 2) {
+                     long long* hc, long long* hrow, long long hc_min = 2) {
     *n  = halo_geti_or(a, "n", 0);
     *hc = halo_geti_or(a, "hc", 0);
-    if (*n <= 0 || *hc < min_hc || *hc > kHcMax) return HALO_NO(RAD_E_SHAPE);
+    if (*n <= 0 || *hc < hc_min || *hc > kHcMax) return HALO_NO(RAD_E_SHAPE);
     const long long HN = *n * *hc;
     *hrow = halo_rows_pitch(h, HN, rows);
     if (*hrow < 0 || *rows <= 0) return HALO_NO(RAD_E_STRIDE);

@@ -1,0 +1,592 @@
+/* ernie55_ffn_test.cpp -- ERNIE-5.5-Flash's dense and latent-MoE feed-forward blocks
+ * (rad_block_ernie_moe.h, IQ8R trunk + MXFP4 routed experts), asserted statically against the
+ * recording builder of arch_fakes.h. */
+#define RAD_ARCH_NO_EXPORTS 1
+
+#include "arch_fakes.h"
+
+#include "../arch/common/rad_block_ernie_moe.h"
+
+#include <dlfcn.h>
+#include <map>
+
+using namespace rad::arch;
+using S = ErnieFfnShape;
+
+namespace {
+
+RadEncoding rad_enc_iq8r() {
+    RadEncoding e{};
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_copy_str(e.transform, "fwht128");
+    e.n_planes = 3;
+    rad_enc_copy_str(e.plane[0].role, "codes");
+    e.plane[0].kind = RAD_PLANE_TILED;
+    e.plane[0].dtype = RAD_I8;
+    e.plane[0].block[0] = 1;
+    e.plane[0].block[1] = 1;
+    rad_enc_copy_str(e.plane[1].role, "scale");
+    e.plane[1].kind = RAD_PLANE_TILED;
+    e.plane[1].dtype = RAD_U8;
+    e.plane[1].block[0] = 1;
+    e.plane[1].block[1] = RAD_I8_GROUP_WIDE;
+    rad_enc_copy_str(e.plane[2].role, "scale.1");
+    e.plane[2].kind = RAD_PLANE_TILED;
+    e.plane[2].dtype = RAD_BF16;
+    e.plane[2].block[0] = 1;
+    e.plane[2].block[1] = 0;
+    return e;
+}
+
+void ernie_encs(RadBuilder& b, bool experts_mx = true) {
+    const auto iq8r = rad_enc_iq8r();
+    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128);
+    b.encs = { { "ffn_gate_up_exps", experts_mx ? mx : fp8 },
+               { "ffn_down_exps", experts_mx ? mx : fp8 },
+               { "ffn_gate_up", iq8r },
+               { "ffn_down", iq8r },
+               { "ffn_latent", iq8r } };
+}
+
+Geom ernie_geom(int world = 1, int rank = 0, int64_t max_tok = 256) {
+    Geom g{};
+    g.n_layer = 43;
+    g.n_embd = S::kEmbd;
+    g.n_ff = g.n_ff_all = S::kDenseFF;
+    g.world = world;
+    g.rank = rank;
+    g.max_tok = max_tok;
+    g.max_seqs = 8;
+    g.max_ctx = 4096;
+    g.eps = 1e-6;
+    g.wire_exact = 1;
+    g.i8_group = RAD_I8_GROUP_WIDE;
+    return g;
+}
+
+/* The block input as the plugin writes it: a persistent residual row, the post-attention norm into
+ * act.x and had_quant_act_i8g (256) into its rotated int8 codes; and the block output. */
+struct Input {
+    rad_buf    x0 = 0, out = 0;
+    ActQ       act{};
+    rad_weight gain = 0;
+    rad_op     norm = 0, quant = 0;
+    int declare(RadBuilder* b, Names& nm, const Geom& g) {
+        x0 = decl_b(b, nm.f("x0"), RAD_BF16, { g.max_tok, S::kEmbd }, RAD_BUF_PERSIST);
+        out = decl_b(b, nm.f("block_out"), RAD_BF16, { g.max_tok, S::kEmbd });
+        act.x = decl_b(b, nm.f("normalized"), RAD_BF16, { g.max_tok, S::kEmbd });
+        RAD_ARCH_TRY(act.declare_trunk(b, nm, g, "normalized", S::kEmbd));
+        gain = decl_w(b, nm.f("ffn_norm.weight"), RAD_F32, { S::kEmbd }, RAD_ACCESS_PER_TOKEN,
+                      RAD_SHARD_NONE, grp_layer(0));
+        return x0 && out && act.x && gain ? RAD_OK : RAD_E_INVAL;
+    }
+    int declare_ops(RadBuilder* b, const Geom& g) {
+        norm = rw(b, RAD_OP(b, "rmsnorm",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", S::kEmbd),
+                                       RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
+                            RAD_WEIGHTS(gain)),
+                  { x0 }, { act.x });
+        quant = decl_trunk_quant(b, g.max_tok, S::kEmbd, act);
+        return norm && quant ? RAD_OK : RAD_E_INVAL;
+    }
+    void step(RadCtx* c, int64_t T) const {
+        RAD_ISSUE_N(c, norm, T, brows(x0, T), RAD_W(gain), brows(act.x, T));
+        RAD_ISSUE_N(c, quant, T, brows(act.x, T), brows(act.cq(), T), brows(act.cs(), T));
+    }
+};
+
+struct DenseRig {
+    Geom g{};
+    Names nm{};
+    Input in{};
+    ErnieDense::Wire w{};
+    ErnieDense blk{};
+    int declare(RadBuilder* b, const Geom& geom) {
+        g = geom;
+        RAD_ARCH_TRY(in.declare(b, nm, g));
+        w.in = in.act;
+        w.out = in.out;
+        RAD_ARCH_TRY(ErnieDense::declare_wire(b, nm, g, &w));
+        RAD_ARCH_TRY(in.declare_ops(b, g));
+        return blk.declare(b, nm, g, 0, w, "model.layers.0.mlp");
+    }
+};
+struct MoeRig {
+    Geom g{};
+    Names nm{};
+    Input in{};
+    ErnieMoe::Config cfg{};
+    ErnieMoe::Wire w{};
+    std::vector<ErnieMoe> layers;
+    int declare(RadBuilder* b, const Geom& geom, int n = 1, int64_t rows = 0, int reduce = -1) {
+        g = geom;
+        cfg.n_expert = S::kExperts / g.world;
+        cfg.expert_base = (int64_t)g.rank * cfg.n_expert;
+        cfg.reduce = reduce < 0 ? g.world > 1 : reduce != 0;
+        cfg.rows = rows;
+        RAD_ARCH_TRY(in.declare(b, nm, g));
+        w.in = in.act;
+        w.out = in.out;
+        RAD_ARCH_TRY(ErnieMoe::declare_wire(b, nm, g, cfg, &w));
+        layers.resize((size_t)n);
+        for (int l = 1; l <= n; ++l) {
+            if (l == 1) RAD_ARCH_TRY(in.declare_ops(b, g));
+            RAD_ARCH_TRY(layers[(size_t)l - 1].declare(
+                b, nm, g, l, cfg, w, nm.ckpt("model.layers.%d.block_sparse_moe", l)));
+        }
+        return RAD_OK;
+    }
+};
+
+const DenseRig* g_dense = nullptr;
+const MoeRig* g_moe = nullptr;
+void dense_step(RadCtx* c, const RadBatch* batch) {
+    g_dense->in.step(c, batch->n_tok);
+    g_dense->blk.step(c, batch);
+}
+void moe_step(RadCtx* c, const RadBatch* batch) {
+    g_moe->in.step(c, batch->n_tok);
+    for (const ErnieMoe& m : g_moe->layers) m.step(c, batch);
+}
+
+const RecOp* nth_op(const RadBuilder& b, const char* name, int nth) { return find_op(b, name, nth); }
+
+std::vector<std::unique_ptr<Kit>> step_kits(const RadBuilder& b) {
+    std::vector<std::unique_ptr<Kit>> k;
+    k.push_back(kit(b, { 1, 1, 1, 1 }, {}));
+    k.push_back(kit(b, { 1, 1 }, { 150 }, 40));
+    k.push_back(kit(b, {}, { 256 }));
+    return k;
+}
+
+struct OpSpec { int n_operands = 0, n_required = 0, w_req = 0, w_max = 0, n_tab = 0; };
+struct LoadedSchemas { std::map<std::string, OpSpec> ops; bool r4d = false; };
+const LoadedSchemas& loaded_schemas() {
+    static LoadedSchemas s;
+    static bool tried = false;
+    if (tried) return s;
+    tried = true;
+    const char* home = std::getenv("RADIANCE_HOME");
+    if (!home) return s;
+    for (const char* lib : { "libr4d.so", "libref.so" }) {
+        const std::string path = std::string(home) + "/kernels/" + lib;
+        void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!h) continue;
+        auto count = (int (*)(void))dlsym(h, "rad_kernel_schema_count");
+        auto at = (const RadOpSchema* (*)(int))dlsym(h, "rad_kernel_schema_at");
+        if (!count || !at) continue;
+        for (int i = 0; i < count(); ++i) {
+            const RadOpSchema* sc = at(i);
+            if (!sc || !sc->op || s.ops.count(sc->op)) continue;
+            OpSpec spec;
+            spec.n_operands = sc->n_operands;
+            for (int k = 0; sc->operands && k < sc->n_operands; ++k) {
+                if (!sc->operands[k].optional) spec.n_required = k + 1;
+                if (sc->operands[k].role == RAD_OPD_WTAB) ++spec.n_tab;
+                else if (sc->operands[k].role == RAD_OPD_WEIGHT) {
+                    ++spec.w_max;
+                    if (!sc->operands[k].optional) ++spec.w_req;
+                }
+            }
+            s.ops[sc->op] = spec;
+        }
+        if (!std::strcmp(lib, "libr4d.so")) s.r4d = true;
+    }
+    return s;
+}
+
+int count_against_schemas(const RadBuilder& b, const std::vector<std::unique_ptr<RadCtx>>& v,
+                          std::set<std::string>* uncovered) {
+    const LoadedSchemas& lib = loaded_schemas();
+    int wrong = 0;
+    for (const RecOp& r : b.ops) {
+        auto it = lib.ops.find(r.op);
+        if (it == lib.ops.end()) { uncovered->insert(r.op); continue; }
+        const OpSpec& s = it->second;
+        const int n_w = (int)r.w.size();
+        const bool ok = s.n_tab > 0 ? n_w - s.w_max >= s.n_tab : n_w >= s.w_req && n_w <= s.w_max;
+        if (!ok) {
+            fprintf(stderr, "    '%s' declares %d weights; the schema has %d (%d required), %d "
+                            "tables\n", r.op.c_str(), n_w, s.w_max, s.w_req, s.n_tab);
+            ++wrong;
+        }
+    }
+    for (const auto& c : v)
+        for (const RecIssue& is : c->issues) {
+            const RecOp* op = b.op_of(is.op);
+            if (!op) { ++wrong; continue; }
+            auto it = lib.ops.find(op->op);
+            if (it == lib.ops.end()) { uncovered->insert(op->op); continue; }
+            const int n = (int)is.opd.size();
+            if (n > it->second.n_operands || n < it->second.n_required) {
+                fprintf(stderr, "    '%s' issued with %d operands; the schema declares %d (%d "
+                                "required)\n", op->op.c_str(), n, it->second.n_operands,
+                        it->second.n_required);
+                ++wrong;
+            }
+        }
+    return wrong;
+}
+
+bool is_param(const RecOp* o, const char* key) { return param(o, key) != nullptr; }
+
+std::string nm_exp(int64_t e) {
+    return "blk.1.ffn_gate_up_exps." + std::to_string(e) + ".weight";
+}
+
+}  /* namespace */
+
+TEST(actq_group_and_ue8m0_shape_the_mxfp8_quantiser_and_default_to_the_old_op) {
+    RadBuilder b;
+    Names nm;
+    Geom g = ernie_geom();
+    ActQ a{}, p{};
+    a.x = decl_b(&b, nm.f("a"), RAD_BF16, { 256, 2048 });
+    a.group = 32;
+    a.ue8m0 = true;
+    REQUIRE_EQ(a.declare_qs(&b, nm, g, "a", 2048), RAD_OK);
+    const RecBuf* s = find_b(b, "a.s");
+    REQUIRE(s);
+    CHECK_EQ(s->d.shape[1], 64);
+    CHECK_EQ(a.cg(), 32);
+    p.x = decl_b(&b, nm.f("p"), RAD_BF16, { 256, 2048 });
+    REQUIRE_EQ(p.declare_qs(&b, nm, g, "p", 2048), RAD_OK);
+    CHECK_EQ(find_b(b, "p.s")->d.shape[1], 16);
+    CHECK_EQ(p.cg(), 128);
+    QuantAct qa{}, qp{};
+    REQUIRE_EQ(qa.declare(&b, g, a, 2048), RAD_OK);
+    REQUIRE_EQ(qp.declare(&b, g, p, 2048), RAD_OK);
+    const RecOp* oa = b.op_of(qa.op);
+    const RecOp* op = b.op_of(qp.op);
+    REQUIRE(oa && op);
+    CHECK_EQ(oa->op, std::string("quant_act_fp8"));
+    CHECK_EQ(pint(oa, "group"), 32);
+    CHECK_EQ(pint(oa, "ue8m0"), 1);
+    CHECK_EQ(oa->p.size(), (size_t)5);
+    CHECK_EQ(pint(op, "group"), 128);
+    CHECK(!is_param(op, "ue8m0"));
+    CHECK_EQ(op->p.size(), (size_t)4);
+    /* Fused producers have no ue8m0 form and refuse such a pair. */
+    NormQuant nq{};
+    const rad_weight gw = decl_w(&b, "gain", RAD_F32, { 2048 }, RAD_ACCESS_PER_TOKEN,
+                                 RAD_SHARD_NONE, grp_layer(0));
+    CHECK_EQ(stderr_of_rc([&] { return nq.declare(&b, g, gw, a.x, a, 2048); }), RAD_E_UNSUPPORTED);
+    GateQuant gq{};
+    const rad_buf gu = decl_b(&b, "gu", RAD_BF16, { 256, 4096 });
+    CHECK_EQ(stderr_of_rc([&] { return gq.declare(&b, g, gu, a, 2048, "silu"); }),
+             RAD_E_UNSUPPORTED);
+    /* Int8 quantisers have no ue8m0 form either. */
+    CHECK_EQ(stderr_of_rc([&] {
+                 return decl_quant_act_ex(&b, "quant_act_i8g", 256, 2048, 128, "bf16", true, a.x,
+                                          a.q, a.s) ? RAD_OK : RAD_E_INVAL;
+             }), RAD_E_INVAL);
+}
+
+TEST(situ_gate_is_situ_mul_then_quant_act_fp8_at_the_pairs_group) {
+    RadBuilder b;
+    Names nm;
+    Geom g = ernie_geom();
+    ActQ a{};
+    a.x = decl_b(&b, nm.f("ff"), RAD_BF16, { 640, 2048 });
+    a.group = 32;
+    a.ue8m0 = true;
+    REQUIRE_EQ(a.declare_qs(&b, nm, g, "ff", 2048, 640), RAD_OK);
+    const rad_buf gu = decl_b(&b, nm.f("gu"), RAD_BF16, { 640, 4096 });
+    GateQuant gq{};
+    REQUIRE_EQ(gq.declare(&b, g, gu, a, 2048, "situ", 640), RAD_OK);
+    CHECK(gq.situ);
+    REQUIRE_EQ(b.ops.size(), (size_t)2);
+    const RecOp* sm = &b.ops[0];
+    const RecOp* q = &b.ops[1];
+    CHECK_EQ(sm->op, std::string("situ_mul"));
+    CHECK_EQ(pint(sm, "n"), 2048);
+    CHECK_EQ(param(sm, "M")->ihi, 640);
+    CHECK_EQ(pflt(sm, "gate_cap"), 4.0);
+    CHECK_EQ(pflt(sm, "up_cap"), 25.0);
+    CHECK_EQ(pstr(sm, "dtype"), std::string("bf16"));
+    CHECK(sm->reads == std::vector<rad_buf>{ gu });
+    CHECK(sm->writes == std::vector<rad_buf>{ a.x });
+    CHECK_EQ(q->op, std::string("quant_act_fp8"));
+    CHECK_EQ(pint(q, "group"), 32);
+    CHECK_EQ(pint(q, "ue8m0"), 1);
+    CHECK(q->writes == (std::vector<rad_buf>{ a.q, a.s }));
+    RadCtx c;
+    c.b = &b;
+    gq.step(&c, gu, 100, 0, 100);
+    REQUIRE_EQ(c.issues.size(), (size_t)2);
+    CHECK_EQ(c.issues[0].opd.size(), (size_t)2);
+    CHECK_EQ(c.issues[0].opd[0].rows, 100);
+    CHECK_EQ(c.issues[1].opd[2].handle, a.s);
+    CHECK_EQ(c.issues[1].opd[2].rows, 100);
+    c.issues.clear();
+    gq.step(&c, gu, 200, 100, 50);   /* a row slice: the scale plane's offset is 64 a row */
+    REQUIRE_EQ(c.issues.size(), (size_t)2);
+    CHECK_EQ(c.issues[1].opd[2].offset, 100 * 64);
+    CHECK_EQ(c.issues[0].opd[0].offset, 100 * 4096);
+    GateQuant bad{};
+    CHECK_EQ(stderr_of_rc([&] { return bad.declare(&b, g, gu, a, 2048, "situ", 640, true, true); }),
+             RAD_E_INVAL);
+    CHECK_EQ(stderr_of_rc([&] {
+                 return bad.declare(&b, g, gu, a, 2048, "situ", 640, true, false, 7.0);
+             }), RAD_E_INVAL);
+}
+
+TEST(ernie_dense_is_iq8r_gate_up_situ_had_quant_and_iq8r_down) {
+    RadBuilder b;
+    ernie_encs(b);
+    DenseRig r;
+    REQUIRE_EQ(r.declare(&b, ernie_geom()), RAD_OK);
+    const std::vector<std::string> want = { "rmsnorm", "had_quant_act_i8g", "gemm_nt_q",
+                                            "situ_mul", "had_quant_act_i8g", "gemm_nt_q" };
+    CHECK_EQ(join(op_names(b)), join(want));
+    const RecOp* gu = nth_op(b, "gemm_nt_q", 0);
+    const RecOp* dn = nth_op(b, "gemm_nt_q", 1);
+    const RecOp* sm = nth_op(b, "situ_mul", 0);
+    const RecOp* q = nth_op(b, "had_quant_act_i8g", 1);
+    CHECK_EQ(pint(gu, "N"), 2 * 14336);
+    CHECK_EQ(pint(gu, "K"), 4096);
+    CHECK_EQ(pint(gu, "group"), 256);
+    CHECK_EQ(pstr(gu, "dtype"), std::string("i8a8h"));
+    CHECK_EQ(pint(sm, "n"), 14336);
+    CHECK_EQ(pflt(sm, "gate_cap"), 4.0);
+    CHECK_EQ(pflt(sm, "up_cap"), 25.0);
+    CHECK_EQ(pint(q, "n"), 14336);
+    CHECK_EQ(pint(q, "group"), 256);
+    CHECK_EQ(pint(dn, "N"), 4096);
+    CHECK_EQ(pint(dn, "K"), 14336);
+    CHECK_EQ(pint(dn, "group"), 256);
+    CHECK_EQ(pstr(dn, "dtype"), std::string("i8a8h"));
+    const RecWeight* w = find_w(b, "blk.0.ffn_gate_up.weight");
+    const RecWeight* ws = find_w(b, "blk.0.ffn_gate_up.scale");
+    const RecWeight* wd = find_w(b, "blk.0.ffn_down.weight");
+    REQUIRE(w && ws && wd);
+    CHECK_EQ(w->d.shard, RAD_SHARD_NONE);
+    CHECK_EQ(w->d.shape[0], 28672);
+    CHECK_EQ(w->d.dtype, (uint32_t)RAD_I8);
+    CHECK_EQ(ws->d.dtype, (uint32_t)RAD_U8);
+    CHECK_EQ(wd->d.shape[1], 14336);
+    const RecMap* m = find_map(b, "blk.0.ffn_gate_up.weight");
+    REQUIRE(m);
+    CHECK_EQ(join(m->src), std::string("model.layers.0.mlp.gate_proj.weight "
+                                       "model.layers.0.mlp.up_proj.weight"));
+    CHECK_EQ(join(find_map(b, "blk.0.ffn_down.weight")->src),
+             std::string("model.layers.0.mlp.down_proj.weight"));
+    g_dense = &r;
+    auto kits = step_kits(b);
+    for (const auto& k : kits) {
+        auto v = run_passes(b, dense_step, { k.get() });
+        CHECK_PASSES(b, v);
+        CHECK_EQ(join(issued_ops(b, *v[0])), join(want));
+    }
+}
+
+TEST(ernie_dense_refuses_without_iq8r_group_and_an_unfit_wire) {
+    {
+        RadBuilder b;
+        ernie_encs(b);
+        DenseRig r;
+        Geom g = ernie_geom();
+        g.i8_group = 0;
+        CHECK_EQ(stderr_of_rc([&] { return r.declare(&b, g); }), RAD_E_UNSUPPORTED);
+    }
+    {
+        RadBuilder b;
+        ernie_encs(b);
+        DenseRig r;
+        Geom g = ernie_geom();
+        g.n_embd = 2048;
+        CHECK_EQ(stderr_of_rc([&] { return r.declare(&b, g); }), RAD_E_UNSUPPORTED);
+    }
+}
+
+TEST(ernie_moe_declares_router_shared_latent_experts_norm_and_fc2_in_order) {
+    RadBuilder b;
+    ernie_encs(b);
+    MoeRig r;
+    REQUIRE_EQ(r.declare(&b, ernie_geom()), RAD_OK);
+    const std::vector<std::string> want = {
+        "rmsnorm", "had_quant_act_i8g",                                /* the plugin's input */
+        "gemm_nt_f32", "router_ernie_topk",                            /* the router */
+        "gemm_nt_q", "situ_mul", "had_quant_act_i8g", "gemm_nt_q",     /* the shared expert */
+        "gemm_nt_q", "quant_act_fp8",                                  /* fc1 and its MXFP8 codes */
+        "moe_scatter", "moe_gemm_q", "situ_mul", "quant_act_fp8", "moe_gemm_q", "moe_gather",
+        "rmsnorm", "had_quant_act_i8g", "gemm_nt_q", "add" };
+    CHECK_EQ(join(op_names(b)), join(want));
+    const RecOp* rg = find_op(b, "gemm_nt_f32");
+    CHECK_EQ(pint(rg, "N"), 1024);
+    CHECK_EQ(pint(rg, "K"), 4096);
+    CHECK_EQ(pstr(rg, "dtype"), std::string("bf16"));
+    CHECK_EQ(pstr(rg, "w_dtype"), std::string("bf16"));
+    const RecWeight* rw_ = find_w(b, "blk.1.ernie_router.weight");
+    REQUIRE(rw_);
+    CHECK_EQ(rw_->d.dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(rw_->d.shape[0], 1024);
+    CHECK_EQ(rw_->d.shard, RAD_SHARD_NONE);
+    const RecMap* rm = find_map(b, "blk.1.ernie_router.weight");
+    REQUIRE(rm);
+    CHECK_EQ(rm->mode, (int)RAD_MAP_CONCAT);
+    CHECK_EQ(join(rm->src), std::string("model.layers.1.block_sparse_moe.gate.weight "
+                                        "model.layers.1.block_sparse_moe.gate.weight_1"));
+    const RecOp* tk = find_op(b, "router_ernie_topk");
+    CHECK_EQ(pint(tk, "n_expert"), 512);
+    CHECK_EQ(pint(tk, "top_k"), 10);
+    CHECK_EQ(pint(tk, "norm"), 1);
+    CHECK_EQ(pstr(tk, "dtype"), std::string("f32"));
+    REQUIRE_EQ(tk->w.size(), (size_t)2);
+    CHECK_EQ(b.weights[tk->w[0] - 1].name, std::string("blk.1.ernie_router.correction"));
+    CHECK_EQ(b.weights[tk->w[1] - 1].name, std::string("blk.1.ernie_router.scale"));
+    for (const char* o : { "gemm_nt", "router_topk", "router_topk_scatter",
+                           "router_gemm_topk_scatter", "router_sigmoid_topk", "all_reduce" })
+        CHECK_EQ(count_op(b, o), 0);
+    const RecOp* sgu = nth_op(b, "gemm_nt_q", 0);
+    const RecOp* sdn = nth_op(b, "gemm_nt_q", 1);
+    const RecOp* fc1 = nth_op(b, "gemm_nt_q", 2);
+    const RecOp* fc2 = nth_op(b, "gemm_nt_q", 3);
+    CHECK_EQ(pint(sgu, "N"), 4096);
+    CHECK_EQ(pint(sgu, "K"), 4096);
+    CHECK_EQ(pint(sdn, "N"), 4096);
+    CHECK_EQ(pint(sdn, "K"), 2048);
+    CHECK_EQ(pint(fc1, "N"), 2048);
+    CHECK_EQ(pint(fc1, "K"), 4096);
+    CHECK_EQ(pint(fc2, "N"), 4096);
+    CHECK_EQ(pint(fc2, "K"), 2048);
+    for (const RecOp* o : { sgu, sdn, fc1, fc2 }) {
+        CHECK_EQ(pstr(o, "dtype"), std::string("i8a8h"));
+        CHECK_EQ(pint(o, "group"), 256);
+    }
+    const RecOp* q_lat = nth_op(b, "quant_act_fp8", 0);
+    const RecOp* q_eff = nth_op(b, "quant_act_fp8", 1);
+    CHECK_EQ(pint(q_lat, "n"), 2048);
+    CHECK_EQ(pint(q_lat, "group"), 32);
+    CHECK_EQ(pint(q_lat, "ue8m0"), 1);
+    CHECK_EQ(pint(q_eff, "n"), 2048);
+    CHECK_EQ(pint(q_eff, "group"), 32);
+    CHECK_EQ(pint(q_eff, "ue8m0"), 1);
+    CHECK_EQ(param(q_eff, "M")->ihi, 256 * 10);
+    const RecOp* eg = nth_op(b, "moe_gemm_q", 0);
+    const RecOp* ed = nth_op(b, "moe_gemm_q", 1);
+    CHECK_EQ(pstr(eg, "dtype"), std::string("mxfp4a8"));
+    CHECK_EQ(pint(eg, "a_group"), 32);
+    CHECK_EQ(pstr(ed, "dtype"), std::string("mxfp4a8"));
+    CHECK_EQ(pint(ed, "a_group"), 32);
+    CHECK_EQ(find_b(b, "ernie_moe.ew")->d.dtype, (uint32_t)RAD_F32);
+    CHECK_EQ(find_b(b, "ernie_moe.latent.s")->d.shape[1], 64);
+    CHECK_EQ(find_b(b, "ernie_moe.eff.s")->d.shape[1], 64);
+    CHECK_EQ(find_b(b, "ernie_moe.latent_norm.s8")->d.shape[1], 8);
+    CHECK_EQ(find_b(b, "ernie_moe.ecnt")->d.kind, (int)RAD_BUF_PERSIST);
+}
+
+TEST(ernie_moe_steps_in_declaration_order_and_lint_clean) {
+    for (int64_t rows : { (int64_t)0, (int64_t)64 }) {
+        RadBuilder b;
+        ernie_encs(b);
+        MoeRig r;
+        REQUIRE_EQ(r.declare(&b, ernie_geom(), 2, rows), RAD_OK);
+        g_moe = &r;
+        auto kits = step_kits(b);
+        for (const auto& k : kits) {
+            auto v = run_passes(b, moe_step, { k.get() });
+            CHECK_PASSES(b, v);
+            const std::vector<std::string> got = issued_ops(b, *v[0]);
+            const int64_t T = k->b.n_tok;
+            const int64_t passes = rows > 0 ? (T + rows - 1) / rows : 1;
+            CHECK_EQ((int64_t)got.size(), 2 + 2 * (2 + 4 + 2 + 6 * passes + 4));
+            CHECK_EQ(count_issued(got, "moe_scatter"), (int)(2 * passes));
+            if (rows == 0) {
+                std::vector<std::string> decl = op_names(b);
+                CHECK_EQ(join(got), join(decl));
+            }
+        }
+    }
+}
+
+TEST(ernie_moe_expert_window_and_latent_reduce_at_two_four_and_eight_ranks) {
+    for (int world : { 2, 4, 8 })
+        for (int rank : { 0, world - 1 })
+            for (int reduce : { 1, 0 }) {
+                RadBuilder b;
+                ernie_encs(b);
+                MoeRig r;
+                REQUIRE_EQ(r.declare(&b, ernie_geom(world, rank), 1, 0, reduce), RAD_OK);
+                const int64_t ne = 512 / world, base = rank * ne;
+                const RecOp* sc = find_op(b, "moe_scatter");
+                CHECK_EQ(pint(sc, "n_expert"), ne);
+                CHECK_EQ(pint(sc, "expert_base"), base);
+                for (int i = 0; i < 2; ++i) CHECK_EQ(pint(nth_op(b, "moe_gemm_q", i), "n_expert"), ne);
+                CHECK_EQ(find_b(b, "ernie_moe.ecnt")->d.shape[0], ne);
+                CHECK(find_w(b, nm_exp(base)) != nullptr);
+                CHECK(find_w(b, nm_exp(base + ne - 1)) != nullptr);
+                if (base > 0) CHECK(find_w(b, nm_exp(base - 1)) == nullptr);
+                if (base + ne < 512) CHECK(find_w(b, nm_exp(base + ne)) == nullptr);
+                CHECK_EQ(count_op(b, "all_reduce"), reduce);
+                g_moe = &r;
+                auto kits = step_kits(b);
+                for (const auto& k : kits) {
+                    auto v = run_passes(b, moe_step, { k.get() }, rank, world);
+                    CHECK_PASSES(b, v);
+                    const std::vector<std::string> got = issued_ops(b, *v[0]);
+                    CHECK_EQ(count_issued(got, "all_reduce"), reduce);
+                    if (reduce) {
+                        const auto at = std::find(got.begin(), got.end(), "all_reduce") - got.begin();
+                        CHECK_EQ(got[(size_t)at - 1], std::string("moe_gather"));
+                        CHECK_EQ(got[(size_t)at + 1], std::string("rmsnorm"));
+                    }
+                }
+            }
+}
+
+TEST(ernie_moe_takes_mxfp4_experts_only) {
+    {
+        RadBuilder b;
+        ernie_encs(b, false);
+        MoeRig r;
+        CHECK_EQ(stderr_of_rc([&] { return r.declare(&b, ernie_geom()); }), RAD_E_UNSUPPORTED);
+    }
+    for (const auto& [ne, base] : { std::pair<int64_t, int64_t>{ 3, 0 }, { 64, 480 }, { 0, 0 } }) {
+        RadBuilder b;
+        Names nm;
+        ErnieMoe::Config c;
+        c.n_expert = ne;
+        c.expert_base = base;
+        ErnieMoe::Wire w{};
+        CHECK_EQ(stderr_of_rc([&] { return ErnieMoe::declare_wire(&b, nm, ernie_geom(), c, &w); }),
+                 RAD_E_INVAL);
+    }
+}
+
+TEST(ernie_ffn_issues_every_op_with_the_operand_count_its_schema_declares) {
+    const LoadedSchemas& lib = loaded_schemas();
+    if (lib.ops.empty()) {
+        fprintf(stderr, "    no kernel library under $RADIANCE_HOME/kernels; nothing to count\n");
+        return;
+    }
+    std::set<std::string> uncovered;
+    {
+        RadBuilder b;
+        ernie_encs(b);
+        DenseRig r;
+        REQUIRE_EQ(r.declare(&b, ernie_geom()), RAD_OK);
+        g_dense = &r;
+        auto kits = step_kits(b);
+        std::vector<const Kit*> ps;
+        for (const auto& k : kits) ps.push_back(k.get());
+        auto v = run_passes(b, dense_step, ps);
+        CHECK_EQ(count_against_schemas(b, v, &uncovered), 0);
+    }
+    for (int world : { 1, 4 }) {
+        RadBuilder b;
+        ernie_encs(b);
+        MoeRig r;
+        REQUIRE_EQ(r.declare(&b, ernie_geom(world, 0)), RAD_OK);
+        g_moe = &r;
+        auto kits = step_kits(b);
+        std::vector<const Kit*> ps;
+        for (const auto& k : kits) ps.push_back(k.get());
+        auto v = run_passes(b, moe_step, ps, 0, world);
+        CHECK_EQ(count_against_schemas(b, v, &uncovered), 0);
+    }
+    if (lib.r4d) CHECK(uncovered.empty());
+}
+
+RAD_TEST_MAIN()

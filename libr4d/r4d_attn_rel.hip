@@ -23,12 +23,14 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 #include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_launch.h"
 #include "r4d_plugin.h"
 #include "rad_plugin.h"
+#include "rad_prefill_split.h"
 
 namespace r4d_rel {
 
@@ -42,12 +44,17 @@ constexpr int kDecBK        = 32;    /* two 16-key paged blocks per tile in deco
 constexpr int kRelTilesMin  = 8;     /* keys a split keeps, in tiles: rad_prefill_splits_law's floor */
 constexpr int kRelMaxSplit  = 128;   /* merge width; scratch holds this at four (tok, kv-head) pairs */
 constexpr int kRelPartBudget = 512;  /* max (tok, kv_head, split) partial slots in scratch */
+constexpr int kRelVerifyPartSlots = 6144; /* a long verify's partial slots: four splits at 64 rows x 24 heads */
+constexpr int kRelShortVerifySpan = 8192;
 constexpr int kRelBlocksPerWgp = 16; /* 128-thread blocks wanted on a WGP before the scratch cuts it */
 
 constexpr int kWThreads     = 256;   /* WMMA prefill: 8 waves x 16 qrows = 128 qrows per block */
 constexpr int kWBQ          = 128;
 constexpr int kWKS          = kHd * 2 + 16;   /* 272 bytes per key row of K tile (bank-free) */
 constexpr int kWVS          = 48;             /* 48 bytes per dim row of V^T tile: 16 f16 + pad */
+constexpr int kVfyCompactCols = 32;
+template <int Cols>
+constexpr int kVfyThreads = Cols == kVfyCompactCols ? 128 : kWThreads;
 
 typedef short    rel_v8s __attribute__((ext_vector_type(8)));
 typedef float    rel_v8f __attribute__((ext_vector_type(8)));
@@ -1283,22 +1290,23 @@ __global__ __launch_bounds__(kWThreads, kWBQ >= 128 ? 1 : 2) void rel_wmma_kerne
  * than one split, leaves rel_dec_body's partial for rel_merge_kernel. A column's position, masks and
  * bias distance follow its row (prow). Kept apart from rel_wmma_kernel: sharing one body moved the
  * prefill's code and cost it 3-5%. */
-template <bool I8, bool DR16>
+template <bool I8, bool DR16, int Cols>
 __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
+    constexpr int Threads = kVfyThreads<Cols>;
     constexpr int ESZ = I8 ? 1 : 2;
     constexpr int SLOT = 2 * kHd * ESZ + (I8 ? 4 : 0);
     constexpr int CW = 16 / ESZ;
     constexpr int NCH = kHd / CW;
     constexpr int NKI = 16 * NCH;
     constexpr int NVI = 8 * NCH;
-    constexpr int KPT = (NKI + kWThreads - 1) / kWThreads;
-    constexpr int VPT = (NVI + kWThreads - 1) / kWThreads;
+    constexpr int KPT = (NKI + Threads - 1) / Threads;
+    constexpr int VPT = (NVI + Threads - 1) / Threads;
 
     __shared__ uint4    s_k[16 * kWKS / 16];
     __shared__ uint4    s_vt[kHd * kWVS / 16];
-    alignas(16) __shared__ uint16_t s_rp[kWBQ + 16][DR16 ? 24 : 66]; /* 24 shorts: 16B aligned + zero bank conflicts */
-    __shared__ uint16_t s_r[DR16 ? 1 : kWBQ][DR16 ? 1 : 66];
-    __shared__ float    s_bias[DR16 ? (kWThreads / 32) : 1][DR16 ? 16 : 1][DR16 ? 33 : 1];
+    alignas(16) __shared__ uint16_t s_rp[Cols + 16][DR16 ? 24 : 66]; /* 24 shorts: 16B aligned + zero bank conflicts */
+    __shared__ uint16_t s_r[DR16 ? 1 : Cols][DR16 ? 1 : 66];
+    __shared__ float    s_bias[DR16 ? (Cols / 16) : 1][DR16 ? 16 : 1][DR16 ? 33 : 1];
     __shared__ unsigned s_sc[I8 ? 16 : 1];
 
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -1309,8 +1317,8 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
     if (A.cu) { tokb = A.cu[s]; qlen = A.cu[s + 1] - tokb; }
     else      { tokb = s * (int)A.q_len; qlen = (int)A.q_len; }
     const int ctx = A.seqused[s];
-    /* The launch keeps qlen * gqa within the block's 128 columns. */
-    const int npos = imin(kWBQ, imax(0, qlen) * gqa);
+    /* The launch keeps qlen * gqa within the block's Cols columns. */
+    const int npos = imin(Cols, imax(0, qlen) * gqa);
     if (npos <= 0) return;
 
     const int tok0 = tokb;
@@ -1350,7 +1358,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
                                (long long)head * A.r_hs + 8 * h;
         rf = __builtin_bit_cast(rel_v8s, rval ? ld_u4(rp_q) : make_uint4(0u, 0u, 0u, 0u));
     } else {
-        for (int qr = wave; qr < npos; qr += kWThreads / 32) {
+        for (int qr = wave; qr < npos; qr += Threads / 32) {
             const uint16_t* rq = (const uint16_t*)A.r + (long long)(tok0 + qr / gqa) * A.r_rs +
                                  (long long)(kh * gqa + qr % gqa) * A.r_hs;
             if (lane < A.d_rel) s_r[qr][lane] = rq[lane];
@@ -1389,7 +1397,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
         const uint8_t* base = A.kv + ((long long)(blk >= 0 ? blk : 0) * A.sb + (long long)kh * A.sh) * ESZ;
 #pragma unroll
         for (int j = 0; j < KPT; ++j) {
-            const int idx = tid + j * kWThreads;
+            const int idx = tid + j * Threads;
             pk[j] = make_uint4(0u, 0u, 0u, 0u);
             if (pre_ok && idx < NKI) {
                 const int key = idx / NCH, ch = idx - key * NCH;
@@ -1402,7 +1410,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
         }
 #pragma unroll
         for (int j = 0; j < VPT; ++j) {
-            const int idx = tid + j * kWThreads;
+            const int idx = tid + j * Threads;
             pv[j][0] = pv[j][1] = make_uint4(0u, 0u, 0u, 0u);
             if (pre_ok && idx < NVI) {
                 const int kp = idx & 7, ch = idx >> 3;
@@ -1425,7 +1433,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
         /* Stage K: [key][dim] as bf16 */
 #pragma unroll
         for (int j = 0; j < KPT; ++j) {
-            const int idx = tid + j * kWThreads;
+            const int idx = tid + j * Threads;
             if (idx < NKI) {
                 const int key = idx / NCH, ch = idx - key * NCH;
                 const int kk = k0 + key;
@@ -1450,7 +1458,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
         /* Stage V: [dim][key] as f16 */
 #pragma unroll
         for (int j = 0; j < VPT; ++j) {
-            const int idx = tid + j * kWThreads;
+            const int idx = tid + j * Threads;
             if (idx < NVI) {
                 const int kp = idx & 7, ch = idx >> 3;
                 const int ka = k0 + 2 * kp, kb1 = ka + 1;
@@ -1487,14 +1495,14 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
                 }
             }
         }
-        /* Stage rel_proj columns [d_min .. d_min + kWBQ + 14] (plus zero tail row for DR16 WMMA). */
+        /* Stage rel_proj columns [d_min .. d_min + Cols + 14] (plus zero tail row for DR16 WMMA). */
         const int d_min = qbase - (k0 + 15);
         const int d_max = plast - k0;
         const bool need_rp = tok && d_max >= 0 && d_min < (int)A.extent;
         if constexpr (DR16) {
-            if (need_rp && tid < kWBQ + 16) {
+            if (need_rp && tid < Cols + 16) {
                 const int dist = d_min + tid;
-                const bool dv = tid < kWBQ + 15 && dist >= 0 && dist < (int)A.extent;
+                const bool dv = tid < Cols + 15 && dist >= 0 && dist < (int)A.extent;
                 uint32_t w0[4], w1[4];
                 if (dv) {
 #pragma unroll
@@ -1514,7 +1522,7 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
                 *(uint4*)(&s_rp[tid][8]) = make_uint4(w1[0], w1[1], w1[2], w1[3]);
             }
         } else {
-            if (need_rp && tid < kWBQ + 15) {
+            if (need_rp && tid < Cols + 15) {
                 const int dist = d_min + tid;
                 const bool dv = dist >= 0 && dist < (int)A.extent;
                 for (int c = 0; c < (int)A.d_rel; ++c)
@@ -1699,19 +1707,395 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
 }
 
 /* Grid (sequences, KV heads, splits); see rel_vfy_body. */
-template <bool I8, bool DR16, class CH>
-__global__ __launch_bounds__(kWThreads, 1) void rel_vfy_kernel(RelArgs A) {
+template <bool I8, bool DR16, int Cols, class CH>
+__global__ __launch_bounds__(kVfyThreads<Cols>, 1) void rel_vfy_kernel(RelArgs A) {
     if (CH::on) r4d_chain_wait();
-    rel_vfy_body<I8, DR16>(A);
+    rel_vfy_body<I8, DR16, Cols>(A);
+    if (CH::on) r4d_chain_done();
+}
+
+/* ---- Direct packed verify (RADIANCE_REL_VARIANT >= 1): the compact kernel's job without LDS ------
+ *
+ * rel_vfy_body stages every 16-key tile through shared memory: a global load, an i8 -> bf16 (K) or
+ * i8 -> f16 transposed (V) conversion written to LDS a dword at a time, two block barriers, then the
+ * WMMA reads it back. On the R9700 that is ~700 VALU instructions per thread per tile (compiled code
+ * of the compact kernel, loop body: the V transpose alone is a rotate-select over sixteen ds_write_b32
+ * with branches) on four waves, while a 3-head x 2-query band needs one scoring wave. The loop is
+ * issue-bound as much as it is memory-bound.
+ *
+ * Here each wave loads its WMMA operands straight from the paged cache and has no barrier:
+ *   K  A[key n][8 dims] per lane (n, h): 64 contiguous bytes of key n, dims 64h .. 64h+63, four
+ *      16-byte loads. The 128-dim contraction is a sum, so any dim <-> (kc, slot) assignment is
+ *      valid if Q takes the same one: lane (n, h), chunk kc, slot s holds dim 64h + 8kc + byte(s),
+ *      byte(s) = {0,2,1,3,4,6,5,7}[s]. That order lets two bytes of one dword become an f16 pair with
+ *      one and-or (K = i8 exactly, f16 holds it exactly; Q is converted bf16 -> f16 once).
+ *   V  A[row n][8 keys] per lane (n, h): keys 8h .. 8h+7 are eight 8-byte loads at dim 8n, and WMMA
+ *      tile j takes byte j of each key: row n of tile j is dim 8n + j. D rows 8h+e then land in lane
+ *      (col, h) as dim 64h + 8e + j, so a lane owns 64 contiguous output dims.
+ *   i8 -> f16 without a convert: (b ^ 0x80) | 0x6400 is the f16 1152 + b (exact below 2048), minus
+ *      1152 in one v_pk_add_f16.
+ *   The per-key scales are eight dword loads per lane, no LDS.
+ * Two waves a block: wave w scores columns 16w .. 16w+15, a wave with no live column returns at
+ * once (nothing here synchronises), so a q <= 5 band costs one resident wave per block and a q = 8 band
+ * two. Prefetch is one tile ahead in two alternating register sets, and the block-table entry two
+ * tiles ahead (a bt load chained in front of the K/V loads would double the exposed latency). The
+ * 1,024-key relative-bias extent keeps the compact kernel's WMMA bias, with its rel_proj columns
+ * read on the tile and staged in per-wave LDS (no barriers: one wave, in-order LDS). */
+constexpr int kDirThreads = 64;
+typedef _Float16 rel_v2h __attribute__((ext_vector_type(2)));
+
+/* A byte pair already in the low mantissa bits of two f16 (0x64xx) minus 1152. */
+__device__ __forceinline__ unsigned rel_f16_pair_sub(unsigned t) {
+    const rel_v2h c = { (_Float16)1152.0f, (_Float16)1152.0f };
+    return __builtin_bit_cast(unsigned, __builtin_bit_cast(rel_v2h, t) - c);
+}
+
+/* Two bytes of a dword, byte pair (0,2) or (1,3): (b & 0xff) ^ 0x80 | 0x6400 is the f16 1152 + b8
+ * for a signed b8, and the xor and the or touch different bits, so one xor does both. */
+__device__ __forceinline__ rel_v8h rel_k_frag(unsigned wa, unsigned wb) {
+    return __builtin_bit_cast(rel_v8h, make_uint4(
+        rel_f16_pair_sub((wa & 0x00ff00ffu) ^ 0x64806480u),
+        rel_f16_pair_sub(((wa >> 8) & 0x00ff00ffu) ^ 0x64806480u),
+        rel_f16_pair_sub((wb & 0x00ff00ffu) ^ 0x64806480u),
+        rel_f16_pair_sub(((wb >> 8) & 0x00ff00ffu) ^ 0x64806480u)));
+}
+
+/* x[e] is the dword of key 8h+e that holds byte b of this tile's dim. */
+__device__ __forceinline__ rel_v8h rel_v_frag(const unsigned (&x)[8], int b) {
+    const unsigned sel = 0x0c000c00u | ((unsigned)b << 16) | (unsigned)(4 + b);
+    unsigned r[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        r[i] = rel_f16_pair_sub(__builtin_amdgcn_perm(x[2 * i], x[2 * i + 1], sel) ^ 0x64806480u);
+    return __builtin_bit_cast(rel_v8h, make_uint4(r[0], r[1], r[2], r[3]));
+}
+
+/* A wave's own LDS writes, read back by its other lanes. One wave's LDS operations run in order, so
+ * this only has to stop the compiler moving them; the host emulator needs a real wave barrier. */
+__device__ __forceinline__ void rel_wave_sync() {
+#ifdef __HIP__
+    __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+#else
+    (void)__builtin_amdgcn_ballot_w32(true);
+#endif
+}
+
+struct RelDirStage {
+    uint4    k[4];     /* key n, dims 64h .. 64h+63 */
+    uint2    v[8];     /* keys 8h+e, dims 8n .. 8n+7 */
+    unsigned sc;       /* key 8h + (n & 7): K scale (low f16), V scale (high f16) */
+    bool     ok;
+};
+
+__device__ __forceinline__ void rel_dir_body(RelArgs A) {
+    constexpr int SLOT = 2 * kHd + 4;
+    constexpr int Cols = kVfyCompactCols;
+    /* A wave's rel_proj columns (32 rows of 24 shorts) and then its bias window (16 x 33 floats) in one
+     * region: the columns are dead once the bias WMMAs have read them. Little LDS keeps many one-wave
+     * blocks resident on a WGP. */
+    union RelDirLds { uint16_t rp[32][24]; float bias[16][33]; };
+    alignas(16) __shared__ RelDirLds s_lds[kDirThreads / 32];
+
+    const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int gqa = (int)A.gqa;
+    const int s = (int)blockIdx.x, kh = (int)blockIdx.y, sp = (int)blockIdx.z;
+    if (s >= A.n_seq) return;
+    int tokb, qlen;
+    if (A.cu) { tokb = A.cu[s]; qlen = A.cu[s + 1] - tokb; }
+    else      { tokb = s * (int)A.q_len; qlen = (int)A.q_len; }
+    const int ctx = A.seqused[s];
+    const int npos = imin(Cols, imax(0, qlen) * gqa);
+    if (npos <= 0 || wave * 16 >= npos) return;
+
+    const int tok0 = tokb;
+    const int qbase = ctx - qlen;
+    const int plast = qbase + qlen - 1;
+    const int causal = A.causal, window = (int)A.window;
+    int hi = causal ? plast + 1 : ctx;
+    if (!causal && window > 0) hi = imin(hi, plast + window);
+    hi = imin(imin(hi, ctx), (int)A.max_blocks * 16);
+    const int lo = window > 0 ? imax(0, qbase - window + 1) : 0;
+    const int lo_a = lo & ~15;
+    const int nkt = hi > lo_a ? (hi - lo_a + 15) / 16 : 0;
+    const int per = (nkt + A.n_split - 1) / A.n_split;
+    const int kt0 = imin(nkt, sp * per), kt1 = imin(nkt, kt0 + per);
+
+    const float sscale = A.scale;   /* i8: the K scale is per key, applied to the scores */
+    constexpr float kLog2e = 1.4426950408889634f;
+
+    const int n = lane & 15, h = lane >> 4;
+    const int qrow = wave * 16 + n;
+    const bool rval = qrow < npos;
+    const int prow = (rval ? qrow : 0) / gqa;
+    const int head = kh * gqa + (rval ? qrow : 0) % gqa;
+    const int pw = (wave * 16) / gqa;
+    const int pos = qbase + prow;
+
+    const uint16_t* rp_q = (const uint16_t*)A.r + (long long)(tok0 + prow) * A.r_rs +
+                           (long long)head * A.r_hs + 8 * h;
+
+    /* Q as f16 in this lane's dim order (see the header): chunk kc, slots {0,2,1,3,4,6,5,7} of the
+     * eight dims 64h + 8kc. */
+    rel_v8h qf[kHd / 16];
+    {
+        const uint16_t* qp = (const uint16_t*)A.q + (long long)(tok0 + prow) * A.q_rs +
+                             (long long)head * A.q_hs + 64 * h;
+#pragma unroll
+        for (int kc = 0; kc < kHd / 16; ++kc) {
+            const uint4 w = rval ? ld_u4(qp + 8 * kc) : make_uint4(0u, 0u, 0u, 0u);
+            unsigned c[8];
+            bf16x8_f16(w, c);
+            qf[kc] = __builtin_bit_cast(rel_v8h, make_uint4(
+                c[0] | (c[2] << 16), c[1] | (c[3] << 16), c[4] | (c[6] << 16), c[5] | (c[7] << 16)));
+        }
+    }
+    rel_v8f oacc[kHd / 16];
+#pragma unroll
+    for (int mc = 0; mc < kHd / 16; ++mc)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) oacc[mc][e] = 0.0f;
+
+    float m = -__builtin_inff(), l = 0.0f;
+    const uint16_t* rp16 = (const uint16_t*)A.rp;
+
+    auto block_of = [&](int kt) __attribute__((always_inline)) -> int {
+        const int k0 = lo_a + kt * 16, lb = k0 >> 4;
+        const int b = (kt < kt1 && lb < A.max_blocks && k0 < hi) ? A.bt[(long long)s * A.bt_rs + lb] : -1;
+        return __builtin_amdgcn_readfirstlane(b);   /* one table entry for the whole wave: keep it in an SGPR */
+    };
+    auto fetch = [&](RelDirStage& st, int blk) __attribute__((always_inline)) {
+        st.ok = blk >= 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) st.k[j] = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) st.v[e] = make_uint2(0u, 0u);
+        st.sc = 0u;
+        if (st.ok) {
+            const uint8_t* base = A.kv + (long long)blk * A.sb + (long long)kh * A.sh;
+            const uint8_t* kp = base + n * SLOT + 64 * h;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) st.k[j] = ld_u4(kp + 16 * j);
+            const uint8_t* vp = base + (8 * h) * SLOT + kHd + 8 * n;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) st.v[e] = ld_u2(vp + e * SLOT);
+            st.sc = ld_u32(base + (8 * h + (n & 7)) * SLOT + 2 * kHd);
+        }
+    };
+
+    auto compute = [&](const RelDirStage& st, int kt) __attribute__((always_inline)) {
+        const int k0 = lo_a + kt * 16;
+        const int d_min = qbase - (k0 + 15);
+        const bool need_rp = st.ok && (plast - k0) >= 0 && d_min < (int)A.extent;
+
+        rel_v8f b0 = {}, b1 = {};
+        if (need_rp) {
+            /* Row `lane` of this wave's window: rel_proj columns of distance d_min + pw + lane. These
+             * 16 short loads wait behind the next tile's K/V loads (counters retire in order), so a
+             * bias tile (the last 1,024 keys of a sequence, ~2% of a 45K walk) loses its prefetch. */
+            unsigned rr[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+            const int dist = d_min + pw + lane;
+            if (dist >= 0 && dist < (int)A.extent) {
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    rr[p]     = (unsigned)rp16[(long long)(2 * p) * A.rp_c + dist] |
+                                ((unsigned)rp16[(long long)(2 * p + 1) * A.rp_c + dist] << 16);
+                    rr[4 + p] = (unsigned)rp16[(long long)(8 + 2 * p) * A.rp_c + dist] |
+                                ((unsigned)rp16[(long long)(9 + 2 * p) * A.rp_c + dist] << 16);
+                }
+            }
+            *(uint4*)(&s_lds[wave].rp[lane][0]) = make_uint4(rr[0], rr[1], rr[2], rr[3]);
+            *(uint4*)(&s_lds[wave].rp[lane][8]) = make_uint4(rr[4], rr[5], rr[6], rr[7]);
+            rel_wave_sync();
+            const uint4 a0 = ld_u4(&s_lds[wave].rp[n][8 * h]);
+            const uint4 a1 = ld_u4(&s_lds[wave].rp[16 + n][8 * h]);
+            /* r is re-read here, not held across the walk: its four registers are the margin that
+             * keeps the unchained form under 240 VGPRs (six waves a SIMD) without a spill. */
+            const rel_v8s rf = __builtin_bit_cast(rel_v8s, rval ? ld_u4(rp_q) : make_uint4(0u, 0u, 0u, 0u));
+            b0 = wmma_bf16(__builtin_bit_cast(rel_v8s, a0), rf, b0);
+            b1 = wmma_bf16(__builtin_bit_cast(rel_v8s, a1), rf, b1);
+            rel_wave_sync();   /* every lane has read its columns before any lane writes the bias over them */
+            float* sb = &s_lds[wave].bias[n][0];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                sb[8 * h + e]      = b0[e];
+                sb[16 + 8 * h + e] = b1[e];
+            }
+            rel_wave_sync();
+        }
+
+        /* The eight scale dwords of keys 8h .. 8h+7 sit in lanes (n = e, h). */
+        unsigned scw[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+            scw[e] = (unsigned)__builtin_amdgcn_ds_bpermute((((lane & 16) | e)) << 2, (int)st.sc);
+        rel_v8f sacc;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) sacc[e] = 0.0f;
+#pragma unroll
+        for (int kc = 0; kc < kHd / 16; ++kc) {
+            const uint4 kk = st.k[kc >> 1];
+            const unsigned wa = (kc & 1) ? kk.z : kk.x, wb = (kc & 1) ? kk.w : kk.y;
+            sacc = wmma_f16(rel_k_frag(wa, wb), qf[kc], sacc);
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+            sacc[e] *= rel_f16_bits(scw[e]);
+
+        float sv[8], mx = -__builtin_inff();
+        const bool interior = rval && st.ok && k0 >= lo && (k0 + 15) < hi &&
+                              (!causal || (k0 + 15) <= pos) &&
+                              (window <= 0 || (pos - k0 < window && (causal || (k0 + 15) - pos < window)));
+        bool fast = false;
+        if (interior && !need_rp) {
+            const float sscale_l2 = sscale * kLog2e;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                sv[e] = sacc[e] * sscale_l2;
+                mx = __builtin_fmaxf(mx, sv[e]);
+            }
+            fast = true;
+        } else if (interior && need_rp && (pos - (k0 + 15)) >= 0 && (pos - k0) < (int)A.extent) {
+            const float* sb = &s_lds[wave].bias[n][0];
+            const int m0 = 15 + (prow - pw) - 8 * h;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                sv[e] = (sacc[e] * sscale + sb[m0 - e]) * kLog2e;
+                mx = __builtin_fmaxf(mx, sv[e]);
+            }
+            fast = true;
+        }
+        if (!fast) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int kk = k0 + 8 * h + e;
+                bool vis = rval && st.ok && kk >= lo && kk < hi;
+                if (causal) vis = vis && kk <= pos;
+                if (window > 0) vis = vis && (pos - kk < window) && (causal || kk - pos < window);
+                if (vis) {
+                    float bias = 0.0f;
+                    const int dist = pos - kk;
+                    if (need_rp && dist >= 0 && dist < (int)A.extent)
+                        bias = s_lds[wave].bias[n][15 + (prow - pw) - 8 * h - e];
+                    sv[e] = (sacc[e] * sscale + bias) * kLog2e;
+                } else {
+                    sv[e] = -__builtin_inff();
+                }
+                mx = __builtin_fmaxf(mx, sv[e]);
+            }
+        }
+        mx = __builtin_fmaxf(mx, wshfl_xor(mx, 16));
+        const float mn = __builtin_fmaxf(m, mx);
+        const float corr = mn == -__builtin_inff() ? 1.0f : (m == -__builtin_inff() ? 0.0f : ex2(m - mn));
+        float ps = 0.0f;
+        rel_v8h pf;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float pe = (sv[e] == -__builtin_inff() || mn == -__builtin_inff())
+                                 ? 0.0f
+                                 : ex2(sv[e] - mn);
+            pf[e] = (_Float16)pe;
+            ps += (float)pf[e];
+        }
+        l = l * corr + ps;
+        m = mn;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float pe = (float)pf[e];
+            const float vs = rel_f16_bits(scw[e] >> 16);
+            pf[e] = pe != 0.0f ? (_Float16)(pe * vs) : (_Float16)0.0f;
+        }
+        if (__builtin_amdgcn_ballot_w32(corr != 1.0f) != 0) {
+#pragma unroll
+            for (int mc = 0; mc < kHd / 16; ++mc) oacc[mc] *= corr;
+        }
+        unsigned xl[8], xh[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            xl[e] = st.v[e].x;
+            xh[e] = st.v[e].y;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            oacc[j] = wmma_f16(rel_v_frag(j < 4 ? xl : xh, j & 3), pf, oacc[j]);
+        }
+    };
+
+    {
+        RelDirStage sa, sb_;
+        int bA = block_of(kt0), bB = block_of(kt0 + 1);
+        if (kt0 < kt1) fetch(sa, bA);
+        for (int kt = kt0; kt < kt1; kt += 2) {
+            bA = block_of(kt + 2);
+            if (kt + 1 < kt1) fetch(sb_, bB);
+            compute(sa, kt);
+            if (kt + 1 < kt1) {
+                bB = block_of(kt + 3);
+                if (kt + 2 < kt1) fetch(sa, bA);
+                compute(sb_, kt + 1);
+            }
+        }
+    }
+
+    const float lt2 = l + wshfl_xor(l, 16);
+    if (A.n_split > 1) {
+        if (rval) {
+            const long long slot =
+                (((long long)(tok0 + prow) * A.kv_heads + kh) * A.n_split + sp) * gqa + qrow % gqa;
+            float* dst = A.part + slot * (kHd + 4);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                *(float4*)(dst + 64 * h + 8 * e) =
+                    make_float4(oacc[0][e], oacc[1][e], oacc[2][e], oacc[3][e]);
+                *(float4*)(dst + 64 * h + 8 * e + 4) =
+                    make_float4(oacc[4][e], oacc[5][e], oacc[6][e], oacc[7][e]);
+            }
+            if (h == 0) {
+                dst[kHd]     = m == -__builtin_inff() ? m : m * 0.69314718055994531f;
+                dst[kHd + 1] = lt2;
+            }
+        }
+        return;
+    }
+    if (rval) {
+        uint16_t* op = (uint16_t*)A.out + (long long)(tok0 + prow) * A.o_rs +
+                       (long long)head * A.o_hs + 64 * h;
+        if (m == -__builtin_inff()) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) *(uint4*)(op + 8 * e) = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+            const float sk_log2 = ld_bf_or_f(A.sk, A.s_f32,
+                                             (long long)(tok0 + prow) * A.s_rs +
+                                             (long long)head * A.s_hs) *
+                                  kLog2e;
+            const float mfinal = __builtin_fmaxf(m, sk_log2);
+            const float alpha = ex2(m - mfinal);
+            const float den = lt2 * alpha + ex2(sk_log2 - mfinal);
+            const float inv = den > 0.0f ? alpha / den : 0.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                *(uint4*)(op + 8 * e) = make_uint4(
+                    pack2(oacc[0][e] * inv, oacc[1][e] * inv), pack2(oacc[2][e] * inv, oacc[3][e] * inv),
+                    pack2(oacc[4][e] * inv, oacc[5][e] * inv), pack2(oacc[6][e] * inv, oacc[7][e] * inv));
+        }
+    }
+}
+
+template <class CH>
+__global__ __launch_bounds__(kDirThreads) void rel_dir_kernel(RelArgs A) {
+    if (CH::on) r4d_chain_wait();
+    rel_dir_body(A);
     if (CH::on) r4d_chain_done();
 }
 
 static inline int64_t rel_scratch_bytes() {
-    return (int64_t)kRelPartBudget * kMaxGqa * (kHd + 4) * (int64_t)sizeof(float);
+    return (int64_t)kRelVerifyPartSlots * (kHd + 4) * (int64_t)sizeof(float);
 }
 
 /* Last decode launch's split count, for the device test. 0 if that launch did not take this path. */
 int g_rel_last_splits = 0;
+/* Last launch's RADIANCE_REL_VARIANT if it took rel_dir_kernel, else 0: lets a test see the path. */
+int g_rel_last_variant = 0;
 
 /* Decode split count. `span` is the keys this launch can read. A split keeps kRelTilesMin tiles, so
  * a short decode is not a wide reduction of empty partials (the same floor as rad_prefill_splits_law,
@@ -1734,31 +2118,75 @@ static int rel_decode_splits(int pairs, int span, int wgps) {
 
 /* Packed verify split count. Its partials are (row, KV head, split, head) slots, so the scratch
  * that holds kRelPartBudget slots of kMaxGqa heads bounds the splits at rows * kv_heads * gqa. A
- * split keeps sixteen 16-key tiles, and eight 256-thread blocks a WGP is the fill. */
+ * long verify (the compact band, or past kRelShortVerifySpan keys with a block a WGP before
+ * splitting) may use kRelVerifyPartSlots instead, so the splits fill the card and shorten the
+ * longest tile walks. A split keeps sixteen 16-key tiles, and `blocks_per_wgp` blocks a WGP is the
+ * fill (eight 256-thread blocks, more for the compact band). */
 static int rel_verify_splits(long long n_seq, long long rows, long long kv_heads, long long gqa,
-                             long long span, int wgps) {
+                             long long span, int wgps, bool compact, int blocks_per_wgp) {
     const long long slots = rows * kv_heads * gqa, blocks = n_seq * kv_heads;
     if (slots <= 0 || blocks <= 0 || span <= 1) return 1;
-    long long ns = (long long)kRelPartBudget * kMaxGqa / slots;
+    const int cards = wgps > 0 ? wgps : 32;
+    /* rows == n_seq is a plain decode step: it keeps the default budget. */
+    const bool wide = compact || (rows > n_seq && span > kRelShortVerifySpan && blocks >= cards);
+    long long ns = (wide ? (long long)kRelVerifyPartSlots : (long long)kRelPartBudget * kMaxGqa) / slots;
     if (ns > kRelMaxSplit) ns = kRelMaxSplit;
     const long long by_work = ((span + 15) / 16) / 16;
     if (ns > by_work) ns = by_work;
-    const long long by_fill = ((wgps > 0 ? wgps : 32) * 8LL + blocks - 1) / blocks;
+    const long long by_fill = ((long long)cards * blocks_per_wgp + blocks - 1) / blocks;
     if (ns > by_fill) ns = by_fill;
     return ns < 1 ? 1 : (int)ns;
 }
 
-template <bool I8, bool DR16>
+template <bool I8, bool DR16, int Cols = kWBQ>
 static void launch_vfy(bool chain, dim3 grid, hipStream_t hs, const RelArgs& A) {
     if (chain)
-        R4D_KLAUNCH(R4D_KNAME(rel_vfy_kernel<I8, DR16, r4dchain>), grid, dim3(kWThreads), hs, A);
+        R4D_KLAUNCH(R4D_KNAME(rel_vfy_kernel<I8, DR16, Cols, r4dchain>), grid, dim3(kVfyThreads<Cols>), hs, A);
     else
-        R4D_KLAUNCH(R4D_KNAME(rel_vfy_kernel<I8, DR16, R4dUnchained>), grid, dim3(kWThreads), hs, A);
+        R4D_KLAUNCH(R4D_KNAME(rel_vfy_kernel<I8, DR16, Cols, R4dUnchained>), grid, dim3(kVfyThreads<Cols>), hs, A);
+}
+
+/* RADIANCE_REL_COMPACT_MIN, read once: the block count (sequences x KV heads) from which a long i8 verify
+ * takes the compact band and its split budget. Unset or 0 keeps the rule of one block a WGP (four sequences at
+ * 8 KV heads on a 32-WGP card); 1 lets a single sequence take it. Opt-in: timed on gfx1201 only, where one
+ * sequence's 8-row verify over 46K-95K keys then runs 9-18% faster a step with RADIANCE_REL_VARIANT=2. */
+static int rel_compact_min(int wgps) {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_REL_COMPACT_MIN");
+        return e ? std::atoi(e) : 0;
+    }();
+    return v > 0 ? v : (wgps > 0 ? wgps : 32);
+}
+
+/* RADIANCE_REL_VARIANT, read once: which kernel serves the compact band (full-attention i8 verify
+ * of at most 32 columns over a long span). Split counts are for 8 sequences of 2 rows (64 blocks,
+ * 16 rows), the shape adaptive depth 1 gives:
+ *   0  the LDS-staged compact kernel (default)
+ *   1  rel_dir_kernel, no LDS staging, the compact kernel's split count (8)
+ *   2  rel_dir_kernel, 10 splits: 640 one-wave blocks, the 5 waves a SIMD the chained form's 242 VGPRs allow
+ *   3  rel_dir_kernel, 16 splits
+ * Variants 2 and 3 raise the grid-fill target to 20 / 32 blocks a WGP (compact's is 16); the
+ * scratch budget caps every variant, at 16 splits for 16 rows and 4 for 64. */
+static int rel_variant() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_REL_VARIANT");
+        const int x = e ? std::atoi(e) : 0;
+        return x >= 0 && x <= 3 ? x : 0;
+    }();
+    return v;
+}
+
+static void launch_dir(bool chain, dim3 grid, hipStream_t hs, const RelArgs& A) {
+    if (chain)
+        R4D_KLAUNCH(R4D_KNAME(rel_dir_kernel<r4dchain>), grid, dim3(kDirThreads), hs, A);
+    else
+        R4D_KLAUNCH(R4D_KNAME(rel_dir_kernel<R4dUnchained>), grid, dim3(kDirThreads), hs, A);
 }
 
 /* Shared host side: validate geometry, dispatch WMMA prefill, split-KV decode, or fallback. */
 static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
     g_rel_last_splits = 0;
+    g_rel_last_variant = 0;
     if (!a || a->n_t < 11) return RAD_E_INVAL;
     const RadTensor *q = rad_arg_in(a, 0), *kv = rad_arg_in(a, 1), *bt = rad_arg_in(a, 2);
     const RadTensor *su = rad_arg_in(a, 3), *kd = rad_arg_in(a, 4), *vd = rad_arg_in(a, 5);
@@ -1851,7 +2279,7 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
             rad_ptr_aligned(kv->data, 16) && ((A.q_rs | A.q_hs | A.o_rs | A.o_hs) % 8) == 0 &&
             (A.sb * esz) % 16 == 0 && (A.sh * esz) % 16 == 0 &&
             kv->stride[2] == (i8 ? (2 * kHd + 4) : (2 * kHd));
-        if (wmma_aligned && qmax >= 32 && rows >= n_seq * 16) {
+        if (wmma_aligned && rad_rel_wmma_prefill(qmax, rows, n_seq)) {
             long long ntw = 0, tps = 0;
             if (!cu) {
                 tps = (q_len + kWBQ - 1) / kWBQ;
@@ -1902,10 +2330,20 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
              * run 1.8-2.2x faster from 1k to 131k keys and 4 rows 1.0-1.7x, while 2 rows win
              * 1.7x at 1k keys and lose 0.6x from 32k. */
             const bool packed = wmma_aligned && qmax >= 2 && qmax * gqa <= kWBQ &&
-                                (qmax * gqa >= 12 || span <= 8192);
+                                (qmax * gqa >= 12 || span <= kRelShortVerifySpan);
+            /* A short query band needs at most two score waves. Four waves still stage the
+             * whole i8 tile in one pass, with less LDS and room for more splits. Only a verify
+             * (more rows than sequences): qmax is the band's bound, so a plain decode step
+             * reaches here too and keeps the default kernel. */
+            const bool compact = packed && i8 && d_rel == 16 && window == 0 && rows > n_seq &&
+                                 qmax * gqa <= kVfyCompactCols && span > kRelShortVerifySpan &&
+                                 n_seq * kv_heads >= rel_compact_min(a->wgp_count);
             long long ns = 1;
+            const int variant = compact ? rel_variant() : 0;
             if (packed)
-                ns = rel_verify_splits(n_seq, rows, kv_heads, gqa, span, a->wgp_count);
+                ns = rel_verify_splits(n_seq, rows, kv_heads, gqa, span, a->wgp_count, compact,
+                                       !compact ? kRelBlocksPerWgp / 2 : variant == 2 ? 20
+                                       : variant == 3 ? 32 : kRelBlocksPerWgp);
             else if (rows <= 32 && pairs > 0 && pairs < 128)
                 ns = rel_decode_splits((int)pairs, (int)span, a->wgp_count);
             if (ns > 1 && (!a->scratch || a->scratch_bytes < rel_scratch_bytes() ||
@@ -1922,7 +2360,11 @@ static int launch_rel(const RadArgs* a, RadStream stream, bool i8) {
                 const dim3 g((unsigned)n_seq, (unsigned)kv_heads, (unsigned)ns);
                 const bool dr16 = d_rel == 16;
                 if (i8) {
-                    if (dr16) launch_vfy<true, true>(chain, g, hs, A);
+                    if (variant) {
+                        g_rel_last_variant = variant;
+                        launch_dir(chain, g, hs, A);
+                    } else if (compact) launch_vfy<true, true, kVfyCompactCols>(chain, g, hs, A);
+                    else if (dr16) launch_vfy<true, true>(chain, g, hs, A);
                     else      launch_vfy<true, false>(chain, g, hs, A);
                 } else {
                     if (dr16) launch_vfy<false, true>(chain, g, hs, A);
@@ -1984,6 +2426,10 @@ int64_t r4d_rad_attn_rel_scratch(const RadArgs*) {
 
 int r4d_attn_rel_last_splits(void) {
     return r4d_rel::g_rel_last_splits;
+}
+
+int r4d_attn_rel_last_variant(void) {
+    return r4d_rel::g_rel_last_variant;
 }
 
 }  /* extern "C" */

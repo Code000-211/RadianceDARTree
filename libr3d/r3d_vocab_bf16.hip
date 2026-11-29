@@ -515,7 +515,8 @@ int gemm_launch(long xv, long wv, long yv, int M, int N, int K, int x_ld, int y_
     if (!x_ld) x_ld = K;
     if (!y_ld) y_ld = N;
     if (x_ld % 8) return -3;                     /* 16-byte activation loads (bf16) */
-    if (y_ld % (YF32 ? 4 : 8)) return -3;        /* 16-byte store runs (f32: 4, bf16: 8) */
+    /* A narrow F32 head uses only scalar stores in both the skinny and tiled kernels. */
+    if (!(YF32 && N < 4) && y_ld % (YF32 ? 4 : 8)) return -3;
     if (x_ld < K || y_ld < N) return -3;
     if ((xv & 15) || (wv & 15) || (yv & 15)) return -5;
 

@@ -740,7 +740,10 @@ TEST(qwen35_preemption_by_recompute_changes_no_logit) {
     if (!mib) fprintf(stderr, "    no small pool: %s\n", why.c_str());
     REQUIRE(mib > 0);
     std::string log;
-    check_recording_matches(w.qwen35_kv, w.corpus, small_pool_args(), device_env(mib), &log);
+    auto args = small_pool_args();
+    args.push_back("--busy-prefill-chunk");
+    args.push_back("64");
+    check_recording_matches(w.qwen35_kv, w.corpus, args, device_env(mib), &log);
     const long long n = preemptions_in(log);
     if (n <= 0)
         fprintf(stderr, "    %d MiB, a pool of %lld tokens, preempted %lld times\n%s\n", mib,
@@ -3807,6 +3810,325 @@ TEST(nemotron35_rerank_real_weights_match_native_scores_and_rankings) {
     }
 }
 
+namespace {
+json qwen3_fixture() {
+    return json::parse(tiny::read_text(std::string(RAD_GOLDEN_FIXTURES) + "/qwen3_retrieval.json"));
+}
+bool write_qwen3_retrieval(const std::string& dir, bool rerank, bool gpu_geometry = false,
+                           bool untied_head = false) {
+    const auto fixture = qwen3_fixture();
+    auto config = fixture["config"];
+    config["model_type"] = "qwen3";
+    config["architectures"] = {"Qwen3ForCausalLM"};
+    config["rope_theta"] = 1000000;
+    config["tie_word_embeddings"] = !untied_head;
+    constexpr int widen = 16;
+    if (gpu_geometry) {
+        for (const char* key : {"hidden_size", "intermediate_size", "head_dim"})
+            config[key] = config[key].get<int64_t>() * widen;
+        // The 4B and 8B checkpoints have four query heads per KV head.
+        config["num_attention_heads"] = 2 * config["num_attention_heads"].get<int64_t>();
+    }
+    const int64_t vocab = config["vocab_size"].get<int64_t>();
+    tiny::Rng rng(1701);
+    std::vector<tiny::Tensor> ts;
+    for (auto it = fixture["weights"].begin(); it != fixture["weights"].end(); ++it) {
+        tiny::Tensor t{(rerank ? "model." : "") + it.key(), "BF16",
+                        it.value()["shape"].get<std::vector<int64_t>>(), {}};
+        if (gpu_geometry) {
+            for (auto& dim : t.shape)
+                if (dim != vocab) dim *= widen;
+            if (t.name.ends_with(".q_proj.weight")) t.shape[0] *= 2;
+            if (t.name.ends_with(".o_proj.weight")) t.shape[1] *= 2;
+            ts.push_back(t.shape.size() == 1
+                ? tiny::noise(t.name, std::move(t.shape), rng, 0.3f, 1.0f)
+                : tiny::linear(t.name, t.shape[0], t.shape[1], rng, 0.5f));
+            continue;
+        }
+        auto bits = it.value()["bf16"].get<std::vector<uint16_t>>();
+        t.bytes.resize(bits.size() * 2);
+        std::memcpy(t.bytes.data(), bits.data(), t.bytes.size());
+        ts.push_back(std::move(t));
+    }
+    if (untied_head) {
+        const auto embedding = std::find_if(ts.begin(), ts.end(), [](const tiny::Tensor& t) {
+            return t.name == "model.embed_tokens.weight";
+        });
+        if (embedding == ts.end()) return false;
+        auto head = *embedding;
+        head.name = "lm_head.weight";
+        const size_t row_bytes = head.bytes.size() / vocab;
+        // Swapping the two scoring rows makes the expected probability 1 - the tied score.
+        std::swap_ranges(head.bytes.begin() + 2 * row_bytes, head.bytes.begin() + 3 * row_bytes,
+                         head.bytes.begin() + 7 * row_bytes);
+        ts.push_back(std::move(head));
+    }
+    const std::string module = dir + (rerank ? "/1_LogitScore" : "/1_Pooling");
+    std::filesystem::create_directory(module);
+    return tiny::write_checkpoint(dir, config, ts) &&
+           tiny::write_text(module + "/config.json", rerank
+               ? R"({"true_token_id":7,"false_token_id":2})"
+               : R"({"pooling_mode_lasttoken":true})") &&
+           tiny::write_text(dir + "/config_sentence_transformers.json",
+               R"({"prompts":{"query":"Instruct: find\nQuery: ","document":""}})");
+}
+const std::vector<std::string> qwen3_args = {"--max-num-seqs", "4",
+    "--max-num-batched-tokens", "2048", "--max-model-len", "1024"};
+}
+
+TEST(qwen3_retrieval_conversion_and_ragged_embeddings_match_transformers) {
+    tiny::TempDir d("qwen3_embed");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, false));
+    const auto fixture = qwen3_fixture();
+    const std::string converted = d / "embedding.rad";
+    std::string log;
+    const int converted_ok = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
+    if (converted_ok) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+    REQUIRE_EQ(converted_ok, 0);
+    for (const auto& model : {d.path, converted}) {
+        for (const char* kernels : {"libref", "libavx"}) {
+#if !defined(__x86_64__)
+            if (std::string(kernels) == "libavx") continue;
+#endif
+            Server s;
+            auto args = qwen3_args;
+            args.insert(args.end(), {"--kernels", kernels});
+            REQUIRE(s.start(model, args));
+            int status = 0;
+            const auto batch = post(s.port, "/v1/embeddings", {{"input", {"A", "ABCD", "ZC"}}}, &status);
+            REQUIRE_EQ(status, 200);
+            REQUIRE_EQ(batch["data"].size(), size_t(3));
+            /* The golden vectors are torch bf16 + SDPA; radiance's bf16 kernels drift a few
+             * thousandths per component (observed max |d| 0.008, rmsd 0.001-0.002 on this
+             * fixture), so the gate is cosine, as the real-model reference uses (cosine > 0.999
+             * in qwen3_retrieval_reference.py). The solo-vs-batch check below keeps the
+             * determinism contract, and the truncation check below keeps the scale. */
+            auto check_embedding = [](const std::vector<float>& x, const std::vector<float>& y) {
+                double dot = 0, xn = 0, yn = 0;
+                for (size_t j = 0; j < x.size(); ++j) {
+                    dot += (double)x[j] * y[j];
+                    xn += (double)x[j] * x[j];
+                    yn += (double)y[j] * y[j];
+                }
+                CHECK_NEAR(xn, 1.0, 1e-5);
+                CHECK_NEAR(dot / std::sqrt(xn * yn), 1.0, 0.001);
+            };
+            for (int i = 0; i < 3; ++i) {
+                const auto v = batch["data"][i]["embedding"].get<std::vector<float>>();
+                const auto expected = fixture["embeddings"][i]["embedding"].get<std::vector<float>>();
+                REQUIRE_EQ(v.size(), expected.size());
+                const auto solo = embedding_reply(s.port, {{"input", fixture["embeddings"][i]["text"]}});
+                REQUIRE_EQ(solo.size(), v.size());
+                check_embedding(v, expected);
+                for (size_t j = 0; j < v.size(); ++j) CHECK_NEAR(v[j], solo[j], 1e-5);
+            }
+            const auto named = embedding_reply(s.port, {{"input", "A"}, {"prompt_name", "query"}});
+            const auto expected = fixture["embeddings"][3]["embedding"].get<std::vector<float>>();
+            REQUIRE_EQ(named.size(), expected.size());
+            check_embedding(named, expected);
+            const auto shortv = embedding_reply(s.port, {{"input", "A"}, {"dimensions", 8}});
+            REQUIRE_EQ(shortv.size(), size_t(8));
+            double ss = 0;
+            for (float x : shortv) ss += x*x;
+            CHECK_NEAR(ss, 1., 1e-5);
+            post(s.port, "/rerank", {{"query", "Q"}, {"documents", {"A"}}}, &status);
+            CHECK_EQ(status, 501);
+            REQUIRE_EQ(s.stop(), 0);
+        }
+    }
+}
+
+TEST(qwen3_embedding_pools_the_post_processor_token_before_and_after_conversion) {
+    tiny::TempDir d("qwen3_embed_eos");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, false));
+    json tokenizer = json::parse(tiny::tokenizer_json());
+    tokenizer["post_processor"] = json::parse(R"({
+      "type":"Sequence","processors":[{"type":"ByteLevel"},{"type":"TemplateProcessing",
+      "single":[{"Sequence":{"id":"A","type_id":0}},
+                {"SpecialToken":{"id":"<|endoftext|>","type_id":0}}]}]
+    })");
+    REQUIRE(tiny::write_text(d / "tokenizer.json", tokenizer.dump()));
+    REQUIRE(tiny::write_text(d / "tokenizer_config.json", R"({"eos_token":"<|im_end|>"})"));
+
+    const std::string converted = d / "embedding.rad";
+    std::string log;
+    const int rc = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
+    if (rc) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+    REQUIRE_EQ(rc, 0);
+    for (const auto& model : {d.path, converted}) {
+        Server s;
+        REQUIRE(s.start(model, qwen3_args));
+        int status = 0;
+        const auto text = post(s.port, "/v1/embeddings", {{"input", "A"}}, &status);
+        REQUIRE_EQ(status, 200);
+        CHECK_EQ(text["usage"]["prompt_tokens"].get<int>(), 2);
+        const auto expected = embedding_reply(s.port, {{"input", json::array({int('A'), tiny::kEndOfText})}});
+        const auto wrong = embedding_reply(s.port, {{"input", json::array({int('A'), tiny::kImEnd})}});
+        const auto actual = text["data"][0]["embedding"].get<std::vector<float>>();
+        REQUIRE_EQ(actual.size(), size_t(16));
+        CHECK(actual == expected);
+        CHECK(actual != wrong);
+        REQUIRE_EQ(s.stop(), 0);
+    }
+}
+
+TEST(qwen3_reranker_conversion_and_native_prompt_scores_match_transformers) {
+    tiny::TempDir d("qwen3_rerank");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, true));
+    const auto fixture = qwen3_fixture();
+    const std::string converted = d / "reranker.rad";
+    std::string log;
+    const int converted_ok = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
+    if (converted_ok) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+    REQUIRE_EQ(converted_ok, 0);
+    for (const auto& model : {d.path, converted}) {
+        for (const char* kernels : {"libref", "libavx"}) {
+#if !defined(__x86_64__)
+            if (std::string(kernels) == "libavx") continue;
+#endif
+            Server s;
+            auto args = qwen3_args;
+            args.insert(args.end(), {"--kernels", kernels});
+            REQUIRE(s.start(model, args));
+            int status = 0;
+            for (const auto& c : fixture["reranks"]) {
+                const auto reply = post(s.port, "/v1/rerank", {{"query", c["query"]},
+                    {"documents", {c["document"]}}, {"instruction", c["instruction"]}}, &status);
+                REQUIRE_EQ(status, 200);
+                CHECK_NEAR(reply["results"][0]["relevance_score"].get<double>(), c["score"].get<double>(), .004);
+                CHECK_EQ(reply["usage"]["prompt_tokens"].get<size_t>(), c["tokens"].size());
+            }
+            const auto batch = post(s.port, "/rerank", {{"query", "Q"},
+                {"documents", {"A", "ABCD", "ZC"}}, {"top_n", 2}, {"return_documents", false}}, &status);
+            REQUIRE_EQ(status, 200);
+            REQUIRE_EQ(batch["results"].size(), size_t(2));
+            double previous = 1.;
+            for (const auto& row : batch["results"]) {
+                const int i = row["index"];
+                REQUIRE(i >= 0 && i < 3);
+                const double score = row["relevance_score"];
+                CHECK(score <= previous);
+                previous = score;
+                CHECK_NEAR(score, fixture["reranks"][i]["score"].get<double>(), .004);
+                CHECK(!row.contains("document"));
+            }
+            post(s.port, "/v1/embeddings", {{"input", "A"}}, &status);
+            CHECK_EQ(status, 501);
+            post(s.port, "/rerank", {{"query", "Q"}, {"documents", {std::string(1024, 'x')}}}, &status);
+            CHECK_EQ(status, 400);
+            post(s.port, "/rerank", {{"query", "Q"}, {"documents", {"A"}}, {"use_activation", true}}, &status);
+            CHECK_EQ(status, 400);
+            REQUIRE_EQ(s.stop(), 0);
+        }
+    }
+}
+
+TEST(qwen3_reranker_uses_untied_head_before_and_after_conversion) {
+    tiny::TempDir d("qwen3_untied");
+    REQUIRE(d.ok());
+    REQUIRE(write_qwen3_retrieval(d.path, true, false, true));
+    const std::string converted = d / "reranker.rad";
+    std::string log;
+    const int rc = tiny::run({RAD_E2E_CONVERT, d.path, "-o", converted}, engine_env(), &log);
+    if (rc) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+    REQUIRE_EQ(rc, 0);
+
+    const auto fixture = qwen3_fixture();
+    for (const auto& model : {d.path, converted}) {
+        Server s;
+        REQUIRE(s.start(model, qwen3_args));
+        for (const auto& c : fixture["reranks"]) {
+            int status = 0;
+            const auto reply = post(s.port, "/v1/rerank", {{"query", c["query"]},
+                {"documents", {c["document"]}}, {"instruction", c["instruction"]}}, &status);
+            REQUIRE_EQ(status, 200);
+            CHECK_NEAR(reply["results"][0]["relevance_score"].get<double>(),
+                       1.0 - c["score"].get<double>(), .004);
+        }
+        REQUIRE_EQ(s.stop(), 0);
+    }
+}
+
+namespace {
+void check_qwen3_conversion(const char* kernels, const std::vector<std::string>& env, bool ffn_iq8r) {
+    for (bool rerank : {false, true}) {
+        tiny::TempDir d("qwen3_parity");
+        REQUIRE(d.ok());
+        REQUIRE(write_qwen3_retrieval(d.path, rerank, true, rerank));
+        const std::string converted = d / "model.rad";
+        std::string log;
+        std::vector<std::string> convert = {RAD_E2E_CONVERT, d.path, "-o", converted};
+        if (ffn_iq8r) {
+            convert.insert(convert.end(), {"--recipe", RAD_E2E_RECIPES "/qwen3-retrieval-ffn-iq8r-rtn.recipe",
+                "--set", "quantization_config.quant_method=w8a8",
+                "--set", "quantization_config.fmt=ffn_fwht128"});
+        }
+        const int status = tiny::run(convert, engine_env(), &log);
+        if (status) fprintf(stderr, "Qwen3 conversion: %s\n", log.c_str());
+        REQUIRE_EQ(status, 0);
+        if (ffn_iq8r) REQUIRE(log.find("4 quantised by the recipe") != std::string::npos);
+
+        Server host, candidate;
+        REQUIRE(host.start(d.path, qwen3_args));
+        auto args = qwen3_args;
+        args.insert(args.end(), {"--kernels", kernels});
+        REQUIRE(candidate.start(converted, args, env));
+
+        const json inputs = {"A", "ABCD", std::string(63, 'Z')};
+        int host_status = 0, candidate_status = 0;
+        if (rerank) {
+            const json request = {{"query", "QA"}, {"documents", inputs}};
+            const auto expected = post(host.port, "/rerank", request, &host_status);
+            const auto actual = post(candidate.port, "/rerank", request, &candidate_status);
+            REQUIRE_EQ(host_status, 200);
+            REQUIRE_EQ(candidate_status, 200);
+            REQUIRE_EQ(actual["results"].size(), inputs.size());
+            REQUIRE_EQ(expected["results"].size(), inputs.size());
+            std::vector<double> scores(inputs.size());
+            for (const auto& row : expected["results"])
+                scores.at(row["index"].get<size_t>()) = row["relevance_score"].get<double>();
+            for (const auto& row : actual["results"])
+                CHECK_NEAR(row["relevance_score"].get<double>(),
+                           scores.at(row["index"].get<size_t>()), 0.015);
+        } else {
+            const auto expected = post(host.port, "/v1/embeddings", {{"input", inputs}}, &host_status);
+            const auto actual = post(candidate.port, "/v1/embeddings", {{"input", inputs}}, &candidate_status);
+            REQUIRE_EQ(host_status, 200);
+            REQUIRE_EQ(candidate_status, 200);
+            REQUIRE_EQ(actual["data"].size(), inputs.size());
+            REQUIRE_EQ(expected["data"].size(), inputs.size());
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                const auto x = actual["data"][i]["embedding"].get<std::vector<double>>();
+                const auto y = expected["data"][i]["embedding"].get<std::vector<double>>();
+                REQUIRE_EQ(x.size(), size_t(256));
+                REQUIRE_EQ(x.size(), y.size());
+                double dot = 0;
+                for (size_t j = 0; j < x.size(); ++j) dot += x[j] * y[j];
+                CHECK_NEAR(dot, 1.0, 0.002);
+            }
+        }
+        REQUIRE_EQ(candidate.stop(), 0);
+        REQUIRE_EQ(host.stop(), 0);
+    }
+}
+}
+
+TEST(qwen3_retrieval_ffn_iq8r_matches_bf16_on_host) {
+    check_qwen3_conversion("libref", {}, true);
+}
+
+TEST(qwen3_retrieval_gpu_matches_host) {
+    const char* kernels = std::getenv("RAD_QWEN3_GPU_KERNELS");
+    if (!kernels || !*kernels) SKIP("set RAD_QWEN3_GPU_KERNELS to the device kernel libraries");
+    const char* visible = std::getenv("ROCR_VISIBLE_DEVICES");
+    const std::vector<std::string> gpu_env = {
+        std::string("ROCR_VISIBLE_DEVICES=") + (visible ? visible : "0")};
+    check_qwen3_conversion(kernels, gpu_env, false);
+    if (std::getenv("RAD_QWEN3_GPU_FFN_IQ8R")) check_qwen3_conversion(kernels, gpu_env, true);
+}
 
 TEST(undersized_guidance_is_rejected_without_blocking_the_image_server) {
     if (!rad::mm::decoder_available()) SKIP("this build has no image codec");

@@ -291,6 +291,10 @@ private:
                     }
                     c = (c << 6) | (p[i + k] & 0x3F);
                 }
+                if (c > kMaxCp || (len == 3 && c < 0x800) || (len == 4 && c < 0x10000)) {
+                    err = fmt("the pattern is not UTF-8 (byte %zu)", i);
+                    return false;
+                }
             }
             cp_.push_back(c);
             off_.push_back(i);
@@ -369,6 +373,8 @@ private:
         }
     }
 
+    static constexpr int kMaxParseDepth = 128;
+
     int parse_concat(const Flags& f) {
         std::vector<int> items;
         for (;;) {
@@ -376,6 +382,8 @@ private:
             if (at_end() || peek() == '|' || peek() == ')') break;
             Flags g;
             if (try_inline_flags(f, &g)) {
+                if (depth_ >= kMaxParseDepth) return failn("nesting too deep");
+                struct Depth { int& d; explicit Depth(int& x) : d(x) { ++d; } ~Depth() { --d; } } depth(depth_);
                 const int rest = parse_alt(g);
                 if (rest < 0) return -1;
                 items.push_back(rest);
@@ -535,6 +543,7 @@ private:
 
     int parse_group(const Flags& outer) {
         /* `(` already consumed. */
+        if (depth_ >= kMaxParseDepth) return failn("nesting too deep");
         struct Depth { int& d; explicit Depth(int& x) : d(x) { ++d; } ~Depth() { --d; } } depth(depth_);
         Flags f = outer;
         if (peek() != '?') {
@@ -770,6 +779,8 @@ private:
      * intersection, `-` literal at either end. Under `(?i)` the class is closed over the case
      * orbits before it is negated, so `(?i:[^a-z])` excludes 'A'. */
     bool parse_class(const Flags& f, CpSet* out) {
+        if (depth_ >= kMaxParseDepth) return fail("nesting too deep");
+        struct Depth { int& d; explicit Depth(int& x) : d(x) { ++d; } ~Depth() { --d; } } depth(depth_);
         const size_t at = start_;
         const bool neg = peek() == '^';
         if (neg) ++i_;

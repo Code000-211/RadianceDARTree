@@ -1,8 +1,8 @@
 # KV streaming: host-authoritative KV with a resident VRAM window
 
 A streamed group keeps its whole context in pinned host RAM and only a ring of blocks in VRAM; the
-VRAM that frees up goes to experts. `max-model-len` and `max-num-seqs` size the host side,
-`kv-resident` the ring. The operator's view is [GUIDE.md](GUIDE.md) §4.4.1; source comments cite
+VRAM that frees up goes to experts. `max-model-len` and `max-num-seqs` size the host side (or
+`kv-host-tokens`, a budget every sequence shares, §3.1), `kv-resident` the ring. The operator's view is [GUIDE.md](GUIDE.md) §4.4.1; source comments cite
 the section numbers below.
 
 Streaming pays only when a step reads far less than the context, which is true of radiance's
@@ -64,8 +64,30 @@ allocator, refcounts, block table, prefix cache and every `id < n_blocks` guard 
 
 The pool is one reservation of `max(ring, stage)` (`kv_pool_bytes`, `kv_ceiling_bytes`), and
 `carve()` writes `n_blocks`, `n_slots` and `depth` together (`kvstream_apply`). A streamed group takes
-its id space from the context (`kv_context_blocks`) rather than the pool split, so it does not
-compete for VRAM; it never lends to the expert slab, and the idle tiers never gather it (§4.1).
+its id space from the context rather than the pool split, so it does not compete for VRAM; it never
+lends to the expert slab, and the idle tiers never gather it (§4.1).
+
+**The id space** is `kvstream_id_blocks`: `max_seqs x ceil(max_ctx / block_size)` blocks
+(`kv_context_blocks`), or `kv-host-tokens` in whole blocks when that is smaller. Every sequence at
+full length is rarely what a server holds (32 x 409 600 tokens of Flash-Next is 13.1M tokens, about
+335 GiB of mirror over four ranks), so the budget sizes the id space for the tokens the server keeps
+instead. One number feeds the mirror and the maps (`KVStreamStore::context_blocks`, hence `cost`,
+`alloc` and `kvstream_apply`), the resolve's declared `blocks` (`RadBuildCtx::kv_host_tokens`,
+§3.6), the stage (`n_blocks`), the ring decision (`kvstream_ring_shape`), the
+ceiling (`KVManager::ceiling`), the dense-read floor below, and the token count the split reports
+(`paged_split`). Everything else already reads `n_blocks`: the refcounts and free list, every
+`id < n_blocks` guard, the stage's ranges and the residency maps. When the budget is in use the
+allocator refuses (`RAD_E_FULL`) and the scheduler does what it does for a full VRAM pool: the
+prefix cache gives blocks back, oldest conversation tail first (an insert touches a chain deepest
+first, so a head outlives its tail and no unreachable tail keeps ids), then the lowest-priority
+request is preempted; the quarter-free trim after every publish applies to it as to any pool. An
+idle engine reclaims from the cache until a fresh prompt fits rather than stopping at
+`kEvictRounds x kEvictBlocks` entries, which a long prompt of four-token entries can exceed. Ids are
+reused far more often than at full length; a reused id's ring slot may still hold its last owner's
+bytes, which is safe because the writer updates a resident slot (§3.3) and a staged pass resets the
+maps (§3.5.1). A budget under `max-model-len` plus one step of `max-num-batched-tokens` is refused at
+startup (`kvstream_host_tokens_check`); without `kv-resident`, or under a ring that covers it, it is
+ignored with one warning.
 Refused or charged by name:
 
 - **a window that does not fit** the budget is refused against `kv-resident` before the split
@@ -73,12 +95,13 @@ Refused or charged by name:
 - **a streamed `RAD_KV_WINDOW` group** is refused: a window bounds its own history;
 - **the dense-read floor**: a group read over its whole history every step
   (`rad_kv_group_dense_read`, an indexer's block keys) cannot stream, and while a sibling streams
-  its carve is `max_seqs` full contexts, since the sibling's mirror holds that many (`kvstream_dense`).
+  its carve is the sibling's id space, `max_seqs` full contexts or `kv-host-tokens`, since the
+  sibling's mirror holds that many (`kvstream_dense`); both groups run out at the same token count.
   With nothing streaming the floor is off;
 - **the maps** are reserved from the KV pool before `carve()`, which the budget probe cannot do, so
   `kvstream_maps_charged()` charges them in both paths and the carve adds back what was reserved.
 
-A ring that covers the group's context is not a streamed group: no mirror, maps, stage or resolve,
+A ring that covers the group's id space is not a streamed group: no mirror, maps, stage or resolve,
 and a null `RadKVStream`, decided at startup.
 
 ### 3.2 The host mirror
@@ -205,15 +228,18 @@ maps (`res`, `slot_block`, `slot_state`), the shared control block, `block_bytes
 `host_layer_stride`, the ring's `slots` and `host_bytes`. `RadKVGroupBatch` carries a trailing
 `const RadKVStream* stream`, null for a resident group: a pointer, because the view is fixed at
 bring-up while the batch is rebuilt every step. The build side is `RadBuildCtx::kv_resident_blocks`
-(the ring in tokens), `RadBuildCtx::kv_stream_ok` and `RadArchProbe::kv_stream_ok` (§4.5). The arch
+(the ring in tokens), `RadBuildCtx::kv_host_tokens` (the budget, ABI 44: `kv_resolve_declare`
+states the id space it gives as the op's `blocks`, which every resolve row checks the residency map
+and the mirror row against), `RadBuildCtx::kv_stream_ok` and `RadArchProbe::kv_stream_ok` (§4.5). The arch
 side is `rad_kv_layer_index`, `rad_kv_stage_layer` and `rad_kv_stage_next`, with the
 `kv_stream_layer`, `kv_resolve_declare`, `kv_resolve_issue` and `kv_stage_*` helpers in
 `arch/common/rad_arch.h`.
 
 ### 3.7 Key, report, metrics
 
-`kv-resident: N` is the only setting. The KV report gains the streamed group's two-tier line, and the
-startup lines name the ring (and why it was raised), the host mirror, the stage, or which context a
+`kv-resident: N` is the switch; `kv-host-tokens: N` only sizes the id space under it (§3.1). The KV
+report gains the streamed group's two-tier line, and the startup lines name the ring (and why it was
+raised), the host mirror and how many tokens it holds, the stage, or which context (or budget) a
 covering value spans. Metrics: `radiance:kv_resident_blocks`, `radiance:kv_stream_misses_total` and
 `radiance:kv_stream_bytes_total{dir="in"}`. A request's end logs each group's cumulative resolves,
 lookups and misses with the largest union, misses and claims of one launch (`ctl[10..12]`).
@@ -223,9 +249,11 @@ lookups and misses with the largest union, misses and claims of one launch (`ctl
 The mirror is the largest host allocation after the experts' pool: 4.69 GiB a rank for four
 204 800-token sequences of Flash-Next. `kvstream_host_gate` checks the mirrors once, before any rank
 pins one, against the host tiers still to be pinned after them (the activation arenas and, when
-sized, the checkpoint store) plus `memory.host-headroom-mib`. A refusal names `max-model-len` and
-`max-num-seqs`, which size the mirror; `host-pool-mib` sizes the experts' tier and cannot make
-room.
+sized, the checkpoint store) plus `memory.host-headroom-mib`. A refusal names `kv-host-tokens`,
+`max-model-len` and `max-num-seqs`, which size the mirror; `host-pool-mib` sizes the experts' tier
+and cannot make room. Under `kv-host-tokens` the mirror is the budget's blocks at the group's
+per-block bytes, whatever `max-num-seqs` is, so a server with many long-context slots pins what it
+can keep rather than what every slot could reach.
 
 The prefix cache's host tier (`prefix-cache-mib`) is turned off when a group streams, before
 anything is sized from it: an entry covers every cached group, and a streamed group's rows are
@@ -267,7 +295,8 @@ one-byte E4M3 cache (512 bytes a token and head where the int8 row is 516):
 | streamed, 4 x 204 800 | ring 144, stage 400, indexer 600: 1 232 MiB, all four funded | 4.69 GiB |
 
 Per retained token: 6.00 KiB of mirror (host), 0.83 KiB of indexer and 0.50 KiB of stage (VRAM);
-only the ring does not scale. Prefill comes out 3-5 % above the resident arm, because the VRAM the
+only the ring does not scale. "Retained" is `max-num-seqs` x `max-model-len`, or `kv-host-tokens`
+when set (§3.1): all three per-token costs are paid on the budget. Prefill comes out 3-5 % above the resident arm, because the VRAM the
 cache no longer holds goes to experts that would otherwise be read over the link. The stage copy's
 cost is its volume (0.6 GiB a pass at 16k and 45 GiB at 160k, within 0.3 % of the live KV, a
 figure the step's own ranges keep however much the prefix cache retains), not its overlap, since it shares the link as an equal (§6.1). Capacity is bought with
@@ -405,6 +434,13 @@ whole context resident during prefill (the group would still carve `n_layers x c
 | a stage list's mark reused while the list still polls it, both cards stopped | the signal pool holds a mark until its list's engine is past the poll | `device_test` `a_dma_lists_mark_stays_out_of_the_pool_until_the_engine_has_read_it` |
 | maps leaving the pool short of the probe | `kvstream_maps_charged` in both paths | `a_streamed_groups_maps_are_charged_before_the_pool_is_sized` |
 | a dense-read sibling funded for one sequence | the `kvstream_dense` floor | `a_dense_read_groups_floor_holds_every_sequence_while_a_sibling_streams` |
+| a mirror, map, stage or ceiling sized for every sequence under `kv-host-tokens` | `kvstream_id_blocks`, read by every sizer | `a_host_token_budget_sizes_the_streamed_id_space_mirror_maps_and_stage` |
+| a resolve declared over more ids than its map holds | `kv_resolve_declare` reads `RadBuildCtx::kv_host_tokens` | `arch_test` `the_declared_id_space_is_the_host_token_budget` |
+| an indexer funded past (or short of) the budget | the dense floor reads the sibling's id space | `the_dense_read_floor_runs_out_at_the_host_token_budget` |
+| a budget under one conversation, or one nothing streams for | refused or ignored at startup | `a_host_token_budget_is_refused_below_one_conversation_and_ignored_where_nothing_streams` |
+| a full budget leaving unreachable tails holding ids | LRU evicts a chain tail first | `a_full_host_budget_gives_back_the_oldest_conversations_tail_first` |
+| a reused id read through its last owner's ring bytes | the writer updates a resident slot (§3.3) | `ref_test` `kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring` |
+| a long prompt failed on an idle engine whose cache holds its room | the idle admission reclaims until it fits | `sched_test` `an_idle_admission_reclaims_the_cache_past_the_round_bound`; `a_full_kv_budget_gives_back_the_cache_before_it_preempts_the_lowest_priority` |
 | a recorded pass replayed against another view | `kvstream_view_key`; fixed addresses | `Ctx::pass_key`'s static assertion on `RadKVGroupBatch` |
 | the copy moved to another lane or re-issued from the host | §3.5.1 and §5.3 | reviewed, not tested |
 

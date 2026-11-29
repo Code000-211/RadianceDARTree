@@ -424,4 +424,42 @@ TEST(json_parse_duplicate_keys_and_large_flat_objects) {
     CHECK_EQ(it.key(), std::string("tok1"));
 }
 
+TEST(json_parse_container_bounds_and_discarded_contract) {
+    auto nested = [](int depth) {
+        std::string s(depth, '[');
+        s += '1';
+        s.append(depth, ']');
+        return s;
+    };
+    bool over = false, deep = false;
+    const Json ok = Json::parse_container(nested(Json::kContainerDepth), &over, &deep);
+    CHECK(!over && !deep && ok.is_array());
+
+    const Json bad = Json::parse_container(nested(Json::kContainerDepth + 1), &over, &deep);
+    CHECK(!over && deep && bad.is_discarded());
+    CHECK(std::string(Json::bound_why(over, deep)).find("deep") != std::string::npos);
+    CHECK(std::string(Json::bound_why(true, false)).find("values") != std::string::npos);
+    CHECK(std::string(Json::bound_why(false, false)).find("valid") != std::string::npos);
+    CHECK(Json::parse_container(nested(Json::kContainerDepth + 1)).is_discarded());
+}
+
+TEST(json_pointer_unescaping_and_malformed_hops) {
+    const Json j = Json::parse(R"({"a/b":1,"m~n":2,"~1":3,"tags":["x","y"]})");
+    CHECK(j.contains(Json::json_pointer("")));
+    CHECK(j.at(Json::json_pointer("")).is_object());
+
+    CHECK_EQ(j.at(Json::json_pointer() / "a/b").get<int>(), 1);
+    CHECK_EQ(j.at(Json::json_pointer() / "m~n").get<int>(), 2);
+    CHECK_EQ(j.at(Json::json_pointer() / "~1").get<int>(), 3);
+    CHECK_EQ(j.at(Json::json_pointer("/~01")).get<int>(), 3);
+
+    CHECK(!j.contains(Json::json_pointer("tags/0")));
+    CHECK(!j.contains(Json::json_pointer("/tags/ 0")));
+    CHECK(!j.contains(Json::json_pointer("/tags/+0")));
+    CHECK(!j.contains(Json::json_pointer("/tags/-0")));
+    CHECK(!j.contains(Json::json_pointer("/tags/00")));
+    CHECK_THROWS(j.at(Json::json_pointer("/tags/ 0")));
+    CHECK_EQ(j.at(Json::json_pointer("/tags/0")).get<std::string>(), std::string("x"));
+}
+
 RAD_TEST_MAIN()
