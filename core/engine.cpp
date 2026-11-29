@@ -17,6 +17,7 @@
 #include "device/device.h"
 #include "format/radfile.h"
 #include "gen_config.h"
+#include "kvstream/bringup.h"
 #include "kvstream/stage.h"
 #include "sample/accept.h"
 #include "sched/scheduler.h"
@@ -872,10 +873,33 @@ int Engine::page_back_in(int64_t* left) {
         return frc;
     }
     if (irc < 0) return irc;
-    if (erc < 0)
+    if (erc < 0) {
         device_set_error("the KV cache and expert ranges could not be backed again: %s",
                          elastic_why.c_str());
-    return erc;
+        return erc;
+    }
+    /* The elastic KV pool was discarded on park and re-backed with fresh, uninitialised pages.
+     * Re-initialise the kvstream residency maps and control counters carved out of it on every
+     * rank (as configure_kv does at bring-up) and reset stream_prev_ so cumulative counter deltas
+     * start from zero again. */
+    const int prev_dev = dev_current();
+    for (auto& r : ranks_) {
+        if (r->kv.stream_cost().groups <= 0) continue;
+        if (rad_dev_set(r->device) < 0) {
+            (void)rad_dev_set(prev_dev);
+            device_set_error("selecting rank %d device for kvstream restore failed", r->index);
+            return RAD_E_DEVICE;
+        }
+        if (const int krc = kvstream_fill(r->kv); krc < 0) {
+            (void)rad_dev_set(prev_dev);
+            device_set_error("kvstream maps on rank %d could not be re-initialised after restore: %s",
+                             r->index, rad_strerror(krc));
+            return krc;
+        }
+    }
+    (void)rad_dev_set(prev_dev);
+    stream_prev_.clear();
+    return RAD_OK;
 }
 
 int Engine::unpark_live(std::string* why, int64_t* left) {

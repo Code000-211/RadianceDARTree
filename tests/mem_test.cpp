@@ -1678,6 +1678,47 @@ TEST(a_ring_below_one_decode_step_s_selection_is_raised_to_the_ceiling) {
     }
 }
 
+TEST(kvstream_fill_clears_garbage_maps_and_ctl_after_elastic_reback) {
+    /* On park -> restore, the elastic KV pool is discarded and re-backed with uninitialised pages.
+     * kvstream_fill() must restore every residency/slot entry to -1 and every slot_state and ctl
+     * word (including overflow latch and cumulative counters) to 0. */
+    Fixture f;
+    f.cfg.checkpoint_slots = 0;
+    f.cfg.max_ctx = 65536;
+    f.cfg.max_seqs = 2;
+    f.cfg.vram_kv_mib = 64;
+    f.cfg.kv_resident = 32768;
+    std::vector<KVGroupInfo> groups = hybrid_groups();
+    groups[G_FULL].decl.dtype = RAD_I8;
+    groups[G_FULL].bytes_per_block = 2048;
+    const Program prog = stream_program(groups[G_FULL], 512);
+    CHECK_OK(configure_pools(f.pools, f.cfg));
+    CHECK_OK(f.kv.plan_groups(groups, f.cfg));
+    CHECK_OK(kvstream_cap_probe(f.kv, f.cfg, prog, 65536));
+    CHECK_OK(f.kv.alloc_stream(rad_malloc_allocator(), f.pools.kv()));
+    CHECK_OK(f.kv.carve(f.pools.kv()));
+
+    const KVGroupPlan* p = f.kv.plan(G_FULL);
+    const KVStreamStore::Map* m = f.kv.stream_map(G_FULL);
+    CHECK(p && p->streamed() && m && m->res && m->slot_block && m->slot_state && m->ctl);
+    const int64_t layers = p->n_layers > 0 ? p->n_layers : 1;
+
+    /* Poison every map and ctl word with non-zero garbage (simulating uninitialised VRAM). */
+    std::memset(m->res,        0x5a, (size_t)(layers * p->n_blocks * (int64_t)sizeof(int32_t)));
+    std::memset(m->slot_block, 0x3c, (size_t)(layers * m->slots    * (int64_t)sizeof(int32_t)));
+    std::memset(m->slot_state, 0x7e, (size_t)(layers * m->slots * 2 * (int64_t)sizeof(int32_t)));
+    std::memset(m->ctl,        0x42, 16 * sizeof(int32_t));
+
+    CHECK_OK(kvstream_fill(f.kv));
+
+    for (int64_t i = 0; i < layers * p->n_blocks; ++i) CHECK_EQ(m->res[i], -1);
+    for (int64_t i = 0; i < layers * m->slots;    ++i) CHECK_EQ(m->slot_block[i], -1);
+    for (int64_t i = 0; i < layers * m->slots * 2; ++i) CHECK_EQ(m->slot_state[i], 0);
+    for (int i = 0; i < 16; ++i) CHECK_EQ(m->ctl[i], 0);
+
+    f.kv.free_stream(rad_malloc_allocator());
+}
+
 TEST(a_model_whose_architecture_declares_no_streamed_ops_ignores_the_flag) {
     /* An architecture with no streamed path ignores the flag with one line (docs/KV-STREAMING.md
      * §4.5): without the resolve the attention would read block ids past the ring, and without the

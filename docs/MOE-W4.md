@@ -9,9 +9,9 @@ fits VRAM plus a few GiB of pinned host.
 
 ## What is served
 
-Qwen3.8-Flash-Next is served as `w4nl64-i8lm.rad`, built by
-`data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe` with `CALIB=<dir>` naming the calibration Grams (see
-"Calibration"):
+The `w4nl64-i8lm.rad` profile (built by `data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe` with
+`CALIB=<dir>` naming the calibration Grams; see "Calibration"; superseded for the default release
+by IQR-V4 in [`docs/IQR.md`](IQR.md)) serves:
 
 - routed experts at `w4nl64a8h`: the w4nl codebook, an E4M3 scale per row and group of 64, GPTQ
   and three sweeps of coordinate descent;
@@ -92,7 +92,7 @@ The encodings are **not interchangeable**:
 | `affine:codes=u4[1x1],scale=fp8_e4m3[1x64],scale.1=f32[*x*],table=f32{1x16}/fwht128` | `w4nl64a8h` | the codebook with an E4M3 scale per row and group of **64**, under one fixed f32 (below); the same bytes |
 | `affine:codes=u4[1x1],scale=fp8_e4m3[1x32],scale.1=f32[*x*],table=f32{1x16}/fwht128` | `w4nl32a8h` | the same at a group of **32**, +0.125 bits per weight |
 | `affine:codes=u5[1x1],scale=fp8_e4m3[1x64],scale.1=f32[*x*],table=f32{1x32}/fwht128` | `w5nl64a8h` | `w4nl64a8h` with **five-bit** codes into the 32-level `w5nl` codebook (below), +1 bit per weight |
-| `affine:codes=u6[1x1],scale=fp8_e4m3[1x64],scale.1=f32[*x*],table=f32{1x64}/fwht128` | `w6nl64a8h` | `w4nl64a8h` with **six-bit** codes into the 64-level `w6nl` codebook ([MOE-W6.md](MOE-W6.md)), +2 bits per weight |
+| `affine:codes=u6[1x1],scale=fp8_e4m3[1x64],scale.1=f32[*x*],table=f32{1x64}/fwht128` | `w6nl64a8h` | `w4nl64a8h` with **six-bit** codes into the 64-level `w6nl` codebook ([below](#six-bit-candidate-w6nl64a8h)), +2 bits per weight |
 
 The first two differ only in the transform. The plugin reads the first expert's encoding
 (`rad_weight_encoding`) and declares the matching kernels; a kernel that does not read an encoding
@@ -390,7 +390,16 @@ mistyped directory is a message, not a silent quality loss.
   single-call oracle.
 
 **End-to-end quality against the bf16 model** is the engine's KL mode
-([TOOLS.md](TOOLS.md#the-kl-mode)): the full-vocabulary KL at every position of a fixed corpus, its
+([`docs/TOOLS.md`](TOOLS.md)): the full-vocabulary KL at every position of a fixed corpus, its
 mean and tail percentiles, and the top-1 agreement. It needs the **full 48-layer container**: the
 4-layer bring-up slice cannot resolve a difference this small (its residual probe reads the same to
 within 1% for fp8, `w4a8`, `w4a8h` and GPTQ alike).
+
+## Six-bit candidate: `w6nl64a8h`
+
+`w6nl64a8h` extends the scalar codebook to 6 bits (64 E4M3-exact symmetric entries, bit 5 = sign,
+bits 0–4 = magnitude, `fp8_e4m3` scales per group of 64 under fixed upper scale `2^-13`, `fwht128`
+transform) for routed experts' down projection (`data/recipes/qwen4exp-u4-w6nl-bf16ple.recipe`,
+fitted via `tools/fit_w6nl.py`). Codes are packed LSB-first (`6*K/8` bytes/row) and rearranged by
+`libr4d` into permuted low nibbles plus two bit planes. Synthetic kernel timing is available via
+`r4d_selftest libr4d.so --perfw6nl M [iters] [experts] [top_k]`.

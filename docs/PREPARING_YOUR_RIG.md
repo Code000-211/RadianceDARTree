@@ -182,7 +182,7 @@ Set these in `.env`:
 | `RADIANCE_UID`, `RADIANCE_GID` | `id -u`, `id -g` |
 | `RENDER_GID`, `VIDEO_GID` | `getent group render \| cut -d: -f3`, the same for `video` |
 
-`tp2.yaml` serves eleven models from one container, each under its entry's name in the `models:`
+`tp2.yaml` serves ten models from one container, each under its entry's name in the `models:`
 block of `tp2.radiance.yaml` beside it. With only Flash-Next's container downloaded, delete every entry there but
 `flashnext` (the request below names no model, which a file of one model answers with that one).
 

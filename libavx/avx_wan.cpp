@@ -1,4 +1,4 @@
-/* avx_wan.cpp -- Wan 2.2 TI2V's ops (docs/WAN.md): the UMT5 text encoder's attention and gelu, the
+/* avx_wan.cpp -- Wan 2.2 TI2V's ops (docs/ARCHITECTURES.md): the UMT5 text encoder's attention and gelu, the
  * diffusion transformer's timestep embedding, rotary table and rotation, modulated norm and gated
  * residual, its patch unfold and UniPC sampler step, and the VAE decoder's frame offsets, causal
  * history and temporal shuffle.

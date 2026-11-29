@@ -84,7 +84,7 @@ reported beside the token comparison, since it is not a correctness difference.
 4. A correctness window: repeat and oracle for chosen ops over a step window rather than the whole
    process, with ops that have no `libref` line reported as NOT CHECKED.
 
-Steps 1b to 4 are listed under `not_measured` in every report, so a number that is absent says so
-in the artifact itself and never reads as a zero. The mode is host-buildable and its arithmetic is
-tested on the host; the numbers it writes on a card are the measurement, and belong with the
-hardware they came from.
+Steps 1b, 3 and 4 (plus HTTP/client overhead) are listed under `not_measured` in every report, so
+a number that is absent says so in the artifact itself and never reads as a zero. The mode is
+host-buildable and its arithmetic is tested on the host; the numbers it writes on a card are the
+measurement, and belong with the hardware they came from.

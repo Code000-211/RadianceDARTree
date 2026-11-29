@@ -6,8 +6,10 @@ the architecture and the kernels. Python appears only in a few offline helpers
 
 Device code belongs to plugins, not to the core. `RAD_WITH_HIP` is `ON | OFF | AUTO`, and a
 host-only build with no device kernels is a supported configuration that exercises everything
-except the device kernels. Three kernel libraries are in the tree and only one is HIP: `libr4d` for
-AMD RDNA4, `libavx` in hand-written x86 SIMD, and `libref` in plain C++.
+except the device kernels. Five core kernel libraries are in the tree — three HIP (`libr4d` for
+AMD RDNA4, `libhalo` for RDNA 3/3.5 WMMA, and `libr3d` for RDNA3), `libavx` in hand-written x86
+SIMD, and `libref` in plain C++ — alongside specialized kernel plugins under `plugin/` (`exl3i`,
+`glm`, `spechub`, `lora_plain`).
 
 ## Why
 
@@ -35,18 +37,20 @@ option was to patch the source. Here each has a designed extension point.
 ## Scope
 
 **In:** continuous batching, paged KV, prefix caching, tensor parallelism, speculative decoding,
-hybrid KV (full, sliding-window and linear-attention state in one model), weight placement across
-VRAM, RAM and SSD with runtime re-placement, a server for OpenAI, Anthropic and llama-server
-clients, embeddings, image generation, a quantiser, and PEFT LoRA adapters served beside the base
-model and picked per request (`docs/GUIDE.md` §4.9.1).
+hybrid KV (full, sliding-window, ring and linear-attention state in one model), weight placement
+across VRAM, RAM and SSD with runtime re-placement, a server for OpenAI, Anthropic and llama-server
+clients, embeddings and reranking, image, video, speech, music and 3D shape generation, ASR and
+realtime transcription, a quantiser, control vectors, and PEFT LoRA adapters served beside the base
+model and picked per request (`docs/GUIDE.md`).
 
-**Multimodal (§11).** Pictures and video on the Qwen and Gemma 4 plugins, pictures on LFM2-VL,
-and pictures, video and audio as EmbeddingGemma 2 input. The encoder is declared by the language
-model's own architecture plugin, its output travels in the step batch, and a picture is a
-prefix-cache hit by content.
+**Multimodal (§11).** Pictures, video and audio across ten processor families (`core/mm/processor.h`),
+including Qwen-VL, Gemma 4, LFM2-VL, GLM-5.3, Pixtral, Muse Glimmer, Inkling 2, DeepSeek-V4.1,
+Unlimited-OCR and EmbeddingGemma 2. The encoder is declared by the language model's own architecture
+plugin, its output travels in the step batch, and a picture is a prefix-cache hit by content.
 
-**Large MoE models.** Heat-driven expert placement (§5.4) and the 4-bit expert formats
-(`docs/MOE-W4.md`) serve Qwen3.8-Flash-Next. DeepSeek-V4-Flash is not ported.
+**Large MoE models.** Heat-driven expert placement (§5.4) and the low-bit expert formats
+(`docs/MOE-W4.md`, `docs/IQR.md`) serve Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash (`deepseek41`),
+GLM-5.3-Flash (`glm5next`) and ERNIE-5.5-Flash (`ernie55`).
 
 **Out:** training, pipeline parallelism, CUDA, disaggregated prefill. None is designed out and
 none is designed for.
@@ -54,8 +58,9 @@ none is designed for.
 **Hardware.** Everything above the device layer learns the machine at run time (architecture,
 compute units, wave width, LDS, VRAM). Everything that must be written per card is a kernel
 library, a plugin selected per op against declared constraints (§2.1). The shipped device
-library, `libr4d`, covers AMD RDNA4 (`gfx12xx`), the hardware the engine is measured on. A card no
-installed library covers is refused at startup with the unserved ops named (§17).
+libraries cover AMD RDNA4 (`libr4d`: `gfx12xx`), RDNA 3/3.5 (`libhalo` and `libr3d`: `gfx11xx`),
+and RDNA4 EXL3-V3 linears (`plugin/exl3i`). A card no installed library covers is refused at
+startup with the unserved ops named (§17).
 
 ---
 
@@ -91,12 +96,16 @@ Three kinds, loaded from `$RADIANCE_HOME`: kernels (§2.1), architectures (§2.4
 (§4.5). All are C ABI only: C++ across an `.so` boundary invites mismatches that surface as
 corruption far from their cause, and this boundary is where users substitute their own builds.
 
-Every plugin exports a version symbol and is refused on mismatch:
+Every plugin exports version, layout-fingerprint and metadata symbols and is refused on mismatch:
 
 ```c
 uint32_t rad_plugin_abi_version(void);   /* must equal RAD_ABI_VERSION */
+uint64_t rad_plugin_abi_layout(void);    /* structural layout fingerprint (abi/rad_abi_layout.h) */
 const RadPluginInfo* rad_plugin_info(void);
 ```
+
+Kernel plugins may also export `rad_plugin_open` and `rad_plugin_close` to decline unsupported
+devices at load.
 
 ### 2.1 Kernel plugins
 
@@ -151,6 +160,7 @@ struct RadKernelInfo {
     RadShapeFn     opd_shape;  /* how to size and fill each operand, for a tool calling it cold */
     RadUnrelayoutFn unrelayout;/* the inverse, so a stored weight can be read back */
     RadFuseFn      replaces;   /* the chain of conventional ops this kernel does in one launch */
+    uint64_t       capabilities; /* RAD_KERNEL_CAP_* feature flags (dynamic prefill split, cvec) */
 };
 ```
 
@@ -214,6 +224,8 @@ struct RadArgs {
     void*            instance;         /* whatever init() returned for this resolved instance */
     int              rank;             /* tensor-parallel rank and world size, for collectives */
     int              world_size;
+    int32_t          kv_used_max_h;    /* max active KV length in the step batch */
+    int32_t          wgp_count;        /* target device WGP count for occupancy sizing */
 };
 ```
 
@@ -355,16 +367,19 @@ void rad_arch_step(RadCtx* c, const RadBatch* batch);
 draft depth: `RadArchProbe{draft_depth, draft_depth_fixed}` resolves `num-speculative-tokens:
 auto` (§10) before declare, because `RadBuildCtx::max_spec` sizes buffers, bands kernels and sets
 the scheduler's window; otherwise the core would read the drafter's configuration keys itself. The
-probe also reports sizing-declare support (`shape_probe_ok`, §3.1), the encoder's merge, the audio
-encoder's longest clip and an image generator's pass sizes. Without the export every answer is
-zero, so `auto` resolves to 0.
+probe also reports sizing-declare support (`shape_probe_ok`, §3.1), encoder geometry, audio/video/
+image/shape generator sizing, and capability flags (`kv_fp8_ok`, `kv_stream_ok`,
+`control_vector_ok`, `state_f16_ok`, `tree_pays`, `chain_pays`, `ckpt_snap_ok`, `tp_attn_rows_ok`).
+Without the export every answer is zero, so `auto` resolves to 0. Architecture plugins may also
+supply optional hooks for audio/video/text preparation, multi-instance serving, and custom pass
+keys (`abi/rad_abi.h`).
 
 `RadBuildCtx` carries `rank` and `world_size` (declare runs per rank with dimensions already
 divided, §9); the deployment's bounds `max_tok`, `max_seqs`, `max_ctx`, `max_spec`,
 `max_enc_patches` and `max_audio_frames`, so buffers are sized for the worst step; the
-tensor-parallel wire choice `tp_wire_lossy` and its `tp_wire_min_bytes` cutover (§9); `kv_dtype`;
-`shape_probe` (§3.1); and `is_draft` / `scope`, which say whether this builder scope is the
-model, a drafter or an encoder.
+tensor-parallel wire choice `tp_wire_lossy` and its `tp_wire_min_bytes` cutover (§9); `kv_dtype`
+(`RAD_BF16`, `RAD_I8`, `RAD_F8E4M3`, `RAD_I4R`, `RAD_I6R`); `shape_probe` (§3.1); and
+`is_draft` / `scope`, which say whether this builder scope is the model, a drafter or an encoder.
 
 ---
 
@@ -490,8 +505,8 @@ The container stores encodings only, in one canonical arrangement, and the kerne
 rearranges them at load (§4.3). A library may change every layout without touching a container;
 only a change in the numbers requires converting again. The kernel-specific part is small: in a
 Qwen3.8-Flash-Next container with int4 experts, 94% of the bytes (the experts and the fp8 n-gram
-table) are canonical as stored and about 3 GiB are kernel-permuted, while 82% of Qwen3.8-27B-FP8's
-bytes are fp8 the checkpoint holds row-major and its kernels read fragment-ordered.
+table) are canonical as stored and about 3 GiB are kernel-permuted, while most of an IQ8R dense
+trunk's bytes are row-major int8 codes that device kernels rearrange into fragment order at load.
 
 **An encoding is data, not an enum value** (`abi/rad_encoding.h`), so a quantiser can define one
 without a core change:
@@ -521,7 +536,8 @@ codebook, a lattice grid or a transform's parameters, carried whole by every sli
 narrower than a byte or not a power of two wide are a bit stream along the row, lowest bits first,
 each row starting on a byte. The dtypes are f32, bf16, f16, fp8 e4m3 and e5m2, fp6 e2m3 and e3m2,
 fp4 e2m1, e8m0, signed and unsigned integers of every width from one bit to eight plus 16 and 32,
-and 9- to 12-bit unsigned for lattice indices.
+9- to 12-bit unsigned for lattice indices, and rotated int4/int6 KV cache-row dtypes (`RAD_I4R`,
+`RAD_I6R`).
 
 `plain` is a single `codes` plane whose value is the code. `affine` is the scheme the core decodes,
 and it covers every format in common use:
@@ -636,7 +652,7 @@ of several planes. So one declaration serves a bf16 head with the bf16 GEMM and 
 the int8 one.
 
 Relayout is host code on a thread pool behind the load sweep, and must keep pace with the disk
-(Qwen3.8-27B-FP8 rearranges about 24 GiB of its 29 at every load). The sweep only reads, with
+(a 27B IQ8R container rearranges ~24 GiB of its 29 GiB at every load). The sweep only reads, with
 `O_DIRECT` into a ring of pinned windows; the pool makes the host copies out of the windows and the
 relayouts, in memory reused from weight to weight.
 
@@ -648,8 +664,8 @@ says so by name. The n-gram table, the weight these tiers exist for, has the ide
 is a source like a container: the name map (§2.4) resolves each declared weight to checkpoint
 tensors, concatenations and expert slices included, the reader states their encodings, and the
 same path runs. Trivial means read as stored (the plugin then accepts or refuses the encoding as it
-would a container's: block FP8 and MXFP4 trunk weights are refused, `linear_retired` in
-`arch/common/rad_linear.h`):
+would a container's: block FP8, MXFP4 trunk weights, M2XFP4 and ParoQuant are refused,
+`linear_retired` in `arch/common/rad_linear.h`):
 
 - `bf16`, `f16` and `f32`, and the exact widenings between them (a bf16 norm the plugin reads as
   f32);
@@ -763,6 +779,7 @@ Each algorithm pairs with any grid it makes sense for, and a recipe names all th
 |---|---|---|---|
 | `rtn` | round to nearest; `rule` absmax, mx, fixed or search | every one below | the grid |
 | `gptq` | error feedback against H; `act_order=1`; `cd=N` sweeps of coordinate descent after it | every one | the grid, `perm` under act order |
+| `gptqsim` | runs `gptq` on any grid, stores the decoded values as plain `bf16` for W16A16 measurement | every one | `plain` (`bf16`) |
 | `awq` | per-column activation scales searched against H, then a per-block clip | every untransformed one | the grid and a last scale level `[* x 1]` |
 | `autoround` | sign-gradient descent on rounding offsets and block ranges against H | integer codes, row blocks, one level | the grid |
 | `paroquant` | Givens pair rotations and channel scales fitted against H, then AutoRound | every untransformed one | the grid and a `givens` transform |
@@ -1037,9 +1054,9 @@ a kernel change needs no core edit.
 
 Hybrid models are the normal case: Qwen3.5-27B has 48 linear-attention and 16 full-attention
 layers, and Gemma 4 interleaves sliding-window and global layers. Each state kind is a **KV group**
-(`RAD_KV_FULL`, `RAD_KV_WINDOW`, `RAD_KV_LINEAR`, `RAD_KV_CONV`) with its own block geometry, pool
-and slot mapping in the step batch, so there is no common page size to pad layer bundles to (the
-padding vLLM's KV-group-sizing patch in the table at the top works around).
+(`RAD_KV_FULL`, `RAD_KV_WINDOW`, `RAD_KV_RING`, `RAD_KV_LINEAR`, `RAD_KV_CONV`) with its own block
+geometry, pool and slot mapping in the step batch, so there is no common page size to pad layer
+bundles to (the padding vLLM's KV-group-sizing patch in the table at the top works around).
 
 Linear-attention state (GDN recurrent state, conv state) is per-sequence and fixed-size rather
 than per-token, but it is a KV group too, allocated, mapped and freed by the same manager, so one
@@ -1329,16 +1346,19 @@ of a linear-attention kernel pair's schema (`docs/OPS.md`).
 ## 11. Multimodal
 
 **Coverage.** Pictures and video on every Qwen container that carries the vision tower
-(Qwen3.8-27B in bf16 and fp8, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next) and on Gemma 4 31B
-(`gemma4_bf16`); pictures on LFM2-VL and GLM-5.3-Flash; pictures, video and audio as EmbeddingGemma
-2 input. Media
+(Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Qwen3-VL) and on Gemma 4 (`gemma4_bf16`,
+`gemma4_exl3`); pictures on LFM2-VL, GLM-5.3-Flash, Muse Glimmer, Inkling 2, DeepSeek-V4.1,
+Unlimited-OCR and Nemotron-3.5-Embed; pictures, video and audio as EmbeddingGemma 2 input; audio
+on Qwen3-ASR and Gemma 4 E2B/E4B. Media
 arrive as `image_url` / `video_url` chat parts (`input_image` / `input_video` in the Responses
 API) and audio as `input_audio` / `audio_url`, as `data:` URLs only: fetching a caller's URL would
 make the server an SSRF proxy.
 
 **The processor is `core/mm/`.** One decoder (libavformat/libavcodec) reads every image and video
 format from a memory buffer, with an empty protocol whitelist, and converts at the frame's own
-colour matrix and range. The family comes from the container (`core/mm/processor.h`):
+colour matrix and range. The family comes from the container (`core/mm/processor.h` defines ten
+families: `QwenVL`, `Gemma4`, `Lfm2`, `UnlimitedOcr`, `Glm5Next`, `Pixtral`, `Radio`,
+`MuseGlimmer`, `Inkling2` and `DeepSeek41`):
 
 - **Qwen-VL.** `smart_resize` fits a picture to multiples of patch x merge within its pixel band,
   resampled with PIL's antialiased bicubic; patches are normalised, in merge-block order, a picture
@@ -1408,7 +1428,7 @@ commit, the split and the reason for every row:
 |---|---|---|
 | Jinja engine | `common/jinja/` | lifted, 5.0k |
 | template capability probe | `common/jinja/caps.cpp` | lifted, 0.5k |
-| reply format analysis | `chat.cpp`, `chat-auto-parser*.cpp`, `chat-diff-analyzer.cpp` | lifted, most of the patch series; the markers only |
+| reply format analysis | `chat.cpp`, `chat-auto-parser*.cpp`, `chat-diff-analyzer.cpp` | lifted and maintained in place under `vendor/`; the markers only |
 | reply parsing | `chat-peg-parser.cpp`, `peg-parser.cpp` | rewritten → `core/text/chatparse.{h,cpp}`, one streaming pass |
 | JSON-schema → grammar | `json-schema-to-grammar.cpp` | lifted, 1.2k |
 | unicode and regex splitting | `common/unicode.cpp`, `src/unicode*` | lifted |
@@ -1528,11 +1548,14 @@ states.
 
 ## 14. Server
 
-OpenAI's API: `/v1/chat/completions` (streaming and not), `/v1/completions`, `/v1/models` and
-`/v1/models/:id`, `/v1/embeddings`, `/v1/images/generations` and `/v1/images/edits`, with tool
-calls in and out and logprobs. `/v1/systemone` serves the decisions of LiquidAI's d1 when the
-container declares it. A Prometheus `/metrics` endpoint uses vLLM's metric names, so existing
-dashboards work.
+OpenAI's API: `/v1/chat/completions` (streaming and not, plus `/input_tokens`), `/v1/completions`,
+`/v1/models` and `/v1/models/*id`, `/v1/embeddings`, `/v1/rerank`, `/v1/images/generations` and
+`/v1/images/edits`, `/v1/audio/speech` (plus `/v1/audio/speech/stream` WebSocket),
+`/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and `/v1/videos` (`GET`/`POST`/`DELETE`
+and `/content`), with tool calls in and out and logprobs. `/v1/systemone` (alias `/v1/decisions`)
+serves decision models when the container declares it; `/generate`, `/send` and `/status/:uid`
+serve 3D shape generation (Hunyuan3D-2). A Prometheus `/metrics` endpoint uses vLLM's metric names,
+so existing dashboards work.
 
 Other clients' APIs are translated onto the same chat request rather than served by a second path:
 Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`), OpenAI's `/v1/responses`, and
@@ -1553,8 +1576,11 @@ send beta fields that change what a request means (a `thread` continuation carri
 the conversation), so a field is read, taken because it cannot change the answer here, or refused
 by name (GUIDE §5.11).
 
-The operational set: `/health`, `/ping`, `/load`, `/version`, `/server_info`, `/diagnostics`,
-`/tokenize`, `/detokenize`, `/get_tokenizer_info`, `/reset_prefix_cache`. Methods follow vLLM's:
+The operational and admin set: `/health`, `/ping`, `/load`, `/version`, `/server_info`,
+`/diagnostics`, `/tokenize`, `/detokenize`, `/get_tokenizer_info`, `/reset_prefix_cache`,
+`/v1/loras` (plus `/v1/loras/validate`, `/v1/load_lora_adapter`, `/v1/unload_lora_adapter`),
+`/admin/max-in-flight`, `/admin/control-vector[s]`, `DELETE /sessions[/:label]`, and fleet routes
+`/admin/fleet`, `/admin/reload` and `/admin/models/:name/:action`. Methods follow vLLM's:
 `/tokenize` and `/detokenize` are POST (their input is a body), `/reset_prefix_cache` is POST (it
 changes state), and `/ping` takes GET and POST because load balancers differ. `/server_info`
 answers from the one route table.
@@ -1712,27 +1738,33 @@ pins it (§19.7). Under `prefix-resume: exact` a prefix hit is held to the cold 
 
 ```
 radiance/
-  core/            engine, scheduler, placement, sampler, server
+  core/            engine, scheduler, placement, sampler, server, fleet
   abi/             the C ABI -- the only thing plugins compile against
   arch/            architecture plugins, one directory each
   libr4d/          the RDNA4 (gfx12xx) kernel library -- ships with the engine
+  libhalo/         the RDNA 3/3.5 (gfx11xx) WMMA kernel library
+  libr3d/          the RDNA3 (gfx11xx) kernel library
   libref/          the conventional vocabulary in plain C++: the oracle, an opt-in last resort
   libavx/          the same vocabulary in x86 SIMD, dispatched by CPU feature: the production host
                    kernels, built on every x86-64 build
   libquant/        the built-in quantisers (§4.5), host C++ and trellis GPTQ on the card, a plugin
                    like any other
-  tools/           rad-convert, rad-kbench, rad-tune, rad-info, rad-schemas, rad-tokcheck,
-                   rad-chatparse, rad-gbnf-check
+  plugin/          first-party optional/specialized plugins (exl3i, exl3quant, *_exl3, glm,
+                   spechub, lora_plain)
+  tools/           rad-convert, rad-sidecar, rad-kbench, rad-tune, rad-info, rad-schemas,
+                   rad-tokcheck, rad-yaml, rad-export, rad-chatparse, rad-gbnf-check
+  dashboard/       React/Vite web UI, embedded into the server binary
+  integrations/    external client integrations (ComfyUI)
   tests/           the suite; runs in full on the host backend
   scripts/         shell harnesses for serving, tracing and profiling a running engine
-  data/            the conversion recipes, and recorded kernel references rad-kbench replays with
-                   no model present
-  docs/            the user guide, the tools reference, the op vocabulary, the plugin contract,
-                   the kernel report
-  deploy/          compose files and the Grafana dashboard
+  data/            the conversion recipes, codebooks, control vectors, and recorded kernel
+                   references rad-kbench replays with no model present
+  docs/            the user guide, the tools reference, the op vocabulary, the plugin contract
+  deploy/          compose files, chat templates and the Grafana dashboard
   docker/          the container image's build files
   cmake/           the find_package config and rad_add_plugin, shared with out-of-tree plugins
-  vendor/          llama.cpp lifts, tracked to an upstream commit, patched not edited
+  vendor/          llama.cpp and cpp-httplib lifts, tracked in vendor/UPSTREAM (chat/jinja
+                   maintained in place; remaining diffs in vendor/patches/)
 ```
 
 CMake, C++20, hipcc for device code. `RAD_WITH_HIP` (`ON | OFF | AUTO`, default `AUTO`) decides

@@ -202,3 +202,11 @@ changes the order the all-reduce sums in, and near-ties flip.
 `tools/pad_tp.py` pads a checkpoint for an engine without an attention world (zero heads appended
 so that 36 / 3 / 18 / 54 divide, at the cost of a second container and of computing zeros), and
 `tools/pad_verify.py` verifies a pad; radiance needs neither.
+
+## Four-rank PCIe notes (`tp: 4`)
+
+On 4x R9700 (PCIe Gen5 P2P, no NVLink):
+- **`prefill-span: 2`** overlaps half-chunk all-reduces with compute (+5–11% prefill under `all_vram` and `checkpoint-interval: 2048`).
+- **`ar_*_4rank` link-hold release** keeps yielding DMAs (stager copies, expert prefetch) from stalling behind collectives (+3.7% at c8).
+- **`tp-wire: wht6`** (`ti8` two-shot) runs near PCIe Gen5 x16 line rate (~60 GB/s peer push); `tp-wire: exact` is only faster at very small decode steps (≤25 tokens, which it already serves).
+- **`checkpoint-interval: 4096`** with an 8192-token budget trades ~2–4% prefill for +2–3% decode throughput at c8.
