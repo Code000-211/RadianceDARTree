@@ -116,6 +116,10 @@ struct FleetConfig {
     /* scheduler: */
     int64_t load_timeout_ms  = 120000;
     int64_t drain_timeout_ms = 30000;
+    /* While another model waits for room, a busy resident model keeps its cards and host memory
+     * until it has no open or queued requests, bounded by this duration into the waiting model's
+     * wait (after which eviction drains it via drain-timeout). 0: the quantum alone (default). */
+    int64_t swap_hold_ms     = 0;
     int64_t keepalive_ms     = 10000;
     /* A device that has advanced nothing for this long ends the process, so a restart policy can
      * bring the server back (dev_stuck_exit_ms); 0 never. */

@@ -1479,11 +1479,11 @@ static const RadOpSchema kSchemas[] = {
   "The write half: h[s] += inj[s] * y, for each of the hc streams of h. In place, and `h` is the "
   "UNNORMED stream the paired hc_read was handed -- the normalisation never enters the residual." },
 { "hc_project", ARR(pHcProject), ARR(oHcProject),
-  "The control vector's projection (llama.cpp's `--cvec-mode project`): for each of the hc "
-  "streams of a row whose `on` flag is 1, h[s] -= scale * (h[s] . v) * v, with v that layer's unit "
-  "direction and scale the norm the file stored. The dot is per stream, not on the stream mean. A "
-  "row whose flag is 0 is not read and not written, so an unprojected request is byte-identical to "
-  "a deployment with no vector loaded." },
+  "Control vector (hc >= 1): h[s] -= scale * (h[s] . v) * v for positive `on`, or "
+  "h[s] += scale * v for negative `on`, over each of the hc streams. A row whose flag is 0 is "
+  "not read and not written, so an unprojected request is byte-identical to a deployment with no "
+  "vector loaded. Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` reads "
+  "`v + (-sw - 1)` (-1 is `v` itself), contiguous f32." },
 { "mtp_enter", ARR(pMtpEnter), ARR(oMtpEnter),
   "The MTP head's entry for a wide residual stream: x[k*n+i] = fc_h[i] . grouped_norm(h)[k] "
   "+ fc_e[i] . norm(e), for each of the hc sub-streams k. `ngroup` == hc is one rsqrt per "
@@ -2727,6 +2727,16 @@ static int ref_check_dtypes(const char* op, const RadArgs* a) {
 #define SIMPLE(nm, opname, fam, what, dts, fn)                                                   \
     ROW(nm, opname, fam, what, dts, nullptr, 0, nullptr, nullptr, fn, nullptr)
 
+/* SIMPLE with RadKernelInfo::capabilities set. */
+#define SIMPLE_CAPS(nm, opname, fam, what, dts, fn, caps)                                        \
+    { nm, opname, fam, what, SHAPE_ANY, dts, RAD_DOMAIN_HOST, 0,                                 \
+      nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr,                                         \
+      [](const RadArgs* a, RadStream s) -> int {                                                 \
+          const int rc = ref_check_dtypes(opname, a);                                            \
+          return rc < 0 ? rc : fn(a, s);                                                         \
+      },                                                                                         \
+      nullptr, nullptr, nullptr, fn##_shape, nullptr, nullptr, caps }
+
 /* A grouped GEMM row with the codebook experts' layout hooks (ref_moe.cpp). */
 #define ROW_CB(nm, opname, fam, what, dts, fn)                                                   \
     { nm, opname, fam, what, SHAPE_ANY, dts, RAD_DOMAIN_HOST, 0,                                 \
@@ -2883,9 +2893,10 @@ ROWL("ref_mtp_enter", "mtp_enter", "norm",
      ref_check_dtypes, ref_mtp_enter, ref::ref_layout_mtp),
 SIMPLE("ref_hc_write", "hc_write", "norm", "gated residual write: h[s] += inj[s] * y",
        DT_FLOAT, ref_hc_write),
-SIMPLE("ref_hc_project", "hc_project", "norm",
-       "control vector: h[s] -= scale * (h[s] . v) * v where the row's flag is on",
-       DT_FLOAT, ref_hc_project),
+SIMPLE_CAPS("ref_hc_project", "hc_project", "norm",
+            "control vector: project (on > 0) or add (on < 0) over hc streams",
+            DT_FLOAT, ref_hc_project,
+            RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
 SIMPLE("ref_layernorm", "layernorm", "norm", "layer norm with gain and bias", DT_FLOAT,
        ref_layernorm),
 SIMPLE("ref_grid_embed", "grid_embed", "elem",

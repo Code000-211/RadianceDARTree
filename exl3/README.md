@@ -7,7 +7,7 @@ radiance-exl3 (Apache-2.0, `LICENSE` and `NOTICE` here), imported from
 
 | Directory | What it is |
 |---|---|
-| `kernels/exl3r4d` | gfx1201 kernel library: `moe_exl3_gate_up`, `moe_exl3_down` and the ops in `docs/OPS-exl3.md` |
+| `kernels/exl3r4d` | gfx12 kernel library (gfx1201, gfx1200 or gfx12-generic): `moe_exl3_gate_up`, `moe_exl3_down` and the ops in `docs/OPS-exl3.md` |
 | `kernels/exl3ref` | host reference library for the same ops (a reference: ranked last) |
 | `quantizers/exl3` | the `exl3` quantiser, which imports packed EXL3 planes into a `.rad` |
 | `common/` | the canonical EXL3 decode and plane layout, and their tests |
@@ -27,5 +27,5 @@ stay at their defaults.
 
 `ctest -L host` runs the host tests (the Python ones need `python3` with `numpy`). The device rows run
 through the same harness and NumPy transcription (`exl3r4d_cases`, `exl3r4d_band_tops`, label `gpu`,
-on a gfx1201 card). `exl3_schemas_agree` checks the exl3 libraries' schemas, ABI and layout
+on a gfx12 card). `exl3_schemas_agree` checks the exl3 libraries' schemas, ABI and layout
 fingerprint against the tree's kernel libraries with `rad-schemas`.

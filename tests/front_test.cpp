@@ -104,6 +104,101 @@ TEST(guarded_routes_are_the_local_operator_ones) {
     q.path = "/sessions/a/b";                              CHECK(!f.guarded_route(q));
 }
 
+TEST(slot_changes_do_not_bring_a_model_back_but_an_upload_does) {
+    Front f(TransportOptions{}, 0);
+    f.add("test-model", {}, 20, false);
+    int asked = 0;
+    f.set_demand([&](const std::string&) { ++asked; });
+    const auto send = [&f](const char* method, const std::string& path) {
+        HttpRequest q;
+        q.method = method;
+        q.path = path;
+        q.query["model"] = "test-model";
+        q.body = R"({"strength":1})";
+        q.headers["Content-Type"] = "application/json";
+        return f.forward(std::move(q));
+    };
+    for (const auto& [method, path] : { std::pair<const char*, const char*>
+             { "GET", "/admin/control-vectors" },
+             { "POST", "/admin/control-vectors/b" },
+             { "DELETE", "/admin/control-vectors/b" },
+             { "DELETE", "//admin/control-vectors/b/" } }) {
+        const HttpResponse r = send(method, path);
+        CHECK_EQ(r.status, 409);
+        CHECK(r.body.find("model_not_open") != std::string::npos);
+    }
+    CHECK(send("DELETE", "/admin/control-vectors/b").body.find("an upload does") !=
+          std::string::npos);
+    CHECK_EQ(asked, 0);
+    HttpRequest q;
+    q.method = "POST";
+    q.path = "/admin/control-vectors";
+    CHECK(f.guarded_route(q));
+    CHECK(!Front::dashboard_read(q));
+    CHECK_EQ(send("POST", "/admin/control-vectors").status, 503);
+    CHECK(asked > 0);
+}
+
+/* A model that is not open refuses a request before loading for it. Without slots a string
+ * `control_vector` is one of those refusals, as it always was; with them the name is the loaded
+ * server's to judge. */
+TEST(a_slot_name_wakes_only_a_model_configured_with_slots) {
+    for (const bool slots : { false, true }) {
+        Front f(TransportOptions{}, 0);
+        f.add("test-model", {}, 20, false, slots);
+        int asked = 0;
+        f.set_demand([&](const std::string&) { ++asked; });
+        const auto send = [&f](const char* value) {
+            HttpRequest q;
+            q.method = "POST";
+            q.path = "/v1/chat/completions";
+            q.body = std::string(R"({"model":"test-model","messages":[],"control_vector":)") +
+                     value + "}";
+            q.headers["Content-Type"] = "application/json";
+            return f.forward(std::move(q)).status;
+        };
+        CHECK_EQ(send("7"), 400);
+        CHECK_EQ(asked, 0);
+        CHECK_EQ(send("\"b\""), slots ? 503 : 400);
+        CHECK_EQ(asked > 0, slots);
+        f.update("test-model", {}, 20, false, !slots);
+        CHECK_EQ(send("\"b\""), slots ? 400 : 503);
+    }
+}
+
+/* An open model's server answers its own slot routes, the model named by the query. */
+TEST(slot_routes_reach_the_named_models_server) {
+    FakeCvecSlots cv;
+    Fixture model(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { cv.wire(d); } });
+    Front f(TransportOptions{}, 0);
+    f.add("test-model", {}, 100, false);
+    f.attach("test-model", {}, model.srv.get());
+    HttpRequest q;
+    q.method = "POST";
+    q.path = "/admin/control-vectors";
+    q.query = { { "model", "test-model" }, { "name", "x" }, { "first", "1" }, { "last", "3" } };
+    q.headers["Content-Type"] = "application/octet-stream";
+    q.body = "GGUF";
+    CHECK_EQ(f.forward(q).status, 200);
+    CHECK_EQ(cv.called, std::string("upload"));
+    q = HttpRequest{};
+    q.method = "DELETE";
+    q.path = "/admin/control-vectors/b";
+    q.query["model"] = "test-model";
+    CHECK_EQ(f.forward(q).status, 200);
+    CHECK_EQ(cv.called, std::string("remove"));
+    CHECK_EQ(cv.name, std::string("b"));
+    q.method = "GET";
+    q.path = "/admin/control-vectors";
+    CHECK(Front::dashboard_read(q));
+    {
+        const HttpResponse l = f.forward(q);       /* holds its lease while it lives */
+        CHECK_EQ(l.status, 200);
+        CHECK(l.body.find("\"vectors\"") != std::string::npos);
+    }
+    CHECK(f.detach("test-model", 1000));
+}
+
 TEST(a_finished_job_is_answered_by_its_id_with_no_model) {
     Front f(TransportOptions{}, 0);
     const int64_t later = (int64_t)std::time(nullptr) + 100;

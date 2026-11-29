@@ -568,34 +568,189 @@ extern "C" int r3d_row_topk(long x, long idx, long val, long pairs, int M, int N
  *
  * `cand_val` carries logits, not probabilities: each narrowing stage takes its own softmax over the
  * set, so the stages compose in any order.
+ *
+ * ------------------------------ select, gather, sort ------------------------------
+ *
+ * libref's set is the row's k best by (-value, +column), a strict total order, so any method that
+ * ends in that order is the reference's answer bit for bit. The pool pass (row_topk) reaches it
+ * with per-lane register lists of 64: at a 1024-wide candidate set that is ceil(1024/64) = 16
+ * scans of the row, each with five bitonic merges of 64-entry arrays in registers. Measured at
+ * 12 ms a decode step -- the largest single cost in an evaluated decode -- because the work is per
+ * *element* and the arrays spill.
+ *
+ * This kernel splits at the k-th value instead, which is all the candidate set needs:
+ *
+ *   1. A radix select on the monotone key `mono(v)` (an f32's bits mapped to a u32 whose unsigned
+ *      order is the float order), one 8-bit digit at a time from the top. A digit is one scan of
+ *      the row into a 256-bin LDS histogram; the digit holding rank k fixes 8 more bits of the
+ *      threshold and counts the elements above it (`hi`). The select stops as soon as
+ *      `hi + cnt <= k`: then every element at or above the digit is wanted, no tie is cut, and in
+ *      practice that is one or two digits.
+ *   2. Only when the *last* digit still holds more than the set can take -- a row of exact ties
+ *      across the k boundary -- the same select runs on the column, ascending, which is the
+ *      pool's "ties to the lower id".
+ *   3. One gather of the wanted elements into LDS and a bitonic sort by (value, column). The set is
+ *      at most k <= n_cand entries, so it fits the buffer's own width, and the gathered value is
+ *      the row's f32, not a reconstruction from the key (a -0.0 logit stays -0.0).
+ *
+ * A digit scan is a load, an integer compare and a shared-memory atomic: no register arrays, no
+ * merges, and the scan count is a property of the data rather than of the width. The row is
+ * L2-resident after the first scan, so at decode this is tens of microseconds.
+ *
+ * The order's odd corners are transcribed: NaN never enters the set, -0.0 and +0.0 compare equal
+ * and fall to the column, and a -infinity logit is a real candidate that beats a pad. A row whose
+ * first logit is NaN is the reference's seed case and is handled before the select.
  */
-template <int POOL>
-__global__ __launch_bounds__(kThreads) R3D_WAVES(4) void sample_topk_kernel(
+namespace {
+
+/* A decode row is 630 KiB at Ling's vocabulary, and one workgroup reads it once a digit. 512
+ * threads (16 waves, 4 a SIMD) keep that many waves of loads in flight -- four times the in-flight
+ * bytes of the 256-thread shape the other sampler kernels use -- without the register pressure a
+ * 1024-thread block brings. The digit's shared histogram is the other side of the cost, so each
+ * bin is four counters and a lane adds to the one matching its low thread bits, which turns a wave
+ * of equal bins into four banks instead of one. */
+constexpr uint32_t kTopkThr  = 512;
+constexpr uint32_t kHistBins = 256;             /* one radix digit: 8 bits of the key */
+constexpr uint32_t kHistWay  = 4;               /* sub-counters a bin: lane & (kHistWay - 1) */
+
+/* An f32's bits to a u32 whose unsigned order is the float order: the sign flips the ordering, so
+ * negatives are complemented and positives get the top bit. -0.0 folds onto +0.0, because the set's
+ * order compares values first (`av == bv`, then the column) and -0.0 == +0.0. */
+__device__ __forceinline__ uint32_t mono_of(float v) {
+    uint32_t u = __float_as_uint(v);
+    if (u == 0x80000000u) u = 0u;               /* -0.0 reads as +0.0 */
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+/* One digit of a select: count the row's elements whose key matches the `BEFORE` bits fixed in
+ * `prefix`, bucketed by the 8 bits below them. `COL` makes the column the key and restricts the
+ * count to the tied value `vthr`. */
+template <int BEFORE, bool COL, bool VEC>
+__device__ __forceinline__ void radix_digit(const float* __restrict__ lr, uint32_t n,
+                                            uint32_t prefix, uint32_t vthr, uint32_t* hist) {
+    constexpr uint32_t kShift = 32 - BEFORE - 8;
+    auto one = [&](float v, uint32_t c) {
+        if (v != v) return;                      /* a NaN is never in the set */
+        const uint32_t mono = mono_of(v);
+        const uint32_t key = COL ? c : mono;
+        if constexpr (BEFORE > 0) {
+            if ((key >> (32 - BEFORE)) != prefix) return;
+        }
+        if constexpr (COL) {
+            if (mono != vthr) return;
+        }
+        const uint32_t bin = (key >> kShift) & (kHistBins - 1u);
+        atomicAdd(&hist[bin * kHistWay + (threadIdx.x & (kHistWay - 1u))], 1u);
+    };
+    if constexpr (VEC) {
+        const uint32_t nw = n / 4;
+        for (uint32_t w = threadIdx.x; w < nw; w += kTopkThr) {
+            const float4 v = *(const float4*)(lr + (size_t)w * 4);
+            one(v.x, 4 * w + 0);
+            one(v.y, 4 * w + 1);
+            one(v.z, 4 * w + 2);
+            one(v.w, 4 * w + 3);
+        }
+        for (uint32_t c = nw * 4 + threadIdx.x; c < n; c += kTopkThr)
+            one(ldg_f32(lr + c), c);
+    } else {
+        for (uint32_t c = threadIdx.x; c < n; c += kTopkThr) one(ldg_f32(lr + c), c);
+    }
+}
+
+/* The select's shared state: the digit histogram, the key prefix fixed so far, the count strictly
+ * above that prefix's range (`hi`, so rank `k - hi` is wanted inside the range), the count in its
+ * current digit, and the gather's append cursor. */
+struct Sel {
+    uint32_t hist[kHistBins * kHistWay];
+    uint32_t prefix;
+    uint32_t hi;
+    uint32_t cnt;
+    uint32_t fixed;                             /* key bits `prefix` holds */
+    uint32_t vthr;                              /* the tied value, the column phase's filter */
+    uint32_t pos;                               /* the gather's cursor */
+};
+
+/* One digit: histogram it, then walk the bins from the top (values) or the bottom (columns) and
+ * take the bin holding rank `krem = k - hi`, 1-based, among the counted elements. */
+template <int BEFORE, bool COL, bool VEC>
+__device__ __forceinline__ void digit_round(Sel& s, const float* __restrict__ lr, uint32_t n,
+                                            uint32_t k) {
+    for (uint32_t b = threadIdx.x; b < kHistBins * kHistWay; b += kTopkThr) s.hist[b] = 0;
+    __syncthreads();
+    radix_digit<BEFORE, COL, VEC>(lr, n, s.prefix, s.vthr, s.hist);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t krem = k - s.hi;          /* rank wanted within the prefix's range */
+        uint32_t acc = 0, bsel = 0, hi = 0, cnt = 0;
+        auto bin = [&](uint32_t b) {
+            const uint32_t* h = s.hist + b * kHistWay;
+            uint32_t c = h[0] + h[1] + h[2] + h[3];
+            if (!c) return false;
+            bsel = b; hi = acc; cnt = c;
+            if (acc + c >= krem) return true;
+            acc += c;
+            return false;
+        };
+        if constexpr (COL) {
+            for (uint32_t b = 0; b < kHistBins; ++b)
+                if (bin(b)) break;
+        } else {
+            for (int b = (int)kHistBins - 1; b >= 0; --b)
+                if (bin((uint32_t)b)) break;
+        }
+        s.prefix = (s.prefix << 8) | bsel;
+        s.hi += hi;
+        s.cnt = cnt;
+        s.fixed = (uint32_t)BEFORE + 8;
+    }
+    __syncthreads();
+}
+
+/* The four 8-bit digits of one 32-bit key. Stops as soon as everything at or above (below, for the
+ * column phase) the current digit is wanted -- `hi + cnt <= k` -- and leaves that state in `s`.
+ * If the last digit still overflows k, the caller has an exact tie to cut. */
+template <bool COL, bool VEC>
+__device__ __forceinline__ void select_ladder(Sel& s, const float* __restrict__ lr, uint32_t n,
+                                              uint32_t k) {
+    digit_round<0, COL, VEC>(s, lr, n, k);
+    if (s.hi + s.cnt > k) {
+        digit_round<8, COL, VEC>(s, lr, n, k);
+        if (s.hi + s.cnt > k) {
+            digit_round<16, COL, VEC>(s, lr, n, k);
+            if (s.hi + s.cnt > k) digit_round<24, COL, VEC>(s, lr, n, k);
+        }
+    }
+}
+
+}  /* namespace */
+
+__global__ __launch_bounds__(kTopkThr) R3D_WAVES(4) void sample_topk_kernel(
     const float* __restrict__ lg, const RadSampleParams* __restrict__ pr, int32_t* __restrict__ ci,
     float* __restrict__ cv, int32_t* __restrict__ pairs, uint32_t n_vocab, uint32_t n_cand, int vec,
     int32_t vocab_off, uint32_t lg_ld, uint32_t ci_ld, uint32_t cv_ld, uint32_t pairs_ld) {
-    __shared__ float lds_v[kWaves * kPool + kPool];
-    __shared__ uint32_t lds_i[kWaves * kPool + kPool];
-    __shared__ float st[4];
-    __shared__ uint32_t s2[2];
+    __shared__ Sel sel;
+    __shared__ uint64_t gkey[kCandMax];         /* (value descending, column): the set's order */
+    __shared__ float gval[kCandMax];            /* the row's own f32, so -0.0 stays -0.0 */
 
     const uint32_t row = blockIdx.x;
     const uint32_t k = row_k(pr[row], n_cand);
+    const float* __restrict__ lr = lg + (size_t)row * lg_ld;
     int32_t* __restrict__ ir = ci + (size_t)row * ci_ld;
     float* __restrict__ vr = cv + (size_t)row * cv_ld;
     int32_t* __restrict__ pp = pairs ? pairs + (size_t)row * pairs_ld : nullptr;
 
-    /* The whole buffer is written every step, since a stale candidate from the previous step would
-     * be drawn. */
+    /* Every slot of the buffer is written every step, since a stale candidate from the previous
+     * step would be drawn. */
     auto hole = [&](uint32_t r) {
         ir[r] = -1;
         vr[r] = -INFINITY;
         if (pp) { pp[2 * r] = (int32_t)0xffffffffu; pp[2 * r + 1] = (int32_t)0xff800000; }
     };
 
-    const float x0 = ldg_f32(lg + (size_t)row * lg_ld);
+    const float x0 = ldg_f32(lr);
     if (x0 != x0) {                                /* topk_next's seed, as in row_topk */
-        for (uint32_t r = 0; r < n_cand; ++r) {
+        for (uint32_t r = threadIdx.x; r < n_cand; r += kTopkThr) {
             if (r >= k) { hole(r); continue; }
             ir[r] = 0;                              /* cand_idx is local: the NaN logit's column */
             vr[r] = x0;
@@ -603,38 +758,123 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(4) void sample_topk_kernel(
         }
         return;
     }
-
-    float pv = INFINITY;
-    uint32_t pi = 0xffffffffu;
-    uint32_t done = 0;
-    constexpr uint32_t kBlk = kWaves * POOL;
-    while (done < k) {
-        __syncthreads();
-        const uint32_t nout = pool_pass<POOL>(lg, n_vocab, lg_ld, 1, vec, pv, pi, lds_v, lds_i);
-        if (threadIdx.x == 0) {
-            /* As in row_topk: `nout` bounds the copy. */
-            const uint32_t room = (k - done < POOL) ? k - done : (uint32_t)POOL;
-            const uint32_t take = nout < room ? nout : room;
-            uint32_t j = 0;
-            for (; j < take; ++j) {
-                const uint32_t col = lds_i[kBlk + j];
-                if (col == kPadCol) break;
-                const float v = lds_v[kBlk + j];
-                const int32_t id = (int32_t)(col + (uint32_t)vocab_off);
-                ir[done + j] = (int32_t)col;      /* cand_idx is local to this row of logits */
-                vr[done + j] = v;
-                if (pp) { pp[2 * (done + j)] = id; pp[2 * (done + j) + 1] = *(const int32_t*)&v; }
-                pv = v; pi = col;
-            }
-            for (; j < room; ++j) hole(done + j);   /* holes to the end of the window */
-            s2[0] = pi;
-            s2[1] = nout == 0 ? k : done + take;
-            st[1] = pv;
-        }
-        __syncthreads();
-        pv = st[1]; pi = s2[0]; done = s2[1];
+    if (k == 0) {                                  /* a greedy row takes none */
+        for (uint32_t r = threadIdx.x; r < n_cand; r += kTopkThr) hole(r);
+        return;
     }
-    for (uint32_t r = done + threadIdx.x; r < n_cand; r += kThreads) hole(r);
+
+    if (threadIdx.x == 0) { sel.prefix = 0; sel.hi = 0; sel.cnt = 0; sel.vthr = 0; }
+    __syncthreads();
+
+    /* The k-th value's digit prefix. The ladder's own last barrier sits inside the loop's
+     * condition, so the handoff to the registers below takes an unconditional one: every lane must
+     * read the pick's result, or `tie` and the gather's cutoff are not the block's. */
+    if (vec) select_ladder<false, true>(sel, lr, n_vocab, k);
+    else     select_ladder<false, false>(sel, lr, n_vocab, k);
+    __syncthreads();
+    const uint32_t vfixed = sel.fixed, vprefix = sel.prefix;
+    const uint32_t vhi = sel.hi, vcnt = sel.cnt;
+
+    /* The threshold digit holds more than the set can take: the k-th element is an exact tie among
+     * equal values, and the column decides which of them the set keeps. */
+    const bool tie = vhi + vcnt > k;
+    uint32_t cfixed = 32, cprefix = 0;
+    if (tie) {
+        if (threadIdx.x == 0) { sel.vthr = vprefix; sel.prefix = 0; sel.hi = 0; sel.cnt = 0; }
+        __syncthreads();
+        if (vec) select_ladder<true, true>(sel, lr, n_vocab, k - vhi);
+        else     select_ladder<true, false>(sel, lr, n_vocab, k - vhi);
+        __syncthreads();
+        cfixed = sel.fixed;
+        cprefix = sel.prefix;
+    }
+
+    /* The gather: value above the digit, or at it and column at or below the tie's prefix (the
+     * whole digit counts when the column select stopped early). The append order is a race and
+     * does not matter -- the sort below fixes the order and the set is a total order. */
+    if (threadIdx.x == 0) sel.pos = 0;
+    __syncthreads();
+    const uint32_t vshift = 32 - vfixed, cshift = 32 - cfixed;
+    auto taken = [&](uint32_t c, float v) {
+        if (v != v) return false;
+        const uint32_t mono = mono_of(v);
+        return tie ? ((mono > vprefix) || (mono == vprefix && (c >> cshift) <= cprefix))
+                   : ((mono >> vshift) >= vprefix);
+    };
+    /* An element's place in the set: the sort key is (value descending, column ascending), the
+     * value's monotone u32 complemented, so a larger value is a smaller key; the raw f32 rides
+     * along so the plane keeps the row's own bits. */
+    auto push = [&](uint32_t at, uint32_t c, float v) {
+        if (at >= kCandMax) return;
+        gkey[at] = ((uint64_t)(~mono_of(v)) << 32) | c;
+        gval[at] = v;
+    };
+    if (vec) {
+        /* Four neighbours, one atomic: the group counts its members, appends them together and
+         * writes them in column order. Four atomics to the one cursor in a row are slower, and the
+         * wave-atomic pass rewrites back-to-back adds to one address into one, which is not what
+         * this cursor wants. */
+        const uint32_t nw = n_vocab / 4;
+        for (uint32_t w = threadIdx.x; w < nw; w += kTopkThr) {
+            const float4 v4 = *(const float4*)(lr + (size_t)w * 4);
+            const uint32_t c0 = 4 * w;
+            float vv[4] = { v4.x, v4.y, v4.z, v4.w };
+            uint32_t mask = 0;
+#pragma unroll
+            for (uint32_t i = 0; i < 4; ++i) if (taken(c0 + i, vv[i])) mask |= 1u << i;
+            if (!mask) continue;
+            const uint32_t q = atomicAdd(&sel.pos, (uint32_t)__builtin_popcount(mask));
+            uint32_t r = 0;
+#pragma unroll
+            for (uint32_t i = 0; i < 4; ++i) {
+                if (!(mask & (1u << i))) continue;
+                push(q + r++, c0 + i, vv[i]);
+            }
+        }
+        for (uint32_t c = nw * 4 + threadIdx.x; c < n_vocab; c += kTopkThr) {
+            const float v = ldg_f32(lr + c);
+            if (taken(c, v)) push(atomicAdd(&sel.pos, 1u), c, v);
+        }
+    } else {
+        for (uint32_t c = threadIdx.x; c < n_vocab; c += kTopkThr) {
+            const float v = ldg_f32(lr + c);
+            if (taken(c, v)) push(atomicAdd(&sel.pos, 1u), c, v);
+        }
+    }
+    __syncthreads();
+    const uint32_t m = sel.pos < kCandMax ? sel.pos : kCandMax;   /* wanted elements, <= k */
+
+    /* Ascending key is (value descending, column ascending) and a pad of all ones sorts past every
+     * real key, so the sort of the next power of two at or above m leaves the set first. */
+    uint32_t n = 2;
+    while (n < m) n <<= 1;
+    for (uint32_t i = m + threadIdx.x; i < n; i += kTopkThr) gkey[i] = ~(uint64_t)0;
+    __syncthreads();
+    for (uint32_t sz = 2; sz <= n; sz <<= 1) {
+        for (uint32_t st = sz >> 1; st > 0; st >>= 1) {
+            for (uint32_t i = threadIdx.x; i < n; i += kTopkThr) {
+                const uint32_t j = i ^ st;
+                if (j <= i) continue;
+                if ((gkey[i] > gkey[j]) == ((i & sz) == 0)) {
+                    const uint64_t tk = gkey[i]; gkey[i] = gkey[j]; gkey[j] = tk;
+                    const float tv = gval[i]; gval[i] = gval[j]; gval[j] = tv;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (uint32_t r = threadIdx.x; r < n_cand; r += kTopkThr) {
+        if (r >= m) { hole(r); continue; }
+        const uint32_t col = (uint32_t)(gkey[r] & 0xffffffffu);
+        const float v = gval[r];
+        ir[r] = (int32_t)col;
+        vr[r] = v;
+        if (pp) {
+            pp[2 * r] = (int32_t)(col + (uint32_t)vocab_off);
+            pp[2 * r + 1] = *(const int32_t*)&v;
+        }
+    }
 }
 
 /*   lg      [M][n_vocab] f32; `lg_ld` a row (0 = n_vocab)
@@ -657,20 +897,16 @@ extern "C" int r3d_sample_topk(long lg, long params, long ci, long cv, long pair
     if (lg_ld < n_vocab || ci_ld < n_cand || cv_ld < n_cand || (pairs && pairs_ld < 2 * n_cand))
         return -3;
     if (M > 0x7fffffff || n_vocab > 0x7fffffff) return -2;
+
+    /* A row that starts on a 16-byte boundary and is a multiple of four columns wide can be read a
+     * float4 at a time; anything else takes the scalar path. */
     const int vec = (lg_ld % 4 == 0) && ((lg % 16) == 0);
 
-    const dim3 grid((unsigned)M), block(kThreads);
-    const int pool = n_cand <= 16 ? 16 : (n_cand <= 32 ? 32 : 64);
-#define R3D_STK(POOL)                                                                             \
-    R3D_KLAUNCH(R3D_KNAME(sample_topk_kernel<POOL>), grid, block,                                \
-                (hipStream_t)(uintptr_t)stream, (const float*)lg,                                \
-                (const RadSampleParams*)params, (int32_t*)ci, (float*)cv, (int32_t*)pairs,        \
-                (uint32_t)n_vocab, (uint32_t)n_cand, vec, (int32_t)vocab_off,                     \
-                (uint32_t)lg_ld, (uint32_t)ci_ld, (uint32_t)cv_ld, (uint32_t)pairs_ld)
-    if (pool == 16) { R3D_STK(16); }
-    else if (pool == 32) { R3D_STK(32); }
-    else { R3D_STK(64); }
-#undef R3D_STK
+    const dim3 grid((unsigned)M), block(kTopkThr);
+    R3D_KLAUNCH(R3D_KNAME(sample_topk_kernel), grid, block, (hipStream_t)(uintptr_t)stream,
+                (const float*)lg, (const RadSampleParams*)params, (int32_t*)ci, (float*)cv,
+                (int32_t*)pairs, (uint32_t)n_vocab, (uint32_t)n_cand, vec, (int32_t)vocab_off,
+                (uint32_t)lg_ld, (uint32_t)ci_ld, (uint32_t)cv_ld, (uint32_t)pairs_ld);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 

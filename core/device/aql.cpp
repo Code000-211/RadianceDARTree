@@ -4232,8 +4232,15 @@ hsa_amd_memory_pool_t* host_coarse_pool() {
             auto* out = static_cast<std::pair<hsa_amd_memory_pool_t*, bool*>*>(data);
             if (!*out->second &&
                 allocatable_global_pool(p, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED)) {
-                *out->first = p;
-                *out->second = true;
+                /* A pool the runtime lists but cannot map virtual memory from (ROCm on an MI100)
+                 * would fail the first park: keep looking, and leave host-backed parking off. */
+                hsa_amd_vmem_alloc_handle_t h{};
+                if (hsa_amd_vmem_handle_create(p, (size_t)RAD_ALIGN_POOL, MEMORY_TYPE_NONE, 0, &h) ==
+                        HSA_STATUS_SUCCESS) {
+                    (void)hsa_amd_vmem_handle_release(h);
+                    *out->first = p;
+                    *out->second = true;
+                }
             }
             return HSA_STATUS_SUCCESS;
         };
@@ -4946,8 +4953,10 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.vmem_commit_units = a_vmem_commit_units;
         g_aql.vmem_decommit = a_vmem_decommit;
         g_aql.vmem_protect = a_vmem_protect;
-        g_aql.vmem_commit_host = a_vmem_commit_host;
-        g_aql.vmem_swap = a_vmem_swap;
+        if (host_coarse_pool()) {
+            g_aql.vmem_commit_host = a_vmem_commit_host;
+            g_aql.vmem_swap = a_vmem_swap;
+        }
         g_aql.tape_begin = a_tape_begin;
         g_aql.tape_mark = a_tape_mark;
         g_aql.tape_pause = a_tape_pause;

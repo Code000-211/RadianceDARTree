@@ -445,16 +445,30 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
  * row whose `on` flag is 1 -- llama.cpp's `--cvec-mode project`, issued after a layer's write into
  * the stream. ONE direction for every stream: the dot is per stream, against the same v. One
  * workgroup per (row, stream), and a zero flag is not read and not written, so an unprojected
- * request's stream is the stock model's. */
+ * request's stream is the stock model's.
+ *
+ * A nonzero flag also names the row's direction and mode: positive `sw` projects along the n
+ * floats at `v + (sw - 1)` (1 is `v` itself), negative `sw` adds `scale * d` with `d` at
+ * `v + (-sw - 1)` (-1 is `v` itself). With control-vector slots each row of one launch reads its
+ * own slot's block of the table, and projection and additive rows may share one launch. */
 __global__ __launch_bounds__(kThreads)
 void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
                        const int32_t* __restrict__ on, long rows, long n, long hrow, float scale) {
     const long r = blockIdx.y;
-    if (r >= rows || on[r] == 0) return;   /* a row's switch: the whole workgroup takes it */
+    if (r >= rows) return;
+    const int32_t sw = on[r];
+    if (sw == 0) return;                   /* a row's switch: the whole workgroup takes it */
     unsigned short* hp = h + r * hrow + (long)blockIdx.x * n;
+    if (sw < 0) {
+        const float* __restrict__ d = v + (-(long)sw - 1);
+        for (long i = threadIdx.x; i < n; i += kThreads)
+            hp[i] = f2bf(bf2f(hp[i]) + scale * d[i]);
+        return;
+    }
+    const float* __restrict__ d = v + ((long)sw - 1); /* this row's direction */
 
     float acc = 0.0f;
-    for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * v[i];
+    for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
     /* A wave sums itself and the waves meet in LDS, at kWave 32: the shuttle is the wave's own
      * width here, not the 64 a 64-wide __shfl_down would assume but gfx12 does not run. */
     __shared__ float s_g[kWaves];
@@ -469,7 +483,7 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
     __syncthreads();
 
     const float g = s_g[0];
-    for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * v[i]);
+    for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
 }
 
 /* A wave's dot product of the LDS vector with a contiguous bf16 row, using 512-byte loads but
@@ -5479,10 +5493,10 @@ enum { HCR_H = 0, HCR_W, HCR_DOWN, HCR_UP, HCR_INJW, HCR_X, HCR_INJ, HCR_Q, HCR_
 static const long kHcLdsMaxHN = (65536 - kHcReadAStaticLds) / (long)sizeof(unsigned short);
 
 static int hc_common(const RadArgs* a, const RadTensor* h, long long* rows, long long* n,
-                     long long* hc, long long* hrow) {
+                     long long* hc, long long* hrow, long long hc_min = 2) {
     *n  = r4d_geti_or(a, "n", 0);
     *hc = r4d_geti_or(a, "hc", 0);
-    if (*n <= 0 || *hc <= 1 || *hc > kHcMax) return R4D_NO(RAD_E_SHAPE);
+    if (*n <= 0 || *hc < hc_min || *hc > kHcMax) return R4D_NO(RAD_E_SHAPE);
     const long long HN = *n * *hc;
     *hrow = r4d_rows_pitch(h, HN, rows);
     if (*hrow < 0 || *rows <= 0) return R4D_NO(RAD_E_STRIDE);
@@ -5545,7 +5559,9 @@ extern "C" int r4d_rad_hc_project(const RadArgs* a, RadStream stream) {
     if (!h || !v || !on) return R4D_NO(RAD_E_INVAL);
     R4D_DT(h, RAD_BF16); R4D_DT(v, RAD_F32); R4D_DT(on, RAD_I32);
     long long rows = 0, n = 0, hc = 0, hrow = 0;
-    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow);
+    /* hc_min 1, unlike every other caller: this op steers a plain residual stream (inkling2,
+     * qwen35, gemma4), where the stream loop's single pass is the wanted projection/addition. */
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
     if (rc != RAD_OK) return rc;
     long long vrows = 0, onrows = 0;
     if (r4d_rows_pitch(v, n, &vrows) < 0 || vrows != 1) return R4D_NO(RAD_E_STRIDE);

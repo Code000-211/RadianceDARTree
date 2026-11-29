@@ -19,7 +19,7 @@ extern "C" {
  * version is refused at load with both versions printed. Each also exports the layout's fingerprint
  * (rad_abi_layout.h), so two layouts given one number are refused as well. A new optional export
  * (e.g. rad_plugin_reference) is not a change of shape: a plugin without it gets the default. */
-#define RAD_ABI_VERSION 44u
+#define RAD_ABI_VERSION 45u
 
 /* ================================================================== plugin identity */
 /* One value per plugin, not flags (QUANT is 3). RAD_PLUGIN_QUANT is a quantiser plugin:
@@ -489,6 +489,17 @@ typedef struct RadKernelInfo {
 
 /* This row's launch grid can depend on live seqused during prefill. */
 #define RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT (1ull << 0)
+/* An `hc_project` row that reads its switch as a direction offset: a row with `on` != 0 projects
+ * along the n elements at `v + (on - 1)`, `v` being contiguous f32, so one launch serves rows that
+ * each name a direction of a table (control-vector slots). `on` == 1 is the plain switch. The core
+ * refuses --control-vector-slots over a row without this flag, which would project every such row
+ * along `v` itself. */
+#define RAD_KERNEL_CAP_CVEC_ROW_OFFSET (1ull << 1)
+/* An `hc_project` row that also serves additive steering when `on` < 0: a row with `on` < 0 adds
+ * `scale * d` to each stream, where `d` is the n elements at `v + (-on - 1)` (`on` == -1 is `v`
+ * itself). Positive `on` keeps the projection contract above. The core refuses additive vectors
+ * over a row without this flag, which would index `v` at a negative offset. */
+#define RAD_KERNEL_CAP_CVEC_ADD (1ull << 2)
 
 /* ================================================================== kernel plugin exports */
 /* Every kernel plugin exports the whole set. The first plugin in hierarchy order to declare an op

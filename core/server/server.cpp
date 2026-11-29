@@ -38,6 +38,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.max_n = opt_.max_n;
     lim_.max_stops = opt_.max_stops;
     lim_.max_stop_bytes = opt_.max_stop_bytes;
+    lim_.control_vector_names = (bool)deps_.control_vector.acquire;
     lim_.allow_image = opt_.allow_image;
     lim_.allow_video = opt_.allow_video;
     lim_.allow_audio = opt_.allow_audio;
@@ -235,6 +236,15 @@ void Server::register_routes() {
                  [this](const HttpRequest& q) { return handle_control_vector(q); });
     router_.post_guarded("/admin/control-vector",
                  [this](const HttpRequest& q) { return handle_control_vector(q); });
+    /* The slots of --control-vector-slots; 404 without them. */
+    router_.get_guarded ("/admin/control-vectors",
+                 [this](const HttpRequest& q) { return handle_control_vectors(q); });
+    router_.post_guarded("/admin/control-vectors",
+                 [this](const HttpRequest& q) { return handle_control_vectors(q); });
+    router_.post_guarded("/admin/control-vectors/:name",
+                 [this](const HttpRequest& q) { return handle_control_vectors(q); });
+    router_.add ("DELETE", "/admin/control-vectors/:name",
+                 [this](const HttpRequest& q) { return handle_control_vectors(q); }, true);
     /* Forget one stored conversation: by its client label in the path (or `?label=`, for a
      * label the path cannot carry), or by engine id with `?id=`. Guarded like the other admin
      * writes -- and both shapes, so the front does not wake a model to be refused. */
@@ -547,6 +557,35 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         }
     }
 
+    /* With slots a projected request claims the slot(s) it names, `default` for true, the runtime
+     * default and the variant's name. One claim per slot for the HTTP request, shared by its
+     * choices; dropped here if nothing is submitted, else by the scheduler as it closes them. */
+    CvecSlots::Lease cvec, cvec2;
+    if (projection_on && deps_.control_vector.acquire) {
+        auto acquire_slot = [&](const std::string& name, CvecSlots::Lease* out) -> int {
+            std::string why;
+            const int rc = deps_.control_vector.acquire(name, out, &why);
+            if (rc == RAD_OK) return RAD_OK;
+            if (rc == RAD_E_NOTFOUND) {
+                *err = err_bad("control_vector", why + "; GET /admin/control-vectors lists the "
+                                                       "loaded ones");
+                return RAD_E_INVAL;
+            }
+            ApiError e;
+            e.status = rc == RAD_E_STATE ? 409 : 500;
+            e.type = rc == RAD_E_STATE ? "conflict_error" : "internal_server_error";
+            e.param = "control_vector";
+            e.message = why;
+            *err = e;
+            return rc;
+        };
+        const std::string name =
+            r.control_vector_name.empty() ? std::string(kCvecDefaultSlot) : r.control_vector_name;
+        RAD_TRY(acquire_slot(name, &cvec));
+        if (!r.control_vector_name2.empty())
+            RAD_TRY(acquire_slot(r.control_vector_name2, &cvec2));
+    }
+
     int idx = 0;
     std::vector<Request> rqs;
     rqs.reserve(r.prompts.size() * (size_t)r.n);
@@ -570,6 +609,18 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.prompt = r.prompts[p].tokens;
             rq.sp = r.sp;
             rq.sp.use_control_vector = projection_on;
+            rq.cvec_offset = cvec.offset;
+            rq.cvec_salt = cvec2.hold ? control_vector_combine_salt(cvec.salt, cvec2.salt)
+                                      : cvec.salt;
+            rq.cvec_add = projection_on &&
+                          (deps_.control_vector.acquire
+                               ? cvec.mode == CvecMode::Add
+                               : (deps_.control_vector.is_add && deps_.control_vector.is_add()));
+            rq.cvec_hold = cvec.hold;
+            rq.cvec_on2 = (bool)cvec2.hold;
+            rq.cvec_offset2 = cvec2.offset;
+            rq.cvec_add2 = cvec2.hold && cvec2.mode == CvecMode::Add;
+            rq.cvec_hold2 = cvec2.hold;
             /* Distinct seeds per choice, or `n` identical completions. An offset suffices: the
              * sampler's stream is seeded, not chained. */
             rq.sp.seed = r.sp.seed + (uint64_t)k;
@@ -581,6 +632,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.priority = r.priority;
             rq.stream = r.stream;
             rq.media = r.prompts[p].media;
+            rq.history_end = r.prompts[p].history_end;
             rq.session_label = r.session_label;
             rq.lora_slot = lora_slot;
             rq.lora_uid = lora_uid;
@@ -869,10 +921,14 @@ UsageOut Server::usage_of(const OaiRequest& r, const std::vector<Generation>& ge
 
 /* Where the request's time went, from its sinks (one for a choice's final chunk, all for the
  * request). Each sink counts from its own construction, so times are moved onto the steady clock
- * first; `received_ns` (body arrival, -1 when unknown) is already on it. Fields: TimingsOut. */
+ * first; `received_ns` (body arrival, -1 when unknown) is already on it. Fields: TimingsOut.
+ *
+ * preempted_ms is the most any one sink spent preempted, not the sum: choices of one request are
+ * preempted together or overlap, and a sum could exceed the window predicted_ms spans. */
 TimingsOut Server::timings_of(const Sink* const* sinks, size_t n, int64_t received_ns) {
     TimingsOut t;
     int64_t admit = INT64_MAX, first_lo = INT64_MAX, first_hi = INT64_MIN, last = INT64_MIN;
+    int64_t preempted = 0;
     bool admitted = true;
     for (size_t i = 0; i < n; ++i) {
         const Sink& s = *sinks[i];
@@ -882,6 +938,7 @@ TimingsOut Server::timings_of(const Sink* const* sinks, size_t n, int64_t receiv
         t.draft_n_accepted += s.n_draft_accepted();
         const int64_t tf = s.t_first_token_ns();
         if (tf < 0) continue;
+        preempted = std::max(preempted, s.preempted_ns());   /* first: it orders t_last below */
         t.valid = true;
         t.cache_n  += s.n_cached();
         t.prompt_n += s.n_prompt() - s.n_cached();
@@ -896,6 +953,7 @@ TimingsOut Server::timings_of(const Sink* const* sinks, size_t n, int64_t receiv
     if (!t.valid) return t;
     if (admitted) t.prompt_ms = (double)(first_hi - admit) * 1e-6;
     t.predicted_ms = (double)(last - first_lo) * 1e-6;
+    t.preempted_ms = std::min((double)preempted * 1e-6, t.predicted_ms);
     if (received_ns >= 0) {
         t.ttft_ms  = (double)(first_lo - received_ns) * 1e-6;
         t.total_ms = (double)(last - received_ns) * 1e-6;

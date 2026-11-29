@@ -19,6 +19,7 @@
 #include "util/json.h"
 
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <vector>
 
@@ -101,7 +102,18 @@ HttpResponse Server::handle_control_vector(const HttpRequest& req) {
         if (it == body.end() || !it->is_boolean())
             return error_response(err_bad("enabled", "a boolean is required"), req.peer);
         const bool on = it->get<bool>();
-        if (deps_.control_vector.set_default) deps_.control_vector.set_default(on);
+        /* With slots, true and the default mean the `default` slot, so the default goes on only
+         * over a ready one. */
+        if (on && deps_.control_vector.enable_default) {
+            ApiError e;
+            if (deps_.control_vector.enable_default(&e.message) != RAD_OK) {
+                e.status = 409;
+                e.type   = "conflict_error";
+                return error_response(e, req.peer);
+            }
+        } else if (deps_.control_vector.set_default) {
+            deps_.control_vector.set_default(on);
+        }
         RAD_INFO("control vector: default %s by an admin request%s", on ? "ON" : "OFF",
                  req.peer.empty() ? "" : (" from " + req.peer).c_str());
     }
@@ -109,6 +121,194 @@ HttpResponse Server::handle_control_vector(const HttpRequest& req) {
     metrics_.observe_http(200);
     return HttpResponse::json_body(
         200, deps_.control_vector.json ? deps_.control_vector.json() : std::string("{}"));
+}
+
+/* ------------------------------------------------------------- /admin/control-vectors
+ *
+ * The slots of --control-vector-slots (core/cvec.h, CvecSlots). An upload is the GGUF itself
+ * (Content-Type application/octet-stream, with ?name=, ?first= and ?last=, ?strength= optional:
+ * the bytes carry no package JSON, so the range is stated), or a JSON object naming a file on
+ * this machine, whose own JSON applies where the request says nothing. Every change answers with
+ * the listing. Nothing here is kept on disk. */
+namespace {
+
+/* The caller's range, mode and strength from query text; false (*why) for invalid values. */
+bool tune_from_query(const HttpRequest& req, CvecTune* out, std::string* why) {
+    for (const char* key : { "first", "last" }) {
+        const auto it = req.query.find(key);
+        if (it == req.query.end()) continue;
+        const std::string& v = it->second;
+        if (v.empty() || v.size() > 6 || v.find_first_not_of("0123456789") != std::string::npos) {
+            *why = std::string(key) + " must be a layer number";
+            return false;
+        }
+        (std::string(key) == "first" ? out->first : out->last) = std::stoi(v);
+    }
+    if (const auto it = req.query.find("mode"); it != req.query.end()) {
+        CvecMode m = CvecMode::Project;
+        if (!control_vector_mode_parse(it->second, &m)) {
+            *why = "mode must be 'project' or 'add'";
+            return false;
+        }
+        out->mode = m;
+    }
+    if (const auto it = req.query.find("strength"); it != req.query.end()) {
+        const std::string& v = it->second;
+        char* end = nullptr;
+        const float s = std::strtof(v.c_str(), &end);
+        const bool add = out->mode && *out->mode == CvecMode::Add;
+        const bool ok = !v.empty() && end == v.c_str() + v.size() && std::isfinite(s) &&
+                        (add ? (s != 0.0f && std::fabs(s) <= kCvecMaxStrength)
+                             : (s > 0.0f && s <= kCvecMaxStrength));
+        if (!ok) {
+            const std::string cap = std::to_string((int)kCvecMaxStrength);
+            *why = add ? "additive strength must be nonzero and between -" + cap + " and " + cap
+                       : "strength must be a number above 0 and at most " + cap;
+            return false;
+        }
+        out->strength = s;
+    }
+    return true;
+}
+
+/* The same from a JSON body's members. When `mode` is omitted, a negative strength is allowed here
+ * so a re-tune of an additive slot (or a path upload whose package JSON states `add`) can pass one;
+ * `CvecSlots` and the loader refuse a negative strength when the effective mode is `project`. */
+bool tune_from_json(const json& body, CvecTune* out, std::string* why) {
+    for (const char* key : { "first", "last" }) {
+        const auto it = body.find(key);
+        if (it == body.end() || it->is_null()) continue;
+        if (!it->is_number_integer() || it->get<double>() < 0 || it->get<double>() > 999999) {
+            *why = std::string(key) + " must be a layer number";
+            return false;
+        }
+        (std::string(key) == "first" ? out->first : out->last) = it->get<int>();
+    }
+    if (const auto it = body.find("mode"); it != body.end() && !it->is_null()) {
+        CvecMode m = CvecMode::Project;
+        if (!it->is_string() || !control_vector_mode_parse(it->get<std::string>(), &m)) {
+            *why = "mode must be 'project' or 'add'";
+            return false;
+        }
+        out->mode = m;
+    }
+    if (const auto it = body.find("strength"); it != body.end() && !it->is_null()) {
+        const double s = it->is_number() ? it->get<double>() : 0.0;
+        const bool proj = out->mode && *out->mode == CvecMode::Project;
+        const bool ok = it->is_number() && std::isfinite(s) &&
+                        (proj ? (s > 0.0 && s <= (double)kCvecMaxStrength && (float)s > 0.0f)
+                              : (s != 0.0 && std::fabs(s) <= (double)kCvecMaxStrength &&
+                                 (float)s != 0.0f));
+        if (!ok) {
+            const std::string cap = std::to_string((int)kCvecMaxStrength);
+            *why = proj ? "strength must be a number above 0 and at most " + cap
+                        : "strength must be a nonzero number between -" + cap + " and " + cap;
+            return false;
+        }
+        out->strength = (float)s;
+    }
+    return true;
+}
+
+}  // namespace
+
+HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
+    const auto fail = [&](int status, const char* type, const std::string& why) {
+        ApiError e;
+        e.status  = status;
+        e.type    = type;
+        e.message = why;
+        return error_response(e, req.peer);
+    };
+    const auto bad = [&](const std::string& why) {
+        return fail(400, "invalid_request_error", why);
+    };
+    if (opt_.api_key.empty() && !local_operator(req))
+        return fail(403, "permission_error",
+                    "without --api-key, control vectors are read and changed only from a "
+                    "loopback client naming this machine; start the server with --api-key to "
+                    "reach them from elsewhere");
+    const Deps::ControlVectorSwitch& cv = deps_.control_vector;
+    if (!cv.list)
+        return fail(404, "not_found_error",
+                    "this deployment has no control-vector slots (--control-vector-slots)");
+
+    const auto param = req.params.find("name");
+    const std::string who = req.peer.empty() ? std::string() : " from " + req.peer;
+    std::string why;
+    int rc = RAD_OK;
+    if (req.method == "GET") {
+        /* The listing below. */
+    } else if (req.method == "DELETE") {
+        if (param == req.params.end()) return bad("name a control vector in the path");
+        rc = cv.remove(param->second, &why);
+        if (rc == RAD_OK) RAD_INFO("control vectors: delete by an admin request%s", who.c_str());
+    } else {
+        const bool upload = param == req.params.end();
+        if ((int64_t)req.body.size() > kCvecUploadMaxBytes)
+            return fail(413, "invalid_request_error",
+                        "a control vector is at most " +
+                            std::to_string(kCvecUploadMaxBytes >> 20) + " MiB");
+        std::string type = req.header("Content-Type");
+        type = type.substr(0, type.find(';'));
+        while (!type.empty() && type.back() == ' ') type.pop_back();
+        for (char& c : type) c = (char)std::tolower((unsigned char)c);
+        CvecTune tune;
+        if (upload && type == "application/octet-stream") {
+            const auto q = req.query.find("name");
+            const std::string name = q == req.query.end() ? std::string() : q->second;
+            if (name.empty()) return bad("a raw upload names its slot: ?name=");
+            if (!control_vector_name_ok(name)) return bad(kCvecNameRule);
+            if (!tune_from_query(req, &tune, &why)) return bad(why);
+            if (!tune.first || !tune.last)
+                return bad("a raw upload states its layer range (?first=&last=): the bytes carry "
+                           "no package JSON to take it from");
+            rc = cv.upload(name, std::vector<uint8_t>(req.body.begin(), req.body.end()), tune,
+                           &why);
+        } else {
+            if (upload && type != "application/json")
+                return fail(415, "invalid_request_error",
+                            "send the GGUF as application/octet-stream, or a JSON object as "
+                            "application/json");
+            bool over = false, deep = false;
+            const json body = parse_json_bounded(req.body.empty() ? "{}" : req.body, 0, &over,
+                                                 &deep);
+            if (body.is_discarded() || over || deep || !body.is_object())
+                return bad("the body is not a small JSON object");
+            for (const auto& [key, value] : body.items()) {
+                (void)value;
+                if (key != "model" && key != "strength" && key != "first" && key != "last" &&
+                    key != "mode" && !(upload && (key == "name" || key == "path")))
+                    return bad("unknown field '" + key + "'");
+            }
+            if (!tune_from_json(body, &tune, &why)) return bad(why);
+            if (upload) {
+                const auto n = body.find("name"), p = body.find("path");
+                if (n == body.end() || !n->is_string() || p == body.end() || !p->is_string() ||
+                    p->get<std::string>().empty())
+                    return bad("expected {\"name\": ..., \"path\": ...}");
+                if (!control_vector_name_ok(n->get<std::string>())) return bad(kCvecNameRule);
+                rc = cv.upload_path(n->get<std::string>(), p->get<std::string>(), tune, &why);
+            } else {
+                if (tune.empty()) return bad("give strength, first, last or mode");
+                rc = cv.retune(param->second, tune, &why);
+            }
+        }
+        if (rc == RAD_OK)
+            RAD_INFO("control vectors: %s by an admin request%s", upload ? "upload" : "re-tune",
+                     who.c_str());
+    }
+    switch (rc) {
+        case RAD_OK:            break;
+        case RAD_E_INVAL:       return bad(why);
+        case RAD_E_NOTFOUND:
+        case RAD_E_UNSUPPORTED: return fail(404, "not_found_error", why);
+        case RAD_E_STATE:
+        case RAD_E_FULL:        return fail(409, "conflict_error", why);
+        default:                return fail(500, "internal_server_error", why);
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, cv.list());
 }
 
 /* ------------------------------------------------------------------ /sessions

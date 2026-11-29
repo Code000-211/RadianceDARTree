@@ -52,6 +52,7 @@
 #include <arch/rad_block_attn_gated.h>
 #include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_gdn.h>
+#include <arch/rad_block_hc.h>
 #include <arch/rad_block_mlp.h>
 #include <arch/rad_block_vit.h>
 #include <arch/rad_calib_full.h>
@@ -98,6 +99,7 @@ struct Layer {
     AttnGatedBF16 attn;
     GdnBF16       gdn;
     MlpBF16       mlp;
+    HcProject     proj;
     /* The layer's calibration inputs (rad_calib_full.h): the attention or delta net's, its output
      * projection's, the feed-forward's and down_proj's; -1 where the run does not record it. */
     int cs_in = -1, cs_o = -1, cs_mlp = -1, cs_down = -1;
@@ -113,7 +115,7 @@ struct Model {
     rad_kvgroup kv_full = 0, kv_state = 0, kv_conv = 0;
 
     /* the residual stream and the two vocabulary edges */
-    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
+    rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_proj_on = 0;
     /* full attention */
     rad_buf b_qg = 0, b_k = 0, b_v = 0, b_q = 0, b_gate = 0, b_attn = 0;
     /* gated delta net */
@@ -663,7 +665,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      *
      * Not under calibration (--calib-dir): step() issues each block's input norm ahead of the
      * block for the tap, which a folded norm would turn into a second all-reduce and add. */
-    const bool fold_ar = g.world == 2 && rad_op_declared(b, "ar_rmsnorm") && !m.calib.on;
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const bool fold_ar = g.world == 2 && rad_op_declared(b, "ar_rmsnorm") && !m.calib.on &&
+                         !m.b_proj_on;
 
     m.layers.resize((size_t)m.n_main);
     for (int64_t l = 0; l < m.n_main; ++l) {
@@ -727,6 +731,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.down = nm.ckpt("%s.%lld.mlp.down_proj.weight",            pre, (long long)l);
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, fold_ar, !fold_ar || f.mlp_add,
                                      fold_ar, fold_ar && f.mlp_ar_out));
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
+                                      m.b_proj_on, m.b_x, 1));
         if (m.calib.records(l)) {
             const std::string L = std::string(pre) + "." + std::to_string(l);
             lay.cs_mlp = (int)m.calib.sites.size();
@@ -901,6 +907,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         l.mlp.step(c, batch);
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
+        l.proj.step(c, batch, 0, T);
 
         /* The tap, after the layer: the drafter conditions on this layer's output, which the next
          * layer overwrites, so the rows are copied into this tap's column slice now. */
@@ -950,6 +957,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->control_vector_ok = 1;
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && std::strstr(da, "DFlash2")) {
         const long long bs = rad_meta_geti(meta, "draft.dflash_config.block_size", 8);

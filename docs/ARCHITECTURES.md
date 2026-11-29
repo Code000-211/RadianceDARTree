@@ -23,7 +23,7 @@ plugin claims.
 | `arch/clef_bf16` | `clef` | *(empty)* | Cloudflare's clef and clef-flash decision models: `qwen35_bf16`'s trunk with the joint schema head on the card (`arch/common/rad_block_clef.h`), served on `/v1/systemone`; a container selects it with `rad-convert --arch clef` |
 | `arch/clef_fp8` | `clef` | `fp8_e4m3` | the same over `qwen35_fp8`'s trunk |
 | `arch/qwen4exp_fp8` | `qwen4exp` | *(empty)* | Qwen4-Exp (Qwen3.8-Flash-Next), a bf16 checkpoint quantised at convert (`data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe`) or an AutoRound int4 release (`qwen4exp-autoround-i8-hc8m.recipe`) |
-| `arch/glm5next` | `glm5next` | *(empty)* | GLM-5.3-Flash: four mHC streams, 34 KDA and 11 sparse MLA layers, 288 experts at top-8; IQR-V4 experts and IQ8R trunk via `data/recipes/glm53-iqr-v4.recipe`, KDA kept bf16. IQ8R serves head form without MTP; bf16/fp8 KV, or i8 through `plugin/glm`. Pictures through `arch/common/rad_block_glm_vision.h` |
+| `arch/glm5next` | `glm5next` | *(empty)* | GLM-5.3-Flash: four mHC streams, 34 KDA and 11 sparse MLA layers, 288 experts at top-8; IQR-V4 experts and IQ8R trunk via `data/recipes/glm53-iqr-v4.recipe`, KDA kept bf16. IQ8R serves head form with optional serial MTP; bf16/fp8 KV, or i8 through `plugin/glm`. Pictures through `arch/common/rad_block_glm_vision.h` |
 | `arch/deepseek41` | `deepseek41` | *(empty)* | DeepSeek-V4.1-Flash: four hyper-connection streams over latent attention with a sliding window and a two-level sparse top-k of compressed keys, sqrt(softplus)-routed experts with a shared one, Engram n-gram lookups, a DSpark drafter and a vision tower; GGUF blocks of any type the `*_ggml` ops read (a GGUF import, or the release converted with `data/recipes/deepseek41-ud-iq1s.recipe`); bf16 or exact block-scaled fp8 KV; TP1 to TP4 |
 | `arch/bailing_hybrid` | `bailinghybrid` | *(empty)* | Ling-3.0-flash and its fine-tunes (Ling-3.0-flash-Sante) from the bf16 checkpoint: 35 KDA and 7 dense latent-attention (MLA) layers with a rotary part and a head-wise gate, 512 experts at top-8 under group-limited sigmoid routing with an ungated shared expert, the routed experts as the recipe stores them (`data/recipes/ling3-w4a8-rtn.recipe`); its MTP layer is a serial drafter; Ling-3.0-tiny from its bf16 checkpoint with an IQ8R trunk and rotated int8 experts (`data/recipes/ling-3.0-tiny-iq8r.recipe`, TP1/2), and flash on the same trunk with rotated four-bit experts (`data/recipes/ling-3.0-flash-iq8r-w4nl64.recipe`; its clamped layers clamp, then quantise); bf16 KV |
 | `arch/bailing_hybrid_gguf` | `bailinghybrid` | `gguf_ftype_25` | Ling-3.0-tiny (24 layers, MLA every fourth with a 256-wide query LoRA, 128 experts of 512 at top-8) as the IQ4_NL GGUF release, its experts re-quantised by `data/recipes/ling-3.0-tiny-iq4.recipe`; no MTP; bf16 KV |
@@ -50,6 +50,7 @@ plugin claims.
 | `arch/krea2` | `krea2` | *(empty)* | Krea 2 Raw and Turbo, an image generator: Qwen3-VL-4B's tapped layers through a text-fusion transformer, a 12.9B single-stream DiT and Wan 2.1's VAE, from the diffusers pipeline directory; bf16 or IQ8R |
 | `arch/sdxl` | `sdxl` | *(empty)* | Stable Diffusion XL and its finetunes (Illustrious, NoobAI, Pony), an image generator: CLIP ViT-L and OpenCLIP bigG text encoders, the 2.6B UNet sampled by k-diffusion's Euler, Euler ancestral or DPM++ 2M on ComfyUI's schedules, the SDXL VAE; from the single-file checkpoint, bf16, one card |
 | `arch/flux3` | `flux3` | *(empty)* | FLUX.3 [klein] and its base, an image generator and editor: Qwen3-VL-4B's tapped layers, a 5.6B three-mode DiT over the text, up to ten reference pictures and the image, FLUX.2's VAE; bf16 or IQ8R |
+| `arch/mossimage` | `mossimage` | *(empty)* | MOSS-Image, an image generator: Qwen3.5-9B's language model behind a two-block text refiner, a 42-block single-stream DiT over the conditioning rows and the image with SiTU feed-forwards, FLUX.2's VAE, from the diffusers pipeline directory; bf16 or IQ8R |
 | `arch/anima` | `anima` | *(empty)* | Anima (Base, Aesthetic, Turbo), an image generator: Qwen3-0.6B-Base through the LLM adapter over the prompt's T5 tokens, Cosmos-Predict2's 2B cross-attention DiT and the Qwen-Image VAE, from the release's single files; bf16, one card |
 | `arch/flux3distilled` | `flux3distilled` | *(empty)* | the same plugin under the name FLUX.3 [klein]'s step-distilled release gives itself (`Flux3DistilledModularPipeline`; its base is a `Flux3ModularPipeline`) |
 | `arch/qwen3asr_bf16` | `qwen3asr` | *(empty)* | Qwen3-ASR: a Whisper-style audio encoder over a dense Qwen3 decoder, speech to text |
@@ -82,6 +83,7 @@ comes first in one and second in the other. The tables, by plugin:
 |---|---|---|
 | `krea2` | `blocks.N.attn.wq/wk/wv/wo/gate`, `mlp.gate/up/down`, `txtfusion.{layerwise,refiner}_blocks.N.*`, `first`, `last_linear`, `tmlp.0/2`, `tproj.1`, `txtmlp.1/3` | `transformer_blocks.N.attn.to_q/...`, `ff.*`, `text_fusion.*`, `img_in`, `final_layer.linear`, `time_embed.linear_1/2`, `time_mod_proj`, `txt_in.linear_1/2` |
 | `qwenimage21` | the checkpoint's names, or `img_mlp.gate_up` = [gate; up] | `img_mlp.gate_layer`, `img_mlp.proj` |
+| `mossimage` | `layers.N.proj.{q,k,v,o}`, `layers.N.proj.{ffn_up_gate,ffn_down}`; `ffn_up_gate` = [up; gate] | `transformer.layers.N.proj.*` |
 | `minimaxh3` | `blocks.N.attn.qkv_proj` (q, k, v), `out_proj`, `mlp.fc1` = [gate; up], `fc2`; `token_refiner.blocks.N.*`; `video_patch_proj`, `audio_patch_proj`, `condition_proj`, `time_embedder.proj_in/out`, `final_layer.video_out/audio_out` | `attn.to_q/k/v`, `to_out.0`, `ff.net.0.proj` = [up; gate], `ff.net.2`; `token_refiner.refiner_blocks.N.*`; `proj_in`, `audio_proj_in`, `context_embedder`, `time_embedder.linear_1/2`, `proj_out`, `audio_proj_out` |
 | `flux3` | `single_blocks.N`, `txt_mode_blocks.N`, `content_mode_blocks.{image,image_cond}.N` with `q_proj/k_proj/v_proj` or `qkv`, `attn_out`, `mlp_in`, `mlp_out` | `single_transformer_blocks.N`, `txt_mode_blocks.N`, `mode_blocks.{image,image_cond}.N` with `attn.to_q/k/v`, `attn.to_out.0`, `ff.linear_in/out` |
 | `ltx2` | the checkpoint's names | |
@@ -2892,12 +2894,19 @@ rotated int8 conversion of the release; the calibration container the plugin dec
 about 53 GB, served at `tp: 2`), and the plugin's CALIBRATION comment and the recipe's header say
 what it records. The attention linears are rotated int8 at a bf16 scale per (row, 128 of K), the
 head unrotated int8 at a bf16 scale per (row, 128). The token embedding is the same unrotated int8
-form, which arch/inkling2 gathers with `embed_lookup` (libr4d's `embed_lookup_iqr`, the codes kept
-at their width and each gathered row decoded), vocabulary-sharded as a bf16 table is: 448.6 MiB
+form, which arch/inkling2 gathers with `embed_lookup` (libr4d's and libhalo's `embed_lookup_iqr`,
+the codes kept at their width and each gathered row decoded), vocabulary-sharded as a bf16 table is: 448.6 MiB
 against 883.4 bf16, and its pinned host copy 224.3 MiB a rank at tp 2. Against the release's own
 form (NVFP4 experts, MXFP8 experts re-quantised, bf16 trunk) in the KL mode over the 97-document
 corpus (115522 positions, top-512 reference): mean KL 0.00663, top-1 agreement 97.60 %, perplexity
 2.896 against 2.884.
+
+**Strix Halo.** On gfx1151 libhalo serves the model's own ops: `attn_paged_rel` (the WMMA
+prefill, the packed WMMA verify and the split-KV decode, at a bf16 or int8 cache), `sconv_res` and
+`sconv_res_add`, `attn_res_mix`, `l2_clip` and `situ_mul`, beside the trunk's int8 and IQR rows, and
+the vision tower's `grid_embed_hw`. A weight only a host kernel reads keeps its whole placement
+group in the container's mapping, so each of these needs its device row for the layers' weights to
+reach the card at all, not only for speed.
 
 **incoai's DFlash2 drafter.** The container is converted with `--draft-model` pointing at
 incoai/Inkling-2-Mini-DFlash2 (a `DFlash2DraftModel`: five layers, the selector, block 8;

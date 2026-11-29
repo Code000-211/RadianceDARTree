@@ -8,8 +8,9 @@
  * The only thing taken from upstream is data: the block geometry of every ggml dtype, needed to
  * compute a tensor's byte size (GgufDtype).
  *
- * The file is mmapped whole and never copied. rad-convert walks the directory, reads tensors
- * through `tensor_data()` and writes the .rad; nothing here interprets tensor content.
+ * A file is mmapped whole and never copied (open_memory parses a buffer the reader owns instead).
+ * rad-convert walks the directory, reads tensors through `tensor_data()` and writes the .rad;
+ * nothing here interprets tensor content.
  */
 #pragma once
 #include "rad_internal.h"
@@ -77,6 +78,9 @@ public:
     /* RAD_OK, RAD_E_IO if the file will not open or map, or RAD_E_FORMAT if the magic, version
      * or directory is invalid. */
     int  open(const char* path);
+    /* The same reader over bytes already in memory, which it takes over; `label` names them in
+     * messages. RAD_E_IO for an empty buffer, RAD_E_FORMAT as open(). */
+    int  open_memory(std::vector<uint8_t> bytes, const std::string& label);
     void close();
     bool is_open() const { return base_ != nullptr; }
 
@@ -84,7 +88,7 @@ public:
     uint64_t alignment() const { return alignment_; }
     uint64_t data_off()  const { return data_off_; }     /* file offset of the tensor blob */
     uint64_t file_bytes() const { return file_bytes_; }
-    const void* base()   const { return base_; }         /* the mmap, or null */
+    const void* base()   const { return base_; }         /* the mapping or buffer, or null */
     const std::string& path() const { return path_; }
 
     const std::vector<GgufKV>&     kv()      const { return kv_; }
@@ -102,12 +106,15 @@ public:
     bool get_i64s(std::string_view key, std::vector<int64_t>* out) const;
     bool get_f32s(std::string_view key, std::vector<float>* out) const;
 
-    /* A pointer into the mmap, or null if the tensor's extent leaves the file (a corrupt
-     * container, which open() already refuses). */
+    /* A pointer into the mapping or buffer, or null if the tensor's extent leaves the file (a
+     * corrupt container, which open() already refuses). */
     const void* tensor_data(const GgufTensor& t) const;
 
 private:
+    int parse();             /* base_ and file_bytes_ set; closes on a refusal */
+
     std::string path_;
+    std::vector<uint8_t> owned_;     /* open_memory's bytes; empty for a mapping */
     const uint8_t* base_ = nullptr;
     uint64_t  file_bytes_ = 0;
     uint32_t  version_ = 0;

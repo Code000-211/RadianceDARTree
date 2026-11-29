@@ -71,6 +71,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <limits>
 #include <string>
 #include <condition_variable>
 #include <memory>
@@ -9683,6 +9684,175 @@ static void hc_project_case(const Plugin& pl) {
     }
 }
 
+/* hc_project with a switch that names each row's direction (RAD_KERNEL_CAP_CVEC_ROW_OFFSET): off,
+ * first-slot and last-slot rows in one launch over a [3 slots, 2 layers, n] table at the last
+ * layer, against f64. The elements past the table are NaN, so a misplaced offset shows. */
+static void hc_project_slots_case(const Plugin& pl) {
+    const char* what = "hc_project takes each row's slot direction, against f64";
+    const RadKernelInfo* r = find(pl, "hc_project_bf16");
+    if (!r) { ok(what, false, "row absent"); return; }
+    if (!(r->capabilities & RAD_KERNEL_CAP_CVEC_ROW_OFFSET)) {
+        ok(what, false, "row does not report the capability");
+        return;
+    }
+    const int64_t M = 9, n = 2560, hc = 4, W = hc * n, N = 3, L = 2, block = L * n, l = L - 1;
+    std::vector<float> table((size_t)(N * block + block), std::numeric_limits<float>::quiet_NaN());
+    for (int64_t k = 0; k < N * L; ++k) {
+        float* v = table.data() + k * n;
+        double nn = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            v[i] = (float)std::sin((0.23 + 0.11 * (double)k) * (double)i + 0.1);
+            nn += (double)v[i] * v[i];
+        }
+        for (int64_t i = 0; i < n; ++i) v[i] = (float)((double)v[i] / std::sqrt(nn));
+    }
+    std::vector<int32_t> on((size_t)M);
+    for (int64_t m = 0; m < M; ++m)
+        on[(size_t)m] = m % 3 == 0 ? 0 : (int32_t)(1 + (m % 3 == 1 ? 0 : (N - 1) * block));
+    std::vector<uint16_t> h((size_t)(M * W));
+    for (size_t i = 0; i < h.size(); ++i)
+        h[i] = h_to_bf16((float)(2.0 * std::cos(0.11 * (double)i) + 0.5));
+
+    void* d_h = dalloc(h.size() * 2);
+    void* d_v = dalloc(table.size() * 4);
+    void* d_on = dalloc(on.size() * 4);
+    if (!d_h || !d_v || !d_on) { ok(what, false, "hipMalloc failed"); return; }
+    st_memcpy(d_h, h.data(), h.size() * 2, hipMemcpyHostToDevice);
+    st_memcpy(d_v, table.data(), table.size() * 4, hipMemcpyHostToDevice);
+    fill_i32(d_on, on);
+
+    std::vector<RadTensor> ts = {
+        T(d_h, RAD_BF16, { M, W }),
+        T((float*)d_v + l * n, RAD_F32, { n }),
+        T(d_on, RAD_I32, { M }),
+    };
+    std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("hc", hc), PF("scale", 1.0),
+                                 PS("dtype", "bf16") };
+    RadArgs a;
+    std::memset(&a, 0, sizeof(a));
+    a.t = ts.data(); a.n_t = (int)ts.size();
+    a.p = ps.data(); a.n_p = (int)ps.size();
+    const int rc = r->launch(&a, nullptr);
+    st_stream_sync(nullptr);
+    if (rc != RAD_OK) { ok(what, false, "launch rc=" + std::to_string(rc)); return; }
+
+    std::vector<uint16_t> got(h.size());
+    st_memcpy(got.data(), d_h, got.size() * 2, hipMemcpyDeviceToHost);
+    int64_t bad = 0, touched = 0;
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t c = 0; c < hc; ++c) {
+            const size_t b = (size_t)(m * W + c * n);
+            if (!on[(size_t)m]) {
+                for (int64_t i = 0; i < n; ++i) touched += got[b + i] != h[b + i];
+                continue;
+            }
+            const float* v = table.data() + (on[(size_t)m] - 1) + l * n;
+            double dot = 0.0, hmax = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                dot += (double)h_bf16(h[b + i]) * v[i];
+                hmax = std::max(hmax, std::fabs((double)h_bf16(h[b + i])));
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                const double want = (double)h_bf16(h[b + i]) - dot * v[i];
+                const double e = std::fabs((double)h_bf16(got[b + i]) - want);
+                bad += !(e <= 1e-2 * std::fabs(want) + 2e-3 * hmax);
+            }
+        }
+    ok(what, bad == 0 && touched == 0, "bad=" + std::to_string(bad) +
+         " off_rows_changed=" + std::to_string(touched));
+}
+
+/* hc_project additive steering (RAD_KERNEL_CAP_CVEC_ADD) and single-stream (hc=1) support:
+ * mixed off / project / add rows in one launch over both hc=4 and hc=1 against f64. */
+static void hc_project_add_case(const Plugin& pl) {
+    const char* what = "hc_project additive steering (on < 0) and hc=1, against f64";
+    const RadKernelInfo* r = find(pl, "hc_project_bf16");
+    if (!r) { ok(what, false, "row absent"); return; }
+    if (!(r->capabilities & RAD_KERNEL_CAP_CVEC_ADD)) {
+        ok(what, false, "row does not report RAD_KERNEL_CAP_CVEC_ADD");
+        return;
+    }
+    int64_t bad = 0, touched = 0;
+    for (const int64_t hc : { (int64_t)1, (int64_t)4 }) {
+        const int64_t M = 6, n = 2560, W = hc * n, N = 3, L = 2, block = L * n, l = 1;
+        std::vector<float> table((size_t)(N * block + block),
+                                 std::numeric_limits<float>::quiet_NaN());
+        for (int64_t k = 0; k < N * L; ++k) {
+            float* v = table.data() + k * n;
+            double nn = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                v[i] = (float)std::sin((0.19 + 0.13 * (double)k) * (double)i + 0.2);
+                nn += (double)v[i] * v[i];
+            }
+            for (int64_t i = 0; i < n; ++i) v[i] = (float)((double)v[i] / std::sqrt(nn));
+        }
+        const std::vector<int32_t> on{
+            0, 1, -(int32_t)(1 + block), -(int32_t)(1 + 2 * block), (int32_t)(1 + 2 * block), -1
+        };
+        std::vector<uint16_t> h((size_t)(M * W));
+        for (size_t i = 0; i < h.size(); ++i)
+            h[i] = h_to_bf16((float)(1.5 * std::cos(0.07 * (double)i) - 0.3));
+
+        void* d_h = dalloc(h.size() * 2);
+        void* d_v = dalloc(table.size() * 4);
+        void* d_on = dalloc(on.size() * 4);
+        if (!d_h || !d_v || !d_on) { ok(what, false, "hipMalloc failed"); return; }
+        st_memcpy(d_h, h.data(), h.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(d_v, table.data(), table.size() * 4, hipMemcpyHostToDevice);
+        fill_i32(d_on, on);
+
+        const double scale = 0.8;
+        std::vector<RadTensor> ts = {
+            T(d_h, RAD_BF16, { M, W }),
+            T((float*)d_v + l * n, RAD_F32, { n }),
+            T(d_on, RAD_I32, { M }),
+        };
+        std::vector<RadParam> ps = { PI("M", M), PI("n", n), PI("hc", hc), PF("scale", scale),
+                                     PS("dtype", "bf16") };
+        RadArgs a;
+        std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ps.data(); a.n_p = (int)ps.size();
+        const int rc = r->launch(&a, nullptr);
+        st_stream_sync(nullptr);
+        if (rc != RAD_OK) { ok(what, false, "launch rc=" + std::to_string(rc)); return; }
+
+        std::vector<uint16_t> got(h.size());
+        st_memcpy(got.data(), d_h, got.size() * 2, hipMemcpyDeviceToHost);
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t c = 0; c < hc; ++c) {
+                const size_t b = (size_t)(m * W + c * n);
+                const int32_t sw = on[(size_t)m];
+                if (sw == 0) {
+                    for (int64_t i = 0; i < n; ++i) touched += got[b + i] != h[b + i];
+                    continue;
+                }
+                const int64_t off = sw < 0 ? -(int64_t)sw - 1 : (int64_t)sw - 1;
+                const float* v = table.data() + off + l * n;
+                if (sw < 0) {
+                    for (int64_t i = 0; i < n; ++i) {
+                        const double want = (double)h_bf16(h[b + i]) + scale * (double)v[i];
+                        const double e = std::fabs((double)h_bf16(got[b + i]) - want);
+                        bad += !(e <= 1e-2 * std::fabs(want) + 1e-3);
+                    }
+                } else {
+                    double dot = 0.0, hmax = 0.0;
+                    for (int64_t i = 0; i < n; ++i) {
+                        dot += (double)h_bf16(h[b + i]) * v[i];
+                        hmax = std::max(hmax, std::fabs((double)h_bf16(h[b + i])));
+                    }
+                    for (int64_t i = 0; i < n; ++i) {
+                        const double want = (double)h_bf16(h[b + i]) - dot * scale * v[i];
+                        const double e = std::fabs((double)h_bf16(got[b + i]) - want);
+                        bad += !(e <= 1e-2 * std::fabs(want) + 2e-3 * hmax);
+                    }
+                }
+            }
+    }
+    ok(what, bad == 0 && touched == 0, "bad=" + std::to_string(bad) +
+         " off_rows_changed=" + std::to_string(touched));
+}
+
 /* rmsnorm's rows against the same rows in a larger launch, byte for byte. The workgroup widens at
  * small M (r4d_act_threads: 1024 threads to 32 rows, 512 to the K crossover, 256 past it), and a
  * row's norm must not move with it: a token prefilled in a 64-token chunk and in a 2048-token one
@@ -14227,6 +14397,14 @@ void group_norm_cases(const Plugin& pl) {
              /* Groups of 2 channels (two-channel chunks): a 64-wide latent upsampler in 32 groups. */
              G{ "2 channels a group", 48 * 8 * 8, 64, 32, false, false, false, 0, true, false, 0.0f, 0 },
              G{ "2 channels a group, f32 rows", 777, 64, 32, true, true, true, 2, false, false, 5.0f, 8 },
+             /* Groups of 3 channels (one-channel chunks): MOSS-Image's VAE decoder, 96 channels
+              * in 32 groups. bf16 with SiLU; then f32 rows, f32 gain and bias and a bf16
+              * modulation under a pitch; then the same shape written in place. */
+             G{ "3 channels a group", 150, 96, 32, false, false, false, 0, true, false, 0.0f, 0 },
+             G{ "3 channels a group, f32 rows, modulated", 150, 96, 32, true, true, true, 1, false,
+                false, 2.0f, 8 },
+             G{ "3 channels a group, in place", 150, 96, 32, false, false, true, 0, true, true,
+                0.0f, 0 },
              G{ "4 channels a group, f32", 777, 128, 32, true, true, true, 2, false, false, 20.0f, 8 },
              /* SDXL's UNet: 10 to 80 channels a group, a row's chunks not a power of two (160),
               * or more than the block (480 and 320 chunks, three and two to a thread); a
@@ -14328,10 +14506,12 @@ void group_norm_cases(const Plugin& pl) {
     }
     RadTensor nomod = T(nullptr, RAD_BF16, { 1 });
     absent(nomod);
-    ok("group_norm refuses 3 channels a group",
+    /* An odd group width is served now (the 1-channel chunk above); what is refused is a width
+     * that does not divide n. */
+    ok("group_norm refuses a group width that does not divide n",
        launch(r, { TA(RAD_BF16, { 4, 96 }), TA(RAD_BF16, { 96 }), TA(RAD_BF16, { 96 }), nomod,
-                   TA(RAD_F32, { 32 * 3074 }), TA(RAD_BF16, { 4, 96 }) },
-              { PI("M", 4), PI("n", 96), PI("groups", 32), PF("eps", 1e-5), PS("act", "none"),
+                   TA(RAD_F32, { 30 * 3074 }), TA(RAD_BF16, { 4, 96 }) },
+              { PI("M", 4), PI("n", 96), PI("groups", 30), PF("eps", 1e-5), PS("act", "none"),
                 PS("dtype", "bf16") }) == RAD_E_SHAPE);
 }
 
@@ -20387,10 +20567,12 @@ static void mla_project_check(const Plugin& pl, int64_t rows, int64_t heads, con
 
 /* mla_attn_paged against libref: several sequences with deeper contexts than their queries, an
  * unmapped page, the rotary query as a column view of a wider projection, an optional head gate,
- * pitched rows and poisoned margins. */
+ * pitched rows and poisoned margins. `what` also takes the op's prefill row
+ * (mla_attn_paged_tile_bf16) at the same operands, `bs` another block size, and `refusal` expects
+ * the row to refuse the launch instead of matching it. */
 static void mla_paged_check(const Plugin& pl, std::vector<int64_t> qlen, std::vector<int64_t> ctx,
-                            int64_t heads, bool gated) {
-    const char* what = "mla_attn_paged_bf16";
+                            int64_t heads, bool gated, const char* what = "mla_attn_paged_bf16",
+                            int64_t bs = 16, bool refusal = false) {
     const auto* row = find(pl, what);
     if (!row || !g_plugin) {
         ok(what, false, "kernel missing");
@@ -20414,7 +20596,7 @@ static void mla_paged_check(const Plugin& pl, std::vector<int64_t> qlen, std::ve
         dlclose(ref);
         return;
     }
-    const int64_t L = 512, R = 64, bs = 16, S = (int64_t)qlen.size();
+    const int64_t L = 512, R = 64, S = (int64_t)qlen.size();
     int64_t M = 0, bmax = 0, pages = 0;
     for (int64_t s = 0; s < S; ++s) {
         M += qlen[(size_t)s];
@@ -20494,7 +20676,7 @@ static void mla_paged_check(const Plugin& pl, std::vector<int64_t> qlen, std::ve
         device[(size_t)i] = t;
         device[(size_t)i].data = (char*)allocations[(size_t)i] + 128;
     }
-    std::string label = fmt("mla_attn_paged S=%lld M=%lld H=%lld%s", (long long)S, (long long)M,
+    std::string label = fmt("%s S=%lld M=%lld H=%lld%s", what, (long long)S, (long long)M,
                             (long long)heads, gated ? " gated" : "");
     if (!allocated) {
         ok(label.c_str(), false, "allocation failed");
@@ -20509,6 +20691,13 @@ static void mla_paged_check(const Plugin& pl, std::vector<int64_t> qlen, std::ve
     args.world_size = 1;
     const int rc = oracle->launch(&args, nullptr);
     ok(fmt("%s host oracle", label.c_str()).c_str(), rc == RAD_OK);
+    if (rc == RAD_OK && refusal) {
+        /* A refusal names the row itself; the registry would route the launch to the row this
+         * one refuses it for. */
+        run_case(row, device, ps, RAD_E_SHAPE);
+        dlclose(ref);
+        return;
+    }
     if (rc == RAD_OK) {
         run_case(row, device, ps);
         std::vector<uint8_t> got(bytes[7].size());
@@ -21078,6 +21267,185 @@ static void mla_perf(const Plugin& pl, int64_t M, int64_t blocks, int64_t heads,
         run("mla_attn_rows_bf16", 0, "rows 64 heads, vector load");
         run("mla_attn_rows_bf16", 1, "rows 64 heads, element load");
         run("mla_attn_rows_bf16", 2, "rows 32 heads, vector load");
+    }
+}
+
+/* --bench M hist[,...] [heads] [iters]: the paged attention rows on one sequence's prefill chunk,
+ * the decode row and the tile row over the same operands at each history depth, so a run on the
+ * card reads the op speed before the model curve. The history is the cache depth the chunk ends
+ * at: the deepest query row attends all of it, the first one hist-M+1 positions, and the pages and
+ * the block table cover the depth. */
+static void mla_paged_bench(const Plugin& pl, int64_t M, const std::vector<int64_t>& hists,
+                            int64_t heads, int iters) {
+    if (iters <= 0) iters = 20;
+    const int64_t L = 512, R = 64, bs = 16;
+    for (int64_t hist : hists) {
+        const int64_t pages = (hist + bs - 1) / bs;
+        std::vector<uint16_t> qh((size_t)(M * heads * L)), rh((size_t)(M * heads * R)),
+            kh((size_t)(pages * bs * (L + R))), gh((size_t)(M * heads));
+        for (size_t i = 0; i < qh.size(); ++i)
+            qh[i] = h_to_bf16(0.25f * (float)((int)(st_mix32((uint32_t)i) % 2001) - 1000) / 1000);
+        for (size_t i = 0; i < rh.size(); ++i)
+            rh[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)(i + 17)) % 2001) - 1000) / 250);
+        for (size_t i = 0; i < kh.size(); ++i)
+            kh[i] =
+                h_to_bf16((float)((int)(st_mix32((uint32_t)i + 0x9e3779b9u) % 2001) - 1000) / 1000);
+        for (size_t i = 0; i < gh.size(); ++i)
+            gh[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)(i + 5)) % 2001) - 1000) / 300);
+        /* One sequence covers the whole cache in page order; cu holds the query rows. */
+        RadTensor bt = TI32({ 1, pages }, iota_i32(pages));
+        RadTensor used = TI32({ 1 }, { (int32_t)hist });
+        RadTensor cu = TI32({ 2 }, { 0, (int32_t)M });
+        void* dq = dalloc(qh.size() * 2);
+        void* dr = dalloc(rh.size() * 2);
+        void* dkv = dalloc(kh.size() * 2);
+        void* dg = dalloc(gh.size() * 2);
+        void* dout = dalloc(qh.size() * 2);
+        if (!dq || !dr || !dkv || !dg || !dout || !bt.data || !used.data || !cu.data) {
+            std::printf("mla_attn_paged M=%lld history=%lld heads=%lld: alloc failed\n",
+                        (long long)M, (long long)hist, (long long)heads);
+            return;
+        }
+        st_memcpy(dq, qh.data(), qh.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(dr, rh.data(), rh.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(dkv, kh.data(), kh.size() * 2, hipMemcpyHostToDevice);
+        st_memcpy(dg, gh.data(), gh.size() * 2, hipMemcpyHostToDevice);
+        std::vector<RadTensor> ts = {
+            T(dq, RAD_BF16, { M, heads, L }),           T(dr, RAD_BF16, { M, heads, R }),
+            T(dkv, RAD_BF16, { pages, 1, bs, L + R }),  bt,
+            used,                                       cu,
+            T(dg, RAD_BF16, { M, heads }),              T(dout, RAD_BF16, { M, heads, L })
+        };
+        std::vector<RadParam> ps = { PI("M", M),           PI("heads", heads),
+                                     PI("latent_dim", L),  PI("rope_dim", R),
+                                     PI("block_size", bs), PF("scale", 1 / std::sqrt(192.0)),
+                                     PS("dtype", "bf16") };
+        const double visible = M * (double)(hist - M) + M * (M + 1.0) / 2;
+        const double flops = visible * heads * (L + R + L) * 2;
+        std::printf(
+            "mla_attn_paged M=%lld history=%lld heads=%lld: %.0f visible positions, %.3f GFLOP, "
+            "%d launches%s\n",
+            (long long)M, (long long)hist, (long long)heads, visible, flops * 1e-9, iters,
+            g_cold > 0 ? " (cold)" : "");
+        for (const char* name : { "mla_attn_paged_bf16", "mla_attn_paged_tile_bf16" }) {
+            const RadKernelInfo* r = find(pl, name);
+            if (!r) {
+                std::printf("  %-34s row absent\n", name);
+                continue;
+            }
+            RadArgs a;
+            std::memset(&a, 0, sizeof(a));
+            a.t = ts.data();
+            a.n_t = (int)ts.size();
+            a.p = ps.data();
+            a.n_p = (int)ps.size();
+            a.world_size = 1;
+            const int64_t need = r->scratch ? r->scratch(&a) : 0;
+            if (need > 0 && !(a.scratch = dalloc((size_t)need))) {
+                std::printf("  %-34s scratch alloc failed\n", name);
+                continue;
+            }
+            a.scratch_bytes = need;
+            const int rc = r->launch(&a, nullptr);
+            if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+                std::printf("  %-34s rc=%d (shape not served)\n", name, rc);
+                continue;
+            }
+            { /* Clocks to deployment speed first, as mla_perf does. */
+                hipEvent_t w0, w1;
+                st_ev_create(&w0);
+                st_ev_create(&w1);
+                st_ev_record(w0, nullptr);
+                float wms = 0;
+                for (int guard = 0; guard < 100000 && wms < 500.0f; ++guard) {
+                    for (int i = 0; i < 8; ++i) r->launch(&a, nullptr);
+                    st_ev_record(w1, nullptr);
+                    st_ev_sync(w1);
+                    st_ev_elapsed(&wms, w0, w1);
+                }
+                st_ev_destroy(w0);
+                st_ev_destroy(w1);
+            }
+            const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+            std::printf("  %-34s %10.2f us  %7.2f TFLOP/s\n", name, us, flops / (us * 1e6));
+        }
+        /* The stock matrix row as a bar: mla_attn's own stack - a 512-wide cache, no rope
+         * term and no gate (r4d_shape_mla_attn) - over the same causal wedge, filled as
+         * --perfmla's fresh chunk fills it (mla_perf), so the share of the card the two
+         * paged rows reach reads off one table. The bar scores and serves the latent only,
+         * q.k and P.v; its FLOP count leaves the rope and the gate out on purpose. */
+        if (heads % 8)
+            std::printf("  mla_attn_matrix_bf16 (bar)     serves heads a multiple of 8 only\n");
+        else if (const RadKernelInfo* bar = find(pl, "mla_attn_matrix_bf16")) {
+            const int64_t b4 = 4, blk = (hist + b4 - 1) / b4, pools = 2 * blk;
+            std::vector<uint16_t> kv4((size_t)(pools * b4 * L));
+            for (size_t i = 0; i < kv4.size(); ++i)
+                kv4[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)i + 0x9e3779b9u) % 2001) -
+                                           1000) / 1000);
+            std::vector<int32_t> bth4((size_t)(M * blk)), lh4((size_t)M);
+            for (int64_t r = 0; r < M; ++r) {
+                for (int64_t b = 0; b < blk; ++b) bth4[(size_t)(r * blk + b)] = (int32_t)b;
+                lh4[(size_t)r] = (int32_t)(hist - M + r + 1);
+            }
+            void* dkv4 = dalloc(kv4.size() * 2);
+            void* dbt4 = dalloc(bth4.size() * 4);
+            void* dlh4 = dalloc(lh4.size() * 4);
+            void* dot4 = dalloc(qh.size() * 2);
+            if (!dkv4 || !dbt4 || !dlh4 || !dot4) {
+                std::printf("  mla_attn_matrix_bf16 (bar)     alloc failed\n");
+                continue;
+            }
+            st_memcpy(dkv4, kv4.data(), kv4.size() * 2, hipMemcpyHostToDevice);
+            st_memcpy(dbt4, bth4.data(), bth4.size() * 4, hipMemcpyHostToDevice);
+            st_memcpy(dlh4, lh4.data(), lh4.size() * 4, hipMemcpyHostToDevice);
+            std::vector<RadTensor> t4 = { T(dq, RAD_BF16, { M, heads, L }),
+                                          T(dkv4, RAD_BF16, { pools, 1, b4, L }),
+                                          T(dbt4, RAD_I32, { M, blk }), T(dlh4, RAD_I32, { M }),
+                                          T(dot4, RAD_BF16, { M, heads, L }) };
+            std::vector<RadParam> p4 = { PI("M", M),           PI("latent_dim", L),
+                                         PI("heads", heads),   PI("blocks", blk),
+                                         PI("block_size", b4), PF("scale", 0.0625),
+                                         PS("dtype", "bf16") };
+            RadArgs a4;
+            std::memset(&a4, 0, sizeof(a4));
+            a4.t = t4.data();
+            a4.n_t = (int)t4.size();
+            a4.p = p4.data();
+            a4.n_p = (int)p4.size();
+            a4.world_size = 1;
+            const int64_t need4 = bar->scratch ? bar->scratch(&a4) : 0;
+            if (need4 > 0 && !(a4.scratch = dalloc((size_t)need4))) {
+                std::printf("  mla_attn_matrix_bf16 (bar)     scratch alloc failed\n");
+                continue;
+            }
+            a4.scratch_bytes = need4;
+            const int rc4 = bar->launch(&a4, nullptr);
+            if (rc4 != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+                std::printf("  %-34s rc=%d (shape not served)\n",
+                            "mla_attn_matrix_bf16 (bar)", rc4);
+                continue;
+            }
+            { /* Clocks to deployment speed first, as the paged rows above. */
+                hipEvent_t w0, w1;
+                st_ev_create(&w0);
+                st_ev_create(&w1);
+                st_ev_record(w0, nullptr);
+                float wms = 0;
+                for (int guard = 0; guard < 100000 && wms < 500.0f; ++guard) {
+                    for (int i = 0; i < 8; ++i) bar->launch(&a4, nullptr);
+                    st_ev_record(w1, nullptr);
+                    st_ev_sync(w1);
+                    st_ev_elapsed(&wms, w0, w1);
+                }
+                st_ev_destroy(w0);
+                st_ev_destroy(w1);
+            }
+            const double us4 = st_time_us([&](int) { bar->launch(&a4, nullptr); }, iters, nullptr);
+            std::printf("  %-34s %10.2f us  %7.2f TFLOP/s  (its own stack, no rope, no gate)\n",
+                        "mla_attn_matrix_bf16 (bar)", us4,
+                        visible * (double)L * (double)heads * 4 / (us4 * 1e6));
+        } else
+            std::printf("  mla_attn_matrix_bf16 (bar)     row absent\n");
     }
 }
 
@@ -36919,6 +37287,8 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\nthe control vector's projection, against the formula it "
                                  "implements\n");
         hc_project_case(pl);
+        hc_project_slots_case(pl);
+        hc_project_add_case(pl);
     }
 
     if (sel("gelu_mul_bf16")) {
@@ -37403,6 +37773,28 @@ static void device_phase(const Plugin& pl) {
                 mla_paged_check(pl, { 33, 5 }, { 33, 900 }, heads, gated);
                 mla_paged_check(pl, { 130 }, { 130 }, heads, gated);
             }
+    }
+    /* The op's prefill row on the same family: prefill shapes, rows past tables their holes name,
+     * tile cuts that gather several sequences, a cache block a chunk does not align to (24), and
+     * the M floor below which the registry routes a launch to the decode row. */
+    if (sel("mla_attn_paged_tile_bf16")) {
+        for (int64_t heads : { 8, 32 })
+            for (bool gated : { false, true }) {
+                mla_paged_check(pl, { 64 }, { 64 }, heads, gated, "mla_attn_paged_tile_bf16");
+                mla_paged_check(pl, { 512 }, { 565 }, heads, gated, "mla_attn_paged_tile_bf16");
+                mla_paged_check(pl, { 100, 60, 352 }, { 80, 0, 400 }, heads, gated,
+                               "mla_attn_paged_tile_bf16");
+                mla_paged_check(pl, { 64, 3, 9, 80 }, { 9, 600, 240, 80 }, heads, gated,
+                               "mla_attn_paged_tile_bf16", 24);
+            }
+        mla_paged_check(pl, { 17, 31 }, { 33, 90 }, 8, false, "mla_attn_paged_tile_bf16", 16, true);
+        /* Depth at full scale: a 64k context under one 2048-row chunk, the deepest history a tile
+         * grid crosses, with the gate chain on; and a mixed batch whose first chunk ends at 16k
+         * while the last sequence has not written a page. The host oracle at these depths runs
+         * minutes on the builder CPU. */
+        mla_paged_check(pl, { 2048 }, { 65536 }, 8, true, "mla_attn_paged_tile_bf16");
+        mla_paged_check(pl, { 1024, 768, 256 }, { 16384, 4096, 0 }, 8, false,
+                        "mla_attn_paged_tile_bf16");
     }
     if (sel("mla_attn_rows_bf16")) {
         /* A rank's run of rows with all 64 heads (GLM's prefill split by rows), against the matrix
@@ -38290,6 +38682,14 @@ static void usage(void) {
                 "             own top blocks-1 in block order, d blocks exchanged between\n"
                 "             neighbours (context 16*(blocks-1) tokens by default). Each matrix\n"
                 "             form also reports its second passes.\n"
+                "  --bench M hist[,...] [heads] [iters]:  the paged attention rows on one\n"
+                "             sequence's prefill chunk, the decode row and the tile row over the\n"
+                "             same operands at each history depth: us a launch and TFLOP/s over\n"
+                "             the visible positions. The history is the cache depth the chunk\n"
+                "             ends at, so it is at least M, which is the tile row's floor, 64.\n"
+                "             The stock mla_attn_matrix_bf16 follows as a bar on its own\n"
+                "             512-wide stack over the same wedge (heads a multiple of 8), and\n"
+                "             heads is the per-rank count the arch serves, 8 by default.\n"
                 "  --perfdsa CTX [M] [iters]:  GLM's DSA indexer (dsa_score, qsa_select) at a\n"
                 "             real context length and M rows, whole and as one rank's run of a\n"
                 "             step split over 2, 4 and 8 ranks by rows.\n"
@@ -38318,6 +38718,9 @@ int main(int argc, char** argv) {
     long long mla_m = 0, mla_blocks = 0, mla_heads = 0;
     int mla_it = 20;
     const char* mla_fill = "prefill";
+    long long bench_m = 0, bench_heads = 8;
+    int bench_it = 20;
+    std::vector<int64_t> bench_hists;
     int qsa_it = 200;
     long long hc_m = 0;
     int hc_it = 20;
@@ -38464,6 +38867,45 @@ int main(int argc, char** argv) {
             qsa_ctx = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) qsa_m = std::strtoll(argv[++i], nullptr, 0);
             if (i + 1 < argc && argv[i + 1][0] != 0x2d) qsa_it = (int)std::strtol(argv[++i], nullptr, 0);
+        } else if (!std::strcmp(argv[i], "--bench")) {
+            /* The paged rows on one sequence's prefill chunk, both over the same operands. */
+            if (i + 2 >= argc) { usage(); return 2; }
+            bench_m = std::strtoll(argv[++i], nullptr, 0);
+            const std::string hs = argv[++i];
+            auto digits = [](const std::string& t) {
+                return !t.empty() && t.find_first_not_of("0123456789") == std::string::npos;
+            };
+            size_t at = 0;
+            while (at <= hs.size()) {
+                const size_t comma = hs.find(',', at);
+                const std::string one =
+                    hs.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                if (!digits(one)) {
+                    std::fprintf(stderr, "--bench: history '%s' is not a number\n", one.c_str());
+                    return 2;
+                }
+                bench_hists.push_back(std::strtoll(one.c_str(), nullptr, 0));
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+            if (i + 1 < argc && digits(argv[i + 1]))
+                bench_heads = std::strtoll(argv[++i], nullptr, 0);
+            if (i + 1 < argc && digits(argv[i + 1]))
+                bench_it = (int)std::strtol(argv[++i], nullptr, 0);
+            if (bench_m < 64) {
+                std::fprintf(stderr, "--bench: M under the tile row's floor of 64\n");
+                return 2;
+            }
+            if (bench_heads < 1 || bench_heads > 64 || bench_it < 1) {
+                std::fprintf(stderr, "--bench: heads 1..64, iters > 0\n");
+                return 2;
+            }
+            for (long long h : bench_hists)
+                if (h < bench_m) {
+                    std::fprintf(stderr, "--bench: history %lld under the %lld-row chunk\n", h,
+                                 bench_m);
+                    return 2;
+                }
         } else if (!std::strcmp(argv[i], "--perfmla")) {
             /* MLA attention at a prefill chunk, matrix forms against the wave row. */
             if (i + 3 >= argc) { usage(); return 2; }
@@ -38909,6 +39351,16 @@ int main(int argc, char** argv) {
         dfree_all();
 #else
         skip("MLA attention timing", "built without HIP");
+#endif
+        return 0;
+    }
+    if (bench_m) {
+        if (!load(&pl, path)) return 1;
+#ifdef RAD_HAVE_HIP
+        mla_paged_bench(pl, bench_m, bench_hists, bench_heads, bench_it);
+        dfree_all();
+#else
+        skip("paged attention bench", "built without HIP");
 #endif
         return 0;
     }

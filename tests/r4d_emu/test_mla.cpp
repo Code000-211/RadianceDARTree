@@ -715,6 +715,198 @@ int periodic_report() {
     return ok ? 0 : 1;
 }
 
+/* The paged op's prefill row (r4d_rad_mla_attn_paged_tile, attend_paged_tile): sixteen query rows
+ * and one head a workgroup, one key load serving the tile. Against an f64 softmax over each row's
+ * live span, with the store's gate roundings, and on the same operands against the decode row;
+ * both must hold every element to the matrix row's bound. The cases gather short sequences into
+ * one tile (a pass a sequence), histories shorter than their queries (rows with no live token),
+ * a block size a chunk does not align to, a hole in a table, and a cache with a gap between its
+ * rows that drops the kernel to the element load. Under the tile's M floor the launch must
+ * refuse and write nothing, and the decode row still serves the same operands. */
+int run_paged_tile(const char* name, int heads, int bs, const std::vector<int>& qlen,
+                   const std::vector<int>& used, bool gated, bool gap, std::mt19937& rng) {
+    constexpr int RD = 64, W = D + RD, kTileFloor = 64;
+    const int S = (int)qlen.size(), rs = W + (gap ? 1 : 0);
+    int M = 0, bmax = 0, pages = 0;
+    for (int s = 0; s < S; ++s) {
+        M += qlen[s];
+        bmax = std::max(bmax, (used[s] + bs - 1) / bs);
+        pages += (used[s] + bs - 1) / bs;
+    }
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    std::vector<uint16_t> kvb((size_t)pages * bs * rs), qb((size_t)M * heads * D),
+        rb((size_t)M * heads * RD), gb((size_t)M * heads);
+    for (auto& v : qb) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    for (auto& v : rb) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    for (auto& v : gb) v = rad_f32_to_bf16(nrm(rng));
+    for (int p = 0; p < pages; ++p)
+        for (int r = 0; r < bs; ++r)
+            for (int c = 0; c < W; ++c)
+                kvb[(size_t)p * bs * rs + (size_t)r * rs + c] =
+                    rad_f32_to_bf16(nrm(rng) / 3.0f);
+    std::vector<int> page(pages);
+    for (int i = 0; i < pages; ++i) page[i] = i;
+    std::shuffle(page.begin(), page.end(), rng);
+    std::vector<int> bt((size_t)S * bmax, -1), su(used), cu(S + 1);
+    int nextpage = 0;
+    for (int s = 0; s < S; ++s) {
+        for (int b = 0; b < (used[s] + bs - 1) / bs; ++b) {
+            int v = page[nextpage++];
+            if (s == S - 1 && b == 1 && used[s] > 2 * bs) v = -1;
+            bt[(size_t)s * bmax + b] = v;
+        }
+        cu[s] = s ? cu[s - 1] + qlen[s - 1] : 0;
+    }
+    cu[S] = M;
+    auto launch = [&](int (*fn)(const RadArgs*, RadStream), std::vector<uint16_t>& out) {
+        RadTensor t[8] = { tens(qb.data(), RAD_BF16, { M, heads, D }),
+                           tens(rb.data(), RAD_BF16, { M, heads, RD }),
+                           tens(kvb.data(), RAD_BF16, { pages, 1, bs, W }),
+                           tens(bt.data(), RAD_I32, { S, bmax }),
+                           tens(su.data(), RAD_I32, { S }),
+                           tens(cu.data(), RAD_I32, { S + 1 }),
+                           gated ? tens(gb.data(), RAD_BF16, { M, heads }) : RadTensor{},
+                           tens(out.data(), RAD_BF16, { M, heads, D }) };
+        if (gap) {
+            t[2].stride[2] = rs;
+            t[2].stride[0] = (int64_t)bs * rs;
+        }
+        RadParam p[6]{};
+        const char* keys[5] = { "M", "heads", "latent_dim", "rope_dim", "block_size" };
+        const long long vals[5] = { M, heads, D, RD, bs };
+        for (int i = 0; i < 5; ++i) {
+            p[i].key = keys[i];
+            p[i].kind = RAD_P_INT;
+            p[i].ival = vals[i];
+        }
+        p[5].key = "scale";
+        p[5].kind = RAD_P_F64;
+        p[5].dval = 1.0 / std::sqrt(192.0);
+        RadArgs a{};
+        a.t = t;
+        a.n_t = 8;
+        a.p = p;
+        a.n_p = 6;
+        if (fn == r4d_rad_mla_attn_paged) {
+            const int64_t need = r4d_rad_mla_attn_paged_scratch(&a);
+            if (need < 0) return (int)need;
+            std::vector<char> scratch((size_t)need + 16, 0);
+            a.scratch = scratch.data() + ((16 - ((uintptr_t)scratch.data() & 15)) & 15);
+            a.scratch_bytes = need;
+            return fn(&a, nullptr);
+        }
+        return fn(&a, nullptr);
+    };
+    auto f32 = [](uint16_t h) { return rad_bf16_to_f32(h); };
+    auto bf16 = [&](float v) { return rad_f32_to_bf16(v); };
+    const double scale = 1.0 / std::sqrt(192.0);
+    /* The f64 softmax over each row's live span, closed with paged_store's roundings. An absent
+     * page scores minus infinity, as the kernels mask it. */
+    std::vector<double> want((size_t)M * heads * D);
+    for (int r = 0; r < M; ++r) {
+        int s = 0;
+        while (s + 1 < S && cu[s + 1] <= r) ++s;
+        const int i = r - cu[s], ql = cu[s + 1] - cu[s];
+        const int livelen = std::min(std::max(used[s] - ql + i + 1, 0), bmax * bs);
+        for (int h = 0; h < heads; ++h) {
+            const uint16_t* qrow = qb.data() + ((size_t)r * heads + h) * D;
+            const uint16_t* rrow = rb.data() + ((size_t)r * heads + h) * RD;
+            std::vector<double> sc(livelen > 0 ? livelen : 1, -INFINITY);
+            double mx = -INFINITY;
+            for (int t = 0; t < livelen; ++t) {
+                const int pageid = bt[(size_t)s * bmax + t / bs];
+                if (pageid < 0 || pageid >= pages) continue;
+                const uint16_t* key = kvb.data() + ((size_t)pageid * bs + t % bs) * rs;
+                double dot = 0;
+                for (int c = 0; c < D; ++c) dot += (double)f32(qrow[c]) * f32(key[c]);
+                for (int c = 0; c < RD; ++c)
+                    dot += (double)f32(rrow[c]) * f32(key[D + c]);
+                mx = std::max(mx, sc[(size_t)t] = dot * scale);
+            }
+            double den = 0;
+            std::vector<double> p(livelen > 0 ? livelen : 1, 0.0);
+            for (int t = 0; t < livelen; ++t)
+                if (std::isfinite(sc[(size_t)t])) {
+                    p[(size_t)t] = std::exp(sc[(size_t)t] - mx);
+                    den += p[(size_t)t];
+                }
+            float g = 1.0f;
+            if (gated)
+                g = f32(bf16(
+                    1.0f / (1.0f + (float)std::exp((double)-f32(gb[(size_t)r * heads + h])))));
+            for (int c = 0; c < D; ++c) {
+                double acc = 0;
+                for (int t = 0; t < livelen; ++t) {
+                    const int pageid = bt[(size_t)s * bmax + t / bs];
+                    if (pageid < 0 || pageid >= pages) continue;
+                    acc += p[(size_t)t] * (double)f32(kvb[((size_t)pageid * bs + t % bs) * rs + c]);
+                }
+                const long at = ((long)r * heads + h) * D + c;
+                float v = den > 0 ? (float)(acc / den) : 0.0f;
+                if (gated) v = f32(bf16(v)) * g;
+                want[(size_t)at] = (double)f32(bf16(v));
+            }
+        }
+    }
+    std::vector<uint16_t> tile((size_t)M * heads * D, 0xffff), decode(tile.size(), 0xffff);
+    const int rt = launch(r4d_rad_mla_attn_paged_tile, tile);
+    const bool refusal = M < kTileFloor;
+    if ((rt == RAD_OK) == refusal) {
+        std::printf("%-40s %s returned %d at M %d  FAIL\n", name,
+                   refusal ? "the row under its floor" : "the row", rt, M);
+        return 1;
+    }
+    /* Writing beyond the refused launch or past M shows in the untouched marks. */
+    const int rd = launch(r4d_rad_mla_attn_paged, decode);
+    if (rd != RAD_OK) {
+        std::printf("%-40s decode row returned %d  FAIL\n", name, rd);
+        return 1;
+    }
+    /* The op's device family holds a row to 0.002 + 0.008|want| against its oracle
+     * (r4d_selftest, mla_paged_check). The gate multiplies the answer after the softmax, so it
+     * scales the bound's relative term down while the arithmetic's error is already formed; the
+     * ungated cases land inside the matrix row's tighter 1e-5 bound. */
+    auto bad_vs = [&](const std::vector<uint16_t>& out) {
+        double max_err = 0;
+        long bad = 0;
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (out[i] == 0xffff) {
+                ++bad;
+                continue;
+            }
+            const float got = rad_bf16_to_f32(out[i]);
+            const double e = std::fabs(got - want[i]);
+            if (!std::isfinite(got) || e > 2e-3 + 0.008 * std::fabs(want[i])) ++bad;
+            if (std::isfinite(got)) max_err = std::max(max_err, e);
+        }
+        return std::pair<long, double>{ bad, max_err };
+    };
+    if (refusal) {
+        long untouched = 0;
+        for (uint16_t v : tile) untouched += v == 0xffff;
+        const bool ok = untouched == (long)tile.size();
+        std::printf("%-40s M %3d under the floor: %ld/%zu written, decode row serves  %s\n", name, M,
+                    (long)tile.size() - untouched, tile.size(), ok ? "PASS" : "FAIL");
+        if (!ok) return 1;
+        const auto [db, de] = bad_vs(decode);
+        const bool d_ok = db == 0;
+        std::printf("%-40s decode row vs f64 reference: %ld bad, max %.2e  %s\n", name, db, de,
+                    d_ok ? "PASS" : "FAIL");
+        return d_ok ? 0 : 1;
+    }
+    int fails = 0;
+    for (const auto& [what, out] : { std::pair<const char*, const std::vector<uint16_t>*>{
+                                        "tile", &tile },
+                                    { "decode", &decode } }) {
+        const auto [bad, max_err] = bad_vs(*out);
+        const bool ok = bad == 0;
+        fails += !ok;
+        std::printf("%-40s %-6s bs %2d H %2d M %3d: %ld bad of %zu, max %.2e  %s\n", name, what,
+                    bs, heads, M, bad, out->size(), max_err, ok ? "PASS" : "FAIL");
+    }
+    return fails;
+}
+
 /* mla_attn_paged (Ling-3.0's MLA) under speculation: the k + 1 rows of a verify, launched
  * together, against k + 1 single-row decodes at the same positions, each with the table its own
  * step carries and scratch as the hook sizes it. Greedy output equals the run without
@@ -969,6 +1161,27 @@ int main(int argc, char** argv) {
         std::mt19937 rng(20261031u);
         for (int heads : { 8, 32 })
             for (int context : { 40, 700 }) fails += run_paged_verify(heads, context, rng);
+    }
+    /* The prefill row: the tile's own shapes and the floor under which the decode row serves. */
+    if (!filter || std::strstr("paged tile", filter)) {
+        struct Tile {
+            const char* name;
+            int heads, bs;
+            std::vector<int> qlen, used;
+            bool gated, gap;
+        } cases[] = {
+            { "tile: one sequence, tail tile", 8, 16, { 64 }, { 64 }, true, false },
+            { "tile: crossing tiles, hole", 8, 16, { 40, 40 }, { 33, 130 }, false, false },
+            { "tile: short sequences, block 24", 8, 24, { 17, 7, 64 }, { 0, 90, 80 }, true,
+              false },
+            { "tile: 32 heads, gapped cache", 32, 16, { 64 }, { 60 }, false, true },
+            { "tile: under the floor refuses", 8, 16, { 17, 31 }, { 33, 90 }, false, false },
+        };
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+            std::mt19937 rng(20261101u + (unsigned)i);
+            fails += run_paged_tile(cases[i].name, cases[i].heads, cases[i].bs, cases[i].qlen,
+                                    cases[i].used, cases[i].gated, cases[i].gap, rng);
+        }
     }
     if (!filter) fails += periodic_report();
     std::printf("%d failure(s)\n", fails);

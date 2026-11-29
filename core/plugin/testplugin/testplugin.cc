@@ -430,6 +430,11 @@ static int t_any_layout(const RadParam*, int, int, const RadEncoding*, const int
 static const RadConstraint kCLayTiled[] = { RAD_CLE("M", 16) };
 static const RadConstraint kCLayPlain[] = { RAD_CLE("M", 4096) };
 
+/* A row behind radtest_base's unconstrained t_gemm_any, so it can never win a band of t_gemm. Its
+ * boundary at M = 4096 must not cut radtest_base's bands: the cut would move the geometry every
+ * band above it resolves at, and that geometry is the tune key (bands.cpp, build_bands). */
+static const RadConstraint kCGemmBehind[] = { RAD_CGE("M", 4097) };
+
 static const RadKernelInfo kKernels[] = {
     { .name = "t_div_in", .op = "t_div", .family = "norm",
       .computes = "nothing; a registry row", .shape = "M in {8, 24}", .dtypes = "any",
@@ -480,6 +485,13 @@ static const RadKernelInfo kKernels[] = {
     { .name = "t_cap_any", .op = "t_cap", .family = "norm",
       .computes = "nothing; a registry row", .shape = "any", .dtypes = "any",
       .domain = RAD_DOMAIN_DEVICE, .priority = 10, .launch = t_launch },
+
+    /* Unreachable behind radtest_base: t_gemm_any matches every band above it. Only its boundary's
+     * effect on the band table is under test. */
+    { .name = "t_gemm_behind", .op = "t_gemm", .family = "gemm",
+      .computes = "nothing; a registry row", .shape = "M >= 4097", .dtypes = "any",
+      .domain = RAD_DOMAIN_DEVICE, .priority = 10,
+      .constraints = kCGemmBehind, .n_constraints = NELEM(kCGemmBehind), .launch = t_launch },
 };
 
 static const RadPluginInfo kInfo = {

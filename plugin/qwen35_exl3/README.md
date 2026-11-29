@@ -24,6 +24,8 @@ blocks, the ops) and does not run kernels itself; the linears are `exl3i_dense` 
   activation quantiser (AQ) feeds the linears its rows directly, also in the decode band for the mad GEMV. The test
   compares each with the chain it replaces through test pins (`Exl3TestPins`, `exl3_dense_op.h`) that nothing in a
   served engine sets.
+- **Multi-instance** (`rad_arch_multi_instance`), as `qwen35_fp8` and `gemma4_exl3`: every per-instance state is
+  indexed by slot, so two engines in one process (a fleet with two Qwen3.5 / 3.8 EXL3 models) serve their own.
 
 Not served: the V1 / V2 `exl3` containers (no importer for them in this tree).
 

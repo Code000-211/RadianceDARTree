@@ -341,7 +341,15 @@ static inline int rad_ctx_draft_head(const RadBuildCtx* ctx) {
  * `n_layers` is the model's layer count, which may be longer than the file's (the published
  * Flash-Next vector carries 47 of 48 rows). The steered range is not a separate field: a layer is
  * steered exactly when its `scales` entry is nonzero, so a plugin asks that and cannot disagree
- * with the loader. */
+ * with the loader.
+ *
+ * With control-vector slots (--control-vector-slots N) `dir` is [N, n_layers, n_embd] and the
+ * fields describe one slot's [n_layers, n_embd] block: a row's switch carries +(1 + offset) for
+ * projection (RAD_KERNEL_CAP_CVEC_ROW_OFFSET) or -(1 + offset) for additive steering
+ * (RAD_KERNEL_CAP_CVEC_ADD), every layer above 0 has a positive base scale, and a row's strength
+ * and layer range are folded into the slot's directions (length sqrt(|d_l| * strength / base_l)
+ * for project, signed |d_l| * strength / base_l for add, zero outside the range). A plugin
+ * declares the same ops either way. */
 typedef struct RadControlVector {
     const float* dir;        /* device, [n_layers, n_embd] f32, unit rows */
     const float* scales;     /* host,    [n_layers]     f32, |d_l| * user scale; 0 = not steered */
@@ -1044,8 +1052,8 @@ typedef struct RadGeneratorDecl {
 
     /* The sampler: flow matching, Euler steps from sigma 1 towards 0.
      *   A fixed schedule: `n_sigmas` values, the terminal 0 implied; a request may not change the
-     *   step count. Otherwise `default_steps` sigmas from 1 to 1/steps (or off `sigma_grid`'s
-     *   table), shifted:
+     *   step count. Otherwise `default_steps` sigmas from 1 to 1/steps (or to `sigma_lower`, or
+     *   off `sigma_grid`'s table), shifted:
      *     dyn_shift 0   sigma' = shift * s / (1 + (shift - 1) * s)
      *     dyn_shift 1   mu linear in the image's token count, 256 -> base_shift .. max_seq ->
      *                   max_shift; shift_exp 1: exp(mu) / (exp(mu) + (1/s - 1)), 0: mu / (mu + ...)
@@ -1134,6 +1142,13 @@ typedef struct RadGeneratorDecl {
     /* The RAD_GEN_COND_* options (rad_runtime.h) the plugin's COND pass serves, as a mask; a
      * request asking for another is refused. 0: none. */
     uint32_t    cond_opts;
+
+    /* ---- appended in ABI 45 (MOSS-Image's schedule) */
+    /* A flow-matching schedule whose unshifted linspace ends at `sigma_lower` instead of 1/steps
+     * (0: diffusers' default) -- MOSSImageScheduler's table, which ends at
+     * shift/(train_steps + shift - 1), so the last sigma is the same for every step count.
+     * Read only by the linspace path: ignored with `n_sigmas`, `sigma_grid` and a fixed `sigmas`. */
+    double      sigma_lower;
 } RadGeneratorDecl;
 
 /* RadGeneratorDecl::beta_schedule: betas linear in sqrt(beta) (Stable Diffusion's
@@ -1927,7 +1942,10 @@ typedef struct RadChatFormat {
 
     /* Non-zero: a reasoning block may open again later in the reply (after its answer, between
      * calls) and is read as reasoning there too, and a reasoning_close with no block open is not
-     * part of the answer. Zero: only a block the reply starts with is reasoning. */
+     * part of the answer. Such a close is the model straying (Gemma 4's lone close): the reply is
+     * read as having left the format, and the server logs it. A format whose answer message ends
+     * with that same literal declares it as content_close, which keeps the answer's own close in
+     * the format. Zero: only a block the reply starts with is reasoning. */
     uint32_t    reasoning_anywhere;
 
     /* Tagged arguments whose tag says the value's type: written in place of arg_value_prefix,
@@ -1959,6 +1977,14 @@ typedef struct RadChatFormat {
      * Needs reasoning_open or content_open; with tool calls, name_prefix must be this literal
      * and call_open and section_open empty. NULL or "": messages have no header of their own. */
     const char* message_open;
+
+    /* What ends the answer message content_open began (Inkling 2's `<|end_message|>`): not part of
+     * the answer, and in the format, once for each answer header the reply wrote. Without it a
+     * reasoning_close in the answer, with no block open, leaves the format. Read only where it is
+     * reasoning_close (the one close the answer is scanned for), with content_open and
+     * reasoning_anywhere set; anything else is refused. NULL or "": the answer has no close of its
+     * own. */
+    const char* content_close;
 } RadChatFormat;
 
 /* Return the format, or NULL for "derive it from the chat template". Called once at startup. */

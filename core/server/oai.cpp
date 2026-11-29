@@ -936,11 +936,37 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
     if (!get_bool(b, "ignore_eos", &r->ignore_eos, err)) return RAD_E_INVAL;
 
     /* The control vector (core/cvec.h), per request: absent or null takes the deployment's
-     * default. */
+     * default. With slots, a string names one slot or a 1..2-element array stacks up to two slots
+     * in order (e.g. projective refusal ablation followed by additive style steering). */
     if (const auto it = b.find("control_vector"); it != b.end() && !it->is_null()) {
-        bool on = false;
-        if (!get_bool(b, "control_vector", &on, err)) return RAD_E_INVAL;
-        r->control_vector = on ? 1 : 0;
+        if (lim.control_vector_names && it->is_string()) {
+            r->control_vector_name = it->get<std::string>();
+            if (r->control_vector_name.empty()) {
+                *err = err_bad("control_vector", "an empty name; send true, false or a name");
+                return RAD_E_INVAL;
+            }
+            r->control_vector = 1;
+        } else if (lim.control_vector_names && it->is_array()) {
+            if (it->empty() || it->size() > 2) {
+                *err = err_bad("control_vector",
+                               "expected 1 or 2 slot names, got " + std::to_string(it->size()));
+                return RAD_E_INVAL;
+            }
+            for (size_t i = 0; i < it->size(); ++i) {
+                if (!(*it)[i].is_string() || (*it)[i].get<std::string>().empty()) {
+                    *err = err_bad("control_vector",
+                                   "each entry must be a non-empty slot name");
+                    return RAD_E_INVAL;
+                }
+            }
+            r->control_vector_name = (*it)[0].get<std::string>();
+            if (it->size() == 2) r->control_vector_name2 = (*it)[1].get<std::string>();
+            r->control_vector = 1;
+        } else {
+            bool on = false;
+            if (!get_bool(b, "control_vector", &on, err)) return RAD_E_INVAL;
+            r->control_vector = on ? 1 : 0;
+        }
     }
 
     /* stop: a string or an array of strings. Bounded in count and length because every stop
@@ -2095,6 +2121,26 @@ static int parse_logprobs(const json& b, const OaiLimits& lim, Endpoint ep, OaiR
     return RAD_OK;
 }
 
+/* The history is tokenised again rather than the generation prompt alone: what has to hold is
+ * that the history's own tokens are the prompt's first ones, which a match at the end does not
+ * show where a merge reaches across the boundary. The tokenizer's segment cache has just seen the
+ * same text, so the second pass costs little. */
+int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
+                         const std::string& generation_prompt, const std::vector<int32_t>& tokens,
+                         int64_t lead) {
+    if (generation_prompt.empty() || generation_prompt.size() >= rendered.size() ||
+        !rendered.ends_with(generation_prompt) || lead < 0 || lead > (int64_t)tokens.size())
+        return 0;
+    const std::vector<int32_t> h = tok.encode(
+        rendered.substr(0, rendered.size() - generation_prompt.size()), false,
+        /*parse_special=*/true);
+    const int64_t end = lead + (int64_t)h.size();
+    if (h.empty() || end >= (int64_t)tokens.size() ||
+        !std::equal(h.begin(), h.end(), tokens.begin() + lead))
+        return 0;
+    return end;
+}
+
 int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                        OaiRequest* out, ApiError* err) {
     json b;
@@ -2473,10 +2519,12 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * template writes when add_bos is set (ChatTemplate, as llama.cpp's chat does, which leaves it
      * to the tokenizer), and some templates never write one, so it is added here unless the
      * prompt already starts with it. A media run's placeholders shift by one with it. */
+    int64_t lead = 0;
     {
         const ITokenizer::VocabInfo vi = d.tok->vocab_info();
         if (vi.add_bos && vi.bos >= 0 && (p.tokens.empty() || p.tokens.front() != vi.bos)) {
             p.tokens.insert(p.tokens.begin(), vi.bos);
+            lead = 1;
             if (p.media) {
                 for (auto& pl : p.media->items) pl.tok += 1;
                 p.media->layout();
@@ -2487,6 +2535,16 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         *err = err_bad("messages", "the rendered prompt tokenised to nothing");
         return RAD_E_INVAL;
     }
+    /* The next turn of this conversation renders the same history and replaces the generation
+     * prompt with the reply, so the two prompts part where the history ends; a template that puts
+     * a block before the assistant prefix (a reasoning effort, which may change every turn) moves
+     * that point further from the prompt's end. The scheduler snapshots the linear state there
+     * (Request::history_end). A media prompt's tokens are not its text's, so it is left out. */
+    if (media.empty() && opt.add_generation_prompt) {
+        p.history_end = chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead);
+        RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
+                  render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
+    }
     RAD_TRY(clamp_max_tokens(p.tokens.size(), lim, "messages", out, err));
     out->prompts.push_back(std::move(p));
     return RAD_OK;
@@ -2494,11 +2552,13 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
 /* ================================================================== completions */
 
-int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError* err) {
+int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError* err,
+                     bool control_vector_names) {
     OaiLimits lim;
     lim.max_n = INT_MAX;
     lim.max_stops = INT64_MAX;
     lim.max_stop_bytes = INT64_MAX;
+    lim.control_vector_names = control_vector_names;
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
     RAD_TRY(vet_keys(b, ep, err, native));
@@ -3124,6 +3184,7 @@ json timings_json(const TimingsOut& t) {
     o["prompt_per_second"]      = rate(t.prompt_n, t.prompt_ms);
     o["predicted_n"]            = t.predicted_n;
     o["predicted_ms"]           = t.predicted_ms;
+    o["preempted_ms"]           = t.preempted_ms;
     o["predicted_per_token_ms"] = per(t.decode_n, t.predicted_ms);
     o["predicted_per_second"]   = rate(t.decode_n, t.predicted_ms);
     o["ttft_ms"]                = t.ttft_ms >= 0.0 ? json(t.ttft_ms) : json(nullptr);

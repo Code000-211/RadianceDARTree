@@ -167,6 +167,8 @@ struct FakeChatTemplate : IChatTemplate {
             }
         }
         if (opt.add_generation_prompt) s += "<assistant>";
+        if (opt.add_generation_prompt && reports_generation_prompt)
+            out->generation_prompt = "<assistant>";
         out->prompt = s;
         last_prompt = s;
         last_tool_msgs = tool_msgs;
@@ -215,6 +217,8 @@ struct FakeChatTemplate : IChatTemplate {
     /* The format's end-of-turn markers, which join the caller's stop strings. */
     std::vector<std::string> additional_stops;
     bool        drop_after_first = false;
+    /* Report the assistant prefix as the render's generation prompt, as the real bridge does. */
+    bool        reports_generation_prompt = false;
 
     /* Reads "TOOL:<name>:<json...>": everything after the second colon is the arguments, however
      * incomplete, arriving a piece at a time, the shape the streaming path must handle. With calls
@@ -1055,6 +1059,74 @@ struct Fixture {
         return srv->router().call("POST", path, body);
     }
     HttpResponse get(const char* path) { return srv->router().call("GET", path); }
+};
+
+/* --control-vector-slots over a real slot table with no card: 4 layers of width 8, two slots
+ * holding "default" and "b". The admin dependencies record what the routes passed them and
+ * answer `rc`. */
+struct FakeCvecSlots {
+    CvecSlots   slots{ 2, "qwen4exp", 8, 4 };
+    std::atomic<bool> def{false};
+    int         rc = RAD_OK, claims = 0;
+    std::string called, name, path;
+    std::vector<uint8_t> bytes;
+    CvecTune    tune;
+
+    static ControlVector vector(int axis) {
+        ControlVector cv;
+        cv.n_embd = 8;
+        cv.n_layers = 4;
+        cv.first = 1;
+        cv.last = 3;
+        cv.dir.assign(32, 0.0f);
+        for (int l = 1; l < 4; ++l) cv.dir[(size_t)(l * 8 + axis)] = 1.0f;
+        cv.norms = { 0.0f, 1.0f, 1.0f, 1.0f };
+        cv.scales = cv.norms;
+        return cv;
+    }
+    FakeCvecSlots() {
+        std::string why;
+        slots.seed("default", vector(0), &why);
+        slots.seed("b", vector(1), &why);
+    }
+    void wire(Deps& d) {
+        auto& c = d.control_vector;
+        c.available   = [] { return true; };
+        c.get_default = [this] { return def.load(); };
+        c.set_default = [this](bool on) { def = on; };
+        c.json        = [] { return std::string("{\"available\":true}"); };
+        c.acquire = [this](const std::string& n, CvecSlots::Lease* out, std::string* why) {
+            ++claims;
+            return slots.acquire(n, out, why, std::chrono::milliseconds(20));
+        };
+        c.enable_default = [this](std::string* why) { return slots.enable_default(&def, why); };
+        c.list = [this] { return slots.json(); };
+        const auto answer = [this](const char* what, const std::string& n, std::string* why) {
+            called = what;
+            name = n;
+            if (rc != RAD_OK) *why = "injected reason";
+            return rc;
+        };
+        c.upload = [this, answer](const std::string& n, std::vector<uint8_t> b, const CvecTune& t,
+                                  std::string* why) {
+            bytes = std::move(b);
+            tune = t;
+            return answer("upload", n, why);
+        };
+        c.upload_path = [this, answer](const std::string& n, const std::string& p,
+                                       const CvecTune& t, std::string* why) {
+            path = p;
+            tune = t;
+            return answer("upload_path", n, why);
+        };
+        c.retune = [this, answer](const std::string& n, const CvecTune& t, std::string* why) {
+            tune = t;
+            return answer("retune", n, why);
+        };
+        c.remove = [this, answer](const std::string& n, std::string* why) {
+            return answer("remove", n, why);
+        };
+    }
 };
 
 /* Drain a streaming response the way the transport does. */

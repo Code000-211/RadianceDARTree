@@ -17,6 +17,7 @@
 #include <cstring>
 #include <new>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 using namespace rad;
@@ -649,6 +650,287 @@ TEST(prefill_chunks_split_where_the_request_asks_for_a_checkpoint) {
     CHECK_EQ(ck, -1);
     CHECK_EQ(f.sch.plan_chunk(64, 1000, 512, &ck, 150), 64);
     CHECK_EQ(ck, 128);
+}
+
+/* Where a chat prompt's history ends (Request::history_end), on the quantum below it: the point
+ * the next turn parts from this prompt. It takes the tail snapshot's place, which lies past it in
+ * the generation prompt, and stands beside a request's own checkpoint rather than in its place. */
+TEST(a_chat_prompt_snapshots_where_its_history_ends) {
+    Fixture f;
+    f.build();                            /* interval 256, quantum 64, budget 512 */
+    CHECK_OK(f.start());
+    Request r;
+    r.history_end = 950;                  /* a 1000-token prompt, 50 of them the generation prompt */
+
+    int64_t ck = -1;
+    /* Without it, the tail snapshot at 960, past the history. */
+    CHECK_EQ(f.sch.plan_chunk(768, 1000, 512, &ck), 192);
+    CHECK_EQ(ck, 960);
+    /* With it, at 896 in the tail's place; the rest runs to the end with none. */
+    CHECK_EQ(f.sch.plan_chunk(768, 1000, 512, &ck, 0, &r), 128);
+    CHECK_EQ(ck, 896);
+    CHECK_EQ(f.sch.plan_chunk(896, 1000, 512, &ck, 0, &r), 104);
+    CHECK_EQ(ck, -1);
+    /* The interval splits before it are as they were. */
+    CHECK_EQ(f.sch.plan_chunk(0, 1000, 512, &ck, 0, &r), 256);
+    CHECK_EQ(ck, 256);
+    /* Beside a shared head at 600: each cuts the chunk that reaches it first. */
+    CHECK_EQ(f.sch.plan_chunk(512, 1000, 512, &ck, 600, &r), 64);
+    CHECK_EQ(ck, 576);
+    CHECK_EQ(f.sch.plan_chunk(576, 1000, 512, &ck, 600, &r), 192);
+    CHECK_EQ(ck, 768);
+    CHECK_EQ(f.sch.plan_chunk(768, 1000, 512, &ck, 600, &r), 128);
+    CHECK_EQ(ck, 896);
+
+    /* No prefix cache to resume from it, or the tail's cut turned off: the tail rule as before. */
+    Fixture n;
+    n.build();
+    n.cfg.prefix_cache = false;
+    CHECK_OK(n.start());
+    CHECK_EQ(n.sch.plan_chunk(768, 1000, 512, &ck, 0, &r), 192);
+    CHECK_EQ(ck, 960);
+    Fixture o;
+    o.build();
+    o.cfg.prefill_tail_snapshot = false;
+    CHECK_OK(o.start());
+    CHECK_EQ(o.sch.plan_chunk(768, 1000, 512, &ck, 0, &r), 232);
+    CHECK_EQ(ck, -1);
+
+    /* A plugin that snapshots inside a step takes it there in a spanned last chunk, as it takes
+     * the tail: [512, 1000) in one step with the snapshot at 896, no cut. */
+    Fixture s;
+    s.build();
+    s.cfg.prefill_span = 2;
+    CHECK_OK(s.start());
+    s.sch.set_ckpt_inside(true);
+    CHECK_EQ(s.sch.plan_chunk(512, 1000, 512, &ck, 0, &r), 488);
+    CHECK_EQ(ck, 896);
+
+    /* Without set_ckpt_inside, a spanned last chunk still cuts directly at the history's end
+     * instead of splitting at the interval boundary first. */
+    Fixture sp;
+    sp.build(/*blocks=*/512, /*states=*/64, /*max_tok=*/1024);
+    sp.cfg.prefill_span = 4;
+    CHECK_OK(sp.start());
+    CHECK_EQ(sp.sch.plan_chunk(512, 1000, 1024, &ck, 0, &r), 384);
+    CHECK_EQ(ck, 896);
+    CHECK_EQ(sp.sch.plan_chunk(896, 1000, 1024, &ck, 0, &r), 104);
+    CHECK_EQ(ck, -1);
+}
+
+/* The history's end follows the tail's rule (tail_checkpoint): a prompt inside the first interval
+ * takes no snapshot slot, nor one whose history ends less than a quarter interval past the
+ * interval snapshot below; and either way no tail snapshot is taken past the history. */
+TEST(a_history_end_snapshot_follows_the_tail_rule) {
+    Fixture f;
+    f.build();                            /* interval 256, quantum 64 */
+    CHECK_OK(f.start());
+    Request r;
+    int64_t ck = -1;
+    /* A short prompt (a title request): one chunk, no snapshot. */
+    r.history_end = 188;
+    CHECK_EQ(f.sch.plan_chunk(0, 200, 512, &ck, 0, &r), 200);
+    CHECK_EQ(ck, -1);
+    /* The whole loop: nothing is reserved for it. */
+    auto title = f.request(200, 1);
+    title->history_end = 188;
+    REQUIRE(f.add(std::move(title)) != 0);
+    for (int i = 0; i < 8 && f.sch.step(); ++i) f.commit_plain();
+    CHECK_EQ(f.pc.reserved, 0);
+
+    Fixture g;
+    g.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048);
+    g.cfg.checkpoint_interval = 1024;     /* a quarter interval is 256 */
+    CHECK_OK(g.start());
+    /* The prompt's tail (2368, 320 past 2048) would be taken; the history's end (2240, 192 past)
+     * is not worth a cut, and the tail lies past the history: neither. */
+    CHECK_EQ(g.sch.plan_chunk(2048, 2400, 2048, &ck), 320);
+    CHECK_EQ(ck, 2368);
+    r.history_end = 2290;
+    CHECK_EQ(g.sch.plan_chunk(2048, 2400, 2048, &ck, 0, &r), 352);
+    CHECK_EQ(ck, -1);
+    /* 2304, 256 past, is. */
+    r.history_end = 2310;
+    CHECK_EQ(g.sch.plan_chunk(2048, 2400, 2048, &ck, 0, &r), 256);
+    CHECK_EQ(ck, 2304);
+}
+
+/* The tokens after a cut at the history's end are a last chunk in all but name: --prefill-interleave
+ * holds no decode-only steps before them, as it holds none after a last chunk. */
+TEST(interleave_does_not_hold_the_rest_after_a_history_end) {
+    for (const bool named : { false, true }) {
+        Fixture f;
+        f.build();                        /* interval 256, quantum 64 */
+        f.cfg.prefill_interleave = 2;
+        CHECK_OK(f.start());
+        f.submit(100, 512);
+        CHECK(f.sch.step() != nullptr);
+        f.commit_plain(11);
+        auto chat = f.request(600, 4);
+        chat->history_end = named ? 590 : 0;   /* the cut at 576, 64 past 512 */
+        const uint64_t p = chat->id;
+        REQUIRE(f.add(std::move(chat)) != 0);
+        std::string shape;
+        for (int k = 0; k < 10; ++k) {
+            if (!f.sch.step()) break;
+            bool chunk = false;
+            for (const StepEntry& e : f.sch.plan().e) if (e.seq == p && e.is_prefill) chunk = true;
+            shape += chunk ? 'C' : 'D';
+            f.commit_plain(12);
+        }
+        /* Unnamed: [0,256) [256,512) [512,576) tail cut [576,600); named: the same cuts, the
+         * last at the history's end, and its rest in the very next step. */
+        CHECK_EQ(shape, std::string(named ? "CDDCDDCCDD" : "CDDCDDCDDC"));
+    }
+}
+
+/* A chat prompt whose generation prompt straddles an interval boundary (history_end < k*I <= n_target)
+ * must neither split nor snapshot at k*I past history_end, and must not arm --prefill-interleave
+ * before the remainder of the generation prompt. */
+TEST(generation_prompt_straddling_interval_does_not_snapshot_past_history_end) {
+    int64_t ck = -1;
+    Request r;
+
+    /* n_target = 1024, history_end = 990 (span=1): snapshots at 960, no snapshot at 1024. */
+    Fixture f;
+    f.build();                            /* interval 256, quantum 64, budget 512 */
+    CHECK_OK(f.start());
+    r.history_end = 990;
+    CHECK_EQ(f.sch.plan_chunk(768, 1024, 512, &ck, 0, &r), 192);
+    CHECK_EQ(ck, 960);
+    CHECK_EQ(f.sch.plan_chunk(960, 1024, 512, &ck, 0, &r), 64);
+    CHECK_EQ(ck, -1);
+
+    /* Same with span=2 and ckpt_inside_=true: in-step snapshot at 960, no snapshot at 1024. */
+    Fixture s;
+    s.build();
+    s.cfg.prefill_span = 2;
+    CHECK_OK(s.start());
+    s.sch.set_ckpt_inside(true);
+    CHECK_EQ(s.sch.plan_chunk(512, 1024, 512, &ck, 0, &r), 512);
+    CHECK_EQ(ck, 960);
+
+    /* n_target = 1040, history_end = 1010: [768, 960) snapshots at 960, [960, 1040) runs to end
+     * in one chunk with no split or snapshot at 1024. */
+    r.history_end = 1010;
+    CHECK_EQ(f.sch.plan_chunk(768, 1040, 512, &ck, 0, &r), 192);
+    CHECK_EQ(ck, 960);
+    CHECK_EQ(f.sch.plan_chunk(960, 1040, 512, &ck, 0, &r), 80);
+    CHECK_EQ(ck, -1);
+
+    /* Under --prefill-interleave, the remainder [960, 1040) runs in the very next step without
+     * hold and commits no snapshot at 1024. */
+    {
+        Fixture il;
+        il.build();                       /* interval 256, quantum 64 */
+        il.cfg.prefill_interleave = 2;
+        CHECK_OK(il.start());
+        il.submit(100, 512);
+        CHECK(il.sch.step() != nullptr);
+        il.commit_plain(11);
+        auto chat = il.request(1040, 4);
+        chat->history_end = 1010;
+        const uint64_t p = chat->id;
+        REQUIRE(il.add(std::move(chat)) != 0);
+        std::string shape;
+        for (int k = 0; k < 12; ++k) {
+            if (!il.sch.step()) break;
+            bool chunk = false;
+            for (const StepEntry& e : il.sch.plan().e) if (e.seq == p && e.is_prefill) chunk = true;
+            shape += chunk ? 'C' : 'D';
+            il.commit_plain(12);
+        }
+        CHECK_EQ(shape, std::string("CDDCDDCDDCCD"));
+        const std::vector<int64_t> want = { 256, 512, 768, 960 };
+        CHECK(il.pc.committed == want);
+    }
+
+    /* Short prompt straddling the first interval runs in one chunk with no snapshot. */
+    r.history_end = 250;
+    CHECK_EQ(f.sch.plan_chunk(0, 270, 512, &ck, 0, &r), 270);
+    CHECK_EQ(ck, -1);
+
+    Fixture g;
+    g.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048);
+    g.cfg.checkpoint_interval = 1024;
+    CHECK_OK(g.start());
+    r.history_end = 1020;
+    CHECK_EQ(g.sch.plan_chunk(0, 1030, 2048, &ck, 0, &r), 1030);
+    CHECK_EQ(ck, -1);
+}
+
+/* A preempted chat request re-prefilling prompt ++ output has non-empty output: plan_chunk must
+ * not cut at history_end and --prefill-interleave must still hold after a chunk landing on
+ * history_end / Q * Q. */
+TEST(preempted_chat_request_ignores_history_end_on_reprefill) {
+    Fixture f;
+    f.build();                            /* interval 256, quantum 64, budget 512 */
+    CHECK_OK(f.start());
+    Request r;
+    r.history_end = 950;
+    r.output = { 1, 2, 3 };
+
+    int64_t ck = -1;
+    /* Takes the ordinary tail snapshot at 960 instead of cutting at history_end's 896. */
+    CHECK_EQ(f.sch.plan_chunk(768, 1003, 512, &ck, 0, &r), 192);
+    CHECK_EQ(ck, 960);
+    /* Does not suppress interval boundaries past history_end when re-prefilling prompt ++ output. */
+    CHECK_EQ(f.sch.plan_chunk(768, 1040, 512, &ck, 0, &r), 256);
+    CHECK_EQ(ck, 1024);
+
+    /* Under --prefill-interleave, a re-prefill chunk landing on history_end / Q * Q still holds. */
+    Fixture il;
+    il.build();                           /* interval 256, quantum 64 */
+    il.cfg.prefill_interleave = 2;
+    CHECK_OK(il.start());
+    il.submit(100, 512);
+    CHECK(il.sch.step() != nullptr);
+    il.commit_plain(11);
+    auto chat = il.request(600, 256);
+    chat->history_end = 520;              /* 520 / 64 * 64 == 512, an interval boundary */
+    chat->output.assign(200, 7);          /* re-prefilling 600 + 200 = 800 tokens */
+    const uint64_t p = chat->id;
+    REQUIRE(il.add(std::move(chat)) != 0);
+    std::string shape;
+    for (int k = 0; k < 10; ++k) {
+        if (!il.sch.step()) break;
+        bool chunk = false;
+        for (const StepEntry& e : il.sch.plan().e) if (e.seq == p && e.is_prefill) chunk = true;
+        shape += chunk ? 'C' : 'D';
+        il.commit_plain(12);
+    }
+    /* [0,256) C D D, [256,512) C D D (still holds at 512!), [512,768) C D D, [768,800) C. */
+    CHECK_EQ(shape, std::string("CDDCDDCDDC"));
+}
+
+/* The next turn of a conversation renders the same history and replaces the generation prompt
+ * with the reply, so it shares this prompt up to the history's end and resumes from the deepest
+ * snapshot at or below that (the cache's rule, mem_test). With the history's end named, that is
+ * the snapshot there; without it, the interval checkpoint below, since the tail's lies past it. */
+TEST(a_follow_up_turn_resumes_where_the_history_ended) {
+    for (const bool named : { false, true }) {
+        Fixture f;
+        f.build();
+        CHECK_OK(f.start());
+        auto first = f.request(1000, 1);
+        first->history_end = named ? 950 : 0;
+        REQUIRE(f.add(std::move(first)) != 0);
+        for (int i = 0; i < 16 && f.sch.step(); ++i) f.commit_plain();
+        const std::vector<int64_t> want = named ? std::vector<int64_t>{ 256, 512, 768, 896 }
+                                                : std::vector<int64_t>{ 256, 512, 768, 960 };
+        CHECK(f.pc.committed == want);
+
+        /* The follow-up shares the first 950 tokens: attention to the block under them, the
+         * linear state from the deepest snapshot at or below. */
+        int64_t deepest = 0;
+        for (const int64_t p : f.pc.committed) if (p <= 950) deepest = std::max(deepest, p);
+        f.pc.seed(944);
+        f.pc.lin = (int32_t)deepest;
+        f.pc.src = 0;
+        const uint64_t next = f.submit(1200, 1);
+        CHECK(f.sch.step() != nullptr);
+        CHECK_EQ(f.sch.find(next)->n_computed, (int64_t)(named ? 896 : 768));
+    }
 }
 
 TEST(prefill_chunks_span_intervals_on_the_same_pieces) {
@@ -2154,6 +2436,43 @@ TEST(preemption_takes_the_lowest_priority_victim_and_requeues_it_to_the_front) {
 
     CHECK_EQ(f.sch.metrics().preemptions, 1);
     CHECK_EQ(f.sch.metrics().preempted_waiting, 1);
+}
+
+/* A request preempted mid-decode tells its sink, which times it out of the batch until it is
+ * re-admitted, so timings can split the decode window into the time it ran and the time it
+ * waited. A request never preempted reports none. */
+TEST(a_preempted_requests_sink_times_its_wait_out_of_the_batch) {
+    server::Sink sa, sb;
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);
+    CHECK_OK(f.start());
+
+    auto submit = [&](server::Sink* sink, int priority) {
+        auto r = f.request(160, 16);
+        r->sink = sink;
+        r->priority = priority;
+        return f.add(std::move(r));
+    };
+    const uint64_t a = submit(&sa, 0);
+    const uint64_t b = submit(&sb, 5);
+    CHECK(a && b);
+
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();                             /* both have their first token */
+    CHECK(f.sch.step() != nullptr);               /* the next block: A is the victim */
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Preempted);
+    f.commit_plain();
+    CHECK_EQ(sa.preempted_ns(), (int64_t)0);      /* counted once a token follows */
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    for (int step = 0; step < 200 && !(sa.done() && sb.done()); ++step) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    REQUIRE(sa.done() && sb.done());
+    CHECK(sa.preempted_ns() >= 20000000);
+    CHECK(sa.preempted_ns() <= sa.t_last_token_ns() - sa.t_first_token_ns());
+    CHECK_EQ(sb.preempted_ns(), (int64_t)0);
 }
 
 /* ================================================================== the step batch */
@@ -10019,6 +10338,254 @@ TEST(a_draft_of_another_depth_than_the_step_issued_ahead_was_planned_with_is_ref
     CHECK_EQ(f.sch.set_draft(ids[0], d, 3), RAD_E_STATE);
     CHECK_EQ(f.sch.set_draft(ids[0], d, 1), RAD_E_STATE);
     CHECK_OK(f.sch.set_draft(ids[0], d, 2));
+}
+
+/* ================================================================== control-vector slots */
+namespace {
+
+/* A fixture with two control-vector slots of a 4-layer, 8-wide model: a block is 32 elements. */
+void with_cvec_slots(Fixture& f) {
+    f.prog.meta.n_layers = 4;
+    f.prog.meta.n_embd = 8;
+    f.cfg.control_vector_slots = 2;
+}
+
+/* A request holding slot `slot`, and the test's own reference on the claim: released once the
+ * scheduler has dropped the request's. */
+std::unique_ptr<Request> cvec_request(Fixture& f, int n_prompt, int max_tokens,
+                                      std::shared_ptr<void>* claim, int slot = 1,
+                                      server::Sink* sink = nullptr) {
+    auto r = f.request(n_prompt, max_tokens);
+    if (!*claim) *claim = std::make_shared<int>(0);
+    r->sp.use_control_vector = true;
+    r->cvec_offset = slot * 32;
+    r->cvec_salt = 0x1234567 + (uint64_t)slot;
+    r->cvec_hold = *claim;
+    r->sink = sink;
+    return r;
+}
+
+}  /* namespace */
+
+/* A request without a claim would hash as the stock model's and read whatever its offset names, so
+ * the scheduler refuses it whichever route built it. */
+TEST(a_control_vector_slot_request_is_admitted_only_with_a_claim_on_a_real_slot) {
+    Fixture f;
+    f.build();
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    std::shared_ptr<void> c;
+    CHECK(f.add(cvec_request(f, 16, 8, &c, 0)) != 0);
+    CHECK(f.add(cvec_request(f, 16, 8, &c, 1)) != 0);
+    CHECK(f.add(f.request(16, 8)) != 0);                      /* the stock model's */
+    const long held = c.use_count();
+    {
+        auto r = cvec_request(f, 16, 8, &c);
+        r->cvec_hold.reset();
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    {
+        auto r = cvec_request(f, 16, 8, &c);
+        r->cvec_salt = 0;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    for (int32_t off : { 1, 31, 33, 64, 96, -32 }) {
+        auto r = cvec_request(f, 16, 8, &c);
+        r->cvec_offset = off;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    {
+        auto r = f.request(16, 8);                            /* an offset nobody asked for */
+        r->cvec_offset = 32;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    CHECK_EQ(c.use_count(), held);                            /* a refused request keeps nothing */
+}
+
+TEST(without_slots_a_projected_request_takes_no_offset) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    auto r = f.request(16, 8);
+    r->sp.use_control_vector = true;
+    CHECK(f.add(std::move(r)) != 0);
+    auto bad = f.request(16, 8);
+    bad->sp.use_control_vector = true;
+    bad->cvec_offset = 32;
+    CHECK_EQ(f.add(std::move(bad)), (uint64_t)0);
+}
+
+/* The claim goes as the scheduler closes a request, by every route a request can end, so a slot is
+ * never held by one that cannot reach another step; the salt stays for what is still hashed. */
+TEST(a_finished_or_cancelled_request_drops_its_slot_claim) {
+    Fixture f;
+    f.build();
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    std::shared_ptr<void> done, running, waiting;
+    const uint64_t a = f.add(cvec_request(f, 16, 1, &done));
+    const uint64_t b = f.add(cvec_request(f, 16, 8, &running));
+    REQUIRE(f.sch.step() != nullptr);
+    const uint64_t w = f.add(cvec_request(f, 16, 8, &waiting));
+    CHECK(done.use_count() > 1);
+    CHECK(waiting.use_count() > 1);
+    CHECK_OK(f.sch.cancel(w));                       /* never admitted */
+    CHECK_EQ(waiting.use_count(), 1L);
+    CHECK_OK(f.sch.cancel(b));                       /* cancelled with its step in flight */
+    CHECK_EQ(running.use_count(), 1L);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    CHECK_EQ(done.use_count(), 1L);
+    CHECK(f.sch.find(a)->cvec_salt != 0);
+}
+
+TEST(a_preempted_request_keeps_its_slot_claim_until_cancelled) {
+    server::Sink sink;
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    for (int i = 0; i < 3; ++i) f.submit(70, 2);
+    std::shared_ptr<void> c;
+    const uint64_t last = f.add(cvec_request(f, 80, 4, &c, 1, &sink));
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(last)->state, (int)ReqState::Preempted);
+    CHECK(c.use_count() > 1);
+    CHECK_OK(f.sch.cancel(last));
+    CHECK_EQ(c.use_count(), 1L);
+}
+
+TEST(a_request_no_pool_can_hold_drops_its_slot_claim) {
+    server::Sink sink;
+    Fixture f;
+    f.build(/*blocks=*/10, /*states=*/64);
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    std::shared_ptr<void> c;
+    const uint64_t a = f.add(cvec_request(f, 150, 64, &c, 1, &sink));
+    for (int t = 0; t < 20 && !sink.done(); ++t) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    CHECK_EQ(f.sch.find(a)->finish_reason, std::string("kv_exhausted"));
+    CHECK_EQ(c.use_count(), 1L);
+}
+
+TEST(admission_failures_drop_the_slot_claim) {
+    {   /* no room in the context */
+        Fixture f;
+        f.build();
+        with_cvec_slots(f);
+        CHECK_OK(f.start());
+        std::shared_ptr<void> c;
+        const uint64_t a = f.add(cvec_request(f, 4096, 8, &c));
+        REQUIRE(a != 0);
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ(f.sch.find(a)->finish_reason, std::string("context_length_exceeded"));
+        CHECK_EQ(c.use_count(), 1L);
+    }
+    {   /* the allocator refuses an idle engine's admission */
+        Fixture f;
+        f.build();
+        with_cvec_slots(f);
+        CHECK_OK(f.start());
+        std::shared_ptr<void> c;
+        const uint64_t a = f.add(cvec_request(f, 16, 8, &c));
+        f.kv.ensure_fail_id = a;
+        f.kv.ensure_error = RAD_E_STATE;
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Failed);
+        CHECK_EQ(c.use_count(), 1L);
+    }
+    {   /* an idle engine that still cannot fit it after reclaiming */
+        Fixture f;
+        f.build(/*blocks=*/20, /*states=*/64);
+        with_cvec_slots(f);
+        CHECK_OK(f.start());
+        f.pc.seed(240);
+        f.pc.attn = 0;
+        f.pc.evict_grant = 256 * 256 + 1;
+        std::shared_ptr<void> c;
+        const uint64_t a = f.add(cvec_request(f, 160, 8, &c));
+        CHECK(f.sch.step() == nullptr);
+        CHECK(c.use_count() > 1);                    /* still waiting for the reclaim */
+        CHECK(f.sch.step() == nullptr);
+        CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Failed);
+        CHECK_EQ(c.use_count(), 1L);
+    }
+}
+
+TEST(a_two_slot_request_validates_and_releases_both_claims) {
+    Fixture f;
+    f.build();
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    std::shared_ptr<void> c1, c2 = std::make_shared<int>(1);
+    auto make_two = [&] {
+        auto r = cvec_request(f, 16, 1, &c1, 0);
+        r->cvec_on2 = true;
+        r->cvec_offset2 = 32;
+        r->cvec_add2 = true;
+        r->cvec_hold2 = c2;
+        r->cvec_salt = 0xabcdef01ull;
+        return r;
+    };
+
+    const uint64_t id = f.add(make_two());
+    REQUIRE(id != 0);
+    CHECK(c1.use_count() > 1);
+    CHECK(c2.use_count() > 1);
+    const long h1 = c1.use_count(), h2 = c2.use_count();
+
+    /* Malformed second-slot fields are refused without leaking either claim. */
+    { auto r = make_two(); r->cvec_hold2.reset(); CHECK_EQ(f.add(std::move(r)), (uint64_t)0); }
+    for (int32_t off : { 1, 31, 64, -32 }) {
+        auto r = make_two();
+        r->cvec_offset2 = off;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    {
+        auto r = f.request(16, 8);
+        r->cvec_on2 = true;
+        r->cvec_hold2 = c2;
+        r->cvec_salt = 0x99ull;
+        CHECK_EQ(f.add(std::move(r)), (uint64_t)0);
+    }
+    { auto r = cvec_request(f, 16, 8, &c1, 0); r->cvec_offset2 = 32; CHECK_EQ(f.add(std::move(r)), (uint64_t)0); }
+    { auto r = cvec_request(f, 16, 8, &c1, 0); r->cvec_add2 = true; CHECK_EQ(f.add(std::move(r)), (uint64_t)0); }
+    { auto r = cvec_request(f, 16, 8, &c1, 0); r->cvec_hold2 = c2; CHECK_EQ(f.add(std::move(r)), (uint64_t)0); }
+    CHECK_EQ(c1.use_count(), h1);
+    CHECK_EQ(c2.use_count(), h2);
+
+    /* Finishing the request drops both slot holds. */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    CHECK_EQ(c1.use_count(), 1L);
+    CHECK_EQ(c2.use_count(), 1L);
+}
+
+TEST(a_failed_prefill_and_a_shutdown_drop_slot_claims) {
+    Fixture f;
+    f.build();
+    with_cvec_slots(f);
+    CHECK_OK(f.start());
+    std::shared_ptr<void> prefill, queued, late;
+    const uint64_t a = f.add(cvec_request(f, 1024, 8, &prefill));
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();                                /* a middle chunk: still prefilling */
+    CHECK(prefill.use_count() > 1);
+    CHECK_EQ(f.sch.fail_prefilling("test overflow"), 1);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Failed);
+    CHECK_EQ(prefill.use_count(), 1L);
+
+    f.add(cvec_request(f, 64, 8, &queued));
+    f.sch.shutdown("stopped");
+    CHECK_EQ(queued.use_count(), 1L);
+    CHECK_EQ(f.add(cvec_request(f, 16, 8, &late)), (uint64_t)0);
+    CHECK_EQ(late.use_count(), 1L);
 }
 
 RAD_TEST_MAIN()

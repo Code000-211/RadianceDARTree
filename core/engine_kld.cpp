@@ -190,6 +190,16 @@ int Engine::run_kld() {
         RAD_INFO("kld: scoring through the runtime LoRA adapter '%s' (slot %d)", cfg_.kld_lora.c_str(),
                  lora_slot);
 
+    /* With control-vector slots, a default-on run scores through the `default` slot. */
+    CvecSlots::Lease cvec;
+    if (cvec_slotted() && cvec_default_on()) {
+        std::string why;
+        if (cvec_acquire(kCvecDefaultSlot, &cvec, &why) != RAD_OK) {
+            RAD_ERR("kld: --control-vector on: %s", why.c_str());
+            return RAD_E_NOTFOUND;
+        }
+    }
+
     std::vector<std::unique_ptr<server::Sink>> sinks(n);
     std::vector<std::unique_ptr<Request>> reqs(n);
     for (size_t d = 0; d < n; ++d) {
@@ -203,6 +213,11 @@ int Engine::run_kld() {
         r->score      = true;
         /* A loaded control vector scores at the deployment's default (--control-vector on|off). */
         r->sp.use_control_vector = cvec_default_on();
+        r->cvec_offset = cvec.offset;
+        r->cvec_salt   = cvec.salt;
+        r->cvec_add    = cvec_default_on() &&
+                         (cvec_slotted() ? cvec.mode == CvecMode::Add : cvec_.mode == CvecMode::Add);
+        r->cvec_hold   = cvec.hold;
         /* --kld-lora-sources: the other documents run as the base, in the same steps. */
         const bool via = cfg_.kld_lora_sources.empty() ||
                          kld_->source(d).rfind(cfg_.kld_lora_sources, 0) == 0;

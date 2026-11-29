@@ -3033,20 +3033,21 @@ struct OracleRun {
  * device row `dev` (null for none) and a host row `host` from a library that is not the
  * reference. `lane` issues it on that lane. */
 OracleRun oracle_run(rad::Registry* reg, const char* env, RadLaunchFn dev, RadLaunchFn host,
-                     int lane = 0) {
+                     int lane = 0, const char* name = "add", bool cvec_slots = false) {
     OracleRun out;
     Fixture f;
     f.registry = reg;
+    f.P.cvec_slots = cvec_slots;
     rad_buf a = f.add_buffer("a", RAD_F32, 4, 8, 0);
     rad_buf b = f.add_buffer("b", RAD_F32, 4, 8, 256);
     rad_buf y = f.add_buffer("y", RAD_F32, 4, 8, 512);
     f.P.arena_bytes = 1024;
-    rad_op op = f.add_op("add", "M", { 8192 }, { dev }, { "add_device" }, nullptr, {});
+    rad_op op = f.add_op(name, "M", { 8192 }, { dev }, { "add_device" }, nullptr, {});
     rad::OpInfo& oi = f.P.ops[op];
     oi.base = rad::Geometry();
     oi.base.set_i("n", 8);
     oi.base.set_s("dtype", "f32");
-    if (reg) oi.schema = reg->schema("add");
+    if (reg) oi.schema = reg->schema(name);
     if (dev) {
         rad::Resolved& r = oi.bands[0].dom[RAD_DOMAIN_DEVICE];
         r.geom = oi.base;
@@ -3167,6 +3168,29 @@ TEST(repeat_mode_flags_a_kernel_that_is_not_a_function_of_its_inputs) {
     CHECK_OK(good.status);
     CHECK(!has(good.log, "repeat #"));
     CHECK(has(good.log, "1 issue(s) run twice, 0 of them answered differently"));
+}
+
+/* With control-vector slots hc_project's switch reaches past its `v` operand, so the oracle,
+ * which hands the reference kernel a copy of the declared operands, leaves the op alone. Other
+ * ops, a deployment without slots, and repeat mode are as before. */
+TEST(the_op_oracle_leaves_hc_project_alone_with_control_vector_slots) {
+    if (!rad::device_is_host()) SKIP("%s", kOracleHostOnly);
+    const char* kSkip = "NOT CHECKED with --control-vector-slots";
+    const char* kEnv = "RADIANCE_OP_ORACLE=hc_project";
+    const OracleRun slots = oracle_run(nullptr, kEnv, k_add_f32<0>, nullptr, 0, "hc_project", true);
+    CHECK_OK(slots.status);
+    CHECK(has(slots.log, kSkip));
+    CHECK(!has(slots.log, "oracle #"));
+    const OracleRun plain = oracle_run(nullptr, kEnv, k_add_f32<0>, nullptr, 0, "hc_project");
+    CHECK_OK(plain.status);
+    CHECK(!has(plain.log, kSkip));
+    const OracleRun other = oracle_run(nullptr, "RADIANCE_OP_ORACLE=add", k_add_f32<0>, nullptr, 0,
+                                       "add", true);
+    CHECK(!has(other.log, kSkip));
+    const OracleRun twice = oracle_run(nullptr, "RADIANCE_OP_REPEAT=hc_project", k_add_f32<0>,
+                                       nullptr, 0, "hc_project", true);
+    CHECK_OK(twice.status);
+    CHECK(has(twice.log, "1 issue(s) run twice"));
 }
 
 /* ================================================================== row read-ahead

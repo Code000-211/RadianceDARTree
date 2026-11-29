@@ -516,6 +516,9 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
      * identity rides in as one span over the whole sequence, so every block overlaps it, and a
      * request that runs without the vector (or a deployment with none) adds no span and hashes
      * exactly as it did. An adapter and a vector are independent spans and compose. */
+    /* With slots each request carries its own vector's salt (Request::cvec_salt), which stands in
+     * place of the deployment's. */
+    if (r.cvec_salt != 0) control_vector_salt = r.cvec_salt;
     if (control_vector_salt != 0 && r.sp.use_control_vector) {
         MMContentKey k;
         k.tok_begin = 0;

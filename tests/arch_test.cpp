@@ -7357,6 +7357,143 @@ TEST(gemma4_probe_names_the_dflash_blocks_depth) {
     CHECK_EQ(r.draft_depth, 0);
 }
 
+/* ================== gemma4 + Google's assistant MTP head: the drafter the dense family serves ================== */
+
+namespace {
+
+/* The 26B-A4B trunk with Gemma's assistant head merged under `draft.` as `rad-convert
+ * --draft-model` writes it: the head's config flattened, its text config under `draft.text_config.`.
+ * The head: width 1024, four layers (three sliding, one full), the trunk's cache geometry --
+ * sliding kv 8, full kv 2, width 256/512, window 1024, the trunk's rope (full-width neox over the
+ * sliding layers, the proportional ladder over the full one) -- and its own 262144-row table. */
+std::vector<const char*> g4moe_assist_keys() {
+    std::vector<const char*> k(std::begin(k_g4moe_keys), std::end(k_g4moe_keys));
+    for (const char* s : { "draft.architectures", "draft.backbone_hidden_size",
+                           "draft.use_ordered_embeddings",
+                           "draft.text_config.hidden_size", "draft.text_config.num_hidden_layers",
+                           "draft.text_config.layer_types", "draft.text_config.num_attention_heads",
+                           "draft.text_config.num_key_value_heads",
+                           "draft.text_config.num_global_key_value_heads",
+                           "draft.text_config.head_dim", "draft.text_config.global_head_dim",
+                           "draft.text_config.intermediate_size", "draft.text_config.sliding_window",
+                           "draft.text_config.vocab_size", "draft.text_config.rms_norm_eps",
+                           "draft.text_config.rope_parameters.sliding_attention.rope_theta",
+                           "draft.text_config.rope_parameters.full_attention.rope_theta",
+                           "draft.text_config.rope_parameters.full_attention.partial_rotary_factor" })
+        k.push_back(s);
+    return k;
+}
+std::vector<const char*> g4moe_assist_vals() {
+    std::vector<const char*> v(std::begin(k_g4moe_vals), std::end(k_g4moe_vals));
+    for (const char* s : { "[\"Gemma4AssistantForCausalLM\"]", "2816", "0",
+                           "1024", "4",
+                           "[\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", "
+                           "\"full_attention\"]",
+                           "32", "8", "2",
+                           "256", "512",
+                           "8192", "1024",
+                           "262144", "1e-06",
+                           "10000.0", "1000000.0", "0.25" })
+        v.push_back(s);
+    return v;
+}
+}  /* namespace */
+
+/* (a) The assistant head is declared when the container's `draft.architectures` says
+ * Gemma4Assistant: a serial drafter over the trunk's own cache, depth an operating point (not a
+ * trained block), its four layers beside the trunk's six, no cache of its own. */
+TEST(gemma4_moe_declares_the_assistant_head_as_a_serial_drafter) {
+    const std::vector<const char*> keys = g4moe_assist_keys(), vals = g4moe_assist_vals();
+    RadModelMeta meta = gemma4_moe_meta();
+    meta.n_kv   = (int)keys.size();
+    meta.kv_key = keys.data();
+    meta.kv_val = vals.data();
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_spec = 3;
+    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+
+    CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_SERIAL);
+    CHECK_EQ(b.drafter.depth, 3);
+    CHECK_EQ(b.drafter_name, std::string("mtp"));
+    CHECK_EQ((int)b.drafter.proposal, 0);         /* proposes through the sampler chain */
+    CHECK(b.drafter_shared);
+    CHECK_EQ(b.drafter_pos, gemma4::kHeadPosOffset);
+
+    /* The head's four attention layers are paged; the trunk's six are unchanged (five read the fused
+     * q row, the one full one attn_paged). The head keeps no cache: no new kv group, no new store. */
+    CHECK_EQ(count_op(b, "attn_paged_qrow"), 5);   /* the trunk's sliding layers, unchanged */
+    CHECK_EQ(count_op(b, "attn_paged"), 5);        /* the trunk's full one + the head's four */
+    CHECK_EQ((int)b.kv_groups.size(), 2);
+    CHECK_EQ(count_op(b, "kv_store"), 6);          /* the trunk only; the head stores none */
+    CHECK_EQ(count_op(b, "logits_gemm"), 2);      /* the trunk's + the head's */
+
+    /* The head's linears, from the draft checkpoint: q-only attention (k == v), the fused gate and
+     * up, and the two projections. The head's table is its own embedding (no fallback). */
+    const RecWeight* wq0 = find_w(b, "mtp.blk.0.attn_q.weight");
+    const RecWeight* wq3 = find_w(b, "mtp.blk.3.attn_q.weight");
+    REQUIRE(wq0 != nullptr); REQUIRE(wq3 != nullptr);
+    CHECK_EQ(wq0->d.shape[0], 32 * 256); CHECK_EQ(wq0->d.shape[1], 1024);
+    CHECK_EQ(wq3->d.shape[0], 32 * 512); CHECK_EQ(wq3->d.shape[1], 1024);
+    CHECK(find_w(b, "mtp.blk.0.attn_v.weight") == nullptr);   /* k == v: no v projection */
+    const RecWeight* gu = find_w(b, "mtp.blk.1.ffn_gate_up.weight");
+    REQUIRE(gu != nullptr);
+    CHECK_EQ(gu->d.shape[0], 2 * 8192); CHECK_EQ(gu->d.shape[1], 1024);
+    const RecWeight* pre  = find_w(b, "mtp.pre_proj.weight");
+    const RecWeight* post = find_w(b, "mtp.post_proj.weight");
+    REQUIRE(pre != nullptr); REQUIRE(post != nullptr);
+    CHECK_EQ(pre->d.shape[0], 1024);  CHECK_EQ(pre->d.shape[1], 2 * 2816);
+    CHECK_EQ(post->d.shape[0], 2816); CHECK_EQ(post->d.shape[1], 1024);
+    const RecWeight* lm = find_w(b, "mtp.output.weight");
+    REQUIRE(lm != nullptr);
+    CHECK_EQ(lm->d.shape[0], 262144); CHECK_EQ(lm->d.shape[1], 1024);
+
+    /* The checkpoint names merged under `draft.`, as rad-convert --draft-model writes them: the
+     * head's table is its own embedding (no fallback), and gate and up are fused like the trunk's. */
+    const RecMap* mlm = find_map(b, "mtp.output.weight");
+    REQUIRE(mlm != nullptr);
+    CHECK_EQ(mlm->src[0], std::string("draft.model.embed_tokens.weight"));
+    const RecMap* mgu = find_map(b, "mtp.blk.1.ffn_gate_up.weight");
+    REQUIRE(mgu != nullptr);
+    CHECK_EQ(mgu->mode, RAD_MAP_CONCAT);
+    CHECK_EQ(mgu->src[0], std::string("draft.model.layers.1.mlp.gate_proj.weight"));
+    CHECK_EQ(mgu->src[1], std::string("draft.model.layers.1.mlp.up_proj.weight"));
+    const RecMap* mpre = find_map(b, "mtp.pre_proj.weight");
+    REQUIRE(mpre != nullptr);
+    CHECK_EQ(mpre->src[0], std::string("draft.pre_projection.weight"));
+
+    for (const auto& o : b.ops)
+        if (o.resolved) CHECK(o.uses_declared);
+    for (const auto& w : b.weights)
+        CHECK(find_map(b, w.name) != nullptr);
+}
+
+/* (c) A head that states a width, a head width, a kv count or a window the trunk's cache does not
+ * have was trained with another trunk; the plugin refuses rather than run the head's queries
+ * against the trunk's keys at the wrong angle. */
+TEST(gemma4_moe_refuses_an_assistant_head_that_mismatches_the_trunk) {
+    const struct { const char* key; const char* val; } bads[] = {
+        { "draft.backbone_hidden_size", "1024" },    /* a trunk width the cache does not have */
+        { "draft.text_config.head_dim", "128" },    /* a sliding head width the cache does not have */
+        { "draft.text_config.num_key_value_heads", "7" },   /* a kv count the cache does not have */
+        { "draft.text_config.sliding_window", "2048" },    /* a window the cache does not have */
+    };
+    for (const auto& bad : bads) {
+        std::vector<const char*> keys = g4moe_assist_keys();
+        std::vector<const char*> vals = g4moe_assist_vals();
+        for (size_t i = 0; i < keys.size(); ++i)
+            if (!std::strcmp(keys[i], bad.key)) vals[i] = bad.val;
+        RadModelMeta meta = gemma4_moe_meta();
+        meta.n_kv   = (int)keys.size();
+        meta.kv_key = keys.data();
+        meta.kv_val = vals.data();
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_spec = 3;
+        CHECK_EQ(stderr_of_rc([&] { return gemma4::declare(&b, &meta, &ctx); }), RAD_E_INVAL);
+    }
+}
+
 /* Each tap is declared where it is issued. The buffer planner takes liveness from declaration
  * order, so `dflash_src` is live from its first declared write; a tap declared after the trunk but
  * issued inside it would let the plan alias it with `moe_edn`, which every MoE layer writes,
@@ -7979,6 +8116,120 @@ TEST(gemma4_serves_rotated_int8_experts_from_the_join_or_the_rotating_norm) {
         RadModelMeta meta = gemma4_moe_meta();
         RadBuildCtx  ctx  = build_ctx();
         CHECK_EQ(stderr_of_rc([&] { return gemma4::declare(&b, &meta, &ctx); }), RAD_E_DTYPE);
+    }
+}
+
+/* The computed trellis beside it: uN codes with the trellis's constants in a trellis.mad plane
+ * and one f32 scale a row times one a 128 of K for all rows, rotated fwht128 -- an IQR weight.
+ * The codes' view is declared at the stored width, the scale's at the weight's extents; the
+ * GEMM is the rotated family's i8a8h. One layer's experts take one encoding and, for the
+ * trellis, one code width -- the views are declared at the first's. The 704-wide test experts
+ * take no quantised down (K must be whole 128-blocks), so that half rides a padded meta. */
+TEST(gemma4_serves_rotated_trellis_experts_at_their_stored_width) {
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int tt = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[tt].block[0] = 128;
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+    REQUIRE(rad_enc_valid(&tq));
+
+    RadBuilder b;
+    b.encs = { { "ffn_gate_up_exps", tq } };
+    RadModelMeta meta = gemma4_moe_meta();
+    RadBuildCtx  ctx  = build_ctx();
+    CHECK_OK(gemma4::declare(&b, &meta, &ctx));
+    CHECK(noted(b, "gate_up rotated int8 or the computed trellis"));
+    int gu = 0;
+    for (const auto& o : b.ops) {
+        if (o.op != "moe_gemm_q") continue;
+        CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+        CHECK_EQ(pint(&o, "K"), 2816);
+        ++gu;
+    }
+    CHECK_EQ(gu, 6);
+    int codes = 0, scales = 0;
+    for (const RecWeight& w : b.weights) {
+        if (!w.d.planes) continue;
+        if (std::string(w.d.planes) == "codes,trellis,trellis.mad") {
+            CHECK(w.name.find("_exps.") != std::string::npos);
+            CHECK_EQ(w.d.dtype, (uint32_t)RAD_U4);   /* the stored width, not a promoted one */
+            ++codes;
+        } else if (std::string(w.d.planes) == "scale,scale.col") {
+            CHECK(w.name.size() > 6 && w.name.compare(w.name.size() - 6, 6, ".scale") == 0);
+            CHECK_EQ(w.d.dtype, (uint32_t)RAD_F32);
+            ++scales;
+        }
+    }
+    CHECK_EQ(codes, 6 * 128);   /* one view per expert per quantised projection per layer */
+    CHECK_EQ(scales, codes);
+
+    RadBatch batch = decode_batch();
+    RadCtx c{ .b = &b, .batch = &batch };
+    gemma4::step(&c, &batch);
+    CHECK_LINT(b, &c);
+    CHECK(c.step_fail.empty());
+    std::map<std::string, int> issued;
+    for (const auto& n : issued_ops(b, c)) ++issued[n];
+    CHECK_EQ(issued["moe_gemm_q"], 6);
+    CHECK_EQ(issued["rmsnorm_quant_fp8"], 0);
+    CHECK_EQ(issued["quant_act_fp8"], 0);
+
+    /* Both arms trellis, on experts padded to 768: the down gemm reads K in whole scale
+     * blocks, so the padded checkpoint is the only place that shape exists. */
+    {
+        std::vector<const char*> vals(k_g4moe_vals, k_g4moe_vals + sizeof(k_g4moe_vals) /
+                                                       sizeof(k_g4moe_vals[0]));
+        vals.back() = "768";
+        RadModelMeta padded = gemma4_moe_meta();
+        padded.kv_val = vals.data();
+        RadBuilder pb;
+        pb.encs = { { "ffn_gate_up_exps", tq }, { "ffn_down_exps", tq } };
+        RadBuildCtx pctx = build_ctx();
+        CHECK_OK(gemma4::declare(&pb, &padded, &pctx));
+        int dn = 0;
+        for (const auto& o : pb.ops)
+            if (o.op == "moe_gemm_q" && pint(&o, "K") == 768) {
+                CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+                ++dn;
+            }
+        CHECK_EQ(dn, 6);
+        RadBatch pbatch = decode_batch();
+        RadCtx pc{ .b = &pb, .batch = &pbatch };
+        gemma4::step(&pc, &pbatch);
+        CHECK_LINT(pb, &pc);
+        CHECK(pc.step_fail.empty());
+        std::map<std::string, int> pissued;
+        for (const auto& n : issued_ops(pb, pc)) ++pissued[n];
+        CHECK_EQ(pissued["moe_gemm_q"], 12);
+        CHECK_EQ(pissued["had_quant_act_i8g"], 6);   /* the gated product, i8 not fp8 */
+        CHECK_EQ(pissued["quant_act_fp8"], 0);
+    }
+
+    /* One layer's trellis experts take one code width -- expert 1 read at u5 would declare
+     * views the shared GEMM's tables cannot hold -- and one encoding, so a rotated-int8
+     * expert among the trellis ones is refused too. */
+    {
+        RadEncoding tq5 = tq;
+        tq5.plane[0].dtype = RAD_U5;
+        RadBuilder wb;
+        wb.encs = { { "blk.0.ffn_gate_up_exps.1.weight", tq5 }, { "ffn_gate_up_exps", tq } };
+        RadModelMeta wmeta = gemma4_moe_meta();
+        RadBuildCtx  wctx  = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return gemma4::declare(&wb, &wmeta, &wctx); }), RAD_E_DTYPE);
+    }
+    {
+        RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        rad_enc_copy_str(r8.transform, "fwht128");
+        RadBuilder mb;
+        mb.encs = { { "blk.0.ffn_gate_up_exps.2.weight", r8 }, { "ffn_gate_up_exps", tq } };
+        RadModelMeta mmeta = gemma4_moe_meta();
+        RadBuildCtx  mctx  = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return gemma4::declare(&mb, &mmeta, &mctx); }), RAD_E_DTYPE);
     }
 }
 
@@ -14746,6 +14997,27 @@ TEST(qwen3asr_refuses_a_tower_it_does_not_serve) {
     CHECK_EQ(count_op(bt, "conv2d"), 0);
 }
 
+/* The slot table's scales (--control-vector-slots): 1 on every layer the format can steer, so
+ * each is declared and a slot's own range lives in its rows. */
+TEST(a_control_vector_slot_table_declares_every_layer_above_the_first) {
+    using namespace rad::arch;
+    RadBuilder b;
+    Geom g{};
+    g.n_layer = 4; g.n_embd = 64; g.max_tok = 16;
+    std::vector<float> dir((size_t)(2 * 4 * 64), 0.0f);
+    float scales[4] = { 0.0f, 1.0f, 1.0f, 1.0f };
+    const RadControlVector cv{ dir.data(), scales, 64, 4 };
+    RadBufDecl hd{};
+    hd.dtype = RAD_BF16; hd.rank = 2; hd.shape[0] = 16; hd.shape[1] = 4 * 64;
+    const rad_buf h = rad_decl_buffer(&b, "h", &hd);
+    const rad_buf mask = HcProject::declare_mask(&b, "on", g, &cv);
+    HcProject p[4];
+    for (int l = 0; l < 4; ++l) CHECK_OK(p[l].declare(&b, "proj", g, l, &cv, mask, h, 4));
+    CHECK(!p[0].steered());
+    for (int l = 1; l < 4; ++l) CHECK(p[l].steered());
+    CHECK_EQ(count_op(b, "hc_project"), 3);
+}
+
 /* A control vector's projection is declared for the layers whose scale is nonzero, and issued only
  * on a pass where some row takes the vector (RadBatch::control_vector): with no such row every
  * row would be skipped, so the pass is the one a deployment without a vector runs. */
@@ -14787,6 +15059,137 @@ TEST(the_control_vector_projection_is_issued_only_when_a_row_takes_it) {
     HcProject q;
     CHECK_OK(q.declare(&b0, "proj", g, 1, nullptr, 0, h, 4));
     CHECK(!q.steered());
+}
+
+TEST(qwen35_and_gemma4_plugins_declare_single_stream_control_vectors) {
+    auto check_steps = [&](RadBuilder& b, int world, int want_steered,
+                           void (*step_fn)(RadCtx*, const RadBatch*)) {
+        RadBatch d0 = decode_batch();
+        d0.control_vector = 0;
+        RadCtx c0{ .b = &b, .batch = &d0, .world = world };
+        step_fn(&c0, &d0);
+        CHECK_LINT(b, &c0);
+        CHECK(c0.step_fail.empty());
+        CHECK_EQ(count_issued(issued_ops(b, c0), "hc_project"), 0);
+
+        RadBatch d1 = decode_batch();
+        d1.control_vector = 1;
+        RadCtx c1{ .b = &b, .batch = &d1, .world = world };
+        step_fn(&c1, &d1);
+        CHECK_LINT(b, &c1);
+        CHECK(c1.step_fail.empty());
+        CHECK_EQ(count_issued(issued_ops(b, c1), "hc_project"), want_steered);
+
+        RadBatch p1 = prefill_batch();
+        p1.control_vector = 1;
+        RadCtx cp{ .b = &b, .batch = &p1, .world = world };
+        step_fn(&cp, &p1);
+        CHECK_LINT(b, &cp);
+        CHECK(cp.step_fail.empty());
+        CHECK_EQ(count_issued(issued_ops(b, cp), "hc_project"), want_steered);
+    };
+
+    /* Qwen3.5/3.8 dense bf16 and fp8 (8 layers, hidden 5120). */
+    {
+        RadModelMeta meta = qwen35_meta();
+        RadArchProbe pb{};
+        CHECK_OK(qwen35_bf16::probe(&meta, &pb));
+        CHECK(pb.control_vector_ok);
+        pb = RadArchProbe{};
+        CHECK_OK(qwen35_fp8::probe(&meta, &pb));
+        CHECK(pb.control_vector_ok);
+
+        std::vector<float> dir((size_t)(meta.n_layers * meta.n_embd), 0.0f);
+        std::vector<float> scales((size_t)meta.n_layers, 1.0f);
+        scales[0] = 0.0f;
+        const RadControlVector cv{ dir.data(), scales.data(), meta.n_embd, meta.n_layers };
+
+        for (int world : { 1, 2 }) {
+            RadBuilder b0, b1;
+            RadBuildCtx c0 = build_ctx(0, world), c1 = build_ctx(0, world);
+            c1.cvec = &cv;
+            CHECK_OK(qwen35_bf16::declare(&b0, &meta, &c0));
+            CHECK_OK(qwen35_bf16::declare(&b1, &meta, &c1));
+            CHECK_EQ(count_op(b0, "hc_project"), 0);
+            CHECK_EQ(count_op(b1, "hc_project"), (int)meta.n_layers - 1);
+            check_steps(b1, world, (int)meta.n_layers - 1, qwen35_bf16::step);
+
+            RadBuilder f0, f1;
+            CHECK_OK(qwen35_fp8::declare(&f0, &meta, &c0));
+            CHECK_OK(qwen35_fp8::declare(&f1, &meta, &c1));
+            CHECK_EQ(count_op(f0, "hc_project"), 0);
+            CHECK_EQ(count_op(f1, "hc_project"), (int)meta.n_layers - 1);
+            check_steps(f1, world, (int)meta.n_layers - 1, qwen35_fp8::step);
+        }
+    }
+    /* Qwen3.5 MoE fp8 (35B-A3B layout). */
+    {
+        MetaKV mk = q35moe_meta();
+        RadModelMeta meta = mk.m;
+        RadArchProbe pb{};
+        CHECK_OK(qwen35moe_fp8::probe(&meta, &pb));
+        CHECK(pb.control_vector_ok);
+
+        std::vector<float> dir((size_t)(meta.n_layers * meta.n_embd), 0.0f);
+        std::vector<float> scales((size_t)meta.n_layers, 1.0f);
+        scales[0] = 0.0f;
+        const RadControlVector cv{ dir.data(), scales.data(), meta.n_embd, meta.n_layers };
+
+        for (int world : { 1, 2 }) {
+            RadBuilder b0, b1;
+            RadBuildCtx c0 = build_ctx(0, world), c1 = build_ctx(0, world);
+            c1.cvec = &cv;
+            CHECK_OK(qwen35moe_fp8::declare(&b0, &meta, &c0));
+            CHECK_OK(qwen35moe_fp8::declare(&b1, &meta, &c1));
+            CHECK_EQ(count_op(b0, "hc_project"), 0);
+            CHECK_EQ(count_op(b1, "hc_project"), (int)meta.n_layers - 1);
+            check_steps(b1, world, (int)meta.n_layers - 1, qwen35moe_fp8::step);
+        }
+    }
+    /* Gemma 4 MoE (26B-A4B, gemma4) and dense (31B/12B/E4B/E2B, gemma4_bf16). */
+    {
+        RadModelMeta moe = gemma4_moe_meta();
+        RadArchProbe pb{};
+        CHECK_OK(gemma4::probe(&moe, &pb));
+        CHECK(pb.control_vector_ok);
+
+        std::vector<float> dir_m((size_t)(moe.n_layers * moe.n_embd), 0.0f);
+        std::vector<float> scales_m((size_t)moe.n_layers, 1.0f);
+        scales_m[0] = 0.0f;
+        const RadControlVector cvm{ dir_m.data(), scales_m.data(), moe.n_embd, moe.n_layers };
+
+        for (int world : { 1, 2 }) {
+            RadBuilder g0, g1;
+            RadBuildCtx c0 = build_ctx(0, world), c1 = build_ctx(0, world);
+            c1.cvec = &cvm;
+            CHECK_OK(gemma4::declare(&g0, &moe, &c0));
+            CHECK_OK(gemma4::declare(&g1, &moe, &c1));
+            CHECK_EQ(count_op(g0, "hc_project"), 0);
+            CHECK_EQ(count_op(g1, "hc_project"), (int)moe.n_layers - 1);
+            check_steps(g1, world, (int)moe.n_layers - 1, gemma4::step);
+        }
+
+        RadModelMeta dense = gemma4_meta();
+        pb = RadArchProbe{};
+        CHECK_OK(gemma4_bf16::probe(&dense, &pb));
+        CHECK(pb.control_vector_ok);
+
+        std::vector<float> dir_d((size_t)(dense.n_layers * dense.n_embd), 0.0f);
+        std::vector<float> scales_d((size_t)dense.n_layers, 1.0f);
+        scales_d[0] = 0.0f;
+        const RadControlVector cvd{ dir_d.data(), scales_d.data(), dense.n_embd, dense.n_layers };
+
+        for (int world : { 1, 2 }) {
+            RadBuilder gb0, gb1;
+            RadBuildCtx c0 = build_ctx(0, world), c1 = build_ctx(0, world);
+            c1.cvec = &cvd;
+            CHECK_OK(gemma4_bf16::declare(&gb0, &dense, &c0));
+            CHECK_OK(gemma4_bf16::declare(&gb1, &dense, &c1));
+            CHECK_EQ(count_op(gb0, "hc_project"), 0);
+            CHECK_EQ(count_op(gb1, "hc_project"), (int)dense.n_layers - 1);
+            check_steps(gb1, world, (int)dense.n_layers - 1, gemma4_bf16::step);
+        }
+    }
 }
 
 TEST(a_scoped_vae_preserves_checkpoint_names_and_spatial_attention_weights) {
@@ -15887,6 +16290,41 @@ RadEncoding ink2_iqr(int64_t run) {
     return e;
 }
 }  /* namespace */
+
+/* The control vector on Inkling 2's plain stream: the probe admits the architecture, and a build
+ * with a vector declares one hc_project per layer the file's scale profile steers (here the
+ * OpenUncensored profile, layers 4..23) on a single stream -- hc 1, the bf16 residual, not a
+ * gated one. A build with no vector declares nothing at all. */
+TEST(inkling2_declares_the_control_vector_projection_on_its_stream) {
+    MetaKV mk = ink2_df2_meta();
+    RadArchProbe p{};
+    CHECK_OK(inkling2::probe(mk.meta(), &p));
+    CHECK_EQ(p.control_vector_ok, 1);
+
+    std::vector<float> dir((size_t) (24 * 2304), 0.0f);
+    for (int l = 4; l < 24; ++l)
+        for (int64_t i = 0; i < 2304; ++i)
+            dir[(size_t) l * 2304 + (size_t) i] = (float) ((i % 7) - 3) * 0.1f;
+    float scales[24] = {};
+    for (int l = 4; l < 24; ++l) scales[l] = (l < 6 || l >= 18) ? 4.0f : 2.5f;
+    const RadControlVector cv{ dir.data(), scales, 2304, 24 };
+
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_tok = 512;
+    ctx.max_spec = 7;
+    ctx.cvec = &cv;
+    REQUIRE_EQ(inkling2::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK_EQ(count_op(b, "hc_project"), 20);
+
+    /* And no vector: no switch, no projections -- the stock build. */
+    RadBuilder b0;
+    RadBuildCtx c0 = build_ctx();
+    c0.max_tok = 512;
+    c0.max_spec = 7;
+    REQUIRE_EQ(inkling2::declare(&b0, mk.meta(), &c0), RAD_OK);
+    CHECK_EQ(count_op(b0, "hc_project"), 0);
+}
 
 /* Inkling 2 declares incoai's DFlash2 drafter as it was trained (the SGLang integration it ships
  * with): depth 7, mask 200056, a 2048-token window; the four streams it reads (entering

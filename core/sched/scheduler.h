@@ -555,7 +555,8 @@ public:
     static constexpr int64_t kWindowSnapshotMin = 512;
     /* Visible for tests: the chunk the scheduler would give a request at `n_computed` under a
      * token budget, and the checkpoint position it will land on (-1 for none). `keep_at` is the
-     * request's own checkpoint (Request::checkpoint_at), 0 for none. */
+     * request's own checkpoint (Request::checkpoint_at), 0 for none; `r`, when given, also names
+     * where its chat history ends (Request::history_end). */
     int64_t plan_chunk(int64_t n_computed, int64_t n_target, int64_t budget,
                        int64_t* checkpoint_pos, int64_t keep_at = 0,
                        const Request* r = nullptr) const;

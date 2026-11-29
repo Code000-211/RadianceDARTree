@@ -8566,6 +8566,23 @@ TEST(hc_project_removes_the_direction_per_stream_and_skips_off_rows) {
     CHECK_EQ(h.at(7), 5.0f);
 }
 
+/* A nonzero switch names the row's direction, `switch - 1` elements past the `v` operand
+ * (RAD_KERNEL_CAP_CVEC_ROW_OFFSET): three slots of a one-layer table, then a NaN guard. */
+TEST(hc_project_takes_each_rows_direction_from_its_switch) {
+    T h(RAD_F32, {4, 4});
+    h.f({ 1, 2, 3, 4,  1, 2, 3, 4,  1, 2, 3, 4,  1, 2, 3, 4 });
+    const float nan = std::nanf("");
+    /* The operand is [n] = [2]; the storage behind it holds the other slots. */
+    T table(RAD_F32, {8}); table.f({ 1, 0,  0, 1,  0.6f, 0.8f,  nan, nan });
+    table.t.shape[0] = 2;
+    T on(RAD_I32, {4}); on.n({ 0, 1, 1 + 2, 1 + 4 });
+    A a; a.t(h).t(table).t(on).i("M", 4).i("n", 2).i("hc", 2).d("scale", 1.0).s("dtype", "f32");
+    CHECK_OK(run("hc_project", a));
+    const float want[16] = { 1, 2, 3, 4,  0, 2, 0, 4,  1, 0, 3, 0,
+                             -0.32f, 0.24f, 0, 0 };
+    for (int i = 0; i < 16; ++i) CHECK_NEAR(h.at(i), want[i], 1e-5);
+}
+
 /* With `group`, hc_read also emits x as block-scaled fp8 taken over the stored (narrowed) x: byte
  * for byte what quant_act_fp8 produces from the stored x. `rotate` adds the Hadamard-rotated twin
  * beside it and leaves the plain pair as it is. */

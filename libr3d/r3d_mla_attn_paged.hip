@@ -115,6 +115,25 @@ __device__ __forceinline__ void paged_store(uint16_t* out, const uint16_t* gate,
     }
 }
 
+/* Two arms of the same kernel, and the body is deliberately written out twice.
+ *
+ * R3D_WAVES does not only pin the schedule: LLVM writes the WHOLE VGPR reservation the hint implies
+ * into the kernel descriptor's GRANULATED_WORKITEM_VGPR_COUNT -- 248 on gfx1100 for four waves --
+ * although this kernel uses 64 VGPRs, and the hardware allocates what the descriptor announces.
+ * The two geometries want opposite sides of that:
+ *
+ *   prefill  many blocks, so the announced count is the occupancy limit: 93 us a call with the
+ *            four-wave hint, 47 us without it, instructions byte-identical.
+ *   decode   a short batch launches 64 blocks on 96 CUs; a SIMD has fewer waves than it can hold
+ *            either way, and packing a block's four waves onto one SIMD hides more latency than
+ *            spreading them one a SIMD. Dropping the hint costs 1% there (90.7 -> 89.5 tok/s
+ *            short), so the decode arm keeps it.
+ *
+ * The body is duplicated rather than shared through an __device__ helper: passing it through a
+ * helper changes LLVM's scalar scheduling of the decode arm (the same 1%).
+ *
+ * The launcher picks attend_paged_many for a batch wider than a verify (m.rows > kPagedRows) and
+ * attend_paged otherwise. */
 __global__ __launch_bounds__(128) R3D_WAVES(4)
 void attend_paged(const uint16_t* __restrict__ q, const uint16_t* __restrict__ qrot,
                   const uint16_t* __restrict__ kv, const int* __restrict__ bt,
@@ -172,6 +191,65 @@ void attend_paged(const uint16_t* __restrict__ q, const uint16_t* __restrict__ q
     }
 }
 
+__global__ __launch_bounds__(128)
+void attend_paged_many(const uint16_t* __restrict__ q, const uint16_t* __restrict__ qrot,
+                       const uint16_t* __restrict__ kv, const int* __restrict__ bt,
+                       const int* __restrict__ used, const int* __restrict__ cu,
+                       const uint16_t* __restrict__ gate, uint16_t* __restrict__ out,
+                       float* __restrict__ scratch, PagedMeta m) {
+    const int lane = (int)threadIdx.x & 31, head = (int)blockIdx.y * 4 + ((int)threadIdx.x >> 5),
+              r = (int)blockIdx.x, split = (int)blockIdx.z;
+    if (head >= m.heads) return;
+    const int s = paged_seq(cu, m.seqs, r);
+    const int qlen = cu[s + 1] - cu[s], i = r - cu[s];
+    const int live = std::min(std::max(used[s] - qlen + i + 1, 0), m.blocks * m.bs);
+    const int begin = (int)((long)live * split / m.splits),
+              end = (int)((long)live * (split + 1) / m.splits);
+    float query[16], value[16] = {};
+    load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
+    const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
+    const float rq0 = bf16_to_f32((uint16_t)ldg_u16(qp)),
+                rq1 = bf16_to_f32((uint16_t)ldg_u16(qp + 1));
+    float max_score = -INFINITY, den = 0;
+    for (int token = begin; token < end; ++token) {
+        const int page = bt[(long)s * m.bp + (token / m.bs) * m.bc];
+        if (page < 0 || page >= m.pages) continue;
+        const uint16_t* const row = kv + (long)page * m.kp + (token % m.bs) * m.kt;
+        float key[16];
+        load_latent(row + lane * 16, key);
+        float score = rq0 * bf16_to_f32((uint16_t)ldg_u16(row + D + lane * 2)) +
+                      rq1 * bf16_to_f32((uint16_t)ldg_u16(row + D + lane * 2 + 1));
+#pragma unroll
+        for (int j = 0; j < 16; ++j) score += query[j] * key[j];
+        score = wave_sum(score) * m.scale;
+        const bool higher = score > max_score;
+        const float weight = expf(higher ? max_score - score : score - max_score);
+        if (higher) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) value[j] = value[j] * weight + key[j];
+            den = den * weight + 1;
+            max_score = score;
+        } else {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) value[j] += key[j] * weight;
+            den += weight;
+        }
+    }
+    if (m.splits == 1) {
+        paged_store(out, gate, m, r, head, lane, value, den);
+    } else {
+        float* dst = scratch + (((long)r * m.heads + head) * m.splits + split) * PART;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) dst[lane * 16 + j] = value[j];
+        if (!lane) {
+            dst[D] = max_score;
+            dst[D + 1] = den;
+        }
+    }
+}
+
+
+
 __global__ __launch_bounds__(128) R3D_WAVES(4)
 void merge_paged(const float* __restrict__ scratch, const uint16_t* __restrict__ gate,
                  uint16_t* __restrict__ out, PagedMeta m) {
@@ -193,6 +271,7 @@ void merge_paged(const float* __restrict__ scratch, const uint16_t* __restrict__
     }
     paged_store(out, gate, m, r, head, lane, value, den);
 }
+
 
 int paged_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 8) return R3D_NO(RAD_E_INVAL);
@@ -248,10 +327,16 @@ int paged_body(const RadArgs* a, RadStream stream) {
                        (int)bs,      (int)kv.shape[0], splits,           scale };
     const uint16_t* gp = gate ? (const uint16_t*)gate->data : nullptr;
     (void)hipGetLastError();
-    R3D_KLAUNCH(attend_paged, dim3(m.rows, (m.heads + 3) / 4, m.splits), dim3(128),
-                (hipStream_t)stream, (const uint16_t*)q.data, (const uint16_t*)qr.data,
-                (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
-                (const int*)cu.data, gp, (uint16_t*)o.data, (float*)a->scratch, m);
+    if (m.rows > kPagedRows)
+        R3D_KLAUNCH(attend_paged_many, dim3(m.rows, (m.heads + 3) / 4, m.splits), dim3(128),
+                    (hipStream_t)stream, (const uint16_t*)q.data, (const uint16_t*)qr.data,
+                    (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
+                    (const int*)cu.data, gp, (uint16_t*)o.data, (float*)a->scratch, m);
+    else
+        R3D_KLAUNCH(attend_paged, dim3(m.rows, (m.heads + 3) / 4, m.splits), dim3(128),
+                    (hipStream_t)stream, (const uint16_t*)q.data, (const uint16_t*)qr.data,
+                    (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
+                    (const int*)cu.data, gp, (uint16_t*)o.data, (float*)a->scratch, m);
     hipError_t e = hipGetLastError();
     if (e != hipSuccess) return R3D_NO(RAD_E_DEVICE);
     if (splits > 1) {

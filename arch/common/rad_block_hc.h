@@ -426,14 +426,17 @@ inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) con
 struct HcProject {
     rad_op       op = 0;          /* 0: this layer is not steered (or there is no vector) */
     const float* dir = nullptr;    /* this layer's row of the device direction table */
-    rad_buf      on = 0;           /* [rows] int32: 1 = project this row */
+    rad_buf      on = 0;           /* [2, max_tok] int32: pass 1 + optional pass 2 per-row switches */
     rad_buf      h = 0;            /* the model's wide stream */
-    int64_t      n = 0, hc = 0;
+    int64_t      n = 0, hc = 0, max_tok = 0;
 
     bool steered() const { return op != 0; }
 
     /* The per-token switch, declared once per model as a derived buffer. 0 when the deployment has
-     * no vector (or one of another width), which leaves every layer unsteered. */
+     * no vector (or one of another width), which leaves every layer unsteered.
+     * Two rows [2, max_tok] allow stacking a second control-vector slot per request (e.g. project
+     * refusal followed by additive style) without changing kernels or ABI; when no request in the
+     * step stacks a second vector, only row 0 is filled and only pass 1 is issued. */
     static rad_buf declare_mask(RadBuilder* b, const char* name, const Geom& g,
                                 const RadControlVector* cv) {
         if (!b || g.n_embd <= 0 || g.max_tok <= 0) return 0;
@@ -446,8 +449,9 @@ struct HcProject {
         }
         RadBufDecl d{};
         d.dtype    = RAD_I32;
-        d.rank     = 1;
-        d.shape[0] = g.max_tok;
+        d.rank     = 2;
+        d.shape[0] = 2;
+        d.shape[1] = g.max_tok;
         d.kind     = RAD_BUF_DERIVED;
         d.domain   = RAD_DOMAIN_DEVICE;
         d.derive   = "projection_on_rows";
@@ -455,19 +459,22 @@ struct HcProject {
     }
 
     /* `layer`'s projection, when the vector steers it. Called for every layer; the unsteered ones
-     * (outside the file, outside the range, or no vector at all) declare nothing. */
+     * (outside the file, outside the range, or no vector at all) declare nothing. `hc_streams` 1
+     * is legal: the stream may be a plain bf16 residual (inkling2's) rather than a gated one,
+     * and the kernel's per-stream loop is the identity at one stream. */
     int declare(RadBuilder* b, const char* name, const Geom& g, int64_t layer,
                 const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams) {
-        if (!b || !mask || !stream || !cv || !cv->dir || hc_streams <= 1) return RAD_OK;
+        if (!b || !mask || !stream || !cv || !cv->dir || hc_streams < 1) return RAD_OK;
         if (layer <= 0 || layer >= cv->n_layers || layer >= g.n_layer) return RAD_OK;
         const float scale = cv->scales ? cv->scales[(size_t) layer] : 0.0f;
         if (scale == 0.0f) return RAD_OK;
 
-        n   = g.n_embd;
-        hc  = hc_streams;
-        on  = mask;
-        h   = stream;
-        dir = cv->dir + (size_t) layer * (size_t) n;
+        n       = g.n_embd;
+        hc      = hc_streams;
+        max_tok = g.max_tok;
+        on      = mask;
+        h       = stream;
+        dir     = cv->dir + (size_t) layer * (size_t) n;
 
         op = rw(b, RAD_OP(b, "hc_project",
                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n), RAD_INT("hc", hc),
@@ -484,14 +491,23 @@ struct HcProject {
     }
 
     /* Rows [r0, r0 + rows) of the stream. The whole step is r0 = 0; the pipelined step issues one
-     * call per piece, in the same place in the graph. Nothing is issued on a pass where no row
-     * takes the vector (RadBatch::control_vector): every row would be skipped. */
+     * call per piece, in the same place in the graph. `RadBatch::control_vector` is a 2-bit mask:
+     * bit 0 issues pass 1 (row 0 of `on`), bit 1 issues pass 2 (row 1 of `on`, at `max_tok`). */
     void step(RadCtx* c_, const RadBatch* batch, int64_t r0, int64_t rows) const {
         if (!op || !batch || !batch->control_vector) return;
-        RAD_ISSUE_N(c_, op, rows,
-                    brow_slice(h, r0, rows, hc * n),
-                    praw(dir, RAD_F32, n),
-                    praw((const int32_t*) rad_buf_ptr(c_, on) + r0, RAD_I32, rows));
+        const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
+        if (batch->control_vector & 1) {
+            RAD_ISSUE_N(c_, op, rows,
+                        brow_slice(h, r0, rows, hc * n),
+                        praw(dir, RAD_F32, n),
+                        praw(mask + r0, RAD_I32, rows));
+        }
+        if (batch->control_vector & 2) {
+            RAD_ISSUE_N(c_, op, rows,
+                        brow_slice(h, r0, rows, hc * n),
+                        praw(dir, RAD_F32, n),
+                        praw(mask + max_tok + r0, RAD_I32, rows));
+        }
     }
 };
 

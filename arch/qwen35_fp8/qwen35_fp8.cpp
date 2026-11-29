@@ -80,6 +80,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_block_attn_gated_q.h>
 #include <arch/rad_block_gdn_q.h>
+#include <arch/rad_block_hc.h>
 #include <arch/rad_calib_full.h>
 #include <arch/rad_block_mlp_q.h>
 #if QWEN35_MOE
@@ -127,6 +128,7 @@ struct Layer {
     AttnGatedQ attn;
     GdnQ       gdn;
     Ffn          mlp;
+    HcProject    proj;
     /* gate_up's leading bytes beside the mixer's reduction, the next layer's first projection's
      * beside the feed-forward's; 0 where none is declared. */
     rad_op       op_pf_gu = 0, op_pf_next = 0;
@@ -152,7 +154,7 @@ struct Model {
     int64_t trunk_g8 = RAD_SCALE_GROUP;
 
     /* the residual stream and the two vocabulary edges */
-    rad_buf b_x = 0, b_hout = 0, b_logits = 0;
+    rad_buf b_x = 0, b_hout = 0, b_logits = 0, b_proj_on = 0;
     ActQ  a_h{};
     /* full attention */
     rad_buf b_qg = 0, b_k = 0, b_v = 0, b_q = 0;
@@ -1097,6 +1099,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(rad_lane1_window_begin(b));
     if (g.world > 1)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
 #if !QWEN35_MOE
     /* The pipelined prefill (step_pipelined), at two ranks wherever a step can be wide enough.
      * Its second lane needs a narrow `overlap` all-reduce beside the GEMMs; two ranks is the only
@@ -1114,7 +1117,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             fprintf(stderr, "radiance: qwen35: the pipelined prefill stays off on this trunk: its norms "
                             "write rotated int8 codes, which the pipeline's boundary norms do not\n");
     } else {
-        m.pipe_on = g.world == 2 && g.max_tok >= kPipeMinRows;
+        m.pipe_on = g.world == 2 && g.max_tok >= kPipeMinRows && !m.b_proj_on;
     }
     if (m.pipe_on) {
         RAD_ARCH_TRY(rad_buf_concurrent(b, m.b_x));
@@ -1196,7 +1199,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         lay.attn.ar_overlap = lay.gdn.ar_overlap = lay.mlp.ar_overlap = m.pipe_on ? 1 : 0;
 #endif
 
-        const LayerFold f = layer_fold(g, l, m.n_main, m.tap_layer, m.n_taps, m.op_embed_ar != 0);
+        LayerFold f = layer_fold(g, l, m.n_main, m.tap_layer, m.n_taps, m.op_embed_ar != 0);
+        if (m.b_proj_on && ctx->cvec && ctx->cvec->scales) {
+            const bool steered = l > 0 && l < ctx->cvec->n_layers &&
+                                 ctx->cvec->scales[(size_t)l] != 0.0f;
+            const bool prev_steered = l > 1 && (l - 1) < ctx->cvec->n_layers &&
+                                      ctx->cvec->scales[(size_t)(l - 1)] != 0.0f;
+            if (prev_steered) { f.mix_fold = false; f.mix_ar_in = kArNone; }
+            if (steered)      { f.mlp_add  = true;  f.mlp_ar_out = false; }
+        }
         lay.attn.tree = lay.gdn.tree = tree_want;
 
         const char* pre = "model.language_model.layers";
@@ -1253,6 +1264,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 #endif
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms, true, f.mlp_add,
                                      f.mlp_ar_in, f.mlp_ar_out));
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
+                                      m.b_proj_on, m.b_x, 1));
 #if !QWEN35_MOE
         if (m.calib.records(l)) {
             /* The codes each int8 GEMM reads, in the domain its weight is stored in (i8_rot). */
@@ -1850,6 +1863,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, batch->n_tok);
         prefetch_beside(c, l.op_pf_next, l.pf_next_w, pf_h);
         dbg_resid(c, (int)li, "ffn", m.g.n_embd, m.b_x, m.a_h.x);
+        l.proj.step(c, batch, 0, batch->n_tok);
 
         /* The tap, after the layer: the drafter conditions on this layer's output, which the next
          * layer overwrites, so the rows are copied into this tap's column slice now. */
@@ -1895,6 +1909,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     /* The delta-net state cache is declared at RadBuildCtx::state_dtype. */
     out->state_f16_ok = 1;
+    out->control_vector_ok = 1;
 #if QWEN35_W8A8 && !QWEN35_MOE
     /* Chained launches pay on an int8 or a trellis trunk with and without its drafter: every
      * kernel of its decode chain has a chained form (libr4d's rad_kernel_chain), the two-rank

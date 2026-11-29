@@ -2326,6 +2326,62 @@ void test_mtp_dense_refusals() {
            "RAD_E_UNSUPPORTED naming embed_tq)\n");
 }
 
+/* Two engines in one process (rad_arch_multi_instance): each declare writes its own slot of g_model
+ * (RadBuildCtx::slot_base) and each step reads its own (rad_slot), so a second engine neither clobbers the
+ * first's state nor serves it. Engine A has 4 layers, engine B 2: one shared slot would make both steps issue
+ * the same graph. Each engine's count is first taken alone (slot 0), then both run side by side, twice, in
+ * either order. The fakes' rad_slot honours slot_base (arch_fakes.h). */
+static int exl3i_issues(RadBuilder& b, RadCtx& c) {
+    int n = 0;
+    for (const auto& issue : c.issues) {
+        const auto* op_desc = b.op_of(issue.op);
+        n += op_desc && op_desc->op == qwen35_exl3::kExl3iDenseOp;
+    }
+    return n;
+}
+static int step_alone(int64_t n_layers) {
+    RadBuilder b{};
+    RadModelMeta m = make_qwen35_meta(n_layers);
+    RadBuildCtx ctx = make_ctx(0, 1, 128, 262144);
+    reg_all_exl3i(m);
+    assert(qwen35_exl3::declare(&b, &m, &ctx) == RAD_OK);
+    int32_t toks[16] = {0}, out[1] = {0}, cu[3] = {0, 16, 16};
+    RadBatch batch{}; batch.n_tok = 16; batch.n_seq = 1; batch.n_out = 1;
+    batch.token_ids = toks; batch.out_ids = out; batch.cu_seqlens = cu;
+    RadCtx c{}; c.rank = 0;
+    qwen35_exl3::step(&c, &batch);
+    return exl3i_issues(b, c);
+}
+void test_two_engines_in_one_process() {
+    printf("[TEST] two engines in one process keep their own g_model slots...\n");
+    const int n4 = step_alone(4), n2 = step_alone(2);
+    assert(n4 > n2 && n2 > 0);
+
+    RadBuilder b0{}, b1{};
+    RadModelMeta m0 = make_qwen35_meta(4), m1 = make_qwen35_meta(2);
+    RadBuildCtx ctx0 = make_ctx(0, 1, 128, 262144);          /* slot 0 */
+    reg_all_exl3i(m0);
+    assert(qwen35_exl3::declare(&b0, &m0, &ctx0) == RAD_OK);
+    RadBuildCtx ctx1 = make_ctx(0, 1, 128, 262144);
+    ctx1.slot_base = 1;                                       /* slot 1: the second engine's */
+    reg_all_exl3i(m1);
+    assert(qwen35_exl3::declare(&b1, &m1, &ctx1) == RAD_OK);
+
+    for (int round = 0; round < 2; ++round) {
+        int32_t toks[16] = {0}, out[1] = {0}, cu[3] = {0, 16, 16};
+        RadBatch p0{}; p0.n_tok = 16; p0.n_seq = 1; p0.n_out = 1; p0.token_ids = toks; p0.out_ids = out; p0.cu_seqlens = cu;
+        RadBatch p1 = p0;
+        RadCtx c0{}; c0.rank = 0; c0.slot_base = 0;
+        RadCtx c1{}; c1.rank = 0; c1.slot_base = 1;
+        if (round == 0) { qwen35_exl3::step(&c0, &p0); qwen35_exl3::step(&c1, &p1); }
+        else            { qwen35_exl3::step(&c1, &p1); qwen35_exl3::step(&c0, &p0); }
+        assert(exl3i_issues(b0, c0) == n4);
+        assert(exl3i_issues(b1, c1) == n2);
+    }
+    printf("  -> OK (%d and %d %s ops a step, from each engine's own slot, in either order)\n", n4, n2,
+           qwen35_exl3::kExl3iDenseOp);
+}
+
 int main() {
     /* the decode band's xb sites (AQ version 4) are on for mad consumers; the tests below were written for the graph without
      * them (before the trunk was all mad), so they run with the aq_xb_off pin. test_aq's mad-consumer block turns it on. */
@@ -2346,6 +2402,7 @@ int main() {
     test_mtp_dense_step();
     test_mtp_dense_refusals();
     test_media_and_dflash2();
+    test_two_engines_in_one_process();
     printf("ALL TESTS PASSED.\n");
     return 0;
 }

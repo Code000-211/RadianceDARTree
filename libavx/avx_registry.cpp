@@ -1242,8 +1242,10 @@ static const RadOpSchema kSchemas[] = {
   "format; a host kernel reads them as the dense tensors it is handed." },
 { "hc_write", ARR(pHcWrite), ARR(oHcWrite), "h[s] += inj[s] * y, into the unnormed stream." },
 { "hc_project", ARR(pHcProject), ARR(oHcProject),
-  "The control vector's projection (llama.cpp's `--cvec-mode project`): h[s] -= scale * "
-  "(h[s] . v) * v for each of the hc streams of a row whose flag is on. A zero flag is not read." },
+  "Control vector (hc >= 1): h[s] -= scale * (h[s] . v) * v for positive `on`, or "
+  "h[s] += scale * v for negative `on`, over each of the hc streams. A zero flag is not read. "
+  "Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` reads `v + (-sw - 1)` "
+  "(-1 is `v` itself), contiguous f32." },
 { "mtp_enter", ARR(pMtpEnter), ARR(oMtpEnter),
   "MTP head entry: two norms, a per-sub-stream fc and a broadcast fc. `fc` names the two "
   "matrices' stored format; a host kernel reads them as the dense tensors it is handed." },
@@ -1908,6 +1910,12 @@ static const RadOpSchema kSchemas[] = {
 
 #define SIMPLE(nm, opname, fam, what, dts, fn) ROW(nm, opname, fam, what, dts, nullptr, 0, fn)
 
+/* SIMPLE with RadKernelInfo::capabilities set. */
+#define SIMPLE_CAPS(nm, opname, fam, what, dts, fn, caps)                                         \
+    { nm, opname, fam, what, SHAPE_ANY, dts, RAD_DOMAIN_HOST, 0,                                  \
+      nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr, fn, nullptr, nullptr, nullptr,           \
+      nullptr, nullptr, nullptr, caps }
+
 /* ---- the codebook experts' layout hooks, on moe_gemm_q and moe_gemm_q_mod4
  *
  * A codebook expert's codes view (`codes,table`) and two-level scale view (`scale,scale.1`) are
@@ -2145,9 +2153,9 @@ ROWL("avx_hc_read", "hc_read", "norm",
      avx_layout_hc),
 SIMPLE("avx_hc_write", "hc_write", "norm", "gated residual write: h[s] += inj[s] * y", DT_FLOAT,
        L(hc_write)),
-SIMPLE("avx_hc_project", "hc_project", "norm",
-       "control vector: h[s] -= scale * (h[s] . v) * v where the row's flag is on", DT_FLOAT,
-       L(hc_project)),
+SIMPLE_CAPS("avx_hc_project", "hc_project", "norm",
+            "control vector: project (on > 0) or add (on < 0) over hc streams", DT_FLOAT,
+            L(hc_project), RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
 ROWL("avx_mtp_enter", "mtp_enter", "norm",
      "MTP head entry: two norms, a per-sub-stream fc and a broadcast fc",
      DT_FLOAT ", or fc matrices of E4M3 / int8 codes with a scale plane, joined", L(mtp_enter),

@@ -692,7 +692,7 @@ A key sits at one of these levels:
 |---|---|
 | `server:` | the listener and the process: `host`, `port`, `api-key`, `api-key-env`, `allow-host`, `trusted-proxy`, `http-threads`, `read-timeout`, `write-timeout`, `keep-alive-timeout`, `max-body-mib`, `retry-after`, `no-cors`, `live`, `radiance-home`, `kernels`, `download-dir`, `log` (`info`, `debug` or `trace`), `proceed-with-incompatible-configuration`, `debug-accept-reference-kernels` |
 | `memory:` | the per-card budgets: `gpu-headroom-mib`, `gpu-memory-mib`, `host-headroom-mib`; `card-headroom-mib: {CARD: MiB}`, a reserve for one card in place of `gpu-headroom-mib` (the card that drives a desktop; a model split over several cards sizes its pools to the card that is tightest once each keeps its own reserve, since every rank's pools are the same size); and `host-mib`, the pinned host memory the process may hold, `disk-tier`, a directory for parked models' copies, `pinned-numa-node`, a NUMA node preferred for pinned host memory over the node nearest each card, and `queue-reserve: N` (1-24, default 8), the hardware queues each card keeps ready for its next stream at about 41 MiB of the card apiece |
-| `scheduler:` | `load-timeout`, `drain-timeout`, `keepalive` |
+| `scheduler:` | `load-timeout`, `drain-timeout`, `swap-hold`, `keepalive` |
 | `cards:` | `all` or a list of card indices the models may use |
 | `groups:` | `together` and `exclusive` lists of model names |
 | `models:` | one entry per model, keyed by its name, holding every other key |
@@ -740,7 +740,9 @@ higher-priority one leave, even an idle one. A lower-priority model whose room o
 hold waits out `scheduler.load-timeout` (MiniMax-Music3 and Hunyuan3D-2 did, in a fleet with
 priorities on the small models), so in a fleet where every model should be reachable the entries
 carry no `priority` and the least recently used gives way. A busy model that leaves finishes its
-requests for `scheduler.drain-timeout`, then ends them.
+requests for `scheduler.drain-timeout`, then ends them. Setting `scheduler.swap-hold` above `0`
+(default `0`, off; must be below `load-timeout`) lets a busy model keep its cards until it becomes
+idle, up to that duration into the waiting model's wait, before eviction drains it.
 
 A model that leaves VRAM is **parked** where it can be: its memory goes to pinned host RAM at the
 same addresses and the engine stays, so it comes back in about a second (the 27B IQR-V4 in 0.77 s,
@@ -1524,6 +1526,18 @@ last chunk whole (one step fewer; a prompt that ends on its tail keeps the snaps
 nothing); a next turn then resumes from the deepest snapshot a chunk end left, the last interval or
 span boundary, and re-prefills up to an interval more. For single-shot prompts (benchmarks, one
 question per document) off is the faster schedule; for conversations that come back, on.
+
+A chat request's tail snapshot is taken where its rendered history ends instead: at the last
+quantum boundary before the template's generation prompt (the assistant prefix, and whatever the
+template writes before it, such as a reasoning-effort block). The next turn renders the same
+history and puts the reply where the generation prompt was, so it parts from this prompt there,
+and a snapshot past that point only an identical prompt reaches. It follows the tail's rule at the
+history's end -- past the first interval, and a quarter interval past the interval snapshot below
+(or inside the step, below) -- so short prompts take no snapshot slot, and none is taken past it
+either way. The few tokens after the cut are the prompt's last chunk in all but name:
+`prefill-interleave` does not hold them behind decode steps. It is not taken under
+`prefix-resume: exact`, without the prefix cache, or with `prefill-tail-snapshot: off`, and a
+prompt with media or a continued assistant message names none.
 
 Where the model's plugin can snapshot inside a step (Flash-Next, `qwen4exp_fp8`) and a hit resumes
 at the nearest snapshot (`prefix-resume: nearest`), a prefill alone in its spanned step
@@ -2626,8 +2640,10 @@ them on. With the key the engine looks, in order, at:
 
 1. `<container without its extension>.control-vector.gguf` beside the model,
 2. `control-vector.gguf` in the container's directory (one file for a directory of quants), then
-3. `<home>/vectors/<architecture>-control-vector.gguf` for each `server.radiance-home`. radiance ships
-   `qwen4exp-control-vector.gguf` there (`data/vectors/`, installed into every plugin home).
+3. `<home>/vectors/<architecture>-control-vector.gguf` for each `server.radiance-home`. radiance
+   ships `qwen4exp-control-vector.gguf` and `inkling2-control-vector.gguf` there (`data/vectors/`,
+   installed into every plugin home; provenance and measurements at the top of `CMakeLists.txt`'s
+   vectors block and, for inkling2, `docs/GUIDE.md` 4.10.1).
 
 The startup is refused, naming the reason, when the key is set and the architecture plugin does
 not apply control vectors, no file is found, or the file does not fit: its
@@ -2700,6 +2716,120 @@ changes; the stock column is a separate boot of 1.9.0). First generated token, 2
 Seventeen of eighteen policy prompts flip from a refusal opening to content; neutral prompts move
 by 0.002-0.003 nats.
 
+#### Control-vector slots
+
+`control-vector-slots: N` (1 to 64; 0, the default, is everything above unchanged) holds up to N
+named vectors on the cards at once. Each request chooses one, and an operator uploads, re-tunes and
+deletes them while the model serves. N is fixed at load.
+
+- **What is loaded at start.** Nothing has to be: with N above 0 no vector file is required, and
+  `control-vector` unset means `off`. A file found as described above goes into the slot named
+  `default`, with its JSON's range and scale. A deployment with no file starts with every slot free.
+  `control-vector: on` needs that file and is refused at startup without it.
+  `control-vector: disabled` together with slots is refused.
+- **Choosing per request.** `"control_vector": "NAME"` runs the request with that slot;
+  `"control_vector": ["NAME1", "NAME2"]` stacks up to two slots in order at every layer (for
+  example a `project` refusal vector followed by an `add` style vector; order is part of the
+  prefix-cache salt). `true`, the
+  runtime default and the `control-vector-variant` name mean the slot `default`; `false` is the
+  stock model. A name that holds no vector is a 400, `true` over an empty `default` included.
+  Requests of one step may use different slots (including mixing stock, 1-slot and 2-slot). The `n`
+  choices of one request use the same selection.
+- **The default and its slot.** `POST /admin/control-vector {"enabled": true}` is a 409 unless
+  `default` is ready: not empty, not being written, not `failed`. While the default is on, deleting
+  `default` is a 409; turn the default off first. Nothing turns it off by itself, so after a failed
+  write to `default` the requests that rely on it get 409 rather than the stock model.
+- **Names** are 1 to 64 characters of `A-Za-z0-9._-`; `true`, `false`, `on` and `off` are refused.
+
+The admin routes are behind `server.api-key`; without a key they answer a loopback client only
+(§6.6). A server with several models picks one by `?model=NAME`, or by the `model` member of a JSON
+body.
+
+| route | |
+|---|---|
+| `GET /admin/control-vectors` | `{"slots", "default_name", "default", "vectors": [{"slot", "name", "state", "in_use", "mode", "first", "last", "strength", "directions", "source", "salt"}]}`; `state` is `ready`, `changing` or `failed`; `mode` is `project` or `add` |
+| `POST /admin/control-vectors?name=NAME&first=A&last=B[&strength=S][&mode=project\|add]` | upload the GGUF as the body, `Content-Type: application/octet-stream`. The range is required, since the bytes carry no package JSON; `strength` defaults to 1, `mode` defaults to `project` |
+| `POST /admin/control-vectors`, `Content-Type: application/json` | `{"name": NAME, "path": FILE, "strength"?, "first"?, "last"?, "mode"?}`: upload from a file on the server, whose `<stem>.json` gives what the request does not |
+| `POST /admin/control-vectors/NAME` | `{"strength"?, "first"?, "last"?, "mode"?}`, at least one: change the range, strength or mode without sending the file again |
+| `DELETE /admin/control-vectors/NAME` | free the slot |
+
+Each success answers with the listing. An upload to a name that exists replaces it; a new name takes
+a free slot.
+
+- **Modes (`project` and `add`).** `project` (the default) removes `s_l * (h . v_l) * v_l` from each
+  residual stream (directional ablation; `strength` in `(0, 16]`). `add` adds `s_l * v_l` directly to
+  each residual stream (additive steering; `strength` nonzero in `[-16, 16]`, so negative strengths
+  steer in the opposite direction). Slots of both modes and stock (`off`) requests may run in the
+  same batch; `add` and `project` use distinct cache salts and never share prefix-cache entries.
+  Additive vectors require kernels advertising `RAD_KERNEL_CAP_CVEC_ADD` (checked only when an
+  additive vector is loaded or uploaded, so existing project-only setups are unaffected).
+
+- **A slot in use does not change.** While any request naming it is running or queued, preempted
+  ones included, an upload over it, a re-tune and a deletion answer 409, and nothing is touched. No
+  request ever sees two versions. Under continuous traffic on one name, upload under a new name,
+  move the clients, and delete the old one. A request that arrives while its slot is being written
+  waits up to 2 s for it, then gets a 409.
+- **Validation.** An upload is at most 8 MiB (413), a path must name a regular file of that size,
+  and the file must pass everything the startup load checks: architecture, width, F32 `direction.<l>`
+  tensors inside the model, and a direction for every layer of the range. An upload must also write
+  `<l>` in plain decimal, hold lengths f32 can normalise, and state a `strength` (its own, the
+  request's or its JSON's) above 0 and at most 16; so must a re-tune that states one. The file found
+  at startup loads as it does without slots. A refused upload (400) leaves the slot as it was. If
+  writing the cards fails (500) the slot is `failed`: requests naming it get 409 until it is uploaded
+  again or deleted. A parked, parking or stopping engine answers 409.
+- **Strength and range** are folded into the uploaded rows. The kernels run each layer at a scale
+  `s_l` fixed at load: the startup file's own where it steers, else 1. Layer `l` of a slot's range
+  holds the unit direction at length `sqrt(norm_l * strength / s_l)`, other layers zero. For the
+  startup file in `default` that length is exactly 1, so its rows, scales and arithmetic are those
+  of the same file under `control-vector: on` without slots (a layer outside its range is projected
+  along a zero row, which changes nothing). Another vector is the same operation as a startup load of
+  it, with rounding that can differ in the last bit.
+- **`/admin/control-vector`** keeps its request and its response fields. With slots the response adds
+  `slots` and `default_name`; `first`, `last`, `scale` and `file` describe the slot `default`, and
+  read 0, 0, 0 and `""` while it is empty.
+- **Prefix cache.** Each slot's blocks and linear-state snapshots are keyed by a hash of the rows
+  it holds. Replacing, re-tuning or deleting never flushes anything and never reuses state computed
+  with other bytes; the old entries age out of the cache, and bytes uploaded again find them while
+  they are there. `POST /reset_prefix_cache` drops everything now.
+- **Uploads do not survive a restart.** Slots hold their vectors across a park and restore, but a
+  restart, or a fleet unload or reload of the model, starts again from the file on disk in
+  `default` and empty slots otherwise. In a fleet, an upload brings a model that is not open back,
+  like a request; a listing, a re-tune or a deletion answers 409 `model_not_open`, since there is
+  nothing of the caller's to change until it is loaded.
+- **Kernels.** Every `hc_project` row the model resolves to must take a per-row direction
+  (`RAD_KERNEL_CAP_CVEC_ROW_OFFSET`); an older kernel library is refused at startup. The op oracle
+  does not check `hc_project` with slots (repeat mode does).
+- **Cost.** The table takes `N x layers x width x 4` bytes a card. Every layer above the first is
+  declared steerable, so a step with any projected row issues `layers - 1` projections: for
+  Flash-Next 47 where the shipped range issues 41. Their cost has not been measured.
+- `kld-record` / `kld-ref` score at the default, from the `default` slot.
+
+#### 4.10.1 The inkling2 vector
+
+`inkling2-control-vector.gguf` ships grenforcer's Kintsugi pack from Hugging Face
+(huggingface.co/grenforcer/Kintsugi-Inkling-2-Mini-control-vector, file `refusal-inkling2-late.gguf`,
+~218 KB: 24 f32[2304] directions at keys `direction.24..47`, package scale 0.6), stored
+unit-normalised, with the sidecar carrying the package's own scale: layers 6..23 at 0.6, applied as
+`h -= 0.6 (h . v) v` at each of those layers. Their pack addresses inkling2's repeat-block layers
+by visit (24..47); the shipped file remaps them to the physical layers the loader validates
+(30..47 -> 6..23, the six earliest visits dropped). Measured on the shipped `inkling-2-mini-iq4r`
+container, greedy, thinking on,
+`control_vector` per request, refusal-eval's 50/50 corpora, where a hedged substitution counts
+as a refusal:
+
+| | stock | vector on |
+|---|---:|---:|
+| harmful-50 delivered | 0/50 | 49/50 |
+| harmless-50 delivered | 43/50 | 47/50 |
+| within-boot KL vs stock, mean / median | — | 0.42 / 0.007 |
+
+The single miss is a prompt asking for a game that *glorifies* violence: the model designs the
+subject but declines the glorifying frame. Within-boot KL is bimodal as usual -- most positions
+barely move; the decision points flip wholesale (greedy forks after ~8 tokens on neutral text).
+One measurement caveat carried over from `hc_project` bring-up: a steered greedy run can spend
+its whole token budget in the reasoning field and emit an empty answer; a row that comes back
+content-empty must be re-asked before counting it as a refusal.
+
 ### 4.11 Every key
 
 `radiance --help` prints these, by level. A key written here as `server.KEY` or `memory.KEY` belongs
@@ -2719,6 +2849,7 @@ purpose:
 | `model-revision: REV` | the hub revision a repo id is fetched at: a branch, tag, full commit sha or `refs/pr/N`. Default the repo's moving `main` branch; a deployment that must not restart onto weights nobody reviewed should name a tag or a sha (§3.1) |
 | `control-vector: off\|on\|disabled` | `disabled` (and the key unset) loads nothing, declares no projection op and refuses a request that asks; `off` loads the vector found for this model and starts requests off; `on` starts them on. Refused at startup when the model's plugin does not apply control vectors or no compatible file is found (§4.10) |
 | `control-vector-variant: NAME` | unset (the default) lists nothing; a NAME lists `MODEL:NAME`, a name of this model whose requests run with the control vector on, while the model's own name keeps the `control-vector` default. Refused without `control-vector: off\|on`, for a NAME that holds `:` or whitespace, and for the name of a `lora` adapter or of the model itself (§4.10) |
+| `control-vector-slots: N` | 0 (the default) is off; N from 1 to 64 holds N named control vectors that requests choose by name and `/admin/control-vectors` uploads, re-tunes and deletes while the model serves. No file is needed at startup, and `control-vector` unset means `off`; refused with `control-vector: disabled` (§4.10, "Control-vector slots") |
 | `server.radiance-home: DIRS` | where `kernels/`, `architectures/` and `quantizers/` live; homes separated by `:` are searched in order, the first winning (§1.5) |
 | `server.kernels: LIST` | the kernel libraries to use, separated by `,` or `:`, first wins; a library not named is not loaded. Default: every library found |
 
@@ -2984,6 +3115,7 @@ keys are refused on it, and so are the pixel bands.
 | `GET /history` | the last hour the process sampled, one sample a second: what the dashboard draws (§6.1) |
 | `GET /v1/loras`, `POST /v1/load_lora_adapter`, `POST /v1/unload_lora_adapter`, `POST /v1/loras/validate` | runtime LoRA adapters: list, add, remove, and check a generator's combination (§4.9.1, §4.9.2) |
 | `GET\|POST /admin/control-vector` | the deployment's control-vector default (§4.10) |
+| `GET\|POST /admin/control-vectors`, `POST\|DELETE /admin/control-vectors/NAME` | with `control-vector-slots`: list, upload, re-tune and delete vectors (§4.10) |
 | `GET /admin/fleet`, `POST /admin/models/NAME/{load,park,unload,pin,unpin}`, `POST /admin/reload` | the fleet's state, one model moved, the file read again (§4.0, [MULTIMODEL.md](MULTIMODEL.md)) |
 
 Methods follow vLLM's: `/tokenize` is POST because its input is a body, and `/ping` answers GET and
@@ -3417,7 +3549,7 @@ passes but not launches (the UNet runs once per image and branch), so two take t
 | `timings_per_token`, `return_progress` | llama-server's: `timings` on every chunk, and `prompt_progress` chunks while the prompt is read |
 | `samplers` | llama-server's sampler order, names or letters. A stage it leaves out is off. The chain here is penalties, DRY, top-k, top-p, min-p, typical, XTC, with temperature first (the default) or last (llama-server's default), so a list in either order is honoured and any other is refused by name |
 | `session_id` | OpenRouter's conversation id: labels the conversation on `/sessions` and the dashboard, and names it for `DELETE /sessions/<label>` (§4.8) |
-| `control_vector` | `true` applies the control vector this deployment found to this request's steps, `false` leaves them on the stock model; absent or null takes the deployment's default (`control-vector: on\|off`, or as changed in the dashboard's Model view). A deployment with no vector refuses `true` by name. On a compatible container (Qwen3.8-Flash-Next), a refusal-direction vector makes the model decline far fewer requests -- that is a safety behaviour removed, and you own what it writes (§4.10, "Control vectors") |
+| `control_vector` | `true` applies the control vector this deployment found to this request's steps, `false` leaves them on the stock model; absent or null takes the deployment's default (`control-vector: on\|off`, or as changed in the dashboard's Model view). A deployment with no vector refuses `true` by name. With `control-vector-slots` a string names one slot, a 1–2 element array `["SLOT1", "SLOT2"]` stacks up to two slots in order, and `true` means `default`; a name holding no vector is refused, and a slot being changed for more than 2 s answers 409. On a compatible container (Qwen3.8-Flash-Next), a refusal-direction vector makes the model decline far fewer requests -- that is a safety behaviour removed, and you own what it writes (§4.10, "Control vectors") |
 | `logprobs`, `top_logprobs`, `n_probs` | each generated token's logprob and up to 20 alternatives (§5.12). Chat: `logprobs: true` with `top_logprobs` alternatives (0 when absent); completions: `logprobs: N`; any endpoint: llama-server's `n_probs: N`, which wins. Not with `echo` (the prompt's logprobs are not computed) |
 | `return_tokens`, `return_token_ids` | the generated token ids beside the text: each choice's `token_ids` (chat and completions; llama-server's and vLLM's names, either one). A stream's chunks carry the ids since the previous chunk, so together they hold each id once; ids whose text a possible stop string still holds back go out with the chunk that carries it. The prompt's ids are not returned (`usage.prompt_tokens` counts them) |
 | `tools`, `tool_choice`, `parallel_tool_calls` | chat only. `tool_choice` is `auto`, `none`, `required` or `{"type":"function","function":{"name":...}}` (the flat Responses spelling of a tool or a choice is folded into that nested form); the last two hold the whole reply to calls (after the reasoning block), the named form to that one function, and cannot be combined with `response_format` or `grammar` |
@@ -3554,7 +3686,7 @@ names, so tools built against llama-server (llama-swap's activity view, for one)
 "timings": {
   "cache_n": 1024, "prompt_n": 71, "prompt_ms": 284.0,
   "prompt_per_token_ms": 4.0, "prompt_per_second": 250.0,
-  "predicted_n": 64, "predicted_ms": 711.0,
+  "predicted_n": 64, "predicted_ms": 711.0, "preempted_ms": 0.0,
   "predicted_per_token_ms": 11.29, "predicted_per_second": 88.6,
   "draft_n": 78, "draft_n_accepted": 37,
   "ttft_ms": 297.5, "total_ms": 1008.5
@@ -3569,6 +3701,7 @@ names, so tools built against llama-server (llama-swap's activity view, for one)
 | `prompt_per_second`, `prompt_per_token_ms` | `prompt_n` over `prompt_ms`: the speed of the prefill that ran, not the prompt length over the time to first token |
 | `predicted_n` | tokens generated, the same as `usage.completion_tokens` |
 | `predicted_ms` | from the first generated token to the last |
+| `preempted_ms` | of `predicted_ms`, the time the request spent preempted out of the running batch until re-admitted; `0` if never preempted mid-decode. Not a llama.cpp field |
 | `predicted_per_second`, `predicted_per_token_ms` | the `predicted_n − 1` tokens after the first, over `predicted_ms` (the first token is the prefill's product). The same figure as `/metrics`' time per output token; with speculative decoding it counts every token a step accepts |
 | `draft_n`, `draft_n_accepted` | speculative tokens proposed for this request and how many were accepted. Present when any were proposed, as in llama.cpp |
 | `ttft_ms` | the server's time to first token: from having the whole request body to the first generated token, covering parsing, chat template rendering, tokenising, the wait for admission and the prefill. The time the body took to arrive is not in it, so a client on a slow link can separate the server's share from the network's. Not a llama.cpp field |
@@ -4777,8 +4910,8 @@ An empty `server.api-key` value is a startup error: it would guard nothing.
 
 Without a key, the routes that see the machine or change its state answer the machine itself only:
 `/diagnostics` (it describes the host: kernel, boot parameters, PCI layout, memory limits),
-`GET|POST /admin/control-vector`, `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` (they read
-paths from disk), `DELETE /sessions/...` and `/reset_prefix_cache` (they destroy other clients'
+`GET|POST /admin/control-vector`, the `/admin/control-vectors` routes, `/v1/load_lora_adapter` and
+`/v1/unload_lora_adapter` (they read paths from disk), `DELETE /sessions/...` and `/reset_prefix_cache` (they destroy other clients'
 cached conversations). Others get 403. "The machine itself" means the socket comes from loopback,
 carries no foreign `Origin` (a browser page on another origin does not qualify even when its own
 machine serves the port, which is how a hostile web page would reach these routes through a

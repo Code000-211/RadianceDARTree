@@ -669,8 +669,11 @@ static const RadParamSpec pHcProject[] = { P_INT("M"), P_INT("n"), P_INT("hc"), 
 static const RadOperandSpec oHcProject[] = {
     { "h", RAD_OPD_INOUT, 0 }, { "v", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
 };
+/* hc 1 is admitted here and nowhere else among the gated-residual rows: the projection steers a
+ * plain residual stream too (inkling2's), and the kernel's loop over the streams is the identity
+ * at one. The other hc ops mix streams and are meaningless below two. */
 static const RadConstraint cHcProject[] = {
-    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
 /* The gated residual. `hc_enter` and `hc_write` share a parameter list; `hc_read` adds the two
  * switches its operand list depends on: `inject` 0 is the final mixer and `group` 0 a read whose
@@ -4024,11 +4027,11 @@ static const RadOpSchema kSchemas[] = {
            "the mean of the gated streams -- plus the per-branch write gains and, optionally, "
            "the block-scaled fp8 form of the block input and its Hadamard-rotated twin."),
     SCHEMA("hc_project", pHcProject, oHcProject,
-           "the control vector's projection (llama.cpp's `--cvec-mode project`): for each of the "
-           "hc streams of a row whose `on` flag is 1, h[s] -= scale * (h[s] . v) * v, v that "
-           "layer's unit direction -- the same v for every stream -- and scale its stored norm. A "
-           "row whose flag is 0 is neither read nor written, so an unprojected request's stream is "
-           "the stock model's."),
+           "control vector (hc >= 1): h[s] -= scale * (h[s] . v) * v for positive `on`, or "
+           "h[s] += scale * v for negative `on`, over each of the hc streams. A row whose flag is "
+           "0 is neither read nor written, so an unprojected request's stream is the stock "
+           "model's. Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` "
+           "reads `v + (-sw - 1)` (-1 is `v` itself), contiguous f32."),
     SCHEMA("hc_write", pHcPlain, oHcWrite,
            "the write half: h[s] += inj[s] * y, into the UNNORMED stream."),
     SCHEMA("mtp_enter", pMtpEnter, oMtpEnter,
@@ -5491,6 +5494,17 @@ static const RadConstraint cMlaAttn[] = {
 };
 static const RadConstraint cMlaAttnPaged[] = {
     C_GE("M", 1),       C_LE("M", 65535),     C_EQ("latent_dim", 512), C_EQ("rope_dim", 64),
+    C_GE("heads", 1),   C_LE("heads", 64),    C_GE("block_size", 1),   C_LE("block_size", 256),
+    C_IN("dtype", "bf16")
+};
+/* The paged op's prefill row: sixteen query rows and one head a workgroup over the history staged
+ * a chunk at a time, so a key load serves the tile's rows (the decode row re-reads it once a row).
+ * It outranks the decode row at 64 rows and up; under that floor the decode row keeps the launch,
+ * because a speculative verify of k + 1 rows (the scratch row cap, kPagedRows in r4d_mla.hip) must
+ * match the single-row decodes bit for bit, which a second kernel cannot promise. The floor also
+ * names the tile's own shape: without a row span to share it has nothing to amortize. */
+static const RadConstraint cMlaAttnPagedTile[] = {
+    C_GE("M", 64),      C_LE("M", 65535),     C_EQ("latent_dim", 512), C_EQ("rope_dim", 64),
     C_GE("heads", 1),   C_LE("heads", 64),    C_GE("block_size", 1),   C_LE("block_size", 256),
     C_IN("dtype", "bf16")
 };
@@ -7421,6 +7435,13 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaAttnPaged), NOTUNE,
   nullptr, nullptr, r4d_rad_mla_attn_paged, r4d_rad_mla_attn_paged_scratch, nullptr, nullptr,
   r4d_shape_mla_attn_paged },
+{ "mla_attn_paged_tile_bf16", "mla_attn_paged", "attn",
+  "prefill latent attention, sixteen query rows and a head a workgroup sharing each key load",
+  "latent_dim=512, rope_dim=64, heads<=64, block_size<=256, M>=64; one page table a sequence",
+  "bf16 Q/rotary/cache/gate/output, f32 softmax through high/low bf16 halves",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY + 1, ROW(cMlaAttnPagedTile), NOTUNE,
+  nullptr, nullptr, r4d_rad_mla_attn_paged_tile, nullptr, nullptr, nullptr,
+  r4d_shape_mla_attn_paged },
 { "mla_project_bf16", "mla_project", "attn", "per-head absorbed MLA projections",
   "head_dim 128 or 256, latent_dim=512; pitched tensors", "bf16 input, weights and output; fp32 arithmetic",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY, ROW(cMlaProject), NOTUNE,
@@ -8950,13 +8971,14 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   r4d_shape_hc_write },
 
 { "hc_project_bf16", "hc_project", "norm",
-  "control vector: h[s] -= scale * (h[s] . v) * v where the row's flag is on",
-  "any M, any n, hc 2..8",
+  "control vector: project (on > 0) or add (on < 0) over hc streams",
+  "any M, any n, hc 1..8",
   "bf16 stream, f32 direction, i32 switch",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cHcProject), NOTUNE,
   nullptr, nullptr, r4d_rad_hc_project, nullptr, nullptr, nullptr,
-  r4d_shape_hc_project },
+  r4d_shape_hc_project, nullptr, nullptr,
+  RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD },
 
 { "mtp_enter_bf16", "mtp_enter", "norm",
   "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",
@@ -11685,9 +11707,9 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
 
 { "group_norm", "group_norm", "norm",
   "GroupNorm over all rows in three launches: per-part (count, mean, M2), their merge to mean and "
-  "rstd, then the affine, modulation and SiLU a thread an 8-, 4- or 2-channel chunk",
-  "n % 8 == 0 up to 8192, an even n / groups, groups <= 256, M n / groups < 2^31; row pitches "
-  "honoured, y may alias x",
+  "rstd, then the affine, modulation and SiLU a thread an 8-, 4-, 2- or 1-channel chunk",
+  "n % 8 == 0 up to 8192, groups <= 256, M n / groups < 2^31; row pitches honoured, y may "
+  "alias x",
   "bf16 or f32 rows, bf16 or f32 gain, bias and modulation, f32 statistics",
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cGroupNorm), NOTUNE,

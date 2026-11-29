@@ -14,6 +14,7 @@
  */
 #pragma once
 #include <functional>
+#include "cvec.h"
 #include "http.h"
 #include "iface.h"
 #include "laya.h"
@@ -74,7 +75,23 @@ struct Deps {
         std::function<bool()>        available;
         std::function<bool()>        get_default;
         std::function<void(bool)>    set_default;
+        std::function<bool()>        is_add;
         std::function<std::string()> json;
+        /* --control-vector-slots (core/cvec.h, CvecSlots); all null without it, and the single
+         * vector above is the whole feature. With it a request's `control_vector` may name a
+         * slot, `acquire` claims the one a request runs with, and the rest serve
+         * /admin/control-vectors. Their results are CvecSlots' (RAD_E_*), the error text in the
+         * last argument. */
+        std::function<int(const std::string&, CvecSlots::Lease*, std::string*)> acquire;
+        /* Turns the runtime default on if the `default` slot is ready (CvecSlots). */
+        std::function<int(std::string*)> enable_default;
+        std::function<std::string()> list;
+        std::function<int(const std::string&, std::vector<uint8_t>, const CvecTune&,
+                          std::string*)> upload;
+        std::function<int(const std::string&, const std::string&, const CvecTune&,
+                          std::string*)> upload_path;
+        std::function<int(const std::string&, const CvecTune&, std::string*)> retune;
+        std::function<int(const std::string&, std::string*)> remove;
     };
     ControlVectorSwitch control_vector;
 };
@@ -435,6 +452,10 @@ private:
      * like every other route but the health probes and the page; without a key, POST answers
      * loopback clients only. */
     HttpResponse handle_control_vector(const HttpRequest& req);
+    /* The control-vector slots (dashboard.cpp), guarded as the switch above: GET and POST
+     * /admin/control-vectors list and upload, POST and DELETE /admin/control-vectors/:name
+     * re-tune and delete. A change to a slot a request holds is a 409. */
+    HttpResponse handle_control_vectors(const HttpRequest& req);
     HttpResponse handle_session_release(const HttpRequest& req);
 
     HttpResponse error_response(const ApiError& e, const std::string& peer,

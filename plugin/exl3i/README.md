@@ -1,10 +1,12 @@
-# exl3i -- EXL3-V3 linears and token embeddings on gfx1201
+# exl3i -- EXL3-V3 linears and token embeddings on RDNA4 (gfx12)
 
 One codebook: **mad**.
 
 The radiance kernel plugin for EXL3-V3 weights: a trellis-coded weight at any rate in 1/8 steps (K = m/16, from 0.125
 to 8 bits a weight), decoded on the GPU in the GEMM itself. Radiance at plugin ABI 44, interface version 5
-(`include/exl3i_abi.h`). Device code is gfx1201 only; the host parts build and test without a GPU.
+(`include/exl3i_abi.h`). Device code is gfx12: gfx1201, gfx1200 or gfx12-generic (one object for both chips; the
+loader takes an exact-chip object first). Every measured number here is gfx1201's. The host parts build and test
+without a GPU.
 
 ## What it serves
 
@@ -121,7 +123,7 @@ cmake -S plugin/exl3i -B build-exl3i -G Ninja -DCMAKE_PREFIX_PATH=<radiance inst
 cmake --build build-exl3i -j
 ```
 
-With HIP and `RAD_GPU_TARGETS` including gfx1201 the library and the device tests build; without it the library is
+With HIP and `RAD_GPU_TARGETS` including gfx1201, gfx1200 or gfx12-generic the library and the device tests build; without it the library is
 left out and the host tests still build. `EXL3I_BUILD_ID` sets the build id the plugin reports.
 
 ## Test
@@ -132,7 +134,7 @@ left out and the host tests still build. `EXL3I_BUILD_ID` sets the build id the 
   `exl3i_moe_host_test` (the routed-expert reference against the oracle's whole-weight decode in double; table forms,
   classes, the `h_rot` pair, the zero rule; the limit; the refusals), `exl3i_moe_schema_test` (in-tree: the shared
   moe schemas against the stock exl3's, as the loader compares them).
-- Device (gfx1201): `ctest --test-dir build-exl3i -L gpu` -- `exl3i_gpu_test`, `exl3i_twopass` (and
+- Device (a gfx12 card): `ctest --test-dir build-exl3i -L gpu` -- `exl3i_gpu_test`, `exl3i_twopass` (and
   `exl3i_twopass_nofuse`, the A8 path's two passes), `exl3i_ks`, `exl3i_r16`, `exl3i_aq`, `exl3i_rerank`,
   `embed_exl3i_gpu_test`, `exl3i_moe` (the routed-expert rows against the host reference on synthetic experts:
   K 2 .. 6, 2.5, 4.125, 0.5, 7.625; 1 .. 64 experts; top_k 1 / 2 / 8; 1 .. 700 tokens; empty experts, protected rows,
@@ -141,7 +143,7 @@ left out and the host tests still build. `EXL3I_BUILD_ID` sets the build id the 
 - Timing: `bench_twopass EXL3I.so --rate 4 --codebook mad --modes f16,a8,a8x,phases` (a driver, not a test).
 - Timing of the routed rows beside the dense row: `test_moe EXL3I.so --bench` (a driver, not a test).
 
-In radiance's tree the library builds with the engine when its GPU targets name gfx1201 and installs as
+In radiance's tree the library builds with the engine when its GPU targets name a gfx12 target and installs as
 `kernels/exl3i.so`; the tests above are part of the suite (`ctest -R 'exl3i|embed_exl3i'`), the host ones in the fast
 tier, the device ones under `-L gpu`. `ctest -L oot` rebuilds the library out of tree as above and compares its device
 code with the tree's.
