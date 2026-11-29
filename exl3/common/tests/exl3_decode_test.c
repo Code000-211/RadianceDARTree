@@ -362,7 +362,9 @@ TEST(decode_refuses_what_it_cannot_decode) {
     CHECK(exl3_decode_rows(&v, 0, 128, out) == EXL3_E_ARG);                         /* half-integer K: mul1 only */
     v.codebook = EXL3_CB_MUL1;
     v.bits = 0;            CHECK(exl3_decode_rows(&v, 0, 128, out) == EXL3_E_ARG);
-    v.bits = 4; v.codebook = 3; CHECK(exl3_decode_rows(&v, 0, 128, out) == EXL3_E_ARG);
+    v.bits = 4; v.codebook = EXL3_CB_MAD;
+    CHECK(exl3_decode_rows(&v, 0, 128, out) == EXL3_E_ARG);   /* mad: the exl3i scheme's codebook, the core decodes no mad */
+    v.codebook = 4; CHECK(exl3_decode_rows(&v, 0, 128, out) == EXL3_E_ARG);   /* unknown codebook */
     v.codebook = EXL3_CB_MUL1;
     v.cols = 112;          CHECK(exl3_decode_rows(&v, 0, 128, out) == EXL3_E_SHAPE);  /* not % 128 */
     v.cols = 128;

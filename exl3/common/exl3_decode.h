@@ -100,8 +100,11 @@ static inline int exl3_sym_width(int bits, int64_t j) {
     return (int)(exl3_sym_off(bits, j + 1) - exl3_sym_off(bits, j));
 }
 
-/* Codebooks, numbered as exllamav3 numbers them (cb template argument, codebook.cuh). */
-enum { EXL3_CB_3INST = 0, EXL3_CB_MCG = 1, EXL3_CB_MUL1 = 2 };
+/* Codebooks, numbered as exllamav3 numbers them (cb template argument, codebook.cuh). Mad is the exl3i
+ * scheme's one codebook (include/exl3i_encoding.h via plugin/exl3import); the core names it so the shared
+ * parse accepts the name -- the core decodes no mad: the exl3r4d rows constrain mul1, and exl3_codebook_value
+ * answers nan for it. */
+enum { EXL3_CB_3INST = 0, EXL3_CB_MCG = 1, EXL3_CB_MUL1 = 2, EXL3_CB_MAD = 3 };
 
 /* The scalar a checkpoint stores beside the trellis to name its codebook: `<name>.mul1` or
  * `<name>.mcg`, I32 [] holding these bits; neither present means 3inst. */
@@ -111,17 +114,18 @@ enum { EXL3_CB_3INST = 0, EXL3_CB_MCG = 1, EXL3_CB_MUL1 = 2 };
 /* Return codes. Negative is failure; consumers map them to their own (RAD_E_*). */
 enum { EXL3_OK = 0, EXL3_E_ARG = -1, EXL3_E_SHAPE = -2, EXL3_E_NOMEM = -3 };
 
-/* "3inst", "mcg", "mul1"; null for anything else. Inline so header-only consumers
+/* "3inst", "mcg", "mul1", "mad"; null for anything else. Inline so header-only consumers
  * (include/exl3_encoding.h) need nothing linked. */
 static inline const char* exl3_codebook_name(int codebook) {
     return codebook == EXL3_CB_3INST ? "3inst"
          : codebook == EXL3_CB_MCG   ? "mcg"
-         : codebook == EXL3_CB_MUL1  ? "mul1" : 0;
+         : codebook == EXL3_CB_MUL1  ? "mul1"
+         : codebook == EXL3_CB_MAD   ? "mad" : 0;
 }
-/* The inverse; -1 for a name that is not one of the three. */
+/* The inverse; -1 for a name that is not one of the four. */
 static inline int exl3_codebook_from_name(const char* name) {
     int cb;
-    for (cb = EXL3_CB_3INST; cb <= EXL3_CB_MUL1 && name; ++cb) {
+    for (cb = EXL3_CB_3INST; cb <= EXL3_CB_MAD && name; ++cb) {
         const char* a = exl3_codebook_name(cb);
         const char* b = name;
         while (*a && *a == *b) { ++a; ++b; }

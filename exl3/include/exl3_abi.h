@@ -215,7 +215,8 @@ extern "C" {
  *             half-integer K 1.5 .. 3.5 (exllamav3 1.6, codebook mul1 only; codes the u(2KA+1) [1x2] pair plane)
  *   codebook  "mul1" | "mcg" | "3inst": the trellis codebook (the encoding's transform names it;
  *             the architecture passes it so the geometry says what is decoded -- a host row has no
- *             layout hook through which to see the encoding)
+ *             layout hook through which to see the encoding). The parse also knows "mad" (the exl3i
+ *             scheme's one codebook): no core row serves it, and the rows refuse it by name.
  *   N_odd, K_odd   class 1's [rows, cols]; optional, default N, K
  *   h_rot     0 or 1, REQUIRED: whether h crosses between the two ops rotated (above). Required and
  *             not optional because a constraint on an absent key never holds (core/util/rad_util.cpp

@@ -1,4 +1,4 @@
-# qwen35_exl3 -- the Qwen3.5 / 3.6 / 3.8 dense architecture with EXL3-V3 weights
+# qwen35_exl3 -- the Qwen3.5 / 3.6 / 3.8 dense and routed architectures with EXL3-V3 weights
 
 One codebook for the exl3i weights: **mad**.
 
@@ -39,12 +39,47 @@ full output. The R16 head (the rows stored permuted) likewise serves whole on ev
 whole on every rank, as at one rank. `exl3i_rerank` (the drafter's rescoring against the trunk's head) stays at one
 rank.
 
+## The routed build (qwen35moe)
+
+The same source builds a second translation unit (`qwen35moe_exl3.cpp`, the engine's own two-TU
+pattern: the selection key is the (arch_id, quant) pair, matched exactly, one .so per pair) that
+serves the routed family -- Ornith-1.5-35B-A3B and the rest: arch `qwen35moe`, quant `exl3`.
+
+- **The trunk**: the dense build's trunk as above (gated attention, GDN, the `exl3i_dense`
+  linears, `embed_exl3i`, the R16 head). The dense MLP is not served.
+- **The routed experts**: the checkpoint's experts arrive as exl3i records (any rate in 1/8
+  steps, codebook mad; `plugin/exl3quant` writes them as
+  `blk.<L>.ffn_{gate_up,down}_exps.<E>.weight`) and the MoE block
+  (`rad_block_moe_q_exl3.h`, `MoeQEXL3`: this branch's `arch/common/rad_block_moe_q.h` carried
+  whole and renamed, the plugin's own way) runs them through `moe_exl3_gate_up` /
+  `moe_exl3_down` (the interface of `plugin/exl3import/include/exl3i_moe_abi.h`): the stock op
+  names and schema, the format's rate in the `dtype` slot, `codebook` mad, `a_rot` = 0.
+- **The shared expert**: the block's own dense arm over plain bf16 weights (the block's bf16
+  rails: every linear of this build is an exl3i expert or a plain bf16 weight, so the geometry
+  reads `w_bf16`, no activation code pair).
+- **Tensor parallelism: expert parallel.** The format-15 record has no width slice, so at W
+  ranks each rank owns a contiguous run of whole experts (`n_expert` must divide by W; the
+  per-rank count must be even for the two parity tables). The router stays replicated and the
+  per-layer collective adds the partials; the shared expert's width slices by columns. TP1/2.
+- **The MTP head**: the container's own head, with its own routed leg (its own experts and
+  shared arm) under the same block.
+- **Media**: the stock vision tower beside the experts when the container carries one and the
+  deployment asked for media.
+- **Refused by name**: a dense container (that is `qwen35`), a DFlash2 drafter container (this
+  build serves the trunk only), experts in a form the exl3i rows do not serve (plain bf16), an
+  uneven expert split, and a shared width that does not divide into 128-blocks over the ranks.
+
 ## Files
 
 - `qwen35_exl3.cpp`: the architecture: the names map, the declaration of the graph, the step's ops.
 - `exl3_dense_op.h`: the per-linear op (the encoding check, the act modes, the shared row buffers for AQ).
 - `exl3_fuse.h`: the step fusions and their switch.
 - `rad_block_*_exl3.h`: the attention, GDN and MLP blocks.
+- `qwen35moe_exl3.cpp`: the routed translation unit of the same source (the ids and the
+  `QWEN35_EXL3_MOE` define; the body is `qwen35_exl3.cpp`).
+- `rad_block_moe_q_exl3.h`: this branch's MoE block carried as `MoeQEXL3` (renamed, so the
+  standalone build never mixes it with the installed core's MoeQ). Keep it in step with
+  `arch/common/rad_block_moe_q.h` on this branch.
 - `qwen35_exl3.h`: the plugin's declarations and static structures. `RADIANCE_VERSION`: the radiance version it targets (2.2.0).
 
 ## Build and test
@@ -62,6 +97,12 @@ given two act modes, a 256-row ssm_ab) and the tensor-parallel split: the exl3i 
 logits, whole ssm_ab and trellis table, one all_reduce a row-parallel output, the step lint clean at both edge
 ranks). It needs no GPU; the device rows are checked by the exl3i tests (which cover the sliced planes through the
 layout hooks and a launch).
+
+The routed build is in the same test (`test_moe_exl3i`): the second translation unit on a fake
+routed container -- the two builds' mutual refusals, plain bf16 experts, a codebook the exl3i
+read refuses, an uneven expert-parallel split, a shared width that does not divide over the
+ranks, the full 64-layer declaration (64 routed expert pairs, 48 GDN, 16 full attention) and
+the step (the plugin's norm leg, the routed ops, the shared gate).
 
 ## Numbers
 

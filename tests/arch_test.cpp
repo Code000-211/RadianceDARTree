@@ -63,6 +63,7 @@
 #include "../arch/hyv3_bf16/hyv3_bf16.cpp"
 #include "../arch/hyv3_gguf/hyv3_gguf.cpp"
 #include "hyv3_bf16_fixture.h"
+#include "../plugin/exl3import/include/exl3i_moe_abi.h"   /* the exl3i experts of the MoeQ block: the encoding, the op positions */
 /* The LLaMA family from a dense checkpoint: llama_fp8 under its other descriptor. */
 #undef LLAMA_DENSE_SRC
 #undef LLAMA_NS
@@ -16489,5 +16490,133 @@ TEST(inkling2_refuses_int8_experts_and_the_dspark_drafter_by_name) {
         ctx.max_spec = spec;
         CHECK_EQ(inkling2::declare(&b, ds.meta(), &ctx), RAD_E_UNSUPPORTED);
         CHECK(b.drafter_name.empty());
+    }
+}
+
+/* EXL3-V3 routed experts (the exl3i encoding: gate_up stacked with suh.1, down plain, what exl3quant / exl3import
+ * write for a trunk weight) are served whole on their rank by plugin/exl3i's moe_exl3_gate_up / moe_exl3_down
+ * (arch/common/rad_block_moe_q.h, format 15, the op names of the core-EXL3 family), on the bf16 activation of the
+ * HYV3 bf16 plugin: a dense layer, then a routed layer with its shared expert. Each projection at its own rate
+ * (here K 4 and K 2.5), one codebook; two parity tables a plane; expert parallel at two ranks (rank r owns 64 of
+ * the 128 whole). The grouped bf16 GEMM and its silu_mul are not issued for the routed arm; the shared arm is
+ * untouched. */
+TEST(hyv3_bf16_serves_exl3i_experts_by_the_exl3_ops) {
+    RadModelMeta meta = hyv3_fp8_test_meta();
+    meta.quant = "";
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    RadEncoding gu, dn;
+    REQUIRE_EQ(exl3i_encoding_make(64, EXL3I_CB_MAD, 1, 2 * 768, 2048, &gu), RAD_OK);
+    REQUIRE_EQ(exl3i_encoding_make(40, EXL3I_CB_MAD, 0, 2048, 768, &dn), RAD_OK);
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            const int64_t ne = 128 / world, base = (int64_t)rank * ne;
+            RadBuilder b;
+            b.encs = {
+                { "attn_q.weight", plain }, { "attn_k.weight", plain },
+                { "attn_v.weight", plain }, { "attn_output.weight", plain },
+                { "ffn_gate_up.weight", plain }, { "ffn_down.weight", plain },
+                { "ffn_gate_up_exps", gu }, { "ffn_down_exps", dn },
+                { "ffn_gate_up_shexp.weight", plain }, { "ffn_down_shexp.weight", plain },
+                { "output.weight", plain },
+            };
+            RadBuildCtx ctx = build_ctx(rank, world);
+            const int rc = hyv3_bf16::declare(&b, &meta, &ctx);
+            REQUIRE_EQ(rc, RAD_OK);
+            const auto& moe = hyv3_bf16::models[rank].layers[1].moe;
+            CHECK_EQ(moe.c.expert_exl3i, 1);
+            CHECK_EQ(moe.c.expert_bf16, 0);
+            CHECK_EQ(moe.c.n_expert, ne);
+            CHECK_EQ(moe.c.expert_base, base);
+            int n_gu = 0, n_dn = 0, other = 0;
+            rad_op h_gu = 0, h_dn = 0;
+            for (size_t i = 0; i < b.ops.size(); ++i) {
+                const RecOp& o = b.ops[i];
+                if (o.op == "moe_gemm" || o.op.rfind("moe_gemm_q", 0) == 0) ++other;
+                const bool g = o.op == "moe_exl3_gate_up", d = o.op == "moe_exl3_down";
+                if (!g && !d) continue;
+                (g ? n_gu : n_dn)++;
+                (g ? h_gu : h_dn) = (rad_op)(i + 1);
+                CHECK_EQ(pstr(&o, "dtype"), std::string(g ? "4" : "2.5"));
+                CHECK_EQ(pstr(&o, "codebook"), std::string("mad"));
+                CHECK_EQ(pint(&o, "n_expert"), (long long)ne);
+                CHECK_EQ(pint(&o, "top_k"), 8);
+                CHECK_EQ(pint(&o, "h_rot"), 1);
+                CHECK_EQ(pint(&o, "N_odd"), (long long)(g ? 2 * 768 : 2048));
+                CHECK_EQ(pint(&o, "K_odd"), (long long)(g ? 2048 : 768));
+                if (g) CHECK_EQ(pint(&o, "a_rot"), 0);
+                CHECK_EQ(pint(&o, "N"), g ? 2 * 768 : 2048);
+                CHECK_EQ(pint(&o, "K"), g ? 2048 : 768);
+                /* gate_up: record, suh, suh.1, svh and down's suh, each class's half; down: record, suh, svh */
+                const int np = g ? 5 : 3;
+                REQUIRE_EQ(o.w.size(), (size_t)(np * ne));
+                const char* stem = g ? "ffn_gate_up_exps" : "ffn_down_exps";
+                const auto name = [&](const char* st, int64_t e, const char* role) {
+                    return std::string("blk.1.") + st + "." + std::to_string(base + e) + ".weight." + role;
+                };
+                /* class 0's tables open on the first even expert, class 1's on the first odd */
+                const RecWeight& r0 = b.weights[(size_t)o.w[0] - 1];
+                const RecWeight& r1 = b.weights[(size_t)o.w[(size_t)(np * ne / 2)] - 1];
+                CHECK_EQ(r0.name, name(stem, 0, "record"));
+                CHECK_EQ(r1.name, name(stem, 1, "record"));
+                CHECK_EQ(r0.d.dtype, (uint32_t)RAD_U32);
+                CHECK_EQ(r0.d.shape[0], (g ? 2 * 768 : 2048) / 16);
+                CHECK_EQ(r0.d.shape[1], exl3i_row_words(g ? 2048 : 768, g ? 64 : 40));
+                CHECK_EQ(b.weights[(size_t)o.w[(size_t)(ne / 2)] - 1].name, name(stem, 0, "suh"));
+                if (g) {
+                    CHECK_EQ(b.weights[(size_t)o.w[(size_t)(2 * ne / 2)] - 1].name, name(stem, 0, "suh.1"));
+                    CHECK_EQ(b.weights[(size_t)o.w[(size_t)(3 * ne / 2)] - 1].name, name(stem, 0, "svh"));
+                    /* dn_suh: DOWN's suh of the same experts */
+                    CHECK_EQ(b.weights[(size_t)o.w[(size_t)(4 * ne / 2)] - 1].name, name("ffn_down_exps", 0, "suh"));
+                    CHECK_EQ(b.weights[(size_t)o.w[(size_t)(9 * ne / 2)] - 1].name, name("ffn_down_exps", 1, "suh"));
+                }
+            }
+            CHECK_EQ(n_gu, 1);
+            CHECK_EQ(n_dn, 1);
+            CHECK_EQ(other, 0);
+            /* A decode step: each op once, every operand where exl3i_moe_positions() puts it, the tables this
+             * rank's halves, h between them. */
+            RadBatch batch = decode_batch();
+            RadCtx run{}; run.b = &b; run.batch = &batch; run.rank = rank; run.world = world;
+            hyv3_bf16::step(&run, &batch);
+            size_t moe_lint = 0;
+            for (const std::string& f : lint_step(b, {&run}))
+                if (f.find("exl3") != std::string::npos || f.find("moe_") != std::string::npos) {
+                    std::fprintf(stderr, "    lint: %s\n", f.c_str());
+                    ++moe_lint;
+                }
+            CHECK_EQ(moe_lint, (size_t)0);
+            int i_gu = 0, i_dn = 0;
+            for (const auto& is : run.issues) {
+                const bool g = is.op == h_gu, d = is.op == h_dn;
+                if (!g && !d) continue;
+                (g ? i_gu : i_dn) += 1;
+                const Exl3iMoePos& at = *exl3i_moe_positions(g ? EXL3I_MOE_GATE_UP : EXL3I_MOE_DOWN);
+                REQUIRE_EQ(is.opd.size(), (size_t)at.n_opd);
+                for (int q = 0; q < 2; ++q)
+                    for (int p = 0; p < EXL3I_MP_N; ++p) {
+                        if (at.plane[q][p] < 0) continue;
+                        const RadOperand& c = is.opd[(size_t)at.plane[q][p]];
+                        CHECK_EQ((int)c.kind, (int)RAD_OPK_WTAB);
+                        CHECK_EQ(c.rows, ne / 2);
+                    }
+                CHECK_EQ((int)is.opd[(size_t)at.x].kind, (int)RAD_OPK_BUF);
+                CHECK_EQ((int)is.opd[(size_t)at.y].kind, (int)RAD_OPK_BUF);
+            }
+            CHECK_EQ(i_gu, 1);
+            CHECK_EQ(i_dn, 1);
+            /* gate_up's h is down's input */
+            for (const auto& ig : run.issues)
+                if (ig.op == h_gu)
+                    for (const auto& id : run.issues)
+                        if (id.op == h_dn) CHECK_EQ(ig.opd[EXL3I_GU_H].handle, id.opd[EXL3I_DN_H].handle);
+        }
+    /* one table of experts takes one encoding: a layer whose experts differ in rate is refused by name */
+    {
+        RadEncoding gu3;
+        REQUIRE_EQ(exl3i_encoding_make(48, EXL3I_CB_MAD, 1, 2 * 768, 2048, &gu3), RAD_OK);
+        RadBuilder b;
+        b.encs = { { "ffn_gate_up_exps.5.", gu3 }, { "ffn_gate_up_exps", gu }, { "ffn_down_exps", dn } };
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return hyv3_bf16::declare(&b, &meta, &ctx); }), RAD_E_DTYPE);
     }
 }

@@ -19,6 +19,7 @@ plugin claims.
 | `plugin/qwen35_exl3` | `qwen35` | `exl3` | the Qwen3.5/3.6/3.8 dense hybrid with EXL3-V3 trellis linears (any rate in 1/8 steps, codebook mad) through `exl3i_dense`, the token table and an R16 head served by `plugin/exl3i`, which serves gfx1201 only; containers from `plugin/exl3quant`; TP1/2/4 ([`plugin/qwen35_exl3/README.md`](../plugin/qwen35_exl3/README.md)) |
 | `arch/qwen35moe_fp8` | `qwen35moe` | `fp8_e4m3` | `qwen35_fp8` with the feed-forward routed |
 | `arch/qwen35moe_w8a8` | `qwen35moe` | `w8a8_fwht128` | `qwen35moe_fp8` with `qwen35_w8a8`'s int8 trunk and rotated int8 experts, the routed arm reading the trunk's own int8 codes (`data/recipes/q36-35b-a3b-iq8r.recipe`) |
+| `plugin/qwen35_exl3` | `qwen35moe` | `exl3` | the routed build: `qwen35_fp8`'s routed family with the trunk's linears as EXL3-V3 trellis weights (`exl3i_dense`, any rate in 1/8 steps, codebook mad) and the routed experts as exl3i records through `moe_exl3_gate_up` / `moe_exl3_down`, whole on their rank (expert parallel, TP1/2); the shared expert and the MTP head's rails are plain bf16; containers from `plugin/exl3quant` ([`plugin/qwen35_exl3/README.md`](../plugin/qwen35_exl3/README.md)) |
 | `arch/clef_bf16` | `clef` | *(empty)* | Cloudflare's clef and clef-flash decision models: `qwen35_bf16`'s trunk with the joint schema head on the card (`arch/common/rad_block_clef.h`), served on `/v1/systemone`; a container selects it with `rad-convert --arch clef` |
 | `arch/clef_fp8` | `clef` | `fp8_e4m3` | the same over `qwen35_fp8`'s trunk |
 | `arch/qwen4exp_fp8` | `qwen4exp` | *(empty)* | Qwen4-Exp (Qwen3.8-Flash-Next), a bf16 checkpoint quantised at convert (`data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe`) or an AutoRound int4 release (`qwen4exp-autoround-i8-hc8m.recipe`) |
@@ -462,6 +463,10 @@ Block-fp8 and MXFP4 experts are refused at load by the name of the first such we
 Experts stored stacked or one by one are both read (`moe_expert_sources`). Plain bf16 experts are
 refused, since this plugin has no bf16 expert path. Tensor parallelism splits each expert's
 width, so the GPTQ calibration tap (`RADIANCE_CALIB_DIR`) runs at one rank only.
+An EXL3-V3 container (`plugin/qwen35_exl3`, quant `exl3`) serves the same architecture: the
+trunk's linears through `exl3i_dense` (any rate in 1/8 steps, codebook mad) and the routed
+experts as exl3i records (format 15) through `moe_exl3_gate_up` / `moe_exl3_down`, whole on
+their rank; the shared expert rides plain bf16.
 
 **Drafters.** The container's own MTP head is the default, and `rad-convert --draft-model` can
 replace it with a DFlash2 block drafter. The shared source selects the drafter from the container's

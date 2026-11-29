@@ -356,6 +356,12 @@ exl3 quantiser and their common decode. arch/common/exl3/ carries copies of thre
 Its EXL3 decode is a transcription of exllamav3's (Copyright (c) 2025 Turboderp, MIT License), whose
 notice exl3/NOTICE reproduces.
 
+plugin/exl3i's routed-expert rows (moe_exl3_gate_up / moe_exl3_down) derive from the same library: the op contract
+(plugin/exl3import/include/exl3i_moe_abi.h, after its include/exl3_abi.h and docs/OPS-exl3.md), the host reference
+(plugin/exl3i/moe_ref.c, after its kernels/exl3ref/ref.c), the device rows (plugin/exl3i/exl3i_moe.hip.h and moe.c,
+after its kernels/exl3r4d), and the routed block's exl3i wiring (arch/common/rad_block_moe_fp8.h's declare_exl3i /
+issue_exl3i, after its rad_block_moe_exl3.h and declare_exl3).
+
 r9700-exact-serving
 -------------------
 

@@ -235,6 +235,10 @@ TEST(encoding_refuses_bad_options_and_shapes_by_name) {
     badcb.s("src", "/x").i("bits", 4).s("codebook", "qtip");
     said = captured([&] { CHECK(Q->encoding(badcb.data(), badcb.n(), &gu, &e) == RAD_E_INVAL); });
     CHECK(has(said, "codebook=qtip"));
+    Opts madcb;
+    madcb.s("src", "/x").i("bits", 4).s("codebook", "mad");
+    said = captured([&] { CHECK(Q->encoding(madcb.data(), madcb.n(), &gu, &e) == RAD_E_INVAL); });
+    CHECK(has(said, "codebook=mad") && has(said, "exl3i"));
     Opts o = std_opts("/x");
     RadQuantWeight odd = weight("blk.0.ffn_gate_up_exps.0.weight", 640, 2560);   /* halves of 320 */
     said = captured([&] { CHECK(Q->encoding(o.data(), o.n(), &odd, &e) == RAD_E_SHAPE); });

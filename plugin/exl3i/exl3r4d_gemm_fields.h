@@ -18,6 +18,7 @@
     int32_t        nslot;    /* grid.y: workgroups a column block (live experts + spares) */
     int32_t        h_rot;    /* gate_up writes h rotated for down (dn_suh); down reads it so */
     int32_t        a_rot;    /* gate_up's `a` is the prep's xr (sorted rows, already rotated) */
+    float          limit;    /* gate_up's EPI 1 clip before the activation: 0 none, else swiglu_clamped */
     unsigned*      ctr;      /* single launch (gate_up): this launch's counter block -- [0] tickets, [1] done,
                               * [2 + slot] slot ready -- zero at entry, reset to zero by the last workgroup; null:
                               * the prep kernel and the GEMM as two dispatches */

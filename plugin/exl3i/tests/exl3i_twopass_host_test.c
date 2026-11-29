@@ -52,6 +52,9 @@ static Exl3iA8Args last_actq, wdec_log[64], gemm_log[64];
 static void reset_calls(void) { n_nt[3] = n_actq = n_wdec = n_gemm = n_mad = 0; }
 int exl3i_launch_nt_mad(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_nt[3]; last_nt = *a; return RAD_OK; }
 int exl3i_launch_mad_gemv(const Exl3iGemm* a, int npw, void* s) { (void)npw; (void)s; ++n_mad; last_mad = *a; return RAD_OK; }
+/* the routed-expert rows' (rows.c lists them; moe.c is compiled in): not exercised here (tests/test_moe.hip) */
+struct Exl3iMoe;
+int exl3i_launch_moe_mad(const struct Exl3iMoe* a, void* s) { (void)a; (void)s; return RAD_OK; }
 /* exl3i_rerank's (rows.c lists its row; rerank.c is compiled in): not exercised here (tests/exl3i_rerank_host_test.c) */
 int exl3i_launch_rerank(const Exl3iRerankCall* c, void* s) { (void)c; (void)s; return RAD_OK; }
 /* the embedding gathers' device launchers (embed_exl3i.hip, embed_tq.hip; rows.c lists their rows): not built here, and not
@@ -981,6 +984,33 @@ static void test_mad(void) {
     printf("M mad: %d checks\n", CHECKS - n0);
 }
 
+/* rows.c's row flags (the registration table is compiled in, row_named reads it too): the dense rows and the two
+ * device MoE rows are concurrent while the token-table gathers and every host reference row
+ * stay ordered. The MoE kernels' audit: writes only to operand ranges and the op's scratch, no atomics, no
+ * __device__ state, nothing kept between launches (rows.c's rad_kernel_concurrent comment). */
+extern int rad_kernel_concurrent(int i);   /* rows.c; the ABI holds only the table typedefs */
+extern int rad_kernel_reference(int i);
+static void test_row_flags(void) {
+    const int n0 = CHECKS;
+    int i, u = -1, d = -1;
+    const int n = rad_kernel_count();
+    check(n == 12, "rows.c: the table's count");
+    for (i = 0; i < n; ++i) {
+        const int ok = rad_kernel_concurrent(i);
+        const char* name = rad_kernel_at(i)->name;
+        if (i < 4) check(ok, "the dense rows are concurrent");
+        if (!strncmp(name, "embed_", 6) || !strncmp(name, "ref_", 4))
+            check(!ok, "the gathers and the host references stay ordered");
+        check(!(ok && rad_kernel_reference(i)), "no row is both concurrent and a host reference");
+        if (!strcmp(name, "exl3i_moe_gate_up")) u = i;
+        if (!strcmp(name, "exl3i_moe_down")) d = i;
+    }
+    check(u == 8 && d == 9, "the device MoE rows sit at table indices 8 and 9");
+    check(rad_kernel_concurrent(u) && rad_kernel_concurrent(d), "the device MoE rows are concurrent (#26)");
+    check(!rad_kernel_concurrent(10) && !rad_kernel_concurrent(11), "the host MoE references stay ordered");
+    printf("N row flags: %d checks\n", CHECKS - n0);
+}
+
 int main(void) {
     test_codebook();
     test_i8plane();
@@ -992,6 +1022,7 @@ int main(void) {
     test_aq();
     test_refusals();
     test_mad();
+    test_row_flags();
     if (CHECKS == 0) { printf("EXL3I TWOPASS HOST TEST FAIL (0 checks)\n"); return 1; }
     printf("EXL3I TWOPASS HOST TEST %s (%d checks", FAILS ? "FAIL" : "PASS", CHECKS);
     if (FAILS) printf(", %d failed", FAILS);

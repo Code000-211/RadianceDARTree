@@ -142,9 +142,11 @@ void exl3_tile_states(const uint8_t sym[EXL3_TILE_POS], int bits, uint16_t state
     }
 }
 
-/* Half-integer K exists for mul1 only (exllamav3 quantize.py: "fractional bitrates require the mul1 codebook"). */
+/* Half-integer K exists for mul1 only (exllamav3 quantize.py: "fractional bitrates require the mul1 codebook").
+ * Mad is a name the shared parse knows (the exl3i scheme's one codebook), but the core decodes no mad:
+ * the exl3i record has its own decode (common/exl3i_decode.c). */
 static int args_ok(int bits, int codebook) {
-    return exl3_bits_valid(bits) && exl3_codebook_name(codebook) != 0 &&
+    return exl3_bits_valid(bits) && exl3_codebook_name(codebook) != 0 && codebook != EXL3_CB_MAD &&
            (!exl3_bits_half(bits) || codebook == EXL3_CB_MUL1);
 }
 
