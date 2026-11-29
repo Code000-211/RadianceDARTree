@@ -5156,6 +5156,218 @@ static void gdn_conv_fold_run(const Plugin& pl, const char* nm, const char* form
     ok(nm, why.empty(), why.empty() ? "" : d);
 }
 
+/* The gdn decode fold's rotated epilogue at IQ8R's 256-wide activation group -- Ornith 1.5
+ * 35B-A3B and every qwen3_5_moe 35B-A3B built on its w4a8 recipe, where the IQ8R trunk's out
+ * projection stores one scale per 256 columns of K, i.e. per two value heads.
+ *
+ * gdn_conv_recurrent_update_had at `group` 256 must leave every byte the pair leaves:
+ * gdn_conv_recurrent_update's bf16 `o`, then had_quant_act_i8g at group 256
+ * (had_quant_act_iq8r: each 128-wide half rotated on its own, one scale of amax/127 over the
+ * pair). Eight value heads over two key heads, so a 256-column group never straddles a head and
+ * always pairs two of them, and the odd heads' v columns carry 16x the even heads' amplitude, so
+ * a scale taken over half a group, or a code at the wrong head's scale, cannot pass. Two steps,
+ * as in gdn_conv_fold_run, catch a state or conv-cache difference that only the second shows.
+ *
+ * Equality is the ticket's claim; the fused run's scales and codes are also held to the host rule
+ * at 256, so a fused path that agreed with a companion that was itself wrong still fails.
+ */
+static void gdn_had_fold_run(const Plugin& pl, const char* nm) {
+    const RadKernelInfo* rf = find(pl, "gdn_conv_recurrent_update_k128_v128_bf16");
+    const RadKernelInfo* rh = find(pl, "gdn_conv_recurrent_update_had_k128_v128_bf16");
+    const RadKernelInfo* rq = find(pl, "had_quant_act_iq8r");
+    if (!rf || !rh || !rq) { ok(nm, false, "a row is absent"); return; }
+
+    const int64_t K = 128, V = 128, H = 8, Hg = 2, N = 3, W = 4, MQ = 4, SL = W - 2 + MQ, G = 256;
+    const int64_t conv_dim = (2 * Hg * K + H * V), in_w = conv_dim + H * V;
+    const int64_t COLS = 6, SSLOTS = N * COLS, CSLOTS = 5, pairs = H / 2;
+    const int32_t lens[N] = { 4, 2, 3 }, nacc[N] = { 2, 1, 3 }, cidx[N] = { 3, 0, 1 };
+    int64_t Td = 0;
+    std::vector<int32_t> cu(1, 0);
+    for (int64_t n = 0; n < N; ++n) { Td += lens[n]; cu.push_back((int32_t)Td); }
+
+    uint32_t seed = 0x5a17c3e9u;
+    auto rnd = [&seed]() {
+        seed = st_mix32(seed + 0x9e3779b9u);
+        return (float)(seed & 0xFFFFu) * (1.0f / 32768.0f) - 1.0f;
+    };
+    /* x's last H*V columns are the value heads: alternate heads a factor of 16 apart. */
+    std::vector<uint16_t> hin((size_t)(Td * in_w));
+    for (int64_t t = 0; t < Td; ++t)
+        for (int64_t c = 0; c < in_w; ++c) {
+            float amp = 1.0f;
+            if (c >= 2 * Hg * K) amp = (((c - 2 * Hg * K) / V) & 1) ? 4.0f : 0.25f;
+            hin[(size_t)(t * in_w + c)] = h_to_bf16(amp * rnd());
+        }
+    std::vector<uint16_t> hab((size_t)(Td * 2 * H));
+    for (auto& e : hab) e = h_to_bf16(rnd());
+    std::vector<uint16_t> hw((size_t)(conv_dim * W));
+    for (auto& e : hw) e = h_to_bf16(0.5f * rnd());
+    std::vector<uint16_t> hcs((size_t)(CSLOTS * conv_dim * SL));
+    for (auto& e : hcs) e = h_to_bf16(rnd());
+    std::vector<float> hst((size_t)(SSLOTS * H * V * K)), halog((size_t)H), hdtb((size_t)H),
+                       hnw((size_t)V);
+    for (auto& e : hst) e = 0.1f * rnd();
+    for (int64_t h = 0; h < H; ++h) { halog[(size_t)h] = -2.0f + 0.125f * (float)h;
+                                      hdtb[(size_t)h]  = -1.0f + 0.25f * (float)h; }
+    for (auto& e : hnw) e = 1.0f + 0.25f * rnd();
+    std::vector<int32_t> hsidx((size_t)(N * COLS));
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t c = 0; c < COLS; ++c)
+            hsidx[(size_t)(n * COLS + c)] = cidx[n] < 0 ? -1 : (int32_t)(n * COLS + c);
+
+    auto dev = [&](const void* h, size_t bytes) {
+        void* d = dalloc(bytes);
+        if (d && h) st_memcpy(d, h, bytes, hipMemcpyHostToDevice);
+        return d;
+    };
+    const size_t in_b = (size_t)(Td * in_w) * 2, st_b = hst.size() * 4, cs_b = hcs.size() * 2;
+    const size_t o_b = (size_t)(Td * H * V) * 2, oq_b = (size_t)(Td * H * V),
+                 os_b = (size_t)(Td * pairs) * 4;
+    void* d_in = dev(nullptr, in_b);
+    void* d_ab = dev(nullptr, (size_t)(Td * 2 * H) * 2);
+    void* d_w = dev(hw.data(), hw.size() * 2);
+    void* d_alog = dev(halog.data(), halog.size() * 4);
+    void* d_dtb = dev(hdtb.data(), hdtb.size() * 4);
+    void* d_nw = dev(hnw.data(), hnw.size() * 4);
+    void* d_cidx = dev(cidx, sizeof(cidx));
+    void* d_sidx = dev(hsidx.data(), hsidx.size() * 4);
+    void* d_nacc = dev(nacc, sizeof(nacc));
+    void* d_cu = dev(cu.data(), cu.size() * 4);
+    void* d_cs[2]; void* d_st[2]; void* d_o[2]; void* d_oq[2]; void* d_os[2];
+    for (int i = 0; i < 2; ++i) {
+        d_cs[i] = dev(hcs.data(), cs_b);  d_st[i] = dev(hst.data(), st_b);
+        d_o[i] = dev(nullptr, o_b); d_oq[i] = dev(nullptr, oq_b); d_os[i] = dev(nullptr, os_b);
+    }
+    if (!d_in || !d_ab || !d_cs[1] || !d_os[1]) { ok(nm, false, "hipMalloc"); return; }
+
+    auto view = [](void* base, uint32_t dt, int64_t rows, int64_t cols, int64_t pitch,
+                   int64_t col0) {
+        RadTensor t = T((char*)base + (size_t)col0 * esz(dt), dt, { rows, cols });
+        t.stride[0] = pitch;
+        return t;
+    };
+    const RadTensor tx = view(d_in, RAD_BF16, Td, conv_dim, in_w, 0);
+    const RadTensor tz = view(d_in, RAD_BF16, Td, H * V, in_w, conv_dim);
+    const RadTensor ta = view(d_ab, RAD_BF16, Td, H, 2 * H, 0);
+    const RadTensor tb = view(d_ab, RAD_BF16, Td, H, 2 * H, H);
+    const RadTensor tw = T(d_w, RAD_BF16, { conv_dim, W });
+    const RadTensor tal = T(d_alog, RAD_F32, { H }), tdt = T(d_dtb, RAD_F32, { H });
+    const RadTensor tnw = T(d_nw, RAD_F32, { V });
+    const RadTensor tci = T(d_cidx, RAD_I32, { N }), tsi = T(d_sidx, RAD_I32, { N, COLS });
+    const RadTensor tna = T(d_nacc, RAD_I32, { N }), tcu = T(d_cu, RAD_I32, { N + 1 });
+    RadTensor none; std::memset(&none, 0, sizeof(none));
+    auto cs = [&](int i) { return T(d_cs[i], RAD_BF16, { CSLOTS, conv_dim, SL }); };
+    auto st = [&](int i) { return T(d_st[i], RAD_F32, { SSLOTS, H, V, K }); };
+    auto to = [&](int i) { return T(d_o[i], RAD_BF16, { Td, H, V }); };
+    auto toq = [&](int i) { return T(d_oq[i], RAD_I8, { Td, H * V }); };
+    auto tos = [&](int i) { return T(d_os[i], RAD_F32, { Td, pairs }); };
+
+    std::vector<RadParam> pr = { PI("q_len", MQ), PI("head_k", K), PI("head_v", V),
+                                 PI("n_head_v", H), PF("scale", 0.088388), PF("eps", 1e-6),
+                                 PS("act", "silu"), PS("state_form", "per_candidate") };
+    std::vector<RadParam> pf = pr;
+    pf.push_back(PI("conv_width", W));
+    std::vector<RadParam> ph = pf;
+    ph.push_back(PI("group", G));
+    std::vector<RadParam> pq = { PI("M", Td), PI("n", H * V), PI("group", G),
+                                 PS("dtype", "bf16") };
+    auto run = [&](const RadKernelInfo* r, std::vector<RadTensor> ts, std::vector<RadParam>& ps) {
+        RadArgs a; std::memset(&a, 0, sizeof(a));
+        a.t = ts.data(); a.n_t = (int)ts.size(); a.p = ps.data(); a.n_p = (int)ps.size();
+        a.world_size = 1;
+        const int rc_ = r->launch(&a, (RadStream) nullptr);
+        return rc_ != RAD_OK ? rc_ : (st_stream_sync(nullptr) != hipSuccess ? -1000 : RAD_OK);
+    };
+    auto fetch = [](void* d, size_t b) {
+        std::vector<uint8_t> h(b);
+        st_memcpy(h.data(), d, b, hipMemcpyDeviceToHost);
+        return h;
+    };
+
+    std::string why;
+    for (int step = 0; step < 2 && why.empty(); ++step) {
+        st_memcpy(d_in, hin.data(), in_b, hipMemcpyHostToDevice);
+        st_memcpy(d_ab, hab.data(), hab.size() * 2, hipMemcpyHostToDevice);
+        /* the pair: the fold in bf16, then the quantiser over its `o` */
+        int e = run(rf, { tx, tw, none, cs(0), tci, ta, tb, tal, tdt, st(0), tsi, tna, tcu, tz,
+                          tnw, to(0) }, pf);
+        if (e == RAD_OK) e = run(rq, { to(0), toq(0), tos(0) }, pq);
+        if (e != RAD_OK) { why = "pair rc=" + std::to_string(e); break; }
+        /* the fused row */
+        e = run(rh, { tx, tw, none, cs(1), tci, ta, tb, tal, tdt, st(1), tsi, tna, tcu, tz, tnw,
+                      to(1), toq(1), tos(1) }, ph);
+        if (e != RAD_OK) { why = "fused rc=" + std::to_string(e); break; }
+
+        const struct { const char* what; void* a; void* b; size_t n; } cmp[] = {
+            { "o", d_o[0], d_o[1], o_b }, { "o_q", d_oq[0], d_oq[1], oq_b },
+            { "o_scale", d_os[0], d_os[1], os_b }, { "state", d_st[0], d_st[1], st_b },
+            { "conv_state", d_cs[0], d_cs[1], cs_b },
+        };
+        for (const auto& c : cmp) {
+            const std::vector<uint8_t> A = fetch(c.a, c.n), B = fetch(c.b, c.n);
+            dump_out(fmt("%s step%d %s", nm, step, c.what), { &B });
+            size_t diff = 0;
+            for (size_t i = 0; i < c.n; ++i) diff += A[i] != B[i];
+            if (diff) {
+                why = "step " + std::to_string(step) + ": " + c.what + " differs in " +
+                      std::to_string(diff) + " of " + std::to_string(c.n) + " bytes";
+                break;
+            }
+        }
+        /* The fused codes and scales against the host rule at 256: each 128-wide half rotated on
+         * its own, one amax over the pair. */
+        if (why.empty()) {
+            const std::vector<uint8_t> O = fetch(d_o[1], o_b), Q = fetch(d_oq[1], oq_b),
+                                       S = fetch(d_os[1], os_b);
+            int64_t off = 0, far = 0, sep = 0;
+            double sworst = 0.0;
+            int64_t wt = -1, wp = -1; float wS = 0.0f, wsc = 0.0f, wamax = 0.0f;
+            for (int64_t t = 0; t < Td; ++t)
+                for (int64_t p = 0; p < pairs; ++p) {
+                    float rot[256], mh[2] = { 0.0f, 0.0f };
+                    for (int64_t hh = 0; hh < 2; ++hh) {
+                        const uint16_t* r = (const uint16_t*)O.data() +
+                                            (size_t)(t * H * V + (2 * p + hh) * V);
+                        for (int64_t j = 0; j < V; ++j) rot[hh * V + j] = h_bf16(r[j]);
+                        h_fwht(rot + hh * V, V);
+                        for (int64_t j = 0; j < V; ++j)
+                            mh[hh] = std::max(mh[hh], std::fabs(rot[hh * V + j]));
+                    }
+                    const float amax = std::max(mh[0], mh[1]);
+                    sep += std::max(mh[0], mh[1]) > 1.5f * std::min(mh[0], mh[1]);
+                    const float sc = amax > 0 ? amax * (1.0f / 127.0f) : 1.0f;
+                    const float Sd = ((const float*)S.data())[(size_t)(t * pairs + p)];
+                    const double rel = std::fabs((double)Sd - sc) / sc;
+                    if (rel > sworst) {
+                        sworst = rel; wt = t; wp = p;
+                        wS = Sd; wsc = sc; wamax = amax;
+                    }
+                    const float inv = 1.0f / sc;
+                    for (int64_t j = 0; j < G; ++j) {
+                        const int c = (int)std::max(-127.0f, std::min(127.0f,
+                                                           std::nearbyint(rot[j] * inv)));
+                        const int d = std::abs(c - (int)(int8_t)Q[(size_t)(t * H * V + p * G + j)]);
+                        off += d != 0;
+                        far += d > 1;
+                    }
+                }
+            if (far || off * 1000 > Td * H * V || sworst >= 1e-5 || sep == 0)
+                why = "step " + std::to_string(step) + ": group 256 codes off by one " +
+                      std::to_string(off) + ", further " + std::to_string(far) + ", scale rel " +
+                      std::to_string(sworst) + " (t=" + std::to_string(wt) + " p=" +
+                      std::to_string(wp) + " S=" + std::to_string(wS) + " want=" +
+                      std::to_string(wsc) + " amax=" + std::to_string(wamax) + "), "
+                      "half-separated pair rows " + std::to_string(sep) +
+                      fmt(", S[0..7] %08x %08x %08x %08x %08x %08x %08x %08x",
+                          ((const uint32_t*)S.data())[0], ((const uint32_t*)S.data())[1],
+                          ((const uint32_t*)S.data())[2], ((const uint32_t*)S.data())[3],
+                          ((const uint32_t*)S.data())[4], ((const uint32_t*)S.data())[5],
+                          ((const uint32_t*)S.data())[6], ((const uint32_t*)S.data())[7]);
+        }
+    }
+    ok(nm, why.empty(), why);
+}
+
 static void gdn_conv_fold(const Plugin& pl) {
     const char* row = "gdn_conv_recurrent_update_k128_v128_bf16";
     const char* nmp = "gdn_conv_recurrent_update is byte-identical to the pair, per_candidate";
@@ -5167,6 +5379,9 @@ static void gdn_conv_fold(const Plugin& pl) {
                           "per_candidate", true);
     }
     if (sel(row) || sel(nma)) gdn_conv_fold_run(pl, nma, "anchor");
+    if (sel("gdn_conv_recurrent_update_had_k128_v128_bf16") || sel(row))
+        gdn_had_fold_run(pl, "gdn_conv_recurrent_update_had at group 256 (IQ8R) is byte-identical "
+                             "to the fold + had_quant_act_i8g");
 }
 
 /* --perfgdn SEQS T NACC: gdn_conv_recurrent_update at Qwen3.8-Flash-Next's decode shape (48 value

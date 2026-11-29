@@ -1261,11 +1261,15 @@ extern "C" int halo_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s)
 
 /* gdn_conv_recurrent_update_had: the update writing `o` alone, then had_quant_act_i8g over it --
  * the pair the op is defined as (libr4d folds the quantiser into the update's epilogue, NORM 3,
- * saving the launch). Group 128 only: IQ8R's 256 pairs two value heads' arrival counters, which
- * this unit's update predates. */
+ * saving the launch). `group` 128, or 256 for IQ8R's codes: one scale per two value heads, the
+ * group had_quant_act_iq8r takes. 256 is exact here, not merely accepted: this row keeps the
+ * quantiser as its own launch, so `o` is the bf16 the unfused pair leaves and `o_q` / `o_scale`
+ * are the same quantiser's on those same bytes -- there is no per-head epilogue (libr4d's form)
+ * whose arrival counters would have to learn to pair. */
 extern "C" int halo_rad_had_quant_act_i8g(const RadArgs* a, RadStream stream);
 extern "C" int halo_rad_gdn_conv_recurrent_update_had(const RadArgs* a, RadStream s) {
-    if (halo_geti_or(a, "group", 128) != 128) return HALO_NO(RAD_E_UNSUPPORTED);
+    const long long grp = halo_geti_or(a, "group", 128);
+    if (grp != 128 && grp != 256) return HALO_NO(RAD_E_UNSUPPORTED);
     const RadTensor* o  = halo_opt(a, OPD_CR_O);
     const RadTensor* oq = halo_opt(a, OPD_CR_OQ);
     const RadTensor* os = halo_opt(a, OPD_CR_OS);
