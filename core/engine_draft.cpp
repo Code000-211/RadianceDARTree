@@ -1203,7 +1203,9 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
                 const RadMtpCoupleState& cs =
                     couple_readback_[(size_t)(r - 1) * (size_t)couple_rows_ + (size_t)i];
                 if (cs.status != 1 || cs.count <= 0) {
-                    k_eff = std::min(depth_cfg_.lawless, mx);
+                    /* Block drafter already computed all mx drafts in one pass; for greedy/lawless
+                     * rows use full mx instead of the serial MTP lawless cap (3). */
+                    k_eff = mx;
                     best_k = k_eff;
                     break;
                 }
@@ -1240,8 +1242,6 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
             }
             depth_of_[(size_t)i] = k_eff;
         }
-    } else {
-        for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = steps;
     }
     return RAD_OK;
 }
