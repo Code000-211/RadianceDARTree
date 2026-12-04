@@ -925,8 +925,13 @@ typedef struct RadOperand {
     ((RadOperand){ RAD_OPK_RAW, (dt), 0, (void*)(ptr), 0, (r), (c) })
 #define RAD_NONE            ((RadOperand){ RAD_OPK_NONE,   RAD_DT_INVALID, 0, 0, 0, 0, 0 })
 
+#ifdef __cplusplus
+#define RAD_OPD(...)  (std::initializer_list<RadOperand>{ __VA_ARGS__ }.begin()), \
+                      (int)(sizeof((const RadOperand[]){ __VA_ARGS__ }) / sizeof(RadOperand))
+#else
 #define RAD_OPD(...)  ((const RadOperand[]){ __VA_ARGS__ }), \
                       (int)(sizeof((const RadOperand[]){ __VA_ARGS__ }) / sizeof(RadOperand))
+#endif
 
 /* ================================================================== issue */
 /* The core resolves each weight handle to a pointer, waits on the mover's event if the weight is

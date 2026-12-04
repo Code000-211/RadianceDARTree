@@ -1245,8 +1245,12 @@ int Engine::issue_ahead(const RadBatch** out) {
         /* --draft-depth adaptive: the row's own chain (Engine::depth_row_nodes); else the rounds
          * every row ran. */
         sched_.expect_draft(serial_row_[(size_t)i].seq, depth_row_nodes(i));
-    for (int i = 0; i < block_rows_; ++i)
-        sched_.expect_draft(block_row_[(size_t)i].seq, block_steps_);
+    for (int i = 0; i < block_rows_; ++i) {
+        const int k_exp = (depth_cfg_.on && !tree_ && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] > 0)
+                              ? std::min(depth_of_[(size_t)i], block_steps_)
+                              : block_steps_;
+        sched_.expect_draft(block_row_[(size_t)i].seq, k_exp);
+    }
     const RadBatch* nb = sched_.step_next();
     if (!nb) return RAD_OK;
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance

@@ -6062,11 +6062,18 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
      * 18.6 us) is a sharp optimum: ta 5 (65 blocks) is +50%, ta 3 (108) +76%, while ta 11-24 sit
      * within 1.7 us of each other. Performance is not smooth in block count, so leave ta at 4. */
     while (ta > 4 && ((lr + ta - 1) / ta) * rows < 2 * want_wg()) ta >>= 1;
+    /* At 4..8 verify rows with lr <= 256 on 64-CU gfx1201, ta=16 spawns (16+1)*4=68 blocks,
+     * spilling 4 blocks into a 2nd wave. ta=24 spawns (11+1)*4=48..96 blocks cleanly. */
+    if (rows >= 4 && lr <= 256 && ta == 16) ta = 24;
 
-    /* The preloaded prologue at the shape it is instantiated for (hc 4, n 2560), and
-     * there kernels A and B as one grid (hc_read_fused_kernel) when the row group is the whole
-     * step, the up-mix fuses (q's counters or none) and the per-stream counters exist. */
-    const bool pre = f8 && hc == 4 && n == 10LL * kThreads && g_hc_decode_form != 1;
+    /* The preloaded prologue at the shapes it is instantiated for (hc 4, n 2560 -> PER 10,
+     * n 2048 -> PER 8), and there kernels A and B as one grid (hc_read_fused_kernel) when the
+     * row group is the whole step, the up-mix fuses (q's counters or none) and the per-stream
+     * counters exist. */
+    const int pre_per = (f8 && hc == 4 && g_hc_decode_form != 1)
+                            ? (n == 10LL * kThreads ? 10 : (n == 8LL * kThreads ? 8 : 0))
+                            : 0;
+    const bool pre = pre_per > 0;
     if (pre && !hcg) {
         const long rgf = hc_up_rg(rows, lr);
         const int       rpt = hc_up_rpt(true, (int)hc, n);
@@ -6080,8 +6087,8 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
             const unsigned na  = gxa * (unsigned)rows;
             const unsigned gxb = (unsigned)(n / ipf);
             const unsigned nbf_ = gxb;          /* one row group */
-#define HC_FUSED_E(RG_, I8_, RPT_, CH_)                                                          \
-            emit_rc = R4D_EMIT(s, (hc_read_fused_kernel<RG_, I8_, RPT_, 4, 10, CH_>),            \
+#define HC_FUSED_E(RG_, I8_, RPT_, PER_, CH_)                                                    \
+            emit_rc = R4D_EMIT(s, (hc_read_fused_kernel<RG_, I8_, RPT_, 4, PER_, CH_>),          \
                 dim3(na + nbf_), dim3(kThreads), (unsigned)lds,                                  \
                 (const unsigned short*)h->data, (const float*)w->data, (const void*)down->data,   \
                 (long)dld, injw ? (const unsigned short*)injw->data : nullptr, dbuf,             \
@@ -6092,9 +6099,12 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
                 q ? fctr : nullptr, (long)rows, (long)n, (int)hc, (long)lr,        \
                 (long)hrow, (long)xrow, (long)qrow, (long)srow, (long)rqrow, \
                 (long)rsrow, wadd, fctr + kMaxMixCtr, na, gxa, gxb, nbf_)
+#define HC_FUSED_P(RG_, I8_, RPT_, CH_)                                                          \
+            do { if (pre_per == 10) HC_FUSED_E(RG_, I8_, RPT_, 10, CH_);                         \
+                 else               HC_FUSED_E(RG_, I8_, RPT_, 8, CH_); } while (0)
 #define HC_FUSED_K(RG_, I8_, RPT_)                                                               \
-            do { if (chain) HC_FUSED_E(RG_, I8_, RPT_, r4dchain);                                \
-                 else       HC_FUSED_E(RG_, I8_, RPT_, R4dUnchained); } while (0)
+            do { if (chain) HC_FUSED_P(RG_, I8_, RPT_, r4dchain);                                \
+                 else       HC_FUSED_P(RG_, I8_, RPT_, R4dUnchained); } while (0)
 #define HC_FUSED_R(RG_, I8_)                                                                     \
             do { if (rpt == 2) HC_FUSED_K(RG_, I8_, 2); else HC_FUSED_K(RG_, I8_, 1); } while (0)
 #define HC_FUSED_CASE(RG_)                                                                       \
@@ -6112,6 +6122,7 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
 #undef HC_FUSED_CASE
 #undef HC_FUSED_R
 #undef HC_FUSED_K
+#undef HC_FUSED_P
 #undef HC_FUSED_E
             if (emit_rc != RAD_OK) return R4D_NO(RAD_E_DEVICE);
             return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
@@ -6157,7 +6168,8 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
 #undef HC_G_E
     } else if (g_hc_decode_form == 1)
         emit_rc = f8 ? HC_READ_A(hc_read_a_2grid_kernel<true>) : HC_READ_A(hc_read_a_2grid_kernel<false>);
-    else if (pre) emit_rc = HC_READ_A((hc_read_a_kernel<true, 4, 10>));
+    else if (pre_per == 10) emit_rc = HC_READ_A((hc_read_a_kernel<true, 4, 10>));
+    else if (pre_per == 8)  emit_rc = HC_READ_A((hc_read_a_kernel<true, 4, 8>));
     else          emit_rc = f8 ? HC_READ_A(hc_read_a_kernel<true>) : HC_READ_A(hc_read_a_kernel<false>);
 #undef HC_READ_A
 #undef HC_GS_ARGS

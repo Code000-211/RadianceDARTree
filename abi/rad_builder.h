@@ -10,6 +10,10 @@
 #include "rad_abi.h"
 
 #ifdef __cplusplus
+#include <initializer_list>
+#endif
+
+#ifdef __cplusplus
 extern "C" {
 #endif
 
@@ -565,11 +569,18 @@ rad_op rad_decl_op(RadBuilder* b, const char* op,
  *                     RAD_PARAMS(RAD_RANGE("M",1,max_tok), RAD_INT("N",8192), RAD_INT("K",5120)),
  *                     RAD_WEIGHTS(w));
  */
+#ifdef __cplusplus
+#define RAD_PARAMS(...)   (std::initializer_list<RadParam>{ __VA_ARGS__ }.begin()), \
+                          (int)(sizeof((const RadParam[]){ __VA_ARGS__ }) / sizeof(RadParam))
+#define RAD_WEIGHTS(...)  (std::initializer_list<rad_weight>{ __VA_ARGS__ }.begin()), \
+                          (int)(sizeof((const rad_weight[]){ __VA_ARGS__ }) / sizeof(rad_weight))
+#else
 #define RAD_PARAMS(...)   ((const RadParam[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const RadParam[]){ __VA_ARGS__ }) / sizeof(RadParam))
-#define RAD_NOPARAMS      ((const RadParam*)0), 0
 #define RAD_WEIGHTS(...)  ((const rad_weight[]){ __VA_ARGS__ }), \
                           (int)(sizeof((const rad_weight[]){ __VA_ARGS__ }) / sizeof(rad_weight))
+#endif
+#define RAD_NOPARAMS      ((const RadParam*)0), 0
 #define RAD_NOWEIGHTS     ((const rad_weight*)0), 0
 #define RAD_OP(b, op, ...) rad_decl_op((b), (op), __VA_ARGS__)
 
@@ -674,8 +685,13 @@ int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g);
  * Additive export. */
 int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g);
 
+#ifdef __cplusplus
+#define RAD_BUFS(...)  (std::initializer_list<rad_buf>{ __VA_ARGS__ }.begin()), \
+                       (int)(sizeof((const rad_buf[]){ __VA_ARGS__ }) / sizeof(rad_buf))
+#else
 #define RAD_BUFS(...)  ((const rad_buf[]){ __VA_ARGS__ }), \
                        (int)(sizeof((const rad_buf[]){ __VA_ARGS__ }) / sizeof(rad_buf))
+#endif
 
 /* Did the last rad_decl_op resolve? A plugin asks for the fused op first and emits the unfused
  * sequence when it does not, which makes fusion a selection rather than a compiler pass
