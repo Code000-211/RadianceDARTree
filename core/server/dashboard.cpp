@@ -83,12 +83,10 @@ HttpResponse Server::handle_control_vector(const HttpRequest& req) {
     if (!have) {
         /* 404, like a model the server does not serve: the route exists, this deployment has nothing
          * behind it, and that is what the page tests for before hiding the panel. */
-        ApiError e;
-        e.status  = 404;
-        e.type    = "not_found_error";
-        e.message = "this deployment found no control vector for its model; there is nothing to "
-                    "switch";
-        return error_response(e, req.peer);
+        return error_response(
+            err_not_found("", "this deployment found no control vector for its model; there is "
+                              "nothing to switch"),
+            req.peer);
     }
 
     if (req.method == "POST") {
@@ -456,12 +454,10 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
             "declares no cacheable KV group)"), req.peer);
     const std::string who = label.empty() ? "id " + std::to_string(id) : "'" + label + "'";
     if (rc == RAD_E_NOTFOUND) {
-        ApiError e;
-        e.status = 404;
-        e.type = "not_found_error";
-        e.param = label.empty() ? "id" : "label";
-        e.message = "no stored session " + who + "; GET /sessions lists them";
-        return error_response(e, req.peer);
+        return error_response(
+            err_not_found(label.empty() ? "id" : "label",
+                          "no stored session " + who + "; GET /sessions lists them"),
+            req.peer);
     }
     if (rc == RAD_E_STATE) {
         ApiError e;
@@ -643,6 +639,7 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             j["draft"]     = q.n_draft;
             j["slot"]      = q.slot;
             if (!q.lora.empty()) j["lora"] = q.lora;
+            if (!q.session_id.empty()) j["session_id"] = q.session_id;
             j["age_s"]     = q.age_s;
             if (q.ttft_s >= 0) j["ttft_s"] = q.ttft_s;
             if (q.prefill_s >= 0) j["prefill_s"] = q.prefill_s;

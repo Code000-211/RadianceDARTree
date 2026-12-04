@@ -19,8 +19,8 @@
 #      replay proves the installed tools serve from the out-of-tree home, so three cheap ops that
 #      every host library implements (a norm, the fp8 activation quantiser, a gated activation)
 #      are enough;
-#   5. with HIP_COMPILER given, the device libraries the tree built (libr4d, and plugin/exl3i on a
-#      gfx1201 build) are built out of tree too, for HIP_TARGETS and at the
+#   5. with HIP_COMPILER given, the device libraries the tree built (libr4d, libr3d, libhalo)
+#      are built out of tree too, for HIP_TARGETS and at the
 #      tree's RAD_HIP_VOPD_REPEATABLE (VOPD_REPEATABLE, default OFF; on LLVM 24 it decides whether
 #      VOPD pairs, so it changes the code), and compile to the tree's device code. A replay of a
 #      device library needs a card, and this test must not touch one a server is using; the same
@@ -62,15 +62,14 @@ dirs="libref libquant"
 [ -d "$S/libavx" ] && [ -f "$B/radiance_home/kernels/libavx.so" ] && dirs="$dirs libavx"
 # The device libraries: built out of tree only with the tree's HIP compiler, and left out of every
 # comparison below without it. Each declares the family it serves, so a tree built for one family
-# produces one of them: libr3d returns without a target when RAD_GPU_TARGETS holds no gfx11,
-# plugin/exl3i without a gfx12, and the checks below compare the two builds of the same list,
-# not a fixed list.
+# produces one of them: libr3d returns without a target when RAD_GPU_TARGETS holds no gfx11, and
+# the checks below compare the two builds of the same list, not a fixed list.
 # A device library by name; dir_of gives its directory under the source and build trees.
 dir_of() {
-  case "$1" in exl3i) echo plugin/exl3i ;; *) echo "$1" ;; esac
+  echo "$1"
 }
 devlibs=""
-for d in libr4d libr3d libhalo exl3i; do
+for d in libr4d libr3d libhalo; do
   [ -f "$S/$(dir_of $d)/CMakeLists.txt" ] && [ -f "$B/radiance_home/kernels/$d.so" ] && devlibs="$devlibs $d"
 done
 devdirs=""
@@ -287,19 +286,20 @@ if [ -n "$HIPC" ]; then
   for lib in $devlibs; do
     td="$B/$(dir_of $lib)/CMakeFiles/$lib.dir"
     od="$W/b/$lib/CMakeFiles/$lib.dir"
-    [ "$(ls "$td"/*.hip.o | wc -l)" = "$(ls "$od"/*.hip.o | wc -l)" ] ||
+    [ "$(find "$td" -name '*.hip.o' | wc -l)" = "$(find "$od" -name '*.hip.o' | wc -l)" ] ||
       fail "$lib compiles a different set of HIP sources out of tree"
     n=0
-    for o in "$td"/*.hip.o; do
+    for o in $(find "$td" -name '*.hip.o' | sort); do
+      rel="${o#$td/}"
       f=$(basename "$o")
-      [ -f "$od/$f" ] || fail "$lib's $f has no out-of-tree twin"
+      [ -f "$od/$rel" ] || fail "$lib's $rel has no out-of-tree twin"
       if ! fatbin "$o"; then
-        if fatbin "$od/$f"; then fail "$lib's $f has device code out of tree only"; fi
+        if fatbin "$od/$rel"; then fail "$lib's $rel has device code out of tree only"; fi
         continue
       fi
       for t in $("$L/clang-offload-bundler" --type=o --input="$W/co/fb" --list | grep -v '^host-'); do
-        [ "$(code "$o" "$t")" = "$(code "$od/$f" "$t")" ] ||
-          fail "$lib's $f compiles to different device code for $t out of tree"
+        [ "$(code "$o" "$t")" = "$(code "$od/$rel" "$t")" ] ||
+          fail "$lib's $rel compiles to different device code for $t out of tree"
         n=$((n + 1))
       done
     done

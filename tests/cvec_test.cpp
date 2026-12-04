@@ -11,6 +11,7 @@
  * `qwen4exp` as its architecture hint.
  */
 #include "rad_test.h"
+#include "gguf_writer.h"
 
 #include "cvec.h"
 #include "rad_core.h"
@@ -37,56 +38,18 @@ struct GgufWriter {
     std::vector<std::pair<std::string, int32_t>> ints;
     std::vector<T> tensors;
 
-    static void u32(std::string& out, uint32_t v) {
-        for (int i = 0; i < 4; ++i) out.push_back((char) ((v >> (8 * i)) & 0xff));
-    }
-    static void u64(std::string& out, uint64_t v) {
-        for (int i = 0; i < 8; ++i) out.push_back((char) ((v >> (8 * i)) & 0xff));
-    }
-    static void str(std::string& out, const std::string& s) {
-        u64(out, s.size());
-        out += s;
-    }
-
     void write(const std::string& path, uint64_t alignment = 32) const {
-        std::string h;
-        h += "GGUF";
-        u32(h, 3);
-        u64(h, tensors.size());
-        u64(h, strs.size() + ints.size() + 1);   /* + general.alignment */
-        for (const auto& [k, v] : strs) {
-            str(h, k);
-            u32(h, 8);   /* GGUF_STR */
-            str(h, v);
-        }
-        for (const auto& [k, v] : ints) {
-            str(h, k);
-            u32(h, 5);   /* GGUF_I32 */
-            u32(h, (uint32_t) v);
-        }
-        str(h, "general.alignment");
-        u32(h, 4);   /* GGUF_U32 */
-        u32(h, (uint32_t) alignment);
-
-        uint64_t off = 0;
-        std::string dir;
+        std::vector<ggufw::GKv> kvs;
+        for (const auto& [k, v] : strs) kvs.push_back({ k, 8, 0.0, { v } });
+        for (const auto& [k, v] : ints) kvs.push_back({ k, 5, (double)v, {} });
+        kvs.push_back({ "general.alignment", 4, (double)alignment, {} });
+        std::vector<ggufw::GTensor> ts;
         for (const T& t : tensors) {
-            str(dir, t.name);
-            u32(dir, 1);                        /* n_dims */
-            u64(dir, (uint64_t) t.data.size()); /* ne[0] */
-            u32(dir, 0);                        /* ggml type 0 = F32 */
-            const uint64_t padded = t.data.size() * 4;
-            u64(dir, off);
-            off += (padded + alignment - 1) / alignment * alignment;
+            std::vector<uint8_t> bytes(t.data.size() * 4);
+            if (!bytes.empty()) std::memcpy(bytes.data(), t.data.data(), bytes.size());
+            ts.push_back({ t.name, 0, { (uint64_t)t.data.size() }, std::move(bytes) });
         }
-        h += dir;
-        while (h.size() % alignment) h.push_back('\0');
-        for (const T& t : tensors) {
-            h.append((const char*) t.data.data(), t.data.size() * 4);
-            while (h.size() % alignment) h.push_back('\0');
-        }
-        std::ofstream f(path, std::ios::binary | std::ios::trunc);
-        f.write(h.data(), (std::streamsize) h.size());
+        ggufw::write_gguf(path, kvs, ts, alignment);
     }
 };
 

@@ -2,10 +2,11 @@
  *
  * A schema names operands and roles but not extents, which the run phase supplies at issue. Tools
  * that call an op cold (rad-kbench, rad-tune) need them to size buffers. The kernel's
- * RadKernelInfo::opd_shape hook is asked first (rad_operand_shapes_hook); the fallback recipes
- * (rad_operand_shapes) cover the docs/OPS.md ops whose shapes follow from their parameters. Ops
- * covered by neither are skipped and counted by the caller, never guessed: an invented extent
- * tests bounds handling, not correctness.
+ * RadKernelInfo::opd_shape hook is asked first (rad_operand_shapes_hook); the fallback
+ * (rad_operand_shapes) covers only the packed-weight gemm_nt_q grids (`mxfp4a8`, `w2a8`,
+ * `w5a8i8`, `w4a8i8_asym`) whose stored layouts libref declines. Ops covered by neither are
+ * skipped and counted by the caller, never guessed: an invented extent tests bounds handling, not
+ * correctness.
  *
  * Shared by rad-kbench and rad-tune so a tuning case and its correctness check use the same shape.
  */
@@ -78,9 +79,9 @@ struct ShapeCtx {
 int rad_operand_shapes_hook(const RadKernelInfo* k, const Geometry& g, int n_opd,
                             std::vector<OpdShape>* out);
 
-/* Fills one entry per schema operand, in order. RAD_E_UNSUPPORTED when this op has no recipe or
- * the geometry does not carry the parameters the recipe needs. `M` is the value of the ranged
- * parameter for the band being sized. */
+/* Fallback for the packed-weight gemm_nt_q grids (`mxfp4a8`, `w2a8`, `w5a8i8`, `w4a8i8_asym`)
+ * whose stored layouts libref declines. All other ops are described by `RadKernelInfo::opd_shape`
+ * in libref/ref_shapes.cpp. */
 int rad_operand_shapes(const std::string& op, const Geometry& g, int n_opd, int64_t M,
                        std::vector<OpdShape>* out, const ShapeCtx* ctx = nullptr);
 

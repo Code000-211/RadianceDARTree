@@ -57,7 +57,6 @@ struct TolPick {
 };
 
 /* The activation dtype an op's parameters name, or null. */
-const char* activation_dtype(const Geometry& g);
 
 /* The tolerance for output `operand` of `op` at `g`. Per-operand overrides come first. */
 TolPick tolerance_for(const std::string& op, const Geometry& g, const char* operand);
@@ -372,7 +371,6 @@ std::string bandwidth_refusal(const std::vector<BwProbe>& probes);
  * every run. Not cryptographic. */
 uint64_t hash64(const void* p, size_t n, uint64_t seed);
 uint64_t hash_combine(uint64_t h, uint64_t v);
-uint64_t hash_str(uint64_t h, const std::string& s);
 
 /* A hash of a whole buffer, its 4 MiB blocks hashed on every core and combined in block order:
  * the same value at any thread count. Fingerprints both the reference cache's input hash and the

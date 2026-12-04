@@ -1,6 +1,7 @@
 /* lora/adapter.cpp -- see adapter.h. Host code only. */
 #include "adapter.h"
 
+#include "rad_internal.h"
 #include "rad_plugin.h"
 
 #include <algorithm>
@@ -11,7 +12,7 @@
 #include <cstring>
 #include <map>
 #include <limits>
-#include <regex>
+#include <string_view>
 #include <thread>
 #include <sys/stat.h>
 #include <unordered_map>
@@ -22,16 +23,6 @@ namespace lora {
 namespace {
 
 #define TRY(x) do { const int s_ = (x); if (s_ < 0) return s_; } while (0)
-
-std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
-std::string fmt(const char* f, ...) {
-    char buf[2048];
-    va_list ap;
-    va_start(ap, f);
-    vsnprintf(buf, sizeof buf, f, ap);
-    va_end(ap);
-    return buf;
-}
 
 int fail(std::string* err, int code, const std::string& m) {
     if (err) *err = m;
@@ -632,14 +623,30 @@ std::string underscored(std::string s) {
     return s;
 }
 
-std::regex pattern(const std::string& from, bool kohya) {
-    std::string re = "^";
-    for (char c : kohya ? underscored(from) : from) {
-        if (c == '#') re += "([0-9]+)";
-        else if (std::strchr(".^$|()[]{}*+?\\", c)) { re += '\\'; re += c; }
-        else re += c;
+/* Match `s` against `pat` where each '#' matches one or more ASCII digits (greedy, like
+ * `^...([0-9]+)...$`), collecting each captured digit run into `caps`. */
+bool match_hash_pattern(std::string_view pat, std::string_view s,
+                        std::vector<std::string_view>* caps) {
+    while (!pat.empty()) {
+        if (pat[0] != '#') {
+            if (s.empty() || s[0] != pat[0]) return false;
+            pat.remove_prefix(1);
+            s.remove_prefix(1);
+            continue;
+        }
+        pat.remove_prefix(1);
+        size_t digits = 0;
+        while (digits < s.size() && s[digits] >= '0' && s[digits] <= '9') ++digits;
+        if (digits == 0) return false;
+        for (size_t len = digits; len >= 1; --len) {
+            const size_t mark = caps->size();
+            caps->push_back(s.substr(0, len));
+            if (match_hash_pattern(pat, s.substr(len), caps)) return true;
+            caps->resize(mark);
+        }
+        return false;
     }
-    return std::regex(re + "$", std::regex::ECMAScript | std::regex::optimize);
+    return s.empty();
 }
 
 std::string module_of(const std::string& src) {
@@ -717,9 +724,8 @@ KeyMap::KeyMap(const Program& prog, const std::vector<Site>& sites) : prog_(&pro
             Alias x;
             x.root = ri;
             x.from = a.from; x.to = a.to;
+            x.kohya = underscored(a.from);
             x.from_lo = a.from_lo; x.from_hi = a.from_hi; x.to_lo = a.to_lo;
-            x.dotted = pattern(a.from, false);
-            x.kohya = pattern(a.from, true);
             aliases_.push_back(std::move(x));
         }
     }
@@ -764,12 +770,12 @@ bool KeyMap::lookup(const Root& r, const std::string& rel, bool kohya, std::vect
     const size_t ri = (size_t)(&r - roots_.data());
     for (const Alias& a : aliases_) {
         if (a.root != ri) continue;
-        std::smatch m;
-        if (!std::regex_match(rel, m, kohya ? a.kohya : a.dotted)) continue;
+        std::vector<std::string_view> caps;
+        if (!match_hash_pattern(kohya ? a.kohya : a.from, rel, &caps)) continue;
         std::string to;
-        size_t g = 1;
+        size_t g = 0;
         for (char c : a.to) {
-            if (c == '#' && g < m.size()) to += m[g++].str();
+            if (c == '#' && g < caps.size()) to.append(caps[g++]);
             else to += c;
         }
         take(r.native + to, a.from_lo, a.from_hi, a.to_lo);

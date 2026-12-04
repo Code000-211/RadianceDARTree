@@ -8,7 +8,7 @@
 #include "arch_fakes.h"
 
 #include "../arch/museglimmer/museglimmer.cpp"
-#include "../arch/museglimmer_ct/museglimmer_ct.cpp"
+namespace museglimmer_ct = museglimmer;
 
 #include <vector>
 
@@ -28,6 +28,15 @@ rad_buf    b_h(const RadBuilder& b, const char* name) { return handle_of<rad_buf
 
 /* Doubles the plugin read through float config values: compared with a tolerance, not ==. */
 bool near(double a, double b, double tol) { return std::abs(a - b) < tol; }
+
+void set_layer_sched(MetaKV& k) {
+    for (const char* pre : { "", "text_config." })
+        k.set((std::string(pre) + "layer_types").c_str(),
+              "sliding_attention sliding_attention sliding_attention full_attention "
+              "sliding_attention sliding_attention sliding_attention full_attention")
+            .set((std::string(pre) + "layer_rope_theta").c_str(),
+                 "500000 500000 500000 0 500000 500000 500000 0");
+}
 
 /* The trunk's config, at a fifth of the 30B's width and eight layers, with the family's free-form
  * keys under both spellings rad-convert flattens to (text_config.X and the bare alias). The
@@ -52,13 +61,9 @@ MetaKV muse_meta() {
             .set((std::string(pre) + "output_multiplier").c_str(), "0.19611613513818404")
             .set((std::string(pre) + "final_logit_softcapping").c_str(), "20")
             .set((std::string(pre) + "rope_parameters.rope_theta").c_str(), "500000")
-            .set((std::string(pre) + "rope_parameters.rope_type").c_str(), "default")
-            .set((std::string(pre) + "layer_types").c_str(),
-                 "sliding_attention sliding_attention sliding_attention full_attention "
-                 "sliding_attention sliding_attention sliding_attention full_attention")
-            .set((std::string(pre) + "layer_rope_theta").c_str(),
-                 "500000 500000 500000 0 500000 500000 500000 0");
+            .set((std::string(pre) + "rope_parameters.rope_type").c_str(), "default");
     }
+    set_layer_sched(k);
     return k;
 }
 
@@ -138,6 +143,51 @@ std::vector<std::string> trunk_step(int n_layer, int world) {
     return want;
 }
 
+/* The vision tower's declared & issued ops: stem, order op, 4 blocks, un-permute, ln_post, adapter. */
+std::vector<std::string> vision_ops() {
+    std::vector<std::string> want = { "gemm_nt", "grid_embed_pad", "layernorm", "window_order",
+                                      "gather_rows" };
+    for (int l = 0; l < 4; ++l)
+        for (const char* s : { "layernorm", "gemm_nt_bias", "rope", "attn_dense", "gemm_nt_bias",
+                               "layernorm", "gemm_nt_bias", "gemm_nt_bias" })
+            want.push_back(s);
+    for (const char* s : { "gather_rows", "layernorm", "pixtral_merge", "gemm_nt", "gelu",
+                           "gemm_nt", "gelu", "gemm_nt", "rmsnorm" })
+        want.push_back(s);
+    return want;
+}
+
+void check_kv_binds(const RadBuilder& b) {
+    REQUIRE_EQ(b.binds.size(), (size_t)8);
+    const rad_kvgroup win = 1, full = 2;
+    for (int l = 0; l < 8; ++l) {
+        CHECK_EQ(b.binds[(size_t)l].first, l);
+        CHECK_EQ(b.binds[(size_t)l].second, (rad_kvgroup)((l % 4 == 3) ? full : win));
+    }
+}
+
+void check_gate_up_concat(const RadBuilder& b, int64_t part) {
+    const RecMap* gu = find_map(b, "blk.0.ffn_gate_up.weight");
+    REQUIRE(gu != nullptr);
+    REQUIRE_EQ(gu->src.size(), (size_t)2);
+    CHECK_EQ(gu->src[0], std::string("model.language_model.layers.0.mlp.gate_proj.weight"));
+    CHECK_EQ(gu->src[1], std::string("model.language_model.layers.0.mlp.up_proj.weight"));
+    const RecWeight* guw = find_w(b, "blk.0.ffn_gate_up.weight");
+    REQUIRE(guw != nullptr);
+    REQUIRE_EQ(guw->d.n_row_parts, 2);
+    CHECK_EQ(guw->d.row_parts[0], part);
+    CHECK_EQ(guw->d.row_parts[1], part);
+}
+
+std::vector<std::unique_ptr<RadCtx>> step_checked(RadBuilder& b, const Kit* pk,
+                                                  int rank, int world) {
+    auto v = run_passes(b, museglimmer_ct::step, { pk }, rank, world);
+    CHECK_PASSES(b, v);
+    CHECK_LINT(b, v[0].get());
+    CHECK(v[0]->step_fail.empty());
+    return v;
+}
+
 }  /* namespace */
 
 /* ==================================================================== 1. the text graph */
@@ -164,12 +214,7 @@ TEST(museglimmer_declares_the_trunk_graph) {
         CHECK_EQ(b.kv_groups[1].d.kind, RAD_KV_FULL);
         CHECK_EQ(b.kv_groups[1].d.n_head_kv, world == 1 ? 2 : 1);
         /* Every layer bound exactly once, to its group. */
-        REQUIRE_EQ(b.binds.size(), (size_t)8);
-        const rad_kvgroup win = 1, full = 2;
-        for (int l = 0; l < 8; ++l) {
-            CHECK_EQ(b.binds[(size_t)l].first, l);
-            CHECK_EQ(b.binds[(size_t)l].second, (rad_kvgroup)((l % 4 == 3) ? full : win));
-        }
+        check_kv_binds(b);
 
         /* The whole graph, in declare order. */
         CHECK_EQ(join(op_names(b)), join(trunk_decl(8, world)));
@@ -237,14 +282,7 @@ TEST(museglimmer_declares_the_trunk_graph) {
         const RecMap* gu = find_map(b, "blk.0.ffn_gate_up.weight");
         REQUIRE(gu != nullptr);
         CHECK_EQ(gu->mode, (int)RAD_MAP_CONCAT);
-        REQUIRE_EQ(gu->src.size(), (size_t)2);
-        CHECK_EQ(gu->src[0], std::string("model.language_model.layers.0.mlp.gate_proj.weight"));
-        CHECK_EQ(gu->src[1], std::string("model.language_model.layers.0.mlp.up_proj.weight"));
-        const RecWeight* guw = find_w(b, "blk.0.ffn_gate_up.weight");
-        REQUIRE(guw != nullptr);
-        REQUIRE_EQ(guw->d.n_row_parts, 2);
-        CHECK_EQ(guw->d.row_parts[0], 256 / world);   /* the rank's feed-forward width */
-        CHECK_EQ(guw->d.row_parts[1], 256 / world);
+        check_gate_up_concat(b, 256 / world);
         CHECK_EQ(count_op(b, "silu_mul"), 8);
         /* The final norm: a plain gain (wadd 0) carrying the logits' pre-scale. The embedding
          * norm is the first rmsnorm, six a layer follow, the last is this one. */
@@ -427,15 +465,7 @@ TEST(museglimmer_declares_its_vision_tower_when_the_engine_asks_for_it) {
 
     /* The graph after the trunk: the stem, the order op, four blocks, the un-permute, ln_post and
      * the adapter with its two activations. */
-    std::vector<std::string> want = { "gemm_nt", "grid_embed_pad", "layernorm", "window_order",
-                                      "gather_rows" };
-    for (int l = 0; l < 4; ++l)
-        for (const char* s : { "layernorm", "gemm_nt_bias", "rope", "attn_dense",
-                               "gemm_nt_bias", "layernorm", "gemm_nt_bias", "gemm_nt_bias" })
-            want.push_back(s);
-    for (const char* s : { "gather_rows", "layernorm", "pixtral_merge", "gemm_nt", "gelu",
-                           "gemm_nt", "gelu", "gemm_nt", "rmsnorm" })
-        want.push_back(s);
+    const std::vector<std::string> want = vision_ops();
     std::vector<const RecOp*> tail;
     bool trunk_done = false;
     for (const auto& o : b.ops) {
@@ -601,16 +631,7 @@ TEST(a_museglimmer_encoder_pass_issues_the_tower_and_nothing_else) {
 
     /* The issue order is the declare order: the stem, the order op, four blocks, the un-permute,
      * ln_post and the adapter. */
-    std::vector<std::string> want = { "gemm_nt", "grid_embed_pad", "layernorm", "window_order",
-                                      "gather_rows" };
-    for (int l = 0; l < 4; ++l)
-        for (const char* s : { "layernorm", "gemm_nt_bias", "rope", "attn_dense", "gemm_nt_bias",
-                               "layernorm", "gemm_nt_bias", "gemm_nt_bias" })
-            want.push_back(s);
-    for (const char* s : { "gather_rows", "layernorm", "pixtral_merge", "gemm_nt", "gelu",
-                           "gemm_nt", "gelu", "gemm_nt", "rmsnorm" })
-        want.push_back(s);
-    CHECK_EQ(join(issued_ops(b, c)), join(want));
+    CHECK_EQ(join(issued_ops(b, c)), join(vision_ops()));
     /* ln_post and the merge run over all 64 patches; the adapter, projection and perception norm
      * over the 16 merged rows. */
     CHECK_EQ(c.issues[c.issues.size() - 8].n, 64);
@@ -735,12 +756,7 @@ MetaKV muse_meta_quant() {
      * and two heads give 8 a rank at world 2. */
     m.n_head_kv = 4;
     k = MetaKV(m);
-    for (const char* pre : { "", "text_config." })
-        k.set((std::string(pre) + "layer_types").c_str(),
-              "sliding_attention sliding_attention sliding_attention full_attention "
-              "sliding_attention sliding_attention sliding_attention full_attention")
-            .set((std::string(pre) + "layer_rope_theta").c_str(),
-                 "500000 500000 500000 0 500000 500000 500000 0");
+    set_layer_sched(k);
     return k;
 }
 
@@ -787,6 +803,72 @@ const RecOp* q_gemm_of(const RadBuilder& b, const char* base) {
     return nullptr;
 }
 
+struct QLinearSpec {
+    const char* base;
+    int64_t n, k;
+    bool col;
+    uint32_t dt;
+    rad_buf q, s;
+};
+
+void check_q_views(const RadBuilder& b, const QLinearSpec* linears, size_t n, int world,
+                   const char* s_planes, uint32_t s_dt, int64_t s_col_div, bool check_gemm) {
+    for (size_t i = 0; i < n; ++i) {
+        const QLinearSpec& ln = linears[i];
+        const int64_t rows = ln.col ? ln.n : ln.n / world;
+        const int64_t cols = ln.col ? ln.k / world : ln.k;
+        const RecWeight* w = find_w(b, (std::string(ln.base) + ".weight").c_str());
+        REQUIRE(w != nullptr);
+        CHECK_EQ(std::string(w->d.planes), std::string("codes"));
+        CHECK_EQ(w->d.dtype, ln.dt);
+        CHECK_EQ(w->d.shape[0], rows);
+        CHECK_EQ(w->d.shape[1], cols);
+        const RecWeight* ws = find_w(b, (std::string(ln.base) + ".scale").c_str());
+        REQUIRE(ws != nullptr);
+        CHECK_EQ(std::string(ws->d.planes), std::string(s_planes));
+        CHECK_EQ(ws->d.dtype, s_dt);
+        CHECK_EQ(ws->d.shape[0], rows);
+        CHECK_EQ(ws->d.shape[1], cols / s_col_div);
+        if (check_gemm) {
+            const RecOp* gm = q_gemm_of(b, ln.base);
+            REQUIRE(gm != nullptr);
+            CHECK_EQ(pint(gm, "N"), rows);
+            CHECK_EQ(pint(gm, "K"), cols);
+            REQUIRE_EQ(gm->reads.size(), (size_t)2);
+            CHECK_EQ(gm->reads[0], ln.q);
+            CHECK_EQ(gm->reads[1], ln.s);
+        }
+    }
+}
+
+void check_q_shared_pair(const RadBuilder& b, const RecOp* qdec) {
+    for (const char* base : { "blk.0.attn_gate", "blk.0.attn_k", "blk.0.attn_v" }) {
+        const RecOp* g = q_gemm_of(b, base);
+        REQUIRE(g != nullptr);
+        CHECK_EQ(g->reads[0], qdec->reads[0]);
+        CHECK_EQ(g->reads[1], qdec->reads[1]);
+    }
+}
+
+void check_asym_step(RadBuilder& b, const Kit* pk, int rank, int world,
+                     int want_casts, int want_quants, const char* want_dt) {
+    auto v = step_checked(b, pk, rank, world);
+    int casts = 0, gemms = 0, quants = 0;
+    for (const auto& i : v[0]->issues) {
+        const RecOp* o = b.op_of(i.op);
+        if (!o) continue;
+        if (o->op == "cast" && pstr(o, "to") == "f16") ++casts;
+        if (o->op == "quant_act_i8g") ++quants;
+        if (o->op == "gemm_nt_q") {
+            ++gemms;
+            CHECK_EQ(pstr(o, "dtype"), std::string(want_dt));
+        }
+    }
+    CHECK_EQ(casts, want_casts);
+    CHECK_EQ(gemms, 56);
+    CHECK_EQ(quants, want_quants);
+}
+
 }  /* namespace */
 
 /* Per layer seven linears, each on the asymmetric u4 grid: quant_act_i8g over the norm output,
@@ -827,40 +909,19 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
 
         /* The views: codes u4, the joined scale+zero f16 over the same row. Row-sharded weights
          * cut N; o_proj and down are cut along K in whole scale groups. */
-        const struct { const char* base; int64_t n, k; bool col; } linears[] = {
-            { "blk.0.attn_q", 256, 128, false },     { "blk.0.attn_gate", 256, 128, false },
-            { "blk.0.attn_k", 32, 128, false },      { "blk.0.attn_v", 32, 128, false },
-            { "blk.0.attn_output", 128, 256, true }, { "blk.0.ffn_gate_up", 512, 128, false },
-            { "blk.0.ffn_down", 128, 256, true },
+        const QLinearSpec linears[] = {
+            { "blk.0.attn_q", 256, 128, false, RAD_U4, 0, 0 },
+            { "blk.0.attn_gate", 256, 128, false, RAD_U4, 0, 0 },
+            { "blk.0.attn_k", 32, 128, false, RAD_U4, 0, 0 },
+            { "blk.0.attn_v", 32, 128, false, RAD_U4, 0, 0 },
+            { "blk.0.attn_output", 128, 256, true, RAD_U4, 0, 0 },
+            { "blk.0.ffn_gate_up", 512, 128, false, RAD_U4, 0, 0 },
+            { "blk.0.ffn_down", 128, 256, true, RAD_U4, 0, 0 },
         };
-        for (const auto& ln : linears) {
-            const int64_t rows = ln.col ? ln.n : ln.n / world;
-            const int64_t cols = ln.col ? ln.k / world : ln.k;
-            const RecWeight* w = find_w(b, (std::string(ln.base) + ".weight").c_str());
-            REQUIRE(w != nullptr);
-            CHECK_EQ(std::string(w->d.planes), std::string("codes"));
-            CHECK_EQ(w->d.dtype, (uint32_t)RAD_U4);
-            CHECK_EQ(w->d.shape[0], rows);
-            CHECK_EQ(w->d.shape[1], cols);
-            const RecWeight* ws = find_w(b, (std::string(ln.base) + ".scale").c_str());
-            REQUIRE(ws != nullptr);
-            CHECK_EQ(std::string(ws->d.planes), std::string("scale,zero"));
-            CHECK_EQ(ws->d.dtype, (uint32_t)RAD_F16);
-            CHECK_EQ(ws->d.shape[0], rows);
-            CHECK_EQ(ws->d.shape[1], cols);
-        }
+        check_q_views(b, linears, 7, world, "scale,zero", RAD_F16, 1, false);
         /* The concat map keeps the checkpoint's row order under quant, gate then up, and the
          * weight's two row parts say so. */
-        const RecMap* gu = find_map(b, "blk.0.ffn_gate_up.weight");
-        REQUIRE(gu != nullptr);
-        REQUIRE_EQ(gu->src.size(), (size_t)2);
-        CHECK_EQ(gu->src[0], std::string("model.language_model.layers.0.mlp.gate_proj.weight"));
-        CHECK_EQ(gu->src[1], std::string("model.language_model.layers.0.mlp.up_proj.weight"));
-        const RecWeight* guw = find_w(b, "blk.0.ffn_gate_up.weight");
-        REQUIRE(guw != nullptr);
-        REQUIRE_EQ(guw->d.n_row_parts, 2);
-        CHECK_EQ(guw->d.row_parts[0], 256 / world);
-        CHECK_EQ(guw->d.row_parts[1], 256 / world);
+        check_gate_up_concat(b, 256 / world);
 
         /* Nothing else quantised: the norms stay f32 gains, the head reads at its codes' dtype
          * (bf16 here), the tower is untouched (absent at no budget). */
@@ -871,44 +932,9 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
         /* The steps: a decode batch inside the a16 band issues only cast + w4a16_asym per linear;
          * a 200-row prefill issues only quant_act_i8g + w4a8i8_asym. */
         auto dec = kit(b, { 1, 1, 1, 1 }, {});
-        auto v = run_passes(b, museglimmer_ct::step, { dec.get() }, world - 1, world);
-        CHECK_PASSES(b, v);
-        CHECK_LINT(b, v[0].get());
-        CHECK(v[0]->step_fail.empty());
-        int casts = 0, gemms = 0, quants = 0;
-        for (const auto& i : v[0]->issues) {
-            const RecOp* o = b.op_of(i.op);
-            if (!o) continue;
-            if (o->op == "cast" && pstr(o, "to") == "f16") ++casts;
-            if (o->op == "quant_act_i8g") ++quants;
-            if (o->op == "gemm_nt_q") {
-                ++gemms;
-                CHECK_EQ(pstr(o, "dtype"), std::string("w4a16_asym"));
-            }
-        }
-        CHECK_EQ(casts, 56);
-        CHECK_EQ(gemms, 56);
-        CHECK_EQ(quants, 0);
-
+        check_asym_step(b, dec.get(), world - 1, world, 56, 0, "w4a16_asym");
         auto pf = kit(b, {}, { 200 });
-        auto p = run_passes(b, museglimmer_ct::step, { pf.get() }, world - 1, world);
-        CHECK_PASSES(b, p);
-        CHECK_LINT(b, p[0].get());
-        CHECK(p[0]->step_fail.empty());
-        casts = gemms = quants = 0;
-        for (const auto& i : p[0]->issues) {
-            const RecOp* o = b.op_of(i.op);
-            if (!o) continue;
-            if (o->op == "cast" && pstr(o, "to") == "f16") ++casts;
-            if (o->op == "quant_act_i8g") ++quants;
-            if (o->op == "gemm_nt_q") {
-                ++gemms;
-                CHECK_EQ(pstr(o, "dtype"), std::string("w4a8i8_asym"));
-            }
-        }
-        CHECK_EQ(casts, 0);
-        CHECK_EQ(gemms, 56);
-        CHECK_EQ(quants, 56);
+        check_asym_step(b, pf.get(), world - 1, world, 0, 56, "w4a8i8_asym");
     }
 }
 
@@ -959,12 +985,7 @@ TEST(museglimmer_ct_shares_one_activation_pair_between_q_gate_k_and_v_on_i8g) {
         REQUIRE(qg != nullptr);
         CHECK_EQ(qg->writes[0], b_h(b, "blk.0.attn_q.q8"));
         CHECK_EQ(qg->writes[1], b_h(b, "blk.0.attn_q.s8"));
-        for (const char* base : { "blk.0.attn_gate", "blk.0.attn_k", "blk.0.attn_v" }) {
-            const RecOp* g = q_gemm_of(b, base);
-            REQUIRE(g != nullptr);
-            CHECK_EQ(g->reads[0], qdec->reads[0]);
-            CHECK_EQ(g->reads[1], qdec->reads[1]);
-        }
+        check_q_shared_pair(b, qdec);
         /* o_proj, whose input is not q's norm output, keeps its own pair. */
         const RecOp* og = q_gemm_of(b, "blk.0.attn_output");
         REQUIRE(og != nullptr);
@@ -972,10 +993,7 @@ TEST(museglimmer_ct_shares_one_activation_pair_between_q_gate_k_and_v_on_i8g) {
 
         /* The pair is issued once per layer step and all four GEMMs read it. */
         auto dec = kit(b, { 1, 1, 1, 1 }, {});
-        auto v = run_passes(b, museglimmer_ct::step, { dec.get() }, world - 1, world);
-        CHECK_PASSES(b, v);
-        CHECK_LINT(b, v[0].get());
-        CHECK(v[0]->step_fail.empty());
+        auto v = step_checked(b, dec.get(), world - 1, world);
         CHECK_EQ(count_issued(issued_ops(b, *v[0]), "quant_act_i8g"), 32);
         CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gemm_nt_q"), 56);
     }
@@ -1191,12 +1209,7 @@ TEST(museglimmer_ct_declares_the_same_family_graph_and_probe_as_the_bf16_plugin)
     REQUIRE(cap != nullptr);
     CHECK(near(pflt(cap, "cap"), 20.0, 1e-12));
     /* Two KV groups, every layer bound exactly once, to its group. */
-    REQUIRE_EQ(b.binds.size(), (size_t)8);
-    const rad_kvgroup win = 1, full = 2;
-    for (int l = 0; l < 8; ++l) {
-        CHECK_EQ(b.binds[(size_t)l].first, l);
-        CHECK_EQ(b.binds[(size_t)l].second, (rad_kvgroup)((l % 4 == 3) ? full : win));
-    }
+    check_kv_binds(b);
 }
 
 /* The recipe's grid, rule for rule (museglimmer-30b-w4a8.recipe): every trunk linear at
@@ -1227,55 +1240,27 @@ TEST(museglimmer_ct_serves_the_w4a8_recipe_grid_symmetric_i4_and_i8) {
         CHECK_EQ(w8, 8);    /* attention value, the recipe's int8 row */
 
         /* The views: i4 codes for the i4 linears, i8 for v; an f16 scale per 128 columns. */
-        const struct { const char* base; int64_t n, k; bool col; uint32_t dt; } linears[] = {
-            { "blk.0.attn_q", 256, 128, false, RAD_I4 },
-            { "blk.0.attn_gate", 256, 128, false, RAD_I4 },
-            { "blk.0.attn_k", 32, 128, false, RAD_I4 },
-            { "blk.0.attn_v", 32, 128, false, RAD_I8 },
-            { "blk.0.attn_output", 128, 256, true, RAD_I4 },
-            { "blk.0.ffn_gate_up", 512, 128, false, RAD_I4 },
-            { "blk.0.ffn_down", 128, 256, true, RAD_I4 },
+        const QLinearSpec linears[] = {
+            { "blk.0.attn_q", 256, 128, false, RAD_I4, 0, 0 },
+            { "blk.0.attn_gate", 256, 128, false, RAD_I4, 0, 0 },
+            { "blk.0.attn_k", 32, 128, false, RAD_I4, 0, 0 },
+            { "blk.0.attn_v", 32, 128, false, RAD_I8, 0, 0 },
+            { "blk.0.attn_output", 128, 256, true, RAD_I4, 0, 0 },
+            { "blk.0.ffn_gate_up", 512, 128, false, RAD_I4, 0, 0 },
+            { "blk.0.ffn_down", 128, 256, true, RAD_I4, 0, 0 },
         };
-        for (const auto& ln : linears) {
-            const int64_t rows = ln.col ? ln.n : ln.n / world;
-            const int64_t cols = ln.col ? ln.k / world : ln.k;
-            const RecWeight* w = find_w(b, (std::string(ln.base) + ".weight").c_str());
-            REQUIRE(w != nullptr);
-            CHECK_EQ(std::string(w->d.planes), std::string("codes"));
-            CHECK_EQ(w->d.dtype, (uint32_t)ln.dt);
-            CHECK_EQ(w->d.shape[0], rows);
-            CHECK_EQ(w->d.shape[1], cols);
-            const RecWeight* ws = find_w(b, (std::string(ln.base) + ".scale").c_str());
-            REQUIRE(ws != nullptr);
-            CHECK_EQ(std::string(ws->d.planes), std::string("scale"));
-            CHECK_EQ(ws->d.dtype, (uint32_t)RAD_F16);
-            CHECK_EQ(ws->d.shape[0], rows);
-            CHECK_EQ(ws->d.shape[1], cols / 128);
-        }
+        check_q_views(b, linears, 7, world, "scale", RAD_F16, 128, false);
 
         /* k after q: k's GEMM reads the pair q's quantiser writes. */
         const RecOp* qdec = q_gemm_of(b, "blk.0.attn_q");
         REQUIRE(qdec != nullptr);
-        for (const char* base : { "blk.0.attn_gate", "blk.0.attn_k", "blk.0.attn_v" }) {
-            const RecOp* g = q_gemm_of(b, base);
-            REQUIRE(g != nullptr);
-            CHECK_EQ(g->reads[0], qdec->reads[0]);
-            CHECK_EQ(g->reads[1], qdec->reads[1]);
-        }
+        check_q_shared_pair(b, qdec);
 
         /* A step quantises at every height: the symmetric grid has no decode band. */
         auto dec = kit(b, { 1, 1, 1, 1 }, {});
-        auto v = run_passes(b, museglimmer_ct::step, { dec.get() }, world - 1, world);
-        CHECK_PASSES(b, v);
-        CHECK_LINT(b, v[0].get());
-        CHECK(v[0]->step_fail.empty());
+        auto v = step_checked(b, dec.get(), world - 1, world);
         CHECK_EQ(count_issued(issued_ops(b, *v[0]), "quant_act_i8"), 32);
-        int gemms = 0;
-        for (const auto& i : v[0]->issues) {
-            const RecOp* o = b.op_of(i.op);
-            if (o && o->op == "gemm_nt_q") ++gemms;
-        }
-        CHECK_EQ(gemms, 56);
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gemm_nt_q"), 56);
     }
 }
 
@@ -1340,12 +1325,7 @@ MetaKV muse_meta_iq8r() {
     m.n_head_kv = 4;
     m.n_ff = 512;
     k = MetaKV(m);
-    for (const char* pre : { "", "text_config." })
-        k.set((std::string(pre) + "layer_types").c_str(),
-              "sliding_attention sliding_attention sliding_attention full_attention "
-              "sliding_attention sliding_attention sliding_attention full_attention")
-            .set((std::string(pre) + "layer_rope_theta").c_str(),
-                 "500000 500000 500000 0 500000 500000 500000 0");
+    set_layer_sched(k);
     return k;
 }
 
@@ -1447,6 +1427,16 @@ const RecOp* writer_of(const RadBuilder& b, const char* name, rad_buf buf) {
     return nullptr;
 }
 
+std::vector<std::unique_ptr<RadCtx>> run_draft_step(RadBuilder& b, int n_seq,
+                                                    int rank, int world) {
+    auto trunk = kit(b, { 1, 1 }, {});
+    auto hp = context_pass(b, *trunk);
+    auto qp = query_pass(b, n_seq, 4, 3);
+    auto v = run_passes(b, museglimmer::step, { trunk.get(), hp.get(), qp.get() }, rank, world);
+    CHECK_PASSES(b, v);
+    return v;
+}
+
 }  /* namespace */
 
 /* Computed-MAD IQ4R-V4: the full trunk is on the 128-wide rotated activation grid, including
@@ -1476,10 +1466,7 @@ TEST(museglimmer_ct_serves_an_iq4r_v4_trunk) {
                 }
             for (int pass = 0; pass < 2; ++pass) {
                 auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
-                auto v = run_passes(b, museglimmer_ct::step, { k.get() }, rank, world);
-                CHECK_PASSES(b, v);
-                CHECK_LINT(b, v[0].get());
-                CHECK(v[0]->step_fail.empty());
+                auto v = step_checked(b, k.get(), rank, world);
                 const auto is = issued_ops(b, *v[0]);
                 CHECK_EQ(count_issued(is, "gemm_nt_q"), 56);
                 CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16);
@@ -1583,51 +1570,20 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                     CHECK((int64_t)o.w[0] != w_attn_norm && (int64_t)o.w[0] != w_ffn_norm);
 
             /* The views and the pair each GEMM reads. */
-            const struct { const char* base; int64_t n, k; bool col; rad_buf q, s; } linears[] = {
-                { "blk.0.attn_q", 512, 256, false, hq, hs },
-                { "blk.0.attn_gate", 512, 256, false, hq, hs },
-                { "blk.0.attn_k", 32, 256, false, hq, hs },
-                { "blk.0.attn_v", 32, 256, false, hq, hs },
-                { "blk.0.attn_output", 256, 512, true, aq, as },
-                { "blk.0.ffn_gate_up", 1024, 256, false, hq, hs },
-                { "blk.0.ffn_down", 256, 512, true, fq, fs },
+            const QLinearSpec linears[] = {
+                { "blk.0.attn_q", 512, 256, false, RAD_I8, hq, hs },
+                { "blk.0.attn_gate", 512, 256, false, RAD_I8, hq, hs },
+                { "blk.0.attn_k", 32, 256, false, RAD_I8, hq, hs },
+                { "blk.0.attn_v", 32, 256, false, RAD_I8, hq, hs },
+                { "blk.0.attn_output", 256, 512, true, RAD_I8, aq, as },
+                { "blk.0.ffn_gate_up", 1024, 256, false, RAD_I8, hq, hs },
+                { "blk.0.ffn_down", 256, 512, true, RAD_I8, fq, fs },
             };
-            for (const auto& ln : linears) {
-                const int64_t rows = ln.col ? ln.n : ln.n / world;
-                const int64_t cols = ln.col ? ln.k / world : ln.k;
-                const RecWeight* w = find_w(b, (std::string(ln.base) + ".weight").c_str());
-                REQUIRE(w != nullptr);
-                CHECK_EQ(std::string(w->d.planes), std::string("codes"));
-                CHECK_EQ(w->d.dtype, (uint32_t)RAD_I8);
-                CHECK_EQ(w->d.shape[0], rows);
-                CHECK_EQ(w->d.shape[1], cols);
-                const RecWeight* ws = find_w(b, (std::string(ln.base) + ".scale").c_str());
-                REQUIRE(ws != nullptr);
-                CHECK_EQ(std::string(ws->d.planes), std::string("scale,scale.1"));
-                CHECK_EQ(ws->d.dtype, (uint32_t)RAD_U8);
-                CHECK_EQ(ws->d.shape[0], rows);
-                CHECK_EQ(ws->d.shape[1], cols);
-                const RecOp* gm = q_gemm_of(b, ln.base);
-                REQUIRE(gm != nullptr);
-                CHECK_EQ(pint(gm, "N"), rows);
-                CHECK_EQ(pint(gm, "K"), cols);
-                REQUIRE_EQ(gm->reads.size(), (size_t)2);
-                CHECK_EQ(gm->reads[0], ln.q);
-                CHECK_EQ(gm->reads[1], ln.s);
-            }
+            check_q_views(b, linears, 7, world, "scale,scale.1", RAD_U8, 1, true);
             CHECK_EQ(Q, pint(q_gemm_of(b, "blk.0.attn_q"), "N"));
             CHECK_EQ(KV, pint(q_gemm_of(b, "blk.0.attn_k"), "N"));
             /* gate|up in the checkpoint's row order, two row parts a rank. */
-            const RecMap* gu = find_map(b, "blk.0.ffn_gate_up.weight");
-            REQUIRE(gu != nullptr);
-            REQUIRE_EQ(gu->src.size(), (size_t)2);
-            CHECK_EQ(gu->src[0], std::string("model.language_model.layers.0.mlp.gate_proj.weight"));
-            CHECK_EQ(gu->src[1], std::string("model.language_model.layers.0.mlp.up_proj.weight"));
-            const RecWeight* guw = find_w(b, "blk.0.ffn_gate_up.weight");
-            REQUIRE(guw != nullptr);
-            REQUIRE_EQ(guw->d.n_row_parts, 2);
-            CHECK_EQ(guw->d.row_parts[0], F);
-            CHECK_EQ(guw->d.row_parts[1], F);
+            check_gate_up_concat(b, F);
             /* Layer 0's q is mapped once, by the trunk probe. */
             int qmaps = 0;
             for (const RecMap& mp : b.maps) qmaps += mp.declared == "blk.0.attn_q.weight";
@@ -1646,10 +1602,7 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
             /* Decode and a 200-row prefill issue every producer and GEMM once a layer. */
             for (int pass = 0; pass < 2; ++pass) {
                 auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
-                auto v = run_passes(b, museglimmer_ct::step, { k.get() }, rank, world);
-                CHECK_PASSES(b, v);
-                CHECK_LINT(b, v[0].get());
-                CHECK(v[0]->step_fail.empty());
+                auto v = step_checked(b, k.get(), rank, world);
                 const std::vector<std::string> is = issued_ops(b, *v[0]);
                 CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16);
                 CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
@@ -1796,12 +1749,7 @@ TEST(muse_dflash_reduces_the_sharded_embedding_before_the_block) {
 
         /* One engine step, as the scheduler drives it: the trunk's step, the drafter's context
          * pass over what the trunk committed, the query pass over the staged block. */
-        auto trunk = kit(b, { 1, 1 }, {});
-        auto hp = context_pass(b, *trunk);
-        auto qp = query_pass(b, 1, 4, 3);
-        auto v = run_passes(b, museglimmer::step, { trunk.get(), hp.get(), qp.get() },
-                            world - 1, world);
-        CHECK_PASSES(b, v);
+        auto v = run_draft_step(b, 1, world - 1, world);
 
         /* The context pass projects and stores k and v; nothing it runs is a partial sum. */
         const auto ci = issued_ops(b, *v[1]);
@@ -1852,11 +1800,7 @@ TEST(muse_dflash_reduces_the_sharded_embedding_before_the_block) {
         RadBuilder b;
         RadBuildCtx ctx = spec_ctx(1, 2, 3);
         REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
-        auto trunk = kit(b, { 1, 1 }, {});
-        auto hp = context_pass(b, *trunk);
-        auto qp = query_pass(b, 2, 4, 3);
-        auto v = run_passes(b, museglimmer::step, { trunk.get(), hp.get(), qp.get() }, 1, 2);
-        CHECK_PASSES(b, v);
+        auto v = run_draft_step(b, 2, 1, 2);
         const auto qi = issued_ops(b, *v[2]);
         CHECK_EQ(count_issued(qi, "gather_rows"), 1);
         CHECK_EQ(count_issued(qi, "logits_gemm"), 1);
@@ -1901,11 +1845,7 @@ TEST(muse_dflash2_serves_a_rotated_iqr_drafter) {
             bf16_draft_head = true;
     CHECK(bf16_draft_head);
 
-    auto trunk = kit(b, { 1, 1 }, {});
-    auto hp = context_pass(b, *trunk);
-    auto qp = query_pass(b, 1, 4, 3);
-    auto v = run_passes(b, museglimmer::step, { trunk.get(), hp.get(), qp.get() }, 0, 1);
-    CHECK_PASSES(b, v);
+    auto v = run_draft_step(b, 1, 0, 1);
     for (const auto& pass : v) CHECK(pass->step_fail.empty());
     CHECK_EQ(count_issued(issued_ops(b, *v[1]), "had_quant_act_i8g"), 2);
     CHECK_EQ(count_issued(issued_ops(b, *v[2]), "had_quant_act_i8g"), 8);
@@ -1921,11 +1861,7 @@ TEST(muse_dflash2_serves_a_rotated_iqr_drafter) {
     CHECK(cm.have_df2);
     CHECK(cm.df2.cfg.act_i8);
     CHECK_EQ(cm.df2.cfg.act_g8, 128);
-    auto ctrunk = kit(ct, { 1, 1 }, {});
-    auto chp = context_pass(ct, *ctrunk);
-    auto cqp = query_pass(ct, 1, 4, 3);
-    auto cv = run_passes(ct, museglimmer_ct::step, { ctrunk.get(), chp.get(), cqp.get() }, 0, 1);
-    CHECK_PASSES(ct, cv);
+    auto cv = run_draft_step(ct, 1, 0, 1);
     for (const auto& pass : cv) CHECK(pass->step_fail.empty());
     CHECK_EQ(count_issued(issued_ops(ct, *cv[0]), "gemm_nt_q"), 56);
     CHECK_EQ(count_issued(issued_ops(ct, *cv[2]), "gemm_nt_q"), 12);

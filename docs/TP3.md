@@ -72,6 +72,11 @@ its weights pool, up to all of its weights resident.
   overflow. Each rank logs `prefill ring: rank N ...`, and the decision receipt has a `prefill
   staging` row. As in an even world the ring sits at the top of the arena and is lent back to the
   slab at decode. TP2 and TP4 with equal ranks keep the common ring.
+- One uneven world keeps the common ring too: the cache lends, the experts sit at their host-pool
+  floor, the cache can spare the ring above one full-length sequence, and some rank would get no
+  ring of its own because the pool has no room left after every rank's overflow. The cache then
+  pays for the ring on every rank, as in an even world. Flash-Next at TP2 is that world: its two
+  ranks differ by two MiB of arena and both sit at the floor.
 
 The log line on the third rank:
 

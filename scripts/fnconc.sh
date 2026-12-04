@@ -23,18 +23,13 @@ DEC="${DEC:-300}"               # tokens each decoder generates
 PROMPT="${PROMPT:-24000}"       # the long request's token target
 BPT="${BPT:-4}"
 ROOT="${ROOT:-$(dirname "$0")/..}"
+. "$ROOT/scripts/serve-common.sh"
 URL="http://$H:$P"
 CORPUS=/dev/shm/fnconc-corpus.txt
 
 # Grow the corpus when a run needs more: `head -c` on a short corpus silently returns less, so
 # the arm would time a shorter prompt than intended.
-want=$((PROMPT * BPT + 4096))
-if [ "$(wc -c < "$CORPUS" 2>/dev/null || echo 0)" -lt "$want" ]; then
-    : > "$CORPUS"
-    while [ "$(wc -c < "$CORPUS")" -lt "$want" ]; do
-        cat "$ROOT"/spec.md "$ROOT"/docs/*.md >> "$CORPUS" 2>/dev/null || exit 1
-    done
-fi
+rad_build_corpus "$CORPUS" $((PROMPT * BPT + 4096))
 
 decoder() {
     curl -s --max-time 900 -X POST "$URL/v1/completions" -H 'Content-Type: application/json' \

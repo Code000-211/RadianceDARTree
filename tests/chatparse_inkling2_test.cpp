@@ -15,6 +15,7 @@
  * these replies but the eos. Every reply is also streamed at every cut (chatdiff.h check_stream).
  */
 #include "rad_test.h"
+#include "chatparse_test_util.h"
 
 #include "chatdiff.h"
 #include "rad_builder.h"
@@ -72,30 +73,11 @@ static const json& tools() {
     return t;
 }
 
-/* The format exactly as the plugin exports it, through the ABI. */
-static ChatFormat inkling() {
-    ChatFormat f;
-    std::string why;
-    if (chat_format_from_abi(inkling2::inkling2_chat_format(), &f, &why) < 0)
-        ::radtest::fail(__FILE__, __LINE__, why);
-    return f;
-}
+static ChatFormat inkling() { return rad_chattest::format_from_abi(inkling2::inkling2_chat_format()); }
 
 static std::shared_ptr<const ReplyParser> parser(const ChatFormat& f, const json* t = &tools(),
                                                  bool reasoning = true) {
-    std::string why;
-    std::shared_ptr<const ReplyFormat> rf;
-    std::shared_ptr<const ReplyParser> rp;
-    if (ReplyFormat::compile(f, &rf, &why) < 0) {
-        ::radtest::fail(__FILE__, __LINE__, why);
-        return nullptr;
-    }
-    ReplyOptions ro;
-    ro.tools = t;
-    ro.extract_reasoning = reasoning;
-    ro.terminators = { "<|content_model_end_sampling|>" };
-    if (ReplyParser::create(rf, ro, &rp, &why) < 0) ::radtest::fail(__FILE__, __LINE__, why);
-    return rp;
+    return rad_chattest::make_parser(f, "", t, reasoning, { "<|content_model_end_sampling|>" });
 }
 
 static std::vector<size_t> every(size_t n) {

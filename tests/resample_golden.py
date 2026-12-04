@@ -1,4 +1,4 @@
-#!/home/juup/.venvs/hfref312/bin/python
+#!/usr/bin/env python3
 """resample_golden.py -- emit tests/data/golden/uocr_resample_golden.bin for rad_resample.h.
 
 Runs on CPU only (the host's GPUs serve production; torch is used with no CUDA).
@@ -44,7 +44,7 @@ from safetensors.torch import safe_open
 SIZES = [(64, 64, 40, 40), (24, 24, 20, 20), (8, 8, 5, 5), (16, 16, 10, 10), (16, 20, 10, 13)]
 CH = 3
 SEED = 20261019
-MODELS = "/home/juup/models"
+MODELS = os.environ.get("MODELS", "/path/to/models")
 CKPT = os.path.join(MODELS, "Unlimited-OCR")
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                    "data", "golden", "uocr_resample_golden.bin")

@@ -1,0 +1,32 @@
+# Qwen/Qwen4-35B-A3B from BF16. IQR-V4 projection formats adapted from
+# https://huggingface.co/StillDeadcode/qwen3.8-next-flash-iqr-v4/blob/679c943216e5a33da5f458b5da378586219e874b/qwen4exp-iqr-v4.recipe
+# CALIB must contain the 35B checkpoint's RADGRAM2 files. MTP uses logical block 40.
+# First match wins. To preserve measured outlier experts, pass their cast rules ahead of this file.
+# The PLE scale is the BF16 scalar shipped in Qwen/Qwen4-35B-A3B-FP8 at revision
+# 7e689cc8aa1658cac9c3186dacd502852f312385 (layers.1.ple.ple_embedding.ngram_embedding.weight_scale).
+
+blk.*.ple_key.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ple_value.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.40.attn_qg.weight            gptq codes=u3 tcq=16 tcq_gain=1.08 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_order=1 calib=$CALIB
+blk.40.attn_k.weight             gptq codes=u3 tcq=16 tcq_gain=1.08 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_order=1 calib=$CALIB
+blk.40.attn_v.weight             gptq codes=u3 tcq=16 tcq_gain=1.08 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_order=1 calib=$CALIB
+blk.40.attn_output.weight        gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 group=128 scale=bf16 dyn=1 transform=fwht128 damp=0.01 tcq_gain=1.09 calib=$CALIB
+blk.40.ffn_gate_up_shexp.weight  gptq codes=u3 tcq=16 tcq_gain=1.08 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 damp=0.01 tcq_order=1 calib=$CALIB
+blk.40.ffn_*_exps.*.weight       gptq table=w4nl group=64 scale=fp8_e4m3 scale2=f32 block2=*x* scale2_value=0.0001220703125 transform=fwht128 rule=search cd=3 calib=$CALIB
+blk.*.attn_qg.weight             gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.attn_k.weight              rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight              rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight         rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight             gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.ssm_out.weight             rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_exps.*.weight  gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.ffn_down_exps.*.weight     gptq table=w4nl group=64 scale=fp8_e4m3 scale2=f32 block2=*x* scale2_value=0.0001220703125 transform=fwht128 rule=search cd=3 calib=$CALIB
+*_hc_down.weight                 rtn codes=fp8_e4m3 group=128 scale=f32
+*_hc_up.weight                   rtn codes=fp8_e4m3 group=64 scale=f32
+mtp.fc_hidden.weight             rtn codes=fp8_e4m3 group=128 scale=f32
+mtp.fc_embedding.weight          rtn codes=fp8_e4m3 group=128 scale=f32
+output.weight                    rtn codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ple_ngram.weight           rtn codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=0.005126953125
+mtp.draft_head.weight            rtn codes=u2 zero=u8 group=128 scale=f16

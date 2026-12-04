@@ -50,125 +50,226 @@ static bool meta_bool(const RadModelMeta& m, const char* key, bool dflt) {
     return std::strtol(v, nullptr, 10) != 0;
 }
 
-/* Muse Glimmer's shipped processor config (processor.image_mean, processor.image_std), over the
- * reference class's IMAGENET_STANDARD defaults. */
-static const float kMuseDefaultMean[3] = { 0.5f, 0.5f, 0.5f };
-static const float kMuseDefaultStd[3]  = { 0.5f, 0.5f, 0.5f };
+static constexpr float kClipMean[3] = { 0.48145466f, 0.4578275f, 0.40821073f };
+static constexpr float kClipStd[3]  = { 0.26862954f, 0.26130258f, 0.27577711f };
+static constexpr float kHalfNorm[3] = { 0.5f, 0.5f, 0.5f };
+
+static int64_t meta_geti_any(const RadModelMeta& m, std::initializer_list<const char*> keys,
+                             int64_t dflt) {
+    int64_t v = dflt;
+    for (auto it = keys.end(); it != keys.begin();) {
+        --it;
+        if (*it) v = rad_meta_geti(&m, *it, v);
+    }
+    return v;
+}
+
+static void read_triple_any(const RadModelMeta& m, std::initializer_list<const char*> keys,
+                            float out[3], const float* fallback = nullptr) {
+    for (const char* k : keys)
+        if (k && read_triple(m, k, out)) return;
+    if (fallback) std::copy(fallback, fallback + 3, out);
+}
+
+struct VisionFamilySpec {
+    Family family;
+    const char* match_key;
+    const char* match_val;
+    const char* patch_k1;
+    const char* patch_k2;
+    int64_t patch_dflt;
+    const char* merge_k1;
+    const char* merge_k2;
+    int64_t merge_dflt;
+    const char* temp_k1;
+    const char* temp_k2;
+    int64_t temp_dflt;
+    const char* tok_img_key;
+    const char* tok_vid_key;
+    const char* tok_start_key;
+    const char* tok_end_key;
+    const float* dflt_mean;
+    const float* dflt_std;
+    const char* mean_k1;
+    const char* mean_k2;
+    const char* std_k1;
+    const char* std_k2;
+    const char* check_label;
+};
+
+static constexpr VisionFamilySpec kVisionSpecs[] = {
+    { Family::DeepSeek41, "vision_config.model_type", "deepseek_v41_vision",
+      "vision_config.patch_size", nullptr, 14,
+      "vision_config.downsample_ratio", nullptr, 3,
+      nullptr, nullptr, 1,
+      "image_token_id", nullptr, nullptr, nullptr,
+      kHalfNorm, kHalfNorm, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { Family::UnlimitedOcr, "model_type", "unlimited_ocr",
+      "processor.patch_size", "vision_config.patch_size", 16,
+      "processor.downsample_ratio", nullptr, 4,
+      nullptr, nullptr, 1,
+      "image_token_id", nullptr, nullptr, nullptr,
+      kHalfNorm, kHalfNorm, "preprocessor.image_mean", nullptr, "preprocessor.image_std", nullptr,
+      "the container's Unlimited-OCR processor configuration is inconsistent" },
+    { Family::Lfm2, "model_type", "lfm2_vl",
+      "processor.image_processor.encoder_patch_size", "encoder_patch_size", 0,
+      "processor.image_processor.downsample_factor", "downsample_factor", 0,
+      nullptr, nullptr, 1,
+      "image_token_id", nullptr, nullptr, nullptr,
+      nullptr, nullptr, "processor.image_processor.image_mean", "preprocessor.image_mean",
+      "processor.image_processor.image_std", "preprocessor.image_std",
+      "the container's LFM2-VL processor configuration is inconsistent" },
+    { Family::Glm5Next, "vision_config.model_type", "glm5_next_vision",
+      "processor.image_processor.patch_size", "vision_config.patch_size", 0,
+      "processor.image_processor.merge_size", "vision_config.spatial_merge_size", 0,
+      "processor.image_processor.temporal_patch_size", "vision_config.temporal_patch_size", 0,
+      "image_token_id", "video_token_id", "image_start_token_id", "image_end_token_id",
+      kClipMean, kClipStd, "processor.image_processor.image_mean", nullptr,
+      "processor.image_processor.image_std", nullptr,
+      "the container's GLM-5.3 processor configuration is inconsistent" },
+    { Family::Radio, "vision_config.model_type", "radio",
+      "processor.image_processor.patch_size", "preprocessor.patch_size", 0,
+      nullptr, nullptr, 0,
+      nullptr, nullptr, 1,
+      "img_context_token_id", nullptr, nullptr, nullptr,
+      nullptr, nullptr, "processor.image_processor.norm_mean", "preprocessor.norm_mean",
+      "processor.image_processor.norm_std", "preprocessor.norm_std",
+      "the container's Nemotron-H Omni processor configuration is inconsistent" },
+    { Family::MuseGlimmer, "vision_config.model_type", "muse_glimmer_vision",
+      "vision_config.patch_size", nullptr, 0,
+      "vision_config.merge_size", "vision_config.spatial_merge_size", 0,
+      "vision_config.patch_temporal", "vision_config.temporal_patch_size", 0,
+      "image_token_id", "video_token_id", "image_start_token_id", "image_end_token_id",
+      kHalfNorm, kHalfNorm, "processor.image_mean", nullptr, "processor.image_std", nullptr,
+      "the container's Muse Glimmer processor configuration is inconsistent" },
+    { Family::Inkling2, "vision_config.model_type", "inkling2_vision",
+      "vision_config.native_patch_size", nullptr, 0,
+      "vision_config.adapter_merge_size", nullptr, 0,
+      nullptr, nullptr, 1,
+      nullptr, nullptr, nullptr, nullptr,
+      nullptr, nullptr, "processor.image_processor.image_mean", nullptr,
+      "processor.image_processor.image_std", nullptr,
+      "the container's Inkling 2 processor configuration is inconsistent" },
+    { Family::Gemma4, "vision_config.model_type", "gemma4_vision",
+      "vision_config.patch_size", nullptr, 0,
+      "vision_config.pooling_kernel_size", nullptr, 0,
+      nullptr, nullptr, 1,
+      "image_token_id", "video_token_id", "boi_token_id", "eoi_token_id",
+      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+      "the container's processor configuration is inconsistent" },
+    { Family::QwenVL, nullptr, nullptr,
+      "vision_config.patch_size", nullptr, 0,
+      "vision_config.spatial_merge_size", nullptr, 0,
+      "vision_config.temporal_patch_size", nullptr, 0,
+      "image_token_id", "video_token_id", "vision_start_token_id", "vision_end_token_id",
+      nullptr, nullptr, "preprocessor.image_mean", nullptr, "preprocessor.image_std", nullptr,
+      "the container's preprocessor configuration is inconsistent" },
+};
 
 int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
-    /* DeepSeek-V4.1's own tower (vision_config.model_type deepseek_v41_vision): 14-pixel patches,
-     * a 3x3 aligner (downsample_ratio 3), pad to a multiple of 14 on grey 127, ((u / 255) - 0.5) /
-     * 0.5 in bf16, patches (channel, y, x) raster order. The prompt holds ONE placeholder id
-     * (image_token_id, 129264) expanded into the span; the span's rows are the aligner's rows plus
-     * learned image_start / image_end / image_newline vectors (types 0..3). max_image_tokens caps
-     * a span's LLM rows, so the preprocessor shrinks a picture until its aligner grid fits:
-     * n_llm_h * (n_llm_w + 1) + 2. */
-    if (!std::strcmp(rad_meta_gets(&m, "vision_config.model_type", ""), "deepseek_v41_vision")) {
-        family = Family::DeepSeek41;
-        patch = (int32_t)rad_meta_geti(&m, "vision_config.patch_size", 14);
-        merge = (int32_t)rad_meta_geti(&m, "vision_config.downsample_ratio", 3);
-        temporal = 1;
-        tok_image = (int32_t)rad_meta_geti(&m, "image_token_id", -1);
-        max_image_tokens = (int32_t)rad_meta_geti(&m, "vision_config.max_image_tokens", 1024);
-        image_token = rad_meta_gets(&m, "processor.image_token", "<image>");
-        mean[0] = mean[1] = mean[2] = 0.5f;
-        stdv[0] = stdv[1] = stdv[2] = 0.5f;
-        image_min_pixels = (int64_t)rad_meta_geti(&m, "vision_config.min_pixels", 295936);
-        /* The aligner's cap: max_image_tokens rows of 14*downsample pixels a side is the largest
-         * grid a span may hold. The build shrinks a picture to it (image_processor.py 46-66). */
-        const int64_t cap = (int64_t)max_image_tokens * merge * merge * patch * patch;
-        image_max_pixels = video_max_pixels = cap;
-        video_min_pixels = image_min_pixels;
-        return check(why);
-    }
-    if (!std::strcmp(rad_meta_gets(&m, "model_type", ""), "mistral3") &&
+    auto fail = [&](int rc, const std::string& msg) {
+        if (why) *why = msg;
+        return rc;
+    };
+    auto finish = [&](const char* label, std::string bad = {}) -> int {
+        if (bad.empty() && check(&bad) < 0 && label)
+            bad = std::string(label) + ": " + bad;
+        return bad.empty() ? RAD_OK : fail(RAD_E_INVAL, bad);
+    };
+    auto set_bands = [&](int64_t imin, int64_t imax, int64_t vmin, int64_t vmax) {
+        image_min_pixels = imin; image_max_pixels = imax;
+        video_min_pixels = vmin; video_max_pixels = vmax;
+    };
+
+    const char* vmt = rad_meta_gets(&m, "vision_config.model_type", "");
+    const char* mt  = rad_meta_gets(&m, "model_type", "");
+
+    /* Pixtral (Mistral3 / Ministral3) has a compound match predicate. */
+    if (!std::strcmp(mt, "mistral3") &&
         !std::strcmp(rad_meta_gets(&m, "text_config.model_type", ""), "ministral3") &&
-        !std::strcmp(rad_meta_gets(&m, "vision_config.model_type", ""), "pixtral") &&
+        !std::strcmp(vmt, "pixtral") &&
         !meta_bool(m, "is_causal", true) && !meta_bool(m, "text_config.is_causal", true)) {
         family = Family::Pixtral;
         patch = (int32_t)rad_meta_geti(&m, "vision_config.patch_size", 0);
         merge = (int32_t)rad_meta_geti(&m, "spatial_merge_size", 0);
         temporal = 1;
-        if (patch != 14 || merge != 2) {
-            if (why) *why = "Nemotron 3.5's Pixtral processor requires patch 14 and merge 2";
-            return RAD_E_UNSUPPORTED;
-        }
+        if (patch != 14 || merge != 2)
+            return fail(RAD_E_UNSUPPORTED,
+                        "Nemotron 3.5's Pixtral processor requires patch 14 and merge 2");
         pixtral_longest_edge =
             (int32_t)rad_meta_geti(&m, "processor.image_processor.size.longest_edge", 1120);
         tok_image = (int32_t)rad_meta_geti(&m, "image_token_index", -1);
-        image_token = rad_meta_gets(&m, "processor.image_token", "[IMG]");
+        image_token       = rad_meta_gets(&m, "processor.image_token", "[IMG]");
         image_break_token = rad_meta_gets(&m, "processor.image_break_token", "[IMG_BREAK]");
-        image_end_token = rad_meta_gets(&m, "processor.image_end_token", "[IMG_END]");
-        const char* root = "processor.image_processor.";
+        image_end_token   = rad_meta_gets(&m, "processor.image_end_token", "[IMG_END]");
         for (const char* flag : {"do_resize", "do_convert_rgb", "do_rescale", "do_normalize"}) {
-            if (!meta_bool(m, (std::string(root) + flag).c_str(), true)) {
-                if (why)
-                    *why = "Pixtral requires resize, RGB conversion, rescaling and normalization";
-                return RAD_E_UNSUPPORTED;
-            }
+            if (!meta_bool(m, (std::string("processor.image_processor.") + flag).c_str(), true))
+                return fail(RAD_E_UNSUPPORTED,
+                            "Pixtral requires resize, RGB conversion, rescaling and normalization");
         }
         if (rad_meta_geti(&m, "processor.image_processor.resample", 3) != 3 ||
-            rad_meta_getf(&m, "processor.image_processor.rescale_factor", 1.0 / 255) != 1.0 / 255) {
-            if (why) *why = "Pixtral supports bicubic RGB rescaling by 1/255";
-            return RAD_E_UNSUPPORTED;
-        }
-        const float clip_mean[] = {.48145466f, .4578275f, .40821073f};
-        const float clip_std[] = {.26862954f, .26130258f, .27577711f};
-        std::copy(clip_mean, clip_mean + 3, mean);
-        std::copy(clip_std, clip_std + 3, stdv);
-        read_triple(m, "processor.image_processor.image_mean", mean);
-        read_triple(m, "processor.image_processor.image_std", stdv);
-        image_min_pixels = video_min_pixels = (int64_t)factor() * factor();
-        image_max_pixels = video_max_pixels = (int64_t)pixtral_longest_edge * pixtral_longest_edge;
+            rad_meta_getf(&m, "processor.image_processor.rescale_factor", 1.0 / 255) != 1.0 / 255)
+            return fail(RAD_E_UNSUPPORTED, "Pixtral supports bicubic RGB rescaling by 1/255");
+        read_triple_any(m, { "processor.image_processor.image_mean" }, mean, kClipMean);
+        read_triple_any(m, { "processor.image_processor.image_std" }, stdv, kClipStd);
+        const int64_t f2 = (int64_t)factor() * factor();
+        const int64_t cap = (int64_t)pixtral_longest_edge * pixtral_longest_edge;
+        set_bands(f2, cap, f2, cap);
         return check(why);
     }
-    /* Unlimited-OCR: one processor class, two modes, both stated in preprocessor_config.json and
-     * processor_config.json (`processor.*`). Every key has the reference's default, so a container
-     * converted before the tower landed still states a processor. */
-    if (!std::strcmp(rad_meta_gets(&m, "model_type", ""), "unlimited_ocr")) {
-        family = Family::UnlimitedOcr;
-        patch      = (int32_t)rad_meta_geti(&m, "processor.patch_size",
-                                            rad_meta_geti(&m, "vision_config.patch_size", 16));
-        downsample = (int32_t)rad_meta_geti(&m, "processor.downsample_ratio", 4);
-        merge      = downsample;
-        temporal   = 1;
+
+    const bool unified = !std::strcmp(vmt, "gemma4_unified_vision");
+    const VisionFamilySpec* spec = &kVisionSpecs[sizeof(kVisionSpecs) / sizeof(kVisionSpecs[0]) - 1];
+    for (const VisionFamilySpec& s : kVisionSpecs) {
+        if (!s.match_key) break;
+        const char* cur = !std::strcmp(s.match_key, "model_type") ? mt : vmt;
+        if (!std::strcmp(cur, s.match_val) || (s.family == Family::Gemma4 && unified)) {
+            spec = &s;
+            break;
+        }
+    }
+
+    family   = spec->family;
+    patch    = (int32_t)meta_geti_any(m, { spec->patch_k1, spec->patch_k2 }, spec->patch_dflt);
+    merge    = (int32_t)meta_geti_any(m, { spec->merge_k1, spec->merge_k2 }, spec->merge_dflt);
+    temporal = (int32_t)meta_geti_any(m, { spec->temp_k1,  spec->temp_k2  }, spec->temp_dflt);
+    if (spec->tok_img_key)   tok_image = (int32_t)rad_meta_geti(&m, spec->tok_img_key, -1);
+    if (spec->tok_vid_key)   tok_video = (int32_t)rad_meta_geti(&m, spec->tok_vid_key, -1);
+    if (spec->tok_start_key) tok_start = (int32_t)rad_meta_geti(&m, spec->tok_start_key, -1);
+    if (spec->tok_end_key)   tok_end   = (int32_t)rad_meta_geti(&m, spec->tok_end_key, -1);
+    read_triple_any(m, { spec->mean_k1, spec->mean_k2 }, mean, spec->dflt_mean);
+    read_triple_any(m, { spec->std_k1,  spec->std_k2  }, stdv, spec->dflt_std);
+
+    switch (family) {
+    case Family::DeepSeek41: {
+        max_image_tokens = (int32_t)rad_meta_geti(&m, "vision_config.max_image_tokens", 1024);
+        image_token = rad_meta_gets(&m, "processor.image_token", "<image>");
+        const int64_t imin = (int64_t)rad_meta_geti(&m, "vision_config.min_pixels", 295936);
+        const int64_t cap  = (int64_t)max_image_tokens * merge * merge * patch * patch;
+        set_bands(imin, cap, imin, cap);
+        return check(why);
+    }
+    case Family::UnlimitedOcr: {
+        downsample = merge;
         base_size  = (int32_t)rad_meta_geti(&m, "preprocessor.size.height", 1024);
         tile       = (int32_t)rad_meta_geti(&m, "preprocessor.tile_size", 640);
-        /* The base mode's whole view: what the reference states for its input, and what the
-         * preprocessor's `size` is. Multi-page inference may ask for the tile instead. */
         image_size = (int32_t)rad_meta_geti(&m, "preprocessor.size.width", base_size);
         crop_mode  = meta_bool(m, "preprocessor.crop_to_patches", true);
         if (const char* t = rad_meta_gets(&m, "processor.image_token", nullptr); t && *t)
             image_token = t;
-        min_tiles  = (int32_t)rad_meta_geti(&m, "preprocessor.min_patches", 2);
-        max_tiles  = (int32_t)rad_meta_geti(&m, "preprocessor.max_patches", 32);
-        tok_image  = (int32_t)rad_meta_geti(&m, "image_token_id", -1);
-        if (!read_triple(m, "preprocessor.image_mean", mean)) mean[0] = mean[1] = mean[2] = 0.5f;
-        if (!read_triple(m, "preprocessor.image_std", stdv)) stdv[0] = stdv[1] = stdv[2] = 0.5f;
-        /* 3 is PIL's bicubic, the only filter this processor stages. */
+        min_tiles = (int32_t)rad_meta_geti(&m, "preprocessor.min_patches", 2);
+        max_tiles = (int32_t)rad_meta_geti(&m, "preprocessor.max_patches", 32);
         const int64_t resample = rad_meta_geti(&m, "preprocessor.resample", 3);
-        if (resample != 3) {
-            if (why) *why = "the container resamples pictures with filter " +
-                            std::to_string(resample) + "; this processor stages PIL's bicubic (3)";
-            return RAD_E_UNSUPPORTED;
-        }
-        /* No video; the bands only have to be consistent for check(). */
+        if (resample != 3)
+            return fail(RAD_E_UNSUPPORTED,
+                        "the container resamples pictures with filter " + std::to_string(resample) +
+                        "; this processor stages PIL's bicubic (3)");
         const int64_t f2 = (int64_t)factor() * factor();
-        image_min_pixels = video_min_pixels = f2;
-        image_max_pixels = video_max_pixels = (int64_t)base_size * base_size;
-        min_frames       = 1;
-        std::string bad;
-        if (check(&bad) < 0) {
-            if (why) *why = "the container's Unlimited-OCR processor configuration is "
-                            "inconsistent: " + bad;
-            return RAD_E_INVAL;
-        }
-        return RAD_OK;
+        set_bands(f2, (int64_t)base_size * base_size, f2, (int64_t)base_size * base_size);
+        min_frames = 1;
+        return finish(spec->check_label);
     }
-    /* LFM2-VL states its processor twice, in config.json and in processor_config.json's
-     * image_processor; the latter is what the reference processor reads, so it goes first. */
-    if (!std::strcmp(rad_meta_gets(&m, "model_type", ""), "lfm2_vl")) {
-        family = Family::Lfm2;
+    case Family::Lfm2: {
         auto key = [](const char* k) { return std::string("processor.image_processor.") + k; };
         auto geti = [&](const char* k, int64_t dflt) {
             return rad_meta_geti(&m, key(k).c_str(), rad_meta_geti(&m, k, dflt));
@@ -176,27 +277,18 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
         auto getb = [&](const char* k, bool dflt) {
             return meta_bool(m, key(k).c_str(), meta_bool(m, k, dflt));
         };
-        patch    = (int32_t)geti("encoder_patch_size", rad_meta_geti(&m, "vision_config.patch_size", 0));
-        merge    = (int32_t)geti("downsample_factor", 0);
-        temporal = 1;
-        tok_image = (int32_t)rad_meta_geti(&m, "image_token_id", -1);
-        if (patch <= 0 || merge <= 0 || tok_image < 0) {
-            if (why) *why = "the container states no LFM2-VL processor geometry (encoder_patch_size, "
-                            "downsample_factor, image_token_id)";
-            return RAD_E_NOTFOUND;
-        }
+        if (patch <= 0) patch = (int32_t)rad_meta_geti(&m, "vision_config.patch_size", 0);
+        if (patch <= 0 || merge <= 0 || tok_image < 0)
+            return fail(RAD_E_NOTFOUND, "the container states no LFM2-VL processor geometry "
+                        "(encoder_patch_size, downsample_factor, image_token_id)");
         const int64_t f2 = (int64_t)factor() * factor();
-        image_min_pixels = geti("min_image_tokens", 64) * f2;
-        image_max_pixels = geti("max_image_tokens", 256) * f2;
-        video_min_pixels = image_min_pixels;           /* no video; consistent for check() */
-        video_max_pixels = image_max_pixels;
-        /* The markers around a picture and before each tile are what the model was trained on;
-         * a checkpoint that turns them off spells its pictures differently, which is not served. */
-        if (!meta_bool(m, "use_image_special_tokens", true)) {
-            if (why) *why = "use_image_special_tokens is off; this processor writes LFM2-VL's "
-                            "picture markers and serves only the checkpoints that read them";
-            return RAD_E_UNSUPPORTED;
-        }
+        const int64_t imin = geti("min_image_tokens", 64) * f2;
+        const int64_t imax = geti("max_image_tokens", 256) * f2;
+        set_bands(imin, imax, imin, imax);
+        if (!meta_bool(m, "use_image_special_tokens", true))
+            return fail(RAD_E_UNSUPPORTED, "use_image_special_tokens is off; this processor "
+                        "writes LFM2-VL's picture markers and serves only the checkpoints that "
+                        "read them");
         const bool split = getb("do_image_splitting", true);
         min_tiles = split ? (int32_t)geti("min_tiles", 2) : 1;
         max_tiles = split ? (int32_t)geti("max_tiles", 10) : 1;
@@ -205,102 +297,46 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
         max_pixels_tolerance = rad_meta_getf(&m, key("max_pixels_tolerance").c_str(),
                                              rad_meta_getf(&m, "max_pixels_tolerance", 2.0));
         max_segment_patches = geti("max_num_patches", 1024);
-        if (!read_triple(m, key("image_mean").c_str(), mean)) read_triple(m, "preprocessor.image_mean", mean);
-        if (!read_triple(m, key("image_std").c_str(), stdv)) read_triple(m, "preprocessor.image_std", stdv);
-        std::string bad;
-        if (check(&bad) < 0) {
-            if (why) *why = "the container's LFM2-VL processor configuration is inconsistent: " + bad;
-            return RAD_E_INVAL;
-        }
-        return RAD_OK;
+        return finish(spec->check_label);
     }
-    const char* mt = rad_meta_gets(&m, "vision_config.model_type", "");
-    /* GLM-5.3 states its processor only in processor_config.json's image_processor, with a token
-     * budget and no pixel band; the tower's geometry is the fallback, as the processor class
-     * defaults to it. */
-    if (mt && !std::strcmp(mt, "glm5_next_vision")) {
-        family = Family::Glm5Next;
-        auto geti = [&](const char* k, const char* tower, int64_t dflt) {
-            const std::string key = std::string("processor.image_processor.") + k;
-            return rad_meta_geti(&m, key.c_str(), rad_meta_geti(&m, tower, dflt));
-        };
-        patch    = (int32_t)geti("patch_size", "vision_config.patch_size", 0);
-        temporal = (int32_t)geti("temporal_patch_size", "vision_config.temporal_patch_size", 0);
-        merge    = (int32_t)geti("merge_size", "vision_config.spatial_merge_size", 0);
-        if (patch <= 0 || temporal <= 0 || merge <= 0) {
-            if (why) *why = "the container states no vision tower geometry (vision_config."
-                            "patch_size, temporal_patch_size, spatial_merge_size)";
-            return RAD_E_NOTFOUND;
-        }
-        /* The expand factor multiplies the canvas's alignment without changing the patches; the
-         * checkpoints ship 1, and another one is a canvas this processor does not make. */
+    case Family::Glm5Next: {
+        if (patch <= 0 || temporal <= 0 || merge <= 0)
+            return fail(RAD_E_NOTFOUND, "the container states no vision tower geometry "
+                        "(vision_config.patch_size, temporal_patch_size, spatial_merge_size)");
         const int64_t expand =
             rad_meta_geti(&m, "processor.image_processor.patch_expand_factor", 1);
-        if (expand != 1) {
-            if (why) *why = "processor.image_processor.patch_expand_factor is " +
-                            std::to_string(expand) + "; this processor serves 1";
-            return RAD_E_UNSUPPORTED;
-        }
-        tok_image = (int32_t)rad_meta_geti(&m, "image_token_id", -1);
-        tok_video = (int32_t)rad_meta_geti(&m, "video_token_id", -1);
-        tok_start = (int32_t)rad_meta_geti(&m, "image_start_token_id", -1);
-        tok_end   = (int32_t)rad_meta_geti(&m, "image_end_token_id", -1);
-        if (tok_image < 0 || tok_start < 0 || tok_end < 0) {
-            if (why) *why = "the container states no media token ids (image_token_id, "
-                            "image_start_token_id, image_end_token_id)";
-            return RAD_E_NOTFOUND;
-        }
-        min_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.min_image_tokens",
-                                                  16);
-        max_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.max_image_tokens",
-                                                  8000);
-        /* OpenAI CLIP's, the processor class's default. */
-        const float clip_mean[3] = { 0.48145466f, 0.4578275f, 0.40821073f };
-        const float clip_std[3]  = { 0.26862954f, 0.26130258f, 0.27577711f };
-        std::copy(clip_mean, clip_mean + 3, mean);
-        std::copy(clip_std, clip_std + 3, stdv);
-        read_triple(m, "processor.image_processor.image_mean", mean);
-        read_triple(m, "processor.image_processor.image_std", stdv);
-        /* The pixel bands are QwenVL's; here they only have to be consistent for check(). */
+        if (expand != 1)
+            return fail(RAD_E_UNSUPPORTED, "processor.image_processor.patch_expand_factor is " +
+                        std::to_string(expand) + "; this processor serves 1");
+        if (tok_image < 0 || tok_start < 0 || tok_end < 0)
+            return fail(RAD_E_NOTFOUND, "the container states no media token ids "
+                        "(image_token_id, image_start_token_id, image_end_token_id)");
+        min_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.min_image_tokens", 16);
+        max_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.max_image_tokens", 8000);
         const int64_t f2 = (int64_t)factor() * factor();
-        image_min_pixels = video_min_pixels = std::max<int64_t>(1, min_image_tokens) * f2;
-        image_max_pixels = video_max_pixels =
-            std::max<int64_t>(image_min_pixels, (int64_t)max_image_tokens * f2);
-        std::string bad;
-        if (check(&bad) < 0) {
-            if (why)
-                *why = "the container's GLM-5.3 processor configuration is inconsistent: " + bad;
-            return RAD_E_INVAL;
-        }
-        return RAD_OK;
+        const int64_t imin = std::max<int64_t>(1, min_image_tokens) * f2;
+        const int64_t imax = std::max<int64_t>(imin, (int64_t)max_image_tokens * f2);
+        set_bands(imin, imax, imin, imax);
+        return finish(spec->check_label);
     }
-    /* NVIDIA's Nemotron-H Omni states its tile budget in the processor configs (preprocessor and
-     * processor_config's image_processor carry the same keys) and its token ids in config.json,
-     * except <img> and </img>, which the vocabulary names (Processor::init). */
-    if (mt && !std::strcmp(mt, "radio")) {
-        family = Family::Radio;
+    case Family::Radio: {
         auto geti = [&](const char* k, int64_t dflt) {
-            const std::string a = std::string("processor.image_processor.") + k;
-            const std::string b = std::string("preprocessor.") + k;
-            return rad_meta_geti(&m, a.c_str(), rad_meta_geti(&m, b.c_str(), dflt));
+            return meta_geti_any(m, { (std::string("processor.image_processor.") + k).c_str(),
+                                      (std::string("preprocessor.") + k).c_str() }, dflt);
         };
-        patch = (int32_t)geti("patch_size", rad_meta_geti(&m, "vision_config.patch_size", 0));
+        if (patch <= 0) patch = (int32_t)rad_meta_geti(&m, "vision_config.patch_size", 0);
         const double ratio = rad_meta_getf(&m, "downsample_ratio", 0.0);
         merge = ratio > 0.0 ? (int32_t)std::lround(1.0 / ratio) : 0;
-        temporal = 1;
-        radio_tubelet = (int32_t)rad_meta_geti(
-            &m, "processor.video_temporal_patch_dim",
-            rad_meta_geti(&m, "video_temporal_patch_size",
-                          rad_meta_geti(&m, "vision_config.video_temporal_patch_size", 0)));
+        radio_tubelet = (int32_t)meta_geti_any(m, {
+            "processor.video_temporal_patch_dim", "video_temporal_patch_size",
+            "vision_config.video_temporal_patch_size" }, 0);
         radio_prefix = (int32_t)(rad_meta_geti(&m, "vision_config.num_cls_tokens", 0) +
                                  rad_meta_geti(&m, "vision_config.num_registers", 0));
-        tok_image = (int32_t)rad_meta_geti(&m, "img_context_token_id", -1);
-        if (patch <= 0 || merge <= 0 || radio_tubelet <= 0 || radio_prefix <= 0 || tok_image < 0) {
-            if (why) *why = "the container states no Nemotron-H Omni processor geometry "
-                            "(vision_config.patch_size, downsample_ratio, video_temporal_patch_size, "
-                            "num_cls_tokens + num_registers, img_context_token_id)";
-            return RAD_E_NOTFOUND;
-        }
+        if (patch <= 0 || merge <= 0 || radio_tubelet <= 0 || radio_prefix <= 0 || tok_image < 0)
+            return fail(RAD_E_NOTFOUND, "the container states no Nemotron-H Omni processor "
+                        "geometry (vision_config.patch_size, downsample_ratio, "
+                        "video_temporal_patch_size, num_cls_tokens + num_registers, "
+                        "img_context_token_id)");
         radio_min_patches   = (int32_t)geti("min_num_patches", 1024);
         radio_max_patches   = (int32_t)geti("max_num_patches", 13312);
         radio_max_len       = (int32_t)geti("max_model_len", 16384);
@@ -311,204 +347,95 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
         if (!read_triple(m, "processor.image_processor.norm_std", stdv) &&
             !read_triple(m, "preprocessor.norm_std", stdv))
             read_triple(m, "norm_std", stdv);
-        /* The model card's serving default: 2 frames a second, at most 128 (64 tubelets). */
-        fps        = 2.0;
-        min_frames = radio_tubelet;
-        max_frames = 128;
-        max_frame_rows = 0;
-        /* The pixel bands only have to be consistent for check(); the tile rule sizes by patches. */
+        fps = 2.0; min_frames = radio_tubelet; max_frames = 128; max_frame_rows = 0;
         const int64_t p2 = (int64_t)patch * patch;
-        image_min_pixels = (int64_t)radio_min_patches * p2;
-        image_max_pixels = std::max<int64_t>(image_min_pixels, (int64_t)radio_max_patches * p2);
-        video_min_pixels = video_max_pixels = (int64_t)radio_video_patches * p2;
-        std::string bad;
-        if (radio_min_patches <= 0 || radio_video_patches <= 0 || radio_max_len <= 0)
-            bad = "min_num_patches, video_target_num_patches and max_model_len must be positive";
-        if (bad.empty() && check(&bad) < 0) bad = "the container's Nemotron-H Omni processor "
-                                                  "configuration is inconsistent: " + bad;
-        if (!bad.empty()) {
-            if (why) *why = bad;
-            return RAD_E_INVAL;
-        }
-        return RAD_OK;
+        const int64_t imin = (int64_t)radio_min_patches * p2;
+        set_bands(imin, std::max<int64_t>(imin, (int64_t)radio_max_patches * p2),
+                  (int64_t)radio_video_patches * p2, (int64_t)radio_video_patches * p2);
+        return finish(spec->check_label,
+                      (radio_min_patches <= 0 || radio_video_patches <= 0 || radio_max_len <= 0)
+                      ? "min_num_patches, video_target_num_patches and max_model_len must be positive"
+                      : "");
     }
-    /* Meta's Muse Glimmer 30B: the vision tower states the patch geometry and the processor
-     * configs the token caps; the markers are numbered by config.json where they are numbered at
-     * all, and the vocabulary spells the rest (resolved at Processor::init). */
-    if (mt && !std::strcmp(mt, "muse_glimmer_vision")) {
-        family = Family::MuseGlimmer;
-        patch    = (int32_t)rad_meta_geti(&m, "vision_config.patch_size", 0);
-        temporal = (int32_t)rad_meta_geti(&m, "vision_config.patch_temporal",
-                                          rad_meta_geti(&m, "vision_config.temporal_patch_size", 0));
-        merge    = (int32_t)rad_meta_geti(&m, "vision_config.merge_size",
-                                          rad_meta_geti(&m, "vision_config.spatial_merge_size", 0));
-        if (patch <= 0 || temporal <= 0 || merge <= 0) {
-            if (why) *why = "the container states no vision tower geometry (vision_config."
-                            "patch_size, patch_temporal, merge_size)";
-            return RAD_E_NOTFOUND;
-        }
-        tok_image = (int32_t)rad_meta_geti(&m, "image_token_id", -1);
-        tok_video = (int32_t)rad_meta_geti(&m, "video_token_id", -1);
-        if (tok_image < 0 || tok_video < 0) {
-            if (why) *why = "the container states no media token ids (image_token_id, "
-                            "video_token_id)";
-            return RAD_E_NOTFOUND;
-        }
-        /* The markers: a container that numbers them wins; the rest the vocabulary resolves. */
-        tok_start        = (int32_t)rad_meta_geti(&m, "image_start_token_id", -1);
-        tok_end          = (int32_t)rad_meta_geti(&m, "image_end_token_id", -1);
-        tok_video_start  = (int32_t)rad_meta_geti(&m, "video_start_token_id", -1);
-        tok_video_end    = (int32_t)rad_meta_geti(&m, "video_end_token_id", -1);
-        tok_video_sep    = (int32_t)rad_meta_geti(&m, "video_frame_separator_token_id", -1);
-        /* The token caps, in merged tokens: one per picture and one per video frame. */
-        max_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.max_image_tokens",
-                                                  4096);
-        max_frame_rows   = (int32_t)rad_meta_geti(&m, "processor.video_processor.max_video_frame_tokens",
-                                                  144);
+    case Family::MuseGlimmer: {
+        if (patch <= 0 || temporal <= 0 || merge <= 0)
+            return fail(RAD_E_NOTFOUND, "the container states no vision tower geometry "
+                        "(vision_config.patch_size, patch_temporal, merge_size)");
+        if (tok_image < 0 || tok_video < 0)
+            return fail(RAD_E_NOTFOUND, "the container states no media token ids "
+                        "(image_token_id, video_token_id)");
+        tok_video_start = (int32_t)rad_meta_geti(&m, "video_start_token_id", -1);
+        tok_video_end   = (int32_t)rad_meta_geti(&m, "video_end_token_id", -1);
+        tok_video_sep   = (int32_t)rad_meta_geti(&m, "video_frame_separator_token_id", -1);
+        max_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.max_image_tokens", 4096);
+        max_frame_rows   = (int32_t)rad_meta_geti(&m, "processor.video_processor.max_video_frame_tokens", 144);
         max_frames       = (int32_t)rad_meta_geti(&m, "processor.video_processor.num_frames", 96);
         fps              = rad_meta_getf(&m, "processor.video_processor.fps", 2.0);
         min_frames       = temporal;
-        /* The shipped checkpoints (mean and deviation 0.5) over the reference class's
-         * IMAGENET_STANDARD defaults: the config wins, as it does for every family. */
-        if (!read_triple(m, "processor.image_mean", mean)) std::copy(std::begin(kMuseDefaultMean),
-                                                                     std::end(kMuseDefaultMean), mean);
-        if (!read_triple(m, "processor.image_std", stdv)) std::copy(std::begin(kMuseDefaultStd),
-                                                                    std::end(kMuseDefaultStd), stdv);
-        /* The pixel bands only have to be consistent for check(); the caps size by tokens. */
         const int64_t f2 = (int64_t)factor() * factor();
-        image_min_pixels = video_min_pixels = f2;
-        image_max_pixels = std::max<int64_t>(f2, (int64_t)std::max(1, max_image_tokens) * f2);
-        video_max_pixels = std::max<int64_t>(f2, (int64_t)std::max(1, max_frame_rows) * f2);
-        std::string bad;
-        if (max_image_tokens < 1 || max_frame_rows < 1)
-            bad = "max_image_tokens and max_video_frame_tokens must be positive";
-        if (bad.empty() && check(&bad) < 0) bad = "the container's Muse Glimmer processor "
-                                                  "configuration is inconsistent: " + bad;
-        if (!bad.empty()) {
-            if (why) *why = bad;
-            return RAD_E_INVAL;
-        }
-        return RAD_OK;
+        set_bands(f2, std::max<int64_t>(f2, (int64_t)std::max(1, max_image_tokens) * f2),
+                  f2, std::max<int64_t>(f2, (int64_t)std::max(1, max_frame_rows) * f2));
+        return finish(spec->check_label,
+                      (max_image_tokens < 1 || max_frame_rows < 1)
+                      ? "max_image_tokens and max_video_frame_tokens must be positive" : "");
     }
-    /* Thinking Machines' Inkling 2: the tower states its patch and merge; the processor config
-     * names the placeholder (image_token) and the vocabulary spells it and <|content_image|>
-     * (resolved at Processor::init). The reference processor has no token cap; llama.cpp's mtmd
-     * bounds a picture at 4096 cells, which is kept as the deployment's ceiling. */
-    if (mt && !std::strcmp(mt, "inkling2_vision")) {
-        family   = Family::Inkling2;
-        patch    = (int32_t)rad_meta_geti(&m, "vision_config.native_patch_size", 0);
-        merge    = (int32_t)rad_meta_geti(&m, "vision_config.adapter_merge_size", 0);
-        temporal = 1;
-        if (patch <= 0 || merge <= 0) {
-            if (why) *why = "the container states no Inkling 2 tower geometry (vision_config."
-                            "native_patch_size, adapter_merge_size)";
-            return RAD_E_NOTFOUND;
-        }
+    case Family::Inkling2: {
+        if (patch <= 0 || merge <= 0)
+            return fail(RAD_E_NOTFOUND, "the container states no Inkling 2 tower geometry "
+                        "(vision_config.native_patch_size, adapter_merge_size)");
         image_token = rad_meta_gets(&m, "processor.image_token", "<|unused_200054|>");
-        max_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.max_image_tokens",
-                                                  4096);
-        read_triple(m, "processor.image_processor.image_mean", mean);
-        read_triple(m, "processor.image_processor.image_std", stdv);
+        max_image_tokens = (int32_t)rad_meta_geti(&m, "processor.image_processor.max_image_tokens", 4096);
         const int64_t f2 = (int64_t)factor() * factor();
-        image_min_pixels = video_min_pixels = f2;
-        image_max_pixels = video_max_pixels = std::max<int64_t>(f2, (int64_t)max_image_tokens * f2);
-        std::string bad;
-        if (max_image_tokens < 1) bad = "max_image_tokens must be positive";
-        if (bad.empty() && check(&bad) < 0) bad = "the container's Inkling 2 processor "
-                                                  "configuration is inconsistent: " + bad;
-        if (!bad.empty()) {
-            if (why) *why = bad;
-            return RAD_E_INVAL;
-        }
-        return RAD_OK;
+        const int64_t imax = std::max<int64_t>(f2, (int64_t)max_image_tokens * f2);
+        set_bands(f2, imax, f2, imax);
+        return finish(spec->check_label,
+                      max_image_tokens < 1 ? "max_image_tokens must be positive" : "");
     }
-    /* Gemma 4 12B ("unified") has no tower: its embedder takes a whole 48 x 48 pooling window as
-     * one patch, so a patch is a row (merge 1), and its values are u / 255. The sizes are the
-     * same: a window is 48 pixels a side either way. */
-    const bool unified = mt && !std::strcmp(mt, "gemma4_unified_vision");
-    if (mt && (!std::strcmp(mt, "gemma4_vision") || unified)) {
-        family   = Family::Gemma4;
+    case Family::Gemma4: {
         unit_pixels = unified;
-        patch    = (int32_t)rad_meta_geti(&m, unified ? "vision_config.model_patch_size"
-                                                      : "vision_config.patch_size", 0);
-        merge    = unified ? 1 : (int32_t)rad_meta_geti(&m, "vision_config.pooling_kernel_size", 0);
-        temporal = 1;
-        if (patch <= 0 || merge <= 0) {
-            if (why) *why = "the container states no vision tower geometry (vision_config."
-                            "patch_size, pooling_kernel_size)";
-            return RAD_E_NOTFOUND;
+        if (unified) {
+            patch = (int32_t)rad_meta_geti(&m, "vision_config.model_patch_size", 0);
+            merge = 1;
         }
-        tok_image = (int32_t)rad_meta_geti(&m, "image_token_id", -1);
-        tok_video = (int32_t)rad_meta_geti(&m, "video_token_id", -1);
-        tok_start = (int32_t)rad_meta_geti(&m, "boi_token_id", -1);
-        tok_end   = (int32_t)rad_meta_geti(&m, "eoi_token_id", -1);
-        if (tok_image < 0 || tok_video < 0 || tok_start < 0 || tok_end < 0) {
-            if (why) *why = "the container states no media token ids (image_token_id, "
-                            "video_token_id, boi_token_id, eoi_token_id)";
-            return RAD_E_NOTFOUND;
-        }
-        /* The budgets from the processor config, the model's stated default when it is absent. */
-        image_soft_tokens = (int32_t)rad_meta_geti(
-            &m, "processor.image_processor.max_soft_tokens",
-            rad_meta_geti(&m, "vision_soft_tokens_per_image",
-                          rad_meta_geti(&m, "vision_config.default_output_length",
-                                        rad_meta_geti(&m, "vision_config.num_soft_tokens", 280))));
-        video_soft_tokens = (int32_t)rad_meta_geti(&m, "processor.video_processor.max_soft_tokens",
-                                                   70);
-        fps        = rad_meta_getf(&m, "processor.video_processor.fps", 1.0);
+        if (patch <= 0 || merge <= 0)
+            return fail(RAD_E_NOTFOUND, "the container states no vision tower geometry "
+                        "(vision_config.patch_size, pooling_kernel_size)");
+        if (tok_image < 0 || tok_video < 0 || tok_start < 0 || tok_end < 0)
+            return fail(RAD_E_NOTFOUND, "the container states no media token ids "
+                        "(image_token_id, video_token_id, boi_token_id, eoi_token_id)");
+        image_soft_tokens = (int32_t)meta_geti_any(m, {
+            "processor.image_processor.max_soft_tokens", "vision_soft_tokens_per_image",
+            "vision_config.default_output_length", "vision_config.num_soft_tokens" }, 280);
+        video_soft_tokens = (int32_t)rad_meta_geti(&m, "processor.video_processor.max_soft_tokens", 70);
+        fps = rad_meta_getf(&m, "processor.video_processor.fps", 1.0);
         min_frames = 1;
         max_frames = (int32_t)rad_meta_geti(&m, "processor.video_processor.max_frames", 32);
         max_frame_rows = 0;
-        /* The pixel bands are QwenVL's; here they only have to be consistent for check(). */
         const int64_t f2 = (int64_t)factor() * factor();
-        image_min_pixels = video_min_pixels = f2;
-        image_max_pixels = (int64_t)image_soft_tokens * f2;
-        video_max_pixels = (int64_t)video_soft_tokens * f2 * max_frames;
-        std::string bad;
-        if (check(&bad) < 0) {
-            if (why) *why = "the container's processor configuration is inconsistent: " + bad;
-            return RAD_E_INVAL;
-        }
-        return RAD_OK;
+        set_bands(f2, (int64_t)image_soft_tokens * f2,
+                  f2, (int64_t)video_soft_tokens * f2 * max_frames);
+        return finish(spec->check_label);
     }
-
-    patch    = (int32_t)rad_meta_geti(&m, "vision_config.patch_size", 0);
-    temporal = (int32_t)rad_meta_geti(&m, "vision_config.temporal_patch_size", 0);
-    merge    = (int32_t)rad_meta_geti(&m, "vision_config.spatial_merge_size", 0);
-    if (patch <= 0 || temporal <= 0 || merge <= 0) {
-        if (why) *why = "the container states no vision tower geometry (vision_config.patch_size, "
-                        "temporal_patch_size, spatial_merge_size)";
-        return RAD_E_NOTFOUND;
+    case Family::QwenVL:
+    default: {
+        if (patch <= 0 || temporal <= 0 || merge <= 0)
+            return fail(RAD_E_NOTFOUND, "the container states no vision tower geometry "
+                        "(vision_config.patch_size, temporal_patch_size, spatial_merge_size)");
+        if (tok_image < 0 || tok_video < 0 || tok_start < 0 || tok_end < 0)
+            return fail(RAD_E_NOTFOUND, "the container states no media token ids "
+                        "(image_token_id, video_token_id, vision_start_token_id, "
+                        "vision_end_token_id)");
+        set_bands(meta_geti_any(m, { "preprocessor.size.shortest_edge", "preprocessor.min_pixels" }, 65536),
+                  meta_geti_any(m, { "preprocessor.size.longest_edge",  "preprocessor.max_pixels" }, 16777216),
+                  rad_meta_geti(&m, "video_preprocessor.size.shortest_edge", 4096),
+                  rad_meta_geti(&m, "video_preprocessor.size.longest_edge", 25165824));
+        fps            = rad_meta_getf(&m, "video_preprocessor.fps", 2.0);
+        min_frames     = (int32_t)rad_meta_geti(&m, "video_preprocessor.min_frames", 4);
+        max_frames     = (int32_t)rad_meta_geti(&m, "video_preprocessor.max_frames", 768);
+        max_frame_rows = (int32_t)rad_meta_geti(&m, "video_preprocessor.max_video_tokens", 768);
+        return finish(spec->check_label);
     }
-    tok_image = (int32_t)rad_meta_geti(&m, "image_token_id", -1);
-    tok_video = (int32_t)rad_meta_geti(&m, "video_token_id", -1);
-    tok_start = (int32_t)rad_meta_geti(&m, "vision_start_token_id", -1);
-    tok_end   = (int32_t)rad_meta_geti(&m, "vision_end_token_id", -1);
-    if (tok_image < 0 || tok_video < 0 || tok_start < 0 || tok_end < 0) {
-        if (why) *why = "the container states no media token ids (image_token_id, video_token_id, "
-                        "vision_start_token_id, vision_end_token_id)";
-        return RAD_E_NOTFOUND;
     }
-    /* Processor-only keys come from the checkpoint's preprocessor configs, which a container may
-     * not carry; the defaults are what the Qwen3.x checkpoints ship. */
-    image_min_pixels = rad_meta_geti(&m, "preprocessor.size.shortest_edge",
-                                     rad_meta_geti(&m, "preprocessor.min_pixels", 65536));
-    image_max_pixels = rad_meta_geti(&m, "preprocessor.size.longest_edge",
-                                     rad_meta_geti(&m, "preprocessor.max_pixels", 16777216));
-    video_min_pixels = rad_meta_geti(&m, "video_preprocessor.size.shortest_edge", 4096);
-    video_max_pixels = rad_meta_geti(&m, "video_preprocessor.size.longest_edge", 25165824);
-    fps        = rad_meta_getf(&m, "video_preprocessor.fps", 2.0);
-    min_frames = (int32_t)rad_meta_geti(&m, "video_preprocessor.min_frames", 4);
-    max_frames = (int32_t)rad_meta_geti(&m, "video_preprocessor.max_frames", 768);
-    max_frame_rows = (int32_t)rad_meta_geti(&m, "video_preprocessor.max_video_tokens", 768);
-    read_triple(m, "preprocessor.image_mean", mean);
-    read_triple(m, "preprocessor.image_std", stdv);
-    std::string bad;
-    if (check(&bad) < 0) {
-        if (why) *why = "the container's preprocessor configuration is inconsistent: " + bad;
-        return RAD_E_INVAL;
-    }
-    return RAD_OK;
 }
 
 int VisionConfig::check(std::string* why) const {
@@ -1297,7 +1224,7 @@ void resize_bicubic_torch(const Frame& in, int32_t w, int32_t h, Frame* out) {
  * resize_bicubic_impl's `torch` branch with the Lanczos filter in place of bicubic -- the same
  * quantisation, pass order and rounding this file already implements for torchvision's bicubic
  * (coeffs, kPrec, pass_horizontal, pass_vertical). */
-void resize_lanczos_torch(const Frame& in, int32_t w, int32_t h, Frame* out) {
+static void resize_lanczos_torch(const Frame& in, int32_t w, int32_t h, Frame* out) {
     resize_bicubic_impl(in, w, h, out, true, lanczos, 3.0);
 }
 
@@ -1494,24 +1421,24 @@ static void one_run(Item* it, int32_t start, int64_t rows, int32_t tok, int32_t 
     it->expand.push_back(end);
 }
 
+/* Per-(channel, byte) lookup for the fused rescale-and-normalise: (v - 255 mean) / (255 std)
+ * in f32, rounded to bf16. */
+static void build_norm_lut(const VisionConfig& c, uint16_t lut[3][256]) {
+    for (int ch = 0; ch < 3; ++ch) {
+        const float m255 = c.mean[ch] * 255.0f, s255 = c.stdv[ch] * 255.0f;
+        for (int v = 0; v < 256; ++v)
+            lut[ch][v] = rad_f32_to_bf16(((float)v - m255) / s255);
+    }
+}
+
 /* The patch rows, in merge-block order, from `frames` (temporal * grid_t of them, already resized
  * to grid_h * patch by grid_w * patch). Each row is (channel, frame, y, x); each value is
  * normalised as the reference does, (x - 255 mean) / (255 std) in f32, and rounded to bf16. */
 void patchify(const VisionConfig& c, const std::vector<const Frame*>& frames, Item* it) {
     const int P = c.patch, T = c.temporal, M = c.merge;
     const int gh = it->grid_h, gw = it->grid_w;
-    float m255[3], s255[3];
-    for (int ch = 0; ch < 3; ++ch) {
-        /* torch.tensor(mean) * (1 / rescale_factor), in f32: the fused rescale's own constants.
-         * 1 / (1 / 255) rounds to 255 in f32. */
-        m255[ch] = c.mean[ch] * 255.0f;
-        s255[ch] = c.stdv[ch] * 255.0f;
-    }
-    /* One lookup per (channel, byte): the normalisation is a function of the byte alone. */
     uint16_t lut[3][256];
-    for (int ch = 0; ch < 3; ++ch)
-        for (int v = 0; v < 256; ++v)
-            lut[ch][v] = rad_f32_to_bf16(((float)v - m255[ch]) / s255[ch]);
+    build_norm_lut(c, lut);
 
     const int64_t dim = it->patch_dim;
     it->pixels.assign((size_t)it->n_patch * (size_t)dim, 0);
@@ -1546,15 +1473,8 @@ void patchify(const VisionConfig& c, const std::vector<const Frame*>& frames, It
 void patchify_muse(const VisionConfig& c, const std::vector<const Frame*>& frames, Item* it) {
     const int P = c.patch, T = c.temporal, M = c.merge;
     const int gh = it->grid_h, gw = it->grid_w;
-    float m255[3], s255[3];
-    for (int ch = 0; ch < 3; ++ch) {
-        m255[ch] = c.mean[ch] * 255.0f;
-        s255[ch] = c.stdv[ch] * 255.0f;
-    }
     uint16_t lut[3][256];
-    for (int ch = 0; ch < 3; ++ch)
-        for (int v = 0; v < 256; ++v)
-            lut[ch][v] = rad_f32_to_bf16(((float)v - m255[ch]) / s255[ch]);
+    build_norm_lut(c, lut);
     const int64_t dim = it->patch_dim;
     it->pixels.assign((size_t)it->n_patch * (size_t)dim, 0);
     it->patch_raster = true;
@@ -1673,17 +1593,6 @@ int check_video_patches(const VisionConfig& c, int64_t frame_patches, const Item
     return RAD_OK;
 }
 
-/* Radio's item geometry: finish_item's, with the prefix rows counted in the patches. */
-void finish_item_radio(const VisionConfig& c, Item* it) {
-    it->patch_dim  = c.patch_dim();
-    it->seg_prefix = c.radio_prefix;
-    it->rows_h     = it->grid_h / c.merge;
-    it->rows_w     = it->grid_w / c.merge;
-    it->seg_rows   = it->rows_h * it->rows_w;
-    it->n_seg      = it->grid_t;
-    it->n_patch    = (int64_t)it->grid_t * (c.radio_prefix + (int64_t)it->grid_h * it->grid_w);
-}
-
 void finish_item(const VisionConfig& c, Item* it) {
     it->patch_dim = c.patch_dim();
     it->n_patch = (int64_t)it->grid_t * it->grid_h * it->grid_w;
@@ -1691,6 +1600,13 @@ void finish_item(const VisionConfig& c, Item* it) {
     it->rows_w = it->grid_w / c.merge;
     it->seg_rows = it->rows_h * it->rows_w;
     it->n_seg = it->grid_t;
+}
+
+/* Radio's item geometry: finish_item's, with the prefix rows counted in the patches. */
+void finish_item_radio(const VisionConfig& c, Item* it) {
+    finish_item(c, it);
+    it->seg_prefix = c.radio_prefix;
+    it->n_patch += (int64_t)it->grid_t * c.radio_prefix;
 }
 
 }  /* namespace */
@@ -1965,9 +1881,7 @@ int Processor::image_lfm2(const Frame& f, std::shared_ptr<Item>* out, std::strin
     }
 
     uint16_t lut[3][256];
-    for (int ch = 0; ch < 3; ++ch)
-        for (int v = 0; v < 256; ++v)
-            lut[ch][v] = rad_f32_to_bf16(((float)v - 255.0f * c.mean[ch]) / (255.0f * c.stdv[ch]));
+    build_norm_lut(c, lut);
 
     auto it = std::make_shared<Item>();
     it->kind = Kind::Image;
@@ -2036,30 +1950,28 @@ int uocr_mode(const VisionConfig& c, const ImageMode& mode, bool* crop, int32_t*
                                                     : c.crop_mode;
     const int32_t bs = mode.base_size > 0 ? mode.base_size : c.base_size;
     const int32_t is = mode.image_size > 0 ? mode.image_size : c.image_size;
+    auto check_side = [&](int32_t side, const char* name) -> int {
+        if (side % F)
+            return no(std::string(name) + " " + std::to_string(side) +
+                      " is not a whole number of merged patches (" + std::to_string(F) + ")");
+        if (side < 4 * F)
+            return no(std::string(name) + " " + std::to_string(side) + " is under two output rows");
+        if (side / c.patch != 64 && side / c.patch != 40)
+            return no("the DeepEncoder serves base grids 64 and 40 (" + std::string(name) +
+                      " 1024 or 640); " + name + " " + std::to_string(side) + " is neither");
+        return RAD_OK;
+    };
     if (cr) {
         /* The crops are the tile the checkpoint was trained at; the reference's image_size is
          * that same number, so a request may only restate it. */
-        if (bs % F)
-            return no("base_size " + std::to_string(bs) + " is not a whole number of merged "
-                      "patches (" + std::to_string(F) + ")");
-        if (bs < 4 * F)
-            return no("base_size " + std::to_string(bs) + " is under two output rows");
-        if (bs / c.patch != 64 && bs / c.patch != 40)
-            return no("the DeepEncoder serves base grids 64 and 40 (base_size 1024 or 640); "
-                      "base_size " + std::to_string(bs) + " is neither");
+        RAD_TRY(check_side(bs, "base_size"));
         if (mode.image_size > 0 && mode.image_size != c.tile)
             return no("crop mode cuts pictures into " + std::to_string(c.tile) + "-pixel tiles; "
                       "image_size " + std::to_string(mode.image_size) + " is not one");
         *crop = true; *base_size = bs; *image_size = c.tile;
         return RAD_OK;
     }
-    if (is % F)
-        return no("image_size " + std::to_string(is) + " is not a whole number of merged patches "
-                  "(" + std::to_string(F) + ")");
-    if (is < 4 * F) return no("image_size " + std::to_string(is) + " is under two output rows");
-    if (is / c.patch != 64 && is / c.patch != 40)
-        return no("the DeepEncoder serves base grids 64 and 40 (image_size 1024 or 640); "
-                  "image_size " + std::to_string(is) + " is neither");
+    RAD_TRY(check_side(is, "image_size"));
     if (mode.base_size > 0 && mode.base_size != is)
         return no("the base mode pads a page to image_size, not base_size");
     *crop = false; *base_size = bs; *image_size = is;
@@ -2084,7 +1996,7 @@ int64_t uocr_tokens(const VisionConfig& c, const ImageMode& mode, int32_t cols, 
     return t;
 }
 
-void pad_bicubic(const Frame& in, int32_t w, int32_t h, uint8_t fill, Frame* out) {
+static void pad_bicubic(const Frame& in, int32_t w, int32_t h, uint8_t fill, Frame* out) {
     /* ImageOps.pad: contain() fits the picture inside w x h at its own aspect (PIL's bicubic,
      * rounded as its round() does), then it is pasted centred on `fill`. */
     int32_t nw = w, nh = h;
@@ -2256,6 +2168,83 @@ int Processor::image_unlimitedocr(const Frame& f, const ImageMode& mode,
     return RAD_OK;
 }
 
+namespace {
+
+std::shared_ptr<Item> make_grid_item(const VisionConfig& c, Kind kind, int32_t gt, int32_t gh,
+                                     int32_t gw, bool rope_1d = false, bool raster = false,
+                                     bool radio = false) {
+    auto it = std::make_shared<Item>();
+    it->kind = kind;
+    it->grid_t = gt;
+    it->grid_h = gh;
+    it->grid_w = gw;
+    it->rope_1d = rope_1d;
+    it->patch_raster = raster;
+    if (radio) finish_item_radio(c, it.get());
+    else       finish_item(c, it.get());
+    return it;
+}
+
+int check_rgb_frame(const VisionConfig& c, const Frame& f, std::shared_ptr<Item>* out,
+                    const char* label, std::string* why) {
+    if (!out || f.h <= 0 || f.w <= 0 || (int64_t)f.h * f.w > c.max_source_pixels ||
+        f.rgb.size() != (uint64_t)f.h * f.w * 3) {
+        if (why) *why = std::string("invalid ") + label +
+                        " RGB frame or source pixel limit exceeded";
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
+void pack_raster_patches(const Frame& src, int32_t patch, const uint16_t lut[3][256], Item* it) {
+    const int64_t raw = 3LL * patch * patch, tail = it->patch_dim - raw;
+    it->pixels.assign((size_t)it->n_patch * (size_t)it->patch_dim, 0);
+    auto* dst = it->pixels.data();
+    for (int py = 0; py < it->grid_h; ++py)
+        for (int px = 0; px < it->grid_w; ++px) {
+            for (int ch = 0; ch < 3; ++ch)
+                for (int y = 0; y < patch; ++y)
+                    for (int x = 0; x < patch; ++x)
+                        *dst++ = lut[ch][src.rgb[
+                            ((size_t)(py * patch + y) * src.w + px * patch + x) * 3 + ch]];
+            dst += tail;
+        }
+}
+
+int pad_video_frames(const Video& v, int32_t temporal, std::vector<const Frame*>* frames,
+                     std::vector<int64_t>* idx, std::string* why) {
+    if (v.frames.empty()) {
+        if (why) *why = "the video decoded to no frames";
+        return RAD_E_INVAL;
+    }
+    frames->clear();
+    *idx = v.index;
+    for (const Frame& f : v.frames) frames->push_back(&f);
+    while (frames->size() % (size_t)temporal != 0 || frames->size() < (size_t)temporal) {
+        frames->push_back(frames->back());
+        idx->push_back(idx->empty() ? 0 : idx->back());
+    }
+    return RAD_OK;
+}
+
+int push_video_seg(const std::function<std::vector<int32_t>(const std::string&)>& enc,
+                   const std::string& label, const char* empty_why, int32_t tok_pre,
+                   int32_t tok_pad, int32_t tok_post, Item* it, std::string* why) {
+    const std::vector<int32_t> tt = enc ? enc(label) : std::vector<int32_t>{};
+    if (tt.empty()) {
+        if (why) *why = empty_why;
+        return RAD_E_STATE;
+    }
+    it->expand.insert(it->expand.end(), tt.begin(), tt.end());
+    if (tok_pre >= 0) it->expand.push_back(tok_pre);
+    it->seg_at.push_back((int32_t)it->expand.size());
+    it->expand.insert(it->expand.end(), (size_t)it->seg_rows, tok_pad);
+    if (tok_post >= 0) it->expand.push_back(tok_post);
+    return RAD_OK;
+}
+
+}  /* namespace */
+
 /* GLM-5.3's image processor (transformers' Glm5NextImageProcessor, torchvision backend): the
  * picture, resized only when its size changes, in the top left of a canvas of zero bytes, which
  * the normalisation turns into each channel's -mean / std as it does the reference's padding. */
@@ -2277,13 +2266,8 @@ int Processor::image_glm5next(const Frame& f, std::shared_ptr<Item>* out, std::s
     for (int64_t y = 0; y < ch; ++y)
         std::memcpy(canvas.rgb.data() + (size_t)y * w * 3, src->rgb.data() + (size_t)y * cw * 3,
                     (size_t)cw * 3);
-    auto it = std::make_shared<Item>();
-    it->kind = Kind::Image;
-    it->grid_t = 1;
-    it->grid_h = (int32_t)(h / c.patch);
-    it->grid_w = (int32_t)(w / c.patch);
-    it->rope_1d = true;
-    finish_item(c, it.get());
+    auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch),
+                             /*rope_1d=*/true);
     if (const int st = check_image_patches(c, it->n_patch, why); st != RAD_OK) return st;
     std::vector<const Frame*> frames((size_t)c.temporal, &canvas);
     patchify(c, frames, it.get());
@@ -2297,11 +2281,7 @@ int Processor::image_glm5next(const Frame& f, std::shared_ptr<Item>* out, std::s
  * The merger needs that order; merge-block ordering here would silently rotate the wrong grid. */
 int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const {
     const VisionConfig& c = cfg_;
-    if (!out || f.h <= 0 || f.w <= 0 || (int64_t)f.h * f.w > c.max_source_pixels ||
-        f.rgb.size() != (uint64_t)f.h * f.w * 3) {
-        if (why) *why = "invalid Pixtral RGB frame or source pixel limit exceeded";
-        return RAD_E_INVAL;
-    }
+    RAD_TRY(check_rgb_frame(c, f, out, "Pixtral", why));
     const double ratio =
         std::max((double)f.h / c.pixtral_longest_edge, (double)f.w / c.pixtral_longest_edge);
     int64_t h = f.h, w = f.w;
@@ -2318,28 +2298,15 @@ int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::st
     }
     Frame resized;
     resize_bicubic(f, (int32_t)w, (int32_t)h, &resized);
-    auto it = std::make_shared<Item>();
-    it->grid_t = 1;
-    it->grid_h = (int32_t)(h / c.patch);
-    it->grid_w = (int32_t)(w / c.patch);
-    it->rope_1d = true;
-    it->patch_raster = true;
-    finish_item(c, it.get());
+    auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch),
+                             /*rope_1d=*/true, /*raster=*/true);
     uint16_t lut[3][256];
     for (int ch = 0; ch < 3; ++ch)
         for (int v = 0; v < 256; ++v) {
             const float scaled = (float)((double)v * (1.0 / 255));
             lut[ch][v] = rad_f32_to_bf16((scaled - c.mean[ch]) / c.stdv[ch]);
         }
-    it->pixels.resize((size_t)it->n_patch * it->patch_dim);
-    auto* dst = it->pixels.data();
-    for (int py = 0; py < it->grid_h; ++py)
-        for (int px = 0; px < it->grid_w; ++px)
-            for (int ch = 0; ch < 3; ++ch)
-                for (int y = 0; y < c.patch; ++y)
-                    for (int x = 0; x < c.patch; ++x)
-                        *dst++ = lut[ch][resized.rgb[
-                            ((size_t)(py * c.patch + y) * w + px * c.patch + x) * 3 + ch]];
+    pack_raster_patches(resized, c.patch, lut, it.get());
     it->seg_at.push_back(0);
     for (int y = 0; y < it->rows_h; ++y) {
         for (int x = 0; x < it->rows_w; ++x) {
@@ -2372,16 +2339,8 @@ static void ds41_plan(int64_t h, int64_t w, int64_t p, int64_t merge, int64_t ma
     const double r = (double)h / (double)w;
     const double mw = std::sqrt((double)(max_n - 2) / r + 0.25) - 0.5;
     const double mh = mw * r;
-    if (mw < 1.0) {
-        *bh = (max_n - 2) / 2 * cell;
-        *bw = cell;
-        return;
-    }
-    if (mh < 1.0) {
-        *bh = cell;
-        *bw = (max_n - 3) * cell;
-        return;
-    }
+    if (mw < 1.0) { *bh = (max_n - 2) / 2 * cell; *bw = cell; return; }
+    if (mh < 1.0) { *bh = cell; *bw = (max_n - 3) * cell; return; }
     const double beta = std::min(std::floor(mw) * (double)cell / (double)w,
                                  std::floor(mh) * (double)cell / (double)h);
     *bh = std::max<int64_t>(1, (int64_t)((double)h * beta / (double)p)) * p;
@@ -2393,11 +2352,7 @@ static void ds41_plan(int64_t h, int64_t w, int64_t p, int64_t merge, int64_t ma
  * placeholder id repeated with its type array, as image_token_types writes it. */
 int Processor::image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const {
     const VisionConfig& c = cfg_;
-    if (!out || f.h <= 0 || f.w <= 0 || (int64_t)f.h * f.w > c.max_source_pixels ||
-        f.rgb.size() != (uint64_t)f.h * f.w * 3) {
-        if (why) *why = "invalid DeepSeek-V4.1 RGB frame or source pixel limit exceeded";
-        return RAD_E_INVAL;
-    }
+    RAD_TRY(check_rgb_frame(c, f, out, "DeepSeek-V4.1", why));
     int64_t h = f.h, w = f.w;
     if (w * h < c.image_min_pixels) {
         const double s = std::sqrt((double)c.image_min_pixels / (double)(w * h));
@@ -2412,16 +2367,9 @@ int Processor::image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std:
     }
     Frame padded;
     pad_bicubic(f, (int32_t)bw, (int32_t)bh, 127, &padded);
-    auto it = std::make_shared<Item>();
-    it->kind = Kind::Image;
-    it->grid_t = 1;
-    it->grid_h = (int32_t)(bh / c.patch);
-    it->grid_w = (int32_t)(bw / c.patch);
-    it->rope_1d = true;
-    it->patch_raster = true;
-    finish_item(c, it.get());
-    /* gemm_nt_bias stages 8-wide; 3*14*14 = 588 is not a multiple of 8. The extra columns stay
-     * zero (the pixel buffer is value-initialised below). */
+    auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(bh / c.patch), (int32_t)(bw / c.patch),
+                             /*rope_1d=*/true, /*raster=*/true);
+    /* gemm_nt_bias stages 8-wide; 3*14*14 = 588 is not a multiple of 8. */
     it->patch_dim = (it->patch_dim + 7) & ~7LL;
     it->rows_h = (it->grid_h + c.merge - 1) / c.merge;
     it->rows_w = (it->grid_w + c.merge - 1) / c.merge;
@@ -2430,38 +2378,19 @@ int Processor::image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std:
     for (int ch = 0; ch < 3; ++ch)
         for (int v = 0; v < 256; ++v)
             lut[ch][v] = rad_f32_to_bf16((float)v * (2.0f / 255.0f) - 1.0f);
-    const int64_t raw = 3LL * c.temporal * c.patch * c.patch, tail = it->patch_dim - raw;
-    it->pixels.resize((size_t)it->n_patch * it->patch_dim, 0);
-    auto* dst = it->pixels.data();
-    for (int py = 0; py < it->grid_h; ++py)
-        for (int px = 0; px < it->grid_w; ++px) {
-            for (int ch = 0; ch < 3; ++ch)
-                for (int y = 0; y < c.patch; ++y)
-                    for (int x = 0; x < c.patch; ++x)
-                        *dst++ = lut[ch][padded.rgb[
-                            ((size_t)(py * c.patch + y) * bw + px * c.patch + x) * 3 + ch]];
-            dst += tail;
-        }
+    pack_raster_patches(padded, c.patch, lut, it.get());
     it->seg_at.push_back(0);
-    it->types.push_back(0);
-    it->row_tokens.push_back((int32_t)it->expand.size());
-    it->expand.push_back(c.tok_image);
-    for (int32_t y = 0; y < it->rows_h; ++y) {
-        for (int32_t x = 0; x < it->rows_w; ++x) {
-            it->types.push_back(1);
-            /* Every span position is an explicit placeholder row: the span's embeddings are
-             * assembled by type (image rows from the encoder, the rest from the learned table),
-             * so the whole span stages from Item::embd as one flat run. */
-            it->row_tokens.push_back((int32_t)it->expand.size());
-            it->expand.push_back(c.tok_image);
-        }
-        it->types.push_back(2);
+    auto emit_tok = [&](uint8_t type) {
+        it->types.push_back(type);
         it->row_tokens.push_back((int32_t)it->expand.size());
         it->expand.push_back(c.tok_image);
+    };
+    emit_tok(0);
+    for (int32_t y = 0; y < it->rows_h; ++y) {
+        for (int32_t x = 0; x < it->rows_w; ++x) emit_tok(1);
+        emit_tok(2);
     }
-    it->types.push_back(3);
-    it->row_tokens.push_back((int32_t)it->expand.size());
-    it->expand.push_back(c.tok_image);
+    emit_tok(3);
     content_key(*it, &it->key_hi, &it->key_lo);
     *out = std::move(it);
     return RAD_OK;
@@ -2475,13 +2404,7 @@ int Processor::image_radio(const Frame& f, std::shared_ptr<Item>* out, std::stri
     radio_size(f.w, f.h, c, &wp, &hp);
     std::vector<float> px;
     resize_bicubic_aa_f32(f, wp * c.patch, hp * c.patch, &px);
-    auto it = std::make_shared<Item>();
-    it->kind   = Kind::Image;
-    it->grid_t = 1;
-    it->grid_h = hp;
-    it->grid_w = wp;
-    it->rope_1d = true;
-    finish_item_radio(c, it.get());
+    auto it = make_grid_item(c, Kind::Image, 1, hp, wp, /*rope_1d=*/true, false, /*radio=*/true);
     if (const int st = check_image_patches(c, it->n_patch, why); st != RAD_OK) return st;
     patchify_radio(c, { &px }, false, it.get());
     one_run(it.get(), c.tok_start, it->seg_rows, c.tok_image, c.tok_end);
@@ -2501,13 +2424,8 @@ int Processor::video_radio(const Video& v, std::shared_ptr<Item>* out, std::stri
     radio_video_size(v.frames[0].w, v.frames[0].h, c, &wp, &hp);
     const int32_t T = c.radio_tubelet;
     const int64_t nf = (int64_t)v.frames.size();
-    auto it = std::make_shared<Item>();
-    it->kind   = Kind::Video;
-    it->grid_t = (int32_t)((nf + T - 1) / T);
-    it->grid_h = hp;
-    it->grid_w = wp;
-    it->rope_1d = true;
-    finish_item_radio(c, it.get());
+    auto it = make_grid_item(c, Kind::Video, (int32_t)((nf + T - 1) / T), hp, wp,
+                             /*rope_1d=*/true, false, /*radio=*/true);
     if (const int st = check_video_patches(c, c.radio_prefix + (int64_t)hp * wp, *it, why);
         st != RAD_OK)
         return st;
@@ -2537,16 +2455,9 @@ int Processor::video_radio(const Video& v, std::shared_ptr<Item>* out, std::stri
             label += part;
         }
         label += ": ";
-        const std::vector<int32_t> tt = encode_text_ ? encode_text_(label) : std::vector<int32_t>{};
-        if (tt.empty()) {
-            if (why) *why = "the tokenizer produced nothing for a video frame label";
-            return RAD_E_STATE;
-        }
-        it->expand.insert(it->expand.end(), tt.begin(), tt.end());
-        it->expand.push_back(c.tok_start);
-        it->seg_at.push_back((int32_t)it->expand.size());
-        it->expand.insert(it->expand.end(), (size_t)it->seg_rows, c.tok_image);
-        it->expand.push_back(c.tok_end);
+        RAD_TRY(push_video_seg(encode_text_, label,
+                               "the tokenizer produced nothing for a video frame label",
+                               c.tok_start, c.tok_image, c.tok_end, it.get(), why));
     }
     *out = std::move(it);
     return RAD_OK;
@@ -2561,12 +2472,7 @@ int Processor::image_muse(const Frame& f, std::shared_ptr<Item>* out, std::strin
     RAD_TRY(muse_size(f.h, f.w, c.factor(), c.max_image_tokens, &h, &w, why));
     Frame r;
     resize_lanczos_torch(f, (int32_t)w, (int32_t)h, &r);
-    auto it = std::make_shared<Item>();
-    it->kind = Kind::Image;
-    it->grid_t = 1;
-    it->grid_h = (int32_t)(h / c.patch);
-    it->grid_w = (int32_t)(w / c.patch);
-    finish_item(c, it.get());
+    auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch));
     if (const int st = check_image_patches(c, it->n_patch, why); st != RAD_OK) return st;
     /* An image fills the temporal depth by repetition, as the reference's expand does. */
     std::vector<const Frame*> frames((size_t)c.temporal, &r);
@@ -2641,17 +2547,10 @@ int Processor::image_inkling2(const Frame& f, std::shared_ptr<Item>* out, std::s
         if (why) *why = "the image is more patches than one encoder pass holds";
         return RAD_E_INVAL;
     }
-    /* The reference folds the 1/255 rescale into the normalisation's constants: one subtraction
-     * and one division a value, in f32. vLLM's gather_patches reaches the same number through a
-     * CLIP normalisation in bf16 and back, and lands one bf16 step away on about a value in four. */
-    auto value = [&](float u, int ch) {
-        return rad_f32_to_bf16((u - c.mean[ch] * 255.0f) / (c.stdv[ch] * 255.0f));
-    };
     uint16_t lut[3][256], pad[3];
-    for (int ch = 0; ch < 3; ++ch) {
-        for (int v = 0; v < 256; ++v) lut[ch][v] = value((float)v, ch);
-        pad[ch] = value(-1.0f, ch);
-    }
+    build_norm_lut(c, lut);
+    for (int ch = 0; ch < 3; ++ch)
+        pad[ch] = rad_f32_to_bf16((-1.0f - c.mean[ch] * 255.0f) / (c.stdv[ch] * 255.0f));
     it->pixels.assign((size_t)it->n_patch * (size_t)it->patch_dim, 0);
     uint16_t* dst = it->pixels.data() + it->patch_dim;   /* the class row stays zero */
     for (int64_t bh = 0; bh < rows; ++bh)
@@ -2684,30 +2583,16 @@ int Processor::image_inkling2(const Frame& f, std::shared_ptr<Item>* out, std::s
  * <|vid_end|>, the groups separated by <|vid_frame_separator|>. */
 int Processor::video_muse(const Video& v, std::shared_ptr<Item>* out, std::string* why) const {
     const VisionConfig& c = cfg_;
-    if (v.frames.empty()) { if (why) *why = "the video decoded to no frames"; return RAD_E_INVAL; }
+    std::vector<const Frame*> frames;
+    std::vector<int64_t> idx;
+    RAD_TRY(pad_video_frames(v, c.temporal, &frames, &idx, why));
     int64_t h = 0, w = 0;
     RAD_TRY(muse_size(v.frames[0].h, v.frames[0].w, c.factor(), c.max_frame_rows, &h, &w, why));
-
-    /* Pad the frames and their indices to whole temporal groups by repeating the last. */
-    std::vector<const Frame*> frames;
-    std::vector<int64_t> idx = v.index;
-    for (const Frame& f : v.frames) frames.push_back(&f);
-    while (frames.size() % (size_t)c.temporal != 0 || frames.size() < (size_t)c.temporal) {
-        frames.push_back(frames.back());
-        idx.push_back(idx.empty() ? 0 : idx.back());
-    }
-
-    auto it = std::make_shared<Item>();
-    it->kind = Kind::Video;
-    it->grid_t = (int32_t)(frames.size() / (size_t)c.temporal);
-    it->grid_h = (int32_t)(h / c.patch);
-    it->grid_w = (int32_t)(w / c.patch);
-    finish_item(c, it.get());
+    auto it = make_grid_item(c, Kind::Video, (int32_t)(frames.size() / (size_t)c.temporal),
+                             (int32_t)(h / c.patch), (int32_t)(w / c.patch));
     if (const int st = check_video_patches(c, (int64_t)it->grid_h * it->grid_w, *it, why);
         st != RAD_OK)
         return st;
-
-    /* Resize each distinct frame once; padding repeats share the resized copy. */
     std::vector<Frame> resized(v.frames.size());
     for (size_t i = 0; i < v.frames.size(); ++i)
         resize_lanczos_torch(v.frames[i], (int32_t)w, (int32_t)h, &resized[i]);
@@ -2721,15 +2606,11 @@ int Processor::video_muse(const Video& v, std::shared_ptr<Item>* out, std::strin
     for (int32_t g = 0; g < it->grid_t; ++g) {
         char ts[64];
         std::snprintf(ts, sizeof ts, "Time: %.1fs", (double)idx[(size_t)g * c.temporal] / vfps);
-        const std::vector<int32_t> tt = encode_text_ ? encode_text_(ts) : std::vector<int32_t>{};
-        if (tt.empty()) {
-            if (why) *why = "the tokenizer produced nothing for a video timestamp";
-            return RAD_E_STATE;
-        }
-        it->expand.insert(it->expand.end(), tt.begin(), tt.end());
-        it->seg_at.push_back((int32_t)it->expand.size());
-        it->expand.insert(it->expand.end(), (size_t)it->seg_rows, c.tok_video);
-        it->expand.push_back(g + 1 == it->grid_t ? c.tok_video_end : c.tok_video_sep);
+        RAD_TRY(push_video_seg(encode_text_, ts,
+                               "the tokenizer produced nothing for a video timestamp",
+                               -1, c.tok_video,
+                               g + 1 == it->grid_t ? c.tok_video_end : c.tok_video_sep,
+                               it.get(), why));
     }
     *out = std::move(it);
     return RAD_OK;
@@ -2756,14 +2637,8 @@ int Processor::image_from(const Frame& f, std::shared_ptr<Item>* out, std::strin
                                &h, &w, why));
     Frame r;
     resize_bicubic(f, (int32_t)w, (int32_t)h, &r);
-    auto it = std::make_shared<Item>();
-    it->kind = Kind::Image;
-    it->grid_t = 1;
-    it->grid_h = (int32_t)(h / c.patch);
-    it->grid_w = (int32_t)(w / c.patch);
-    finish_item(c, it.get());
+    auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch));
     if (const int st = check_image_patches(c, it->n_patch, why); st != RAD_OK) return st;
-    /* An image fills the temporal depth by repetition. */
     std::vector<const Frame*> frames((size_t)c.temporal, &r);
     patchify(c, frames, it.get());
     one_run(it.get(), c.tok_start, it->seg_rows, c.tok_image, c.tok_end);
@@ -2783,12 +2658,7 @@ int Processor::image_gemma4(const Frame& f, int32_t soft, std::shared_ptr<Item>*
         resize_bicubic(f, (int32_t)w, (int32_t)h, &r);
         src = &r;
     }
-    auto it = std::make_shared<Item>();
-    it->kind = Kind::Image;
-    it->grid_t = 1;
-    it->grid_h = (int32_t)(h / c.patch);
-    it->grid_w = (int32_t)(w / c.patch);
-    finish_item(c, it.get());
+    auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch));
     if (it->n_patch > c.max_patches) {
         if (why) *why = "the image's soft-token budget is more patches than one encoder pass holds";
         return RAD_E_INVAL;
@@ -2805,12 +2675,8 @@ int Processor::video_gemma4(const Video& v, std::shared_ptr<Item>* out, std::str
     int64_t h = 0, w = 0;
     RAD_TRY(gemma4_size(v.frames[0].h, v.frames[0].w, c.patch, c.merge,
                         (int64_t)c.video_soft_tokens * c.merge * c.merge, &h, &w, why));
-    auto it = std::make_shared<Item>();
-    it->kind = Kind::Video;
-    it->grid_t = (int32_t)v.frames.size();
-    it->grid_h = (int32_t)(h / c.patch);
-    it->grid_w = (int32_t)(w / c.patch);
-    finish_item(c, it.get());
+    auto it = make_grid_item(c, Kind::Video, (int32_t)v.frames.size(),
+                             (int32_t)(h / c.patch), (int32_t)(w / c.patch));
     if ((int64_t)it->grid_h * it->grid_w > c.max_patches) {
         if (why) *why = "a video frame's soft-token budget is more patches than one encoder pass "
                         "holds";
@@ -2825,8 +2691,6 @@ int Processor::video_gemma4(const Video& v, std::shared_ptr<Item>* out, std::str
     }
     patchify_gemma4(c, rf, /*video=*/true, it.get());
     content_key(*it, &it->key_hi, &it->key_lo);
-    /* One <boi> placeholders <eoi> run per frame, back to back: the reference's visual-only form
-     * (add_timestamps off). */
     for (int32_t g = 0; g < it->grid_t; ++g) {
         it->expand.push_back(c.tok_start);
         it->seg_at.push_back((int32_t)it->expand.size());
@@ -2846,21 +2710,11 @@ int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::strin
         if (why) *why = "this model's processor takes pictures, not video";
         return RAD_E_UNSUPPORTED;
     }
-    if (v.frames.empty()) { if (why) *why = "the video decoded to no frames"; return RAD_E_INVAL; }
-    /* Pad the frames and their indices to whole temporal groups by repeating the last; a clip
-     * shorter than one group becomes one group. */
     std::vector<const Frame*> frames;
-    std::vector<int64_t> idx = v.index;
-    for (const Frame& f : v.frames) frames.push_back(&f);
-    while (frames.size() % (size_t)c.temporal != 0 || frames.size() < (size_t)c.temporal) {
-        frames.push_back(frames.back());
-        idx.push_back(idx.back());
-    }
+    std::vector<int64_t> idx;
+    RAD_TRY(pad_video_frames(v, c.temporal, &frames, &idx, why));
     const int64_t nf = (int64_t)v.frames.size() < c.temporal ? c.temporal
                                                               : (int64_t)v.frames.size();
-
-    /* Per-frame cap: at most `max_frame_rows` output rows' worth of pixels per frame and at most
-     * the video budget's even share, but never under the band's floor. */
     int64_t max_px = c.video_max_pixels;
     if (c.max_frame_rows > 0) {
         const int64_t f2 = (int64_t)c.factor() * c.factor();
@@ -2873,18 +2727,11 @@ int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::strin
     int64_t h = 0, w = 0;
     RAD_TRY(smart_resize_video(nf, v.frames[0].h, v.frames[0].w, c.temporal, c.factor(),
                                c.video_min_pixels, max_px, &h, &w, why));
-
-    auto it = std::make_shared<Item>();
-    it->kind = Kind::Video;
-    it->grid_t = (int32_t)(frames.size() / (size_t)c.temporal);
-    it->grid_h = (int32_t)(h / c.patch);
-    it->grid_w = (int32_t)(w / c.patch);
-    finish_item(c, it.get());
+    auto it = make_grid_item(c, Kind::Video, (int32_t)(frames.size() / (size_t)c.temporal),
+                             (int32_t)(h / c.patch), (int32_t)(w / c.patch));
     if (const int st = check_video_patches(c, (int64_t)it->grid_h * it->grid_w, *it, why);
         st != RAD_OK)
         return st;
-
-    /* Resize each distinct frame once; padding repeats share the resized copy. */
     std::vector<Frame> resized(v.frames.size());
     for (size_t i = 0; i < v.frames.size(); ++i)
         resize_bicubic(v.frames[i], (int32_t)w, (int32_t)h, &resized[i]);
@@ -2893,27 +2740,15 @@ int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::strin
     patchify(c, rframes, it.get());
     content_key(*it, &it->key_hi, &it->key_lo);
 
-    /* Timestamped expansion: per temporal group, "<T seconds>" then pads between vision_start and
-     * vision_end, T being the mean of the group's first and last frame times. It replaces the
-     * template's whole <|vision_start|><|video_pad|><|vision_end|>, as the model's own processor
-     * does (transformers 4.57, qwen-vl-utils). transformers 5.x replaces only the pad and leaves
-     * an outer start/end pair the model was not trained with. */
     const double vfps = v.info.fps > 0.0 ? v.info.fps : 24.0;
     for (int32_t g = 0; g < it->grid_t; ++g) {
         const double t0 = (double)idx[(size_t)g * c.temporal] / vfps;
         const double t1 = (double)idx[(size_t)g * c.temporal + c.temporal - 1] / vfps;
         char ts[64];
         std::snprintf(ts, sizeof ts, "<%.1f seconds>", (t0 + t1) / 2.0);
-        const std::vector<int32_t> tt = encode_text_ ? encode_text_(ts) : std::vector<int32_t>{};
-        if (tt.empty()) {
-            if (why) *why = "the tokenizer produced nothing for a video timestamp";
-            return RAD_E_STATE;
-        }
-        it->expand.insert(it->expand.end(), tt.begin(), tt.end());
-        it->expand.push_back(c.tok_start);
-        it->seg_at.push_back((int32_t)it->expand.size());
-        it->expand.insert(it->expand.end(), (size_t)it->seg_rows, c.tok_video);
-        it->expand.push_back(c.tok_end);
+        RAD_TRY(push_video_seg(encode_text_, ts,
+                               "the tokenizer produced nothing for a video timestamp",
+                               c.tok_start, c.tok_video, c.tok_end, it.get(), why));
     }
     *out = std::move(it);
     return RAD_OK;

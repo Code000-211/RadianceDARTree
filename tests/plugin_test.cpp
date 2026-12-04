@@ -252,7 +252,8 @@ TEST(architecture_plugins_are_identified_and_deduplicated) {
     const Plugin* a = r.plugin("radtest_arch");
     REQUIRE(a != nullptr);
     CHECK_EQ((int)a->kind, RAD_PLUGIN_ARCH);
-    CHECK_EQ(a->arch_id, "radtest.v1");
+    REQUIRE(!a->arch_claims.empty());
+    CHECK_EQ(a->arch_claims[0].arch_id, "radtest.v1");
     CHECK(a->arch_declare != nullptr);
     CHECK(a->arch_step != nullptr);
     CHECK_EQ(a->n_kernels, 0);     /* it exports no kernel symbols, and that is not an error */

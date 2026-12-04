@@ -6,49 +6,14 @@
 #include "device/device.h"
 #include "plugin/registry.h"
 #include "rad_plugin.h"
-#include <dlfcn.h>
+#include "plugin_loader.h"
+#include "rad_dev_buf.h"
 #include <array>
 #include <climits>
 
 namespace {
-bool device() {
-    RadDeviceProps p{};
-    return rad_dev_props(0, &p) == RAD_OK && !p.is_host_backend && rad_dev_set(0) == RAD_OK;
-}
-struct Library {
-    void* h;
-    Library() {
-        const char* home = std::getenv("RADIANCE_HOME");
-        h = dlopen((std::string(home ? home : "") + "/kernels/libr4d.so").c_str(),
-                   RTLD_NOW | RTLD_LOCAL);
-        if (!h) throw std::runtime_error(dlerror());
-    }
-    ~Library() { dlclose(h); }
-    const RadKernelInfo* row(const char* name) {
-        auto count = (int (*)())dlsym(h, "rad_kernel_count");
-        auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
-        for (int i = 0; i < count(); ++i)
-            if (!std::strcmp(at(i)->name, name)) return at(i);
-        throw std::runtime_error(name);
-    }
-};
-RadTensor tensor(void* p, int64_t rows, int64_t cols) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = RAD_BF16;
-    t.rank = 2;
-    t.shape[0] = rows;
-    t.shape[1] = cols;
-    t.stride[0] = cols;
-    t.stride[1] = 1;
-    return t;
-}
-RadParam param(const char* k, int v) {
-    RadParam p{};
-    p.key = k;
-    p.kind = RAD_P_INT;
-    p.ival = v;
-    return p;
+inline RadTensor tensor(void* p, int64_t rows, int64_t cols) {
+    return rad_tensor_2d(p, RAD_BF16, rows, cols);
 }
 float av(int64_t r, int j) {
     return (float)((r * (j + 1) + 3 * j) % 29 - 14) / 16;
@@ -57,9 +22,9 @@ float wv(int n, int j) {
     return (float)((n * (j + 2) + j) % 17 - 8) / 8;
 }
 void run(int M, int N, int K, const std::vector<std::array<int, 4>>& configs) {
-    Library lib;
-    RadStream s = nullptr;
-    REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    RadStreamGuard s;
     const size_t abytes = (size_t)M * K * 2, ybytes = (size_t)M * N * 2;
     void* ap = rad_dev_alloc(abytes + 256, RAD_MEM_DEVICE);
     void* wp = rad_dev_alloc((size_t)N * K * 2, RAD_MEM_DEVICE);
@@ -101,9 +66,9 @@ void run(int M, int N, int K, const std::vector<std::array<int, 4>>& configs) {
                      tensor((uint8_t*)yp + 128, M, N)};
     for (auto c : configs) {
         // c = tiled variant (0 for skinny), split count, row tiles, column waves.
-        const auto* k = lib.row(c[0] ? "gemm_bf16_nt_tiled" : "gemm_bf16_nt_m64");
-        RadParam p[] = {param("sk", c[1]), param("mb", c[2]), param("wv", c[3]),
-                        param("tile", c[0])};
+        const auto* k = lib.row_or_throw(c[0] ? "gemm_bf16_nt_tiled" : "gemm_bf16_nt_m64");
+        RadParam p[] = {RAD_INT("sk", c[1]), RAD_INT("mb", c[2]), RAD_INT("wv", c[3]),
+                        RAD_INT("tile", c[0])};
         RadArgs args{};
         args.t = t;
         args.n_t = 3;
@@ -133,11 +98,10 @@ void run(int M, int N, int K, const std::vector<std::array<int, 4>>& configs) {
     rad_dev_free(ap, RAD_MEM_DEVICE);
     rad_dev_free(wp, RAD_MEM_DEVICE);
     rad_dev_free(yp, RAD_MEM_DEVICE);
-    rad_stream_destroy(s);
 }
 }
 TEST(bf16_capacity_preserves_existing_kernel_selection) {
-    if (!device()) SKIP("requires real device");
+    if (!rad_has_device()) SKIP("requires real device");
     rad::Registry r;
     REQUIRE_EQ(r.load_dir(home() + "/kernels", {"libr4d", "libref"}), RAD_OK);
     // Nomic/Qwen projection widths, a narrow output, and a vision-style K tail. Enlarging
@@ -166,23 +130,24 @@ TEST(bf16_capacity_preserves_existing_kernel_selection) {
     }
 }
 TEST(bf16_capacity_old_boundary_and_ragged_tails) {
-    if (!device()) SKIP("requires real device");
+    if (!rad_has_device()) SKIP("requires real device");
     for (int m : {65536, 65537, 131073})
         run(m, 129, 64, {{0, 1, 1, 1}, {0, 4, 3, 2}, {1, 1, 1, 1}, {2, 4, 1, 1}});
 }
 TEST(bf16_capacity_grid_row_rebase) {
-    if (!device()) SKIP("requires real device");
+    if (!rad_has_device()) SKIP("requires real device");
     run(65535 * 16 + 1, 17, 64, {{0, 1, 1, 1}});
 }
 TEST(bf16_capacity_unsigned_activation_offset_rebase) {
-    if (!device()) SKIP("requires real device");
+    if (!rad_has_device()) SKIP("requires real device");
     // >2^32 BF16 elements (~8 GiB). Host staging stays bounded at 8 MiB.
     run(65539, 129, 65536, {{0, 4, 1, 1}, {1, 4, 1, 1}, {2, 1, 1, 1}});
 }
 TEST(bf16_capacity_preserves_chained_decode_dependencies) {
-    if (!device()) SKIP("requires real device");
-    Library lib;
-    const auto* k = lib.row("gemm_bf16_nt_m64");
+    if (!rad_has_device()) SKIP("requires real device");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    const auto* k = lib.row_or_throw("gemm_bf16_nt_m64");
     constexpr int m = 17, n = 64;
     std::vector<uint16_t> x(m * n), w(n * n, 0), got(m * n);
     for (int i = 0; i < m * n; ++i)
@@ -194,11 +159,10 @@ TEST(bf16_capacity_preserves_chained_decode_dependencies) {
     void* yp = rad_dev_alloc(x.size() * 2, RAD_MEM_DEVICE);
     void* zp = rad_dev_alloc(x.size() * 2, RAD_MEM_DEVICE);
     REQUIRE(xp && wp && yp && zp);
-    RadStream stream = nullptr;
-    REQUIRE_EQ(rad_stream_create(&stream, 0), RAD_OK);
+    RadStreamGuard stream;
     REQUIRE_EQ(rad_memcpy_async(xp, x.data(), x.size() * 2, stream), RAD_OK);
     REQUIRE_EQ(rad_memcpy_async(wp, w.data(), w.size() * 2, stream), RAD_OK);
-    RadParam p[] = {param("chain", 1), param("mb", 1), param("sk", 4), param("wv", 1)};
+    RadParam p[] = {RAD_INT("chain", 1), RAD_INT("mb", 1), RAD_INT("sk", 4), RAD_INT("wv", 1)};
     RadTensor first[] = {tensor(xp, m, n), tensor(wp, n, n), tensor(yp, m, n)};
     RadTensor second[] = {tensor(yp, m, n), tensor(wp, n, n), tensor(zp, m, n)};
     RadArgs a{};
@@ -221,27 +185,27 @@ TEST(bf16_capacity_preserves_chained_decode_dependencies) {
         CHECK_EQ(got[i], rad_f32_to_bf16(4 * rad_bf16_to_f32(x[i])));
     for (void* v : {xp, wp, yp, zp})
         rad_dev_free(v, RAD_MEM_DEVICE);
-    rad_stream_destroy(stream);
 }
 TEST(bf16_capacity_invalid_and_multilaunch_chain_fail_before_issue) {
-    if (!device()) SKIP("requires real device");
-    Library lib;
+    if (!rad_has_device()) SKIP("requires real device");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
     RadTensor t[] = {tensor((void*)0x1000, 65539, 65536), tensor((void*)0x2000, 129, 65536),
                      tensor((void*)0x3000, 65539, 129)};
-    RadParam p[] = {param("chain", 1), param("mb", 1), param("sk", 1), param("wv", 1)};
+    RadParam p[] = {RAD_INT("chain", 1), RAD_INT("mb", 1), RAD_INT("sk", 1), RAD_INT("wv", 1)};
     RadArgs a{};
     a.t = t;
     a.n_t = 3;
     a.p = p;
     a.n_p = 4;
-    CHECK_EQ(lib.row("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_UNSUPPORTED);
+    CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_UNSUPPORTED);
     p[0].ival = 0;
     t[0].shape[0] = t[2].shape[0] = (int64_t)INT_MAX + 1;
-    CHECK_EQ(lib.row("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_SHAPE);
-    CHECK_EQ(lib.row("gemm_bf16_nt_tiled")->launch(&a, nullptr), RAD_E_SHAPE);
+    CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_SHAPE);
+    CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_tiled")->launch(&a, nullptr), RAD_E_SHAPE);
     t[0] = tensor((void*)0x1000, 65, 65536);
     t[2] = tensor((void*)0x3000, 65, 65536);
-    CHECK_EQ(lib.row("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_SHAPE); // W span exceeds u32
-    CHECK_EQ(lib.row("gemm_bf16_nt_tiled")->launch(&a, nullptr), RAD_E_SHAPE);
+    CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_m64")->launch(&a, nullptr), RAD_E_SHAPE); // W span exceeds u32
+    CHECK_EQ(lib.row_or_throw("gemm_bf16_nt_tiled")->launch(&a, nullptr), RAD_E_SHAPE);
 }
 RAD_TEST_MAIN()

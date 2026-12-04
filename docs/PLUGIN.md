@@ -9,12 +9,11 @@ links nothing of radiance's:
 
 A plugin is compiled against the installed `abi/` headers alone, so a third party can ship one
 without building the engine. The in-tree plugins (libr4d, libhalo, libr3d, libref, libavx,
-libquant, every architecture, and the plugins under `plugin/`: spechub, glm, lora_plain, and the
-EXL3-V3 set exl3i, exl3quant, qwen35_exl3 and gemma4_exl3) use the same interface: each is built
-with `rad_add_plugin`, builds on
+libquant, every architecture, and the plugins under `plugin/`: spechub and glm) use the same
+interface: each is built with `rad_add_plugin`, builds on
 its own against an installed radiance, and is found and ranked by what it declares, never by its
 name. `ctest -L oot` (`tests/oot_plugins.sh`) rebuilds them out of tree against an installed prefix
-(the device libraries, libr4d and exl3i, only when given a HIP compiler) and requires the
+(the device library, libr4d, only when given a HIP compiler) and requires the
 same result.
 
 §1-§9 cover kernel libraries, §10 a library for a new card, §11 and §12 architectures and

@@ -52,16 +52,9 @@ mk "$work/b.txt" "Entry"   "The linear layer keeps one state per sequence and up
 # The files are sent verbatim through jq's --rawfile. Shell variables would lose the line breaks,
 # and a question joined to the passage's last sentence gets an immediate EOS (as in tierident.sh).
 
-ask() {                       # ask <who> <label> -> sha of the answer
-    f="$work/$(printf '%s' "$1" | tr 'AB' 'ab').txt"
-    jq -n --rawfile p "$f" --argjson n "$N" \
-        '{model:"m", prompt:$p, max_tokens:$n, temperature:0, seed:1234, stream:false}' \
-        > "$work/req.json"
-    curl -sS --fail -X POST "http://$H:$P/v1/completions" \
-         -H 'Content-Type: application/json' --data @"$work/req.json" > "$work/$2.json"
-    jq -r '.choices[0].text' < "$work/$2.json" > "$work/$2.txt"
-    sha1sum < "$work/$2.txt" | cut -d' ' -f1
-}
+. "$(dirname "$0")/serve-common.sh"
+
+ask() { tier_ask "$work/$(printf '%s' "$1" | tr 'AB' 'ab').txt" "$2"; }
 
 # The hit length decides how the prefill is chunked and so every GEMM's shape. Restores that
 # recovered different prefix lengths are different computations, so the hit is printed beside every
@@ -100,19 +93,7 @@ cmp_arm() {                   # cmp_arm <label> <sha> <ref sha> <reuse> <ref reu
 # prompt that shares no prefix with them and exceeds the arena's free room. The host tier must be
 # small enough for FILL sections to overflow it: --prefix-cache-mib 512 holds about 27K tokens on
 # Qwen3.8-Flash-Next, and the default FILL is about 30K.
-fill_arena() {
-    : > "$work/fill.txt"
-    i=0
-    while [ $i -lt "$FILL" ]; do
-        printf 'Ledger line %d: warehouse north, shelf eleven, a part number and a count that nobody will ask about. ' "$i" >> "$work/fill.txt"
-        i=$((i + 1))
-    done
-    printf '\nName the warehouse.\n\nAnswer: ' >> "$work/fill.txt"
-    jq -n --rawfile p "$work/fill.txt" '{model:"m", prompt:$p, max_tokens:4, temperature:0, stream:false}' \
-        > "$work/fill.json"
-    curl -sS --fail -X POST "http://$H:$P/v1/completions" -H 'Content-Type: application/json' \
-         --data @"$work/fill.json" > /dev/null
-}
+fill_arena() { tier_fill_arena; }
 echo "tiercross: $H:$P, two sessions, ${TO_HOST}s for VRAM to go, $FILL filler sections"
 CKS=$(curl -sS --fail "http://$H:$P/sessions" | jq -r .snapshot_store.bytes_each)
 [ "$CKS" = "0" ] && echo "  (no recurrent state in this model; the attention half is still tested)"

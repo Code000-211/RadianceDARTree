@@ -659,10 +659,11 @@ struct Walk {
     uint32_t*        bits = nullptr;
 
     /* A resume trie's root edges hold continuation bits plus one; the carried bits are OR'ed in.
-     * `skip_first` leaves the root's first child out of the walk, for fill_resume to serve. */
+     * [root_c0, root_c1) restricts the root's children to valid UTF-8 completions of the carried
+     * lead (excluding overlongs, UTF-16 surrogates, and code points above U+10FFFF). */
     bool             resume = false;
     uint32_t         root_base = 0;
-    bool             skip_first = false;
+    uint32_t         root_c0 = 0, root_c1 = 0;
 
     bool                                        exits = false;
     std::vector<std::pair<uint32_t, uint32_t>>* frontier = nullptr;   /* (node, depth) */
@@ -741,8 +742,12 @@ static __attribute__((noinline)) void visit_token_tops(Walk& w, OpWork& work,
                                                        uint32_t n_end) {
     const TokenTrie& T = *w.trie;
     uint32_t a = T.lo[n] + n_end;                                /* strictly below n */
-    const uint32_t b = T.hi[n];
-    if (n == 0 && w.skip_first && T.node[0].n_child) a = std::max(a, T.hi[T.node[0].first]);
+    uint32_t b = T.hi[n];
+    if (n == 0 && w.resume) {
+        if (w.root_c0 >= w.root_c1) return;
+        a = T.lo[w.root_c0];
+        b = T.hi[w.root_c1 - 1];
+    }
     if (a >= b) return;
     for (const GbnfElement* top : vs.S->ttop) {
         const uint32_t v = top->value;
@@ -811,8 +816,8 @@ static void walk(SetDfa& dfa, int32_t start, Walk& w, OpWork& work, WalkScratch&
             if (!S.parted) dfa.parted(s);
             const uint32_t* lo = S.lo.data();
             const size_t    m  = S.lo.size();
-            uint32_t        c  = nd[n].first + (depth == 1 && w.skip_first ? 1u : 0u);
-            const uint32_t  c1 = nd[n].first + nd[n].n_child;
+            uint32_t        c  = (depth == 1 && w.resume) ? w.root_c0 : nd[n].first;
+            const uint32_t  c1 = (depth == 1 && w.resume) ? w.root_c1 : nd[n].first + nd[n].n_child;
             size_t          i  = 0;
 
             /* One run of children per interval. Children are sorted, so the interval only moves
@@ -1772,40 +1777,43 @@ static void fill_resume(const MaskPlan& P, SetDfa& dfa, const GbnfStacks& stacks
     const SetDfa::St& S = dfa.st(s0);
     const TrieNode*   nd = RS.trie.node.data();
 
-    /* A character finished as U+0000 ends the piece. Carried bits are zero only after the head of
-     * an overlong sequence; finishing it with zero bits decodes to 0, the sequence terminator, so
-     * the piece has no characters whatever follows. Such a piece is admissible if it carries
-     * nothing out, or if some char-range top could finish what it carries. These pieces are all
-     * under the first root edge (zero bits) and are handled here, not stepped as a character. */
-    const bool nul = partial.value == 0 && nd[0].n_child > 0 && nd[nd[0].first].cp == 1;
-    if (nul) {
-        std::vector<uint32_t> todo{ nd[0].first };
-        while (!todo.empty()) {
-            const uint32_t n = todo.back();
-            todo.pop_back();
-            for (uint32_t k = nd[n].tbeg; k < nd[n + 1].tbeg; ++k) {
-                const PartialUtf8 tail = RS.trie.ttail[k];
-                bool ok = tail.n_remain == 0;
-                for (size_t j = 0; !ok && j < S.ctop.size(); ++j)
-                    ok = match_partial_char(S.ctop[j], tail);
-                if (ok) set_bit(bits, RS.trie.tid[k]);
-            }
-            for (uint32_t c = nd[n].first; c < nd[n].first + nd[n].n_child; ++c) todo.push_back(c);
-            work.add(4 + (nd[n + 1].tbeg - nd[n].tbeg) * (S.match_cost + 1));
-        }
+    /* Valid completed code point range for `partial`: rejects 3- and 4-byte overlongs (E0 80..9F,
+     * F0 80..8F), UTF-16 surrogates (ED A0..BF), and code points above U+10FFFF (F4 90..BF). */
+    const uint32_t base = partial.value << (6 * r);
+    uint32_t cp_lo = base;
+    uint32_t cp_hi = base | (uint32_t)((1u << (6 * r)) - 1u);
+    if (r == 2) {
+        if (partial.value == 0)    cp_lo = 0x0800u;
+        if (partial.value == 0xDu) cp_hi = 0xD7FFu;
+    } else if (r == 3) {
+        if (partial.value == 0)    cp_lo = 0x10000u;
+        if (cp_hi > 0x10FFFFu)     cp_hi = 0x10FFFFu;
     }
+    const uint32_t f0       = nd[0].first;
+    const uint32_t f1       = f0 + nd[0].n_child;
+    const uint32_t min_edge = (cp_lo - base) + 1u;
+    const uint32_t max_edge = (cp_hi - base) + 1u;
+    const uint32_t c0 = (uint32_t)(std::lower_bound(nd + f0, nd + f1, min_edge,
+        [](const TrieNode& x, uint32_t v) { return x.cp < v; }) - nd);
+    const uint32_t c1 = (uint32_t)(std::upper_bound(nd + c0, nd + f1, max_edge,
+        [](uint32_t v, const TrieNode& x) { return v < x.cp; }) - nd);
 
     Walk w;
     w.trie       = &RS.trie;
     w.bits       = bits;
     w.resume     = true;
-    w.root_base  = partial.value << (6 * r);
-    w.skip_first = nul;
+    w.root_base  = base;
+    w.root_c0    = c0;
+    w.root_c1    = c1;
     walk(dfa, s0, w, work, P.ws);
 
     work.add(RS.shorts.size() * (S.match_cost + 1));
     for (const auto& sh : RS.shorts) {
-        const PartialUtf8 tail{ (partial.value << (6 * sh.k)) | sh.bits, r - sh.k };
+        const uint32_t nv  = (partial.value << (6 * sh.k)) | sh.bits;
+        const int      rem = r - sh.k;
+        const uint32_t lo  = nv << (6 * rem);
+        if (lo < cp_lo || lo > cp_hi) continue;
+        const PartialUtf8 tail{ nv, rem };
         for (const GbnfElement* top : S.ctop)
             if (match_partial_char(top, tail)) { set_bit(bits, sh.id); break; }
     }
@@ -1894,7 +1902,10 @@ int plan_fill(const MaskPlan& P, const GbnfStacks& stacks, PartialUtf8 partial, 
     if (allow_eog)
         for (int32_t id : P.vx->eog) set_bit(bitmask, id);
 
-    if (partial.n_remain > 0) {
+    if (partial.n_remain < 0) {
+        /* Invalid UTF-8 prefix carried in (e.g. via a token terminal): no non-EOG token can
+         * decode cleanly from this state. */
+    } else if (partial.n_remain > 0) {
         fill_resume(P, dfa, stacks, partial, bitmask, work);
     } else {
         const int s = fill_keys(P, dfa, stacks, bitmask, work);

@@ -1,30 +1,25 @@
 #include "r3d_moe_iqr_fixture.h"
 #include "../core/rad_internal.h"
-#include <hip/hip_runtime_api.h>
+#include "device_test_util.h"
+#include "plugin_loader.h"
 #include <algorithm>
 #include <cstring>
-#include <dlfcn.h>
 #include <string>
 
 namespace {
 using namespace iqr_fixture;
-void hip_check(hipError_t status) {
-    if (status != hipSuccess) {
-        std::fprintf(stderr, "HIP: %s\n", hipGetErrorString(status));
-        std::exit(1);
-    }
-}
+using rad_devtest::hipcheck;
 struct Buffers {
     std::vector<void*> owned;
     template<class Value> void* upload(const std::vector<Value>& values) {
         void* device = nullptr;
         const size_t bytes = values.size() * sizeof(Value);
-        hip_check(hipMalloc(&device, bytes));
+        hipcheck(hipMalloc(&device, bytes));
         owned.push_back(device);
-        hip_check(hipMemcpy(device, values.data(), bytes, hipMemcpyHostToDevice));
+        hipcheck(hipMemcpy(device, values.data(), bytes, hipMemcpyHostToDevice));
         return device;
     }
-    ~Buffers() { for (void* data : owned) hip_check(hipFree(data)); }
+    ~Buffers() { for (void* data : owned) hipcheck(hipFree(data)); }
 };
 RadTensor table(void* data, uint32_t dtype, int rows, int columns, int pitch) {
     RadTensor result{};
@@ -46,12 +41,6 @@ RadTensor vector_tensor(void* data, int count) {
     result.shape[0] = count;
     result.stride[0] = 1;
     return result;
-}
-uint16_t narrow(float value) {
-    uint32_t bits;
-    std::memcpy(&bits, &value, sizeof(bits));
-    const unsigned lower = bits & 65535, upper = bits >> 16;
-    return upper + (lower > 32768 || (lower == 32768 && (upper & 1)));
 }
 std::vector<int8_t> decode(const Expert& expert) {
     std::vector<int8_t> result(size_t(expert.width) * 2560);
@@ -121,7 +110,7 @@ void compare(const RadKernelInfo& kernel, int even, int odd, hipStream_t stream)
                         sum += (dot * factors[token * scale_pitch + group]) * expert.column[group];
                     }
                     const int column = weight_row < local / 2 ? weight_row : width / 2 + weight_row - local / 2;
-                    expected[row * pitch + column] = narrow(sum * expert.row[weight_row]);
+                    expected[row * pitch + column] = rad_f32_to_bf16(sum * expert.row[weight_row]);
                 }
             }
         }
@@ -138,8 +127,8 @@ void compare(const RadKernelInfo& kernel, int even, int odd, hipStream_t stream)
     IQR_CHECK(kernel.launch(&args, stream) == RAD_E_DTYPE);
     tensors[2].dtype = r3dh_moe_iqr::weight_dtype;
     IQR_CHECK(kernel.launch(&args, stream) == RAD_OK);
-    hip_check(hipStreamSynchronize(stream));
-    hip_check(hipMemcpy(actual.data(), tensors[8].data, actual.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    hipcheck(hipStreamSynchronize(stream));
+    hipcheck(hipMemcpy(actual.data(), tensors[8].data, actual.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
     for (size_t index = 0; index < actual.size(); ++index) {
         if (actual[index] != expected[index]) {
             std::fprintf(stderr, "%s sorted row %zu col %zu: got %04x expected %04x\n", kernel.name,
@@ -155,8 +144,8 @@ void compare(const RadKernelInfo& kernel, int even, int odd, hipStream_t stream)
         tensors[5].data = buffers.upload(offsets);
         tensors[8].data = buffers.upload(actual);
         IQR_CHECK(kernel.launch(&args, stream) == RAD_OK);
-        hip_check(hipStreamSynchronize(stream));
-        hip_check(hipMemcpy(actual.data(), tensors[8].data, actual.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        hipcheck(hipStreamSynchronize(stream));
+        hipcheck(hipMemcpy(actual.data(), tensors[8].data, actual.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
         for (int row = 0; row < rows; ++row)
             for (int column = 0; column < pitch; ++column)
                 IQR_CHECK(actual[row * pitch + column] == (row < 10 && column < width ? 0 : sentinel));
@@ -167,29 +156,41 @@ void compare(const RadKernelInfo& kernel, int even, int odd, hipStream_t stream)
 int main(int argc, char** argv) {
     const bool catalogue = argc == 3 && !std::strcmp(argv[2], "--catalogue-only");
     IQR_CHECK(argc == 2 || catalogue);
-    void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!library) { std::fprintf(stderr, "%s\n", dlerror()); return 1; }
-    const auto row_count = reinterpret_cast<decltype(&rad_kernel_count)>(dlsym(library, "rad_kernel_count"));
-    const auto row_at = reinterpret_cast<decltype(&rad_kernel_at)>(dlsym(library, "rad_kernel_at"));
-    IQR_CHECK(row_count && row_at);
-    auto match = [&](const iqr_fixture::Params& params) {
+    KernelPlugin library;
+    if (!library.open(argv[1], false)) {
+        const char* err = dlerror();
+        std::fprintf(stderr, "%s\n", err ? err : "failed to open library");
+        return 1;
+    }
+    /* The catalogue scan: the row the selector would pick -- highest priority, a tie to the row
+     * declared first (core/plugin/select.cpp) -- among the device rows of moe_gemm_q whose
+     * constraints hold. `only` narrows the scan to a name prefix: the model_moe_iqr_* rows are
+     * pinned to one model's class widths, but an i8a8h geometry is also moe_gemm_iqr's (the
+     * generic row, any widths) and moe_gemm_i8a8's (the rotated int8 trunk; rows of one op are
+     * declared narrowest first, so the IQR rows win the tie), and the engine separates them on
+     * the weight's encoding at build time
+     * (core/build/rad_builder.cpp: a hookless row reads one plane, an IQR weight is several),
+     * which a geometry cannot state. */
+    auto match = [&](const iqr_fixture::Params& params, const char* only = nullptr) {
         rad::Geometry geometry;
         for (const auto& param : params) {
             if (param.kind == RAD_P_INT) geometry.set_i(param.key, param.ival);
             else geometry.set_s(param.key, param.sval);
         }
         const RadKernelInfo* row = nullptr;
-        for (int index = 0; index < row_count(); ++index) {
-            const auto* candidate = row_at(index);
+        for (int index = 0; index < library.count(); ++index) {
+            const auto* candidate = library.at(index);
             if (candidate->domain != RAD_DOMAIN_DEVICE || std::strcmp(candidate->op, "moe_gemm_q")) continue;
+            if (only && std::strncmp(candidate->name, only, std::strlen(only))) continue;
             if (std::all_of(candidate->constraints, candidate->constraints + candidate->n_constraints,
-                    [&](const RadConstraint& constraint) { return rad::constraint_holds(constraint, geometry); })) {
-                IQR_CHECK(!row);
+                    [&](const RadConstraint& constraint) { return rad::constraint_holds(constraint, geometry); })
+                && (!row || candidate->priority > row->priority)) {
                 row = candidate;
             }
         }
         return row;
     };
+    constexpr const char* kIqr = "model_moe_iqr_";
     constexpr std::array<int, 3> even_widths{512, 768, 1280};
     std::array<const RadKernelInfo*, even_widths.size()> rows{};
     for (size_t index = 0; index < rows.size(); ++index) {
@@ -197,9 +198,12 @@ int main(int argc, char** argv) {
         const int odd = even == 1280 ? 1280 : 1280 - even;
         const auto geometry = iqr_fixture::params(even, odd);
         const std::string name = "model_moe_iqr_" + std::to_string(even) + "_" + std::to_string(odd) + "_strict";
-        const auto* row = rows[index] = match(geometry);
+        const auto* row = rows[index] = match(geometry, kIqr);
         IQR_CHECK(row && name == row->name && row->layout && row->relayout && row->unrelayout
             && row->opd_shape && row->launch && !row->scratch);
+        /* The unscoped scan picks it too: i8a8h is the sibling row's dtype as well, and the tie
+         * goes to the row declared first -- these IQR rows. */
+        IQR_CHECK(match(geometry) == row);
         RadOpdDesc desc{};
         for (int operand : {0, 1}) {
             IQR_CHECK(row->opd_shape(geometry.data(), geometry.size(), operand, &desc) == RAD_OK);
@@ -224,41 +228,43 @@ int main(int argc, char** argv) {
         for (int tokens : {0, 1, 2048, 2049}) {
             invalid[0] = RAD_INT("M", tokens);
             const bool supported = tokens == 1 || tokens == 2048;
-            IQR_CHECK(match(invalid) == (supported ? row : nullptr));
+            IQR_CHECK(match(invalid, kIqr) == (supported ? row : nullptr));
             IQR_CHECK(row->opd_shape(invalid.data(), invalid.size(), 8, &desc) == (supported ? RAD_OK : RAD_E_SHAPE));
         }
         invalid = geometry;
         invalid[5] = RAD_INT("n_expert", 510);
-        IQR_CHECK(!match(invalid));
+        IQR_CHECK(!match(invalid, kIqr));
+        /* The generic moe_gemm_iqr row still covers 510 experts (its band is "at most 512"); only
+         * the model gate rows are pinned to the fixture's 512. */
+        IQR_CHECK(match(invalid) && !std::strcmp(match(invalid)->name, "moe_gemm_iqr"));
         invalid = geometry;
         invalid[11] = RAD_STR("a_order", "sorted");
-        IQR_CHECK(!match(invalid));
+        IQR_CHECK(!match(invalid, kIqr));
         invalid = geometry;
         invalid[10] = RAD_STR("dtype", "w4nl64a8i8h");
-        IQR_CHECK(!match(invalid));
+        IQR_CHECK(!match(invalid, kIqr));
         invalid[10] = RAD_STR("dtype", "fp8a8f32");
         const auto* fallback = match(invalid);
         IQR_CHECK(fallback && !std::strcmp(fallback->name, "moe_gemm_q_e4m3"));
     }
-    IQR_CHECK(!match(iqr_fixture::params(512, 512)));
-    if (catalogue) { dlclose(library); return 0; }
+    IQR_CHECK(!match(iqr_fixture::params(512, 512), kIqr));
+    if (catalogue) return 0;
     int count = 0;
     const auto status = hipGetDeviceCount(&count);
     if (status == hipErrorNoDevice) return 77;
-    hip_check(status);
+    hipcheck(status);
     int chosen = -1;
     for (int device = 0; device < count; ++device) {
         hipDeviceProp_t props{};
-        hip_check(hipGetDeviceProperties(&props, device));
+        hipcheck(hipGetDeviceProperties(&props, device));
         if (std::string(props.gcnArchName).substr(0, 7) == "gfx1100") { chosen = device; break; }
     }
     if (chosen < 0) { std::fprintf(stderr, "no visible gfx1100\n"); return 77; }
-    hip_check(hipSetDevice(chosen));
+    hipcheck(hipSetDevice(chosen));
     hipStream_t stream{};
-    hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    hipcheck(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     compare(*rows[0], 512, 768, stream);
     compare(*rows[1], 768, 512, stream);
     compare(*rows[2], 1280, 1280, stream);
-    hip_check(hipStreamDestroy(stream));
-    dlclose(library);
+    hipcheck(hipStreamDestroy(stream));
 }

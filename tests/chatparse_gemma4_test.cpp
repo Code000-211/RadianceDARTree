@@ -16,6 +16,7 @@
  * The object family in general (JSON behind a name or function tag) is chatparse_test's.
  */
 #include "rad_test.h"
+#include "chatparse_test_util.h"
 
 #include "chatdiff.h"
 #include "rad_builder.h"
@@ -45,28 +46,12 @@ using namespace rad;
 using namespace rad::chatdiff;
 using json = Json;
 
-/* v with every object's members in key order, so two values compare whatever order their keys
- * were written in. */
-static json keys_sorted(const json& v) {
-    if (v.is_array()) {
-        json out = json::array();
-        for (const json& e : v) out.push_back(keys_sorted(e));
-        return out;
-    }
-    if (!v.is_object()) return v;
-    std::vector<std::pair<std::string, json>> m;
-    for (auto it = v.begin(); it != v.end(); ++it) m.emplace_back(it.key(), keys_sorted(it.value()));
-    std::sort(m.begin(), m.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    return json(json::object_t(std::move(m)));
-}
+using rad_chattest::keys_sorted;
 
 /* ================================================================== fixtures */
 
 static std::string fixture() {
-    std::ifstream f(std::string(RAD_CHAT_FIXTURES) + "/gemma4/chat_template.jinja");
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
+    return rad_chattest::read_text_file(std::string(RAD_CHAT_FIXTURES) + "/gemma4/chat_template.jinja");
 }
 
 /* Turn terminators, per generation_config.json: <eos>, <turn|> and <|tool_response>. */

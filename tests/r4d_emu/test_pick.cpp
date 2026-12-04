@@ -1,8 +1,9 @@
 /* pair_argmax: device kernel (emulated) vs ref_host.cpp vs brute force, over the row-interleaved
  * [rows][world][R][2] layout the all_gather produces -- ties, negative (unfilled) ids, -inf, empty rows. */
 #include "rad_abi.h"
+#include "gen_plugin.h"
 #include "rad_plugin.h"
-#include "r4d_plugin.h"
+#include "emu_backend.h"
 #include "ref_host.h"
 #include <cmath>
 #include <cstdio>
@@ -39,13 +40,13 @@ int main() {
         RadParam p[3]{}; p[0] = {"M", RAD_P_INT, rows}; p[1] = {"n", RAD_P_INT, n}; p[2].key = "dtype"; p[2].kind = RAD_P_STR; p[2].sval = "f32";
         RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 3;
         t[1].data = dev.data(); t[2].data = dval.data();
-        int rc = r4d_rad_pair_argmax_f32(&a, nullptr);
+        int rc = gen_rad_pair_argmax_f32(&a, nullptr);
         t[1].data = hst.data(); t[2].data = hval.data();
         int rh = host_pair_argmax(&a);
         /* a pitched output: every third element, the rest must stay untouched */
         RadTensor tp = t[1]; tp.data = pitched.data(); tp.stride[0] = 3; RadTensor t3[3] = {t[0], tp, RadTensor{}};
         RadArgs ap = a; ap.t = t3;
-        int rp = r4d_rad_pair_argmax_f32(&ap, nullptr);
+        int rp = gen_rad_pair_argmax_f32(&ap, nullptr);
         bool ok = rc == 0 && rh == 0 && rp == 0;
         for (int r = 0; r < rows && ok; ++r) {
             ok = dev[r] == ref[r] && hst[r] == ref[r] && pitched[3 * r] == ref[r] && pitched[3 * r + 1] == 777 && pitched[3 * r + 2] == 777;

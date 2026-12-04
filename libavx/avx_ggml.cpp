@@ -165,28 +165,6 @@ int64_t expert_of(const RadTensor& off, int64_t ne, int64_t i) {
     return lo;
 }
 
-/* Expert e of a RAD_OPD_WTAB operand (avx_moe.cpp's reading): an entry of the pointer table, or a
- * slab of a stacked tensor. */
-RadTensor expert_entry(const RadTensor* w, int64_t e) {
-    RadTensor t{};
-    if (!w || !w->data || w->rank < 2 || e < 0 || e >= w->shape[0]) return t;
-    t.dtype = w->dtype;
-    t.rank = w->rank - 1;
-    for (uint32_t d = 0; d + 1 < w->rank; ++d) {
-        t.shape[d] = w->shape[d + 1];
-        t.stride[d] = w->stride[d + 1];
-    }
-    if (w->stride[0] == 0) {
-        t.data = ((void* const*)w->data)[e];
-    } else {
-        const int64_t bits = rad_dtype_bits(w->dtype);
-        const int64_t nbits = bits * w->stride[0] * e;
-        if (bits <= 0 || (nbits & 7)) return t;
-        t.data = (void*)((const char*)w->data + (nbits >> 3));
-    }
-    return t;
-}
-
 }  // namespace
 
 /* moe_gemm over llama.cpp's blocks (libref's moe_gemm_ggml): y[i] = a[row(i)] . w[e]^T in sorted

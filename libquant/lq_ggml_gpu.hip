@@ -140,17 +140,18 @@ __device__ __forceinline__ float make_qp_quants_d(int n, int nmax, const float *
     return suml2 > 0.0f ? FDIV(sumlx, suml2) : 0.0f;
 }
 
-/* iq2_find_best_neighbour, exactly. */
-__device__ __forceinline__ int find_best_iq2(const uint16_t * neighbours, const uint64_t * grid,
-                                              const float * xval, const float * weight, float scale,
-                                              int8_t * L) {
+/* iq2_find_best_neighbour / iq3_find_best_neighbour, exactly. */
+template <int N, typename GridT>
+__device__ __forceinline__ int find_best_iq(const uint16_t * neighbours, const GridT * grid,
+                                            const float * xval, const float * weight, float scale,
+                                            int8_t * L) {
     const int num_neighbors = neighbours[0];
     float best_d2 = FLT_MAX;
     int grid_index = -1;
     for (int j = 1; j <= num_neighbors; ++j) {
         const int8_t * pg = (const int8_t *)(grid + neighbours[j]);
         float d2 = 0;
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < N; ++i) {
             const float q = pg[i];
             const float diff = scale * q - xval[i];
             d2 += weight[i] * diff * diff;
@@ -161,50 +162,13 @@ __device__ __forceinline__ int find_best_iq2(const uint16_t * neighbours, const 
         }
     }
     const int8_t * pg = (const int8_t *)(grid + grid_index);
-    for (int i = 0; i < 8; ++i) L[i] = (int8_t)((pg[i] - 1) / 2);
+    for (int i = 0; i < N; ++i) L[i] = (int8_t)((pg[i] - 1) / 2);
     return grid_index;
 }
 
-/* iq3_find_best_neighbour, exactly. */
-__device__ __forceinline__ int find_best_iq3(const uint16_t * neighbours, const uint32_t * grid,
-                                              const float * xval, const float * weight, float scale,
-                                              int8_t * L) {
-    const int num_neighbors = neighbours[0];
-    float best_d2 = FLT_MAX;
-    int grid_index = -1;
-    for (int j = 1; j <= num_neighbors; ++j) {
-        const int8_t * pg = (const int8_t *)(grid + neighbours[j]);
-        float d2 = 0;
-        for (int i = 0; i < 4; ++i) {
-            const float q = pg[i];
-            const float diff = scale * q - xval[i];
-            d2 += weight[i] * diff * diff;
-        }
-        if (d2 < best_d2) {
-            best_d2 = d2;
-            grid_index = neighbours[j];
-        }
-    }
-    const int8_t * pg = (const int8_t *)(grid + grid_index);
-    for (int i = 0; i < 4; ++i) L[i] = (int8_t)((pg[i] - 1) / 2);
-    return grid_index;
-}
-
-/* One IQ2_XXS 32-value group. qs is the group's 8-byte q2 slot; returns the group scale and
- * leaves the scale nibble zero. */
-__device__ __forceinline__ float iq2_group(const float * xb, const float * qw, float sigma2,
-                                           const uint64_t * grid, const int * map,
-                                           const uint16_t * neighbours, uint8_t * qs) {
-    float weight[32];
-    float xval[32];
-    float waux[32];
-    int8_t L[32];
-    int8_t Laux[32];
-    uint8_t signs[4];
-
-    for (int i = 0; i < 32; ++i) weight[i] = qw[i] * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
-    for (int i = 0; i < 32; ++i) waux[i] = __fsqrt_rn(weight[i]);
-
+/* Even-parity sign folding for a 32-value group; returns max(xval). */
+__device__ __forceinline__ float iq_flip_signs(const float * xb, const float * weight,
+                                               float * xval, uint8_t * signs) {
     for (int k = 0; k < 4; ++k) {
         int nflip = 0;
         uint8_t s = 0;
@@ -232,10 +196,63 @@ __device__ __forceinline__ float iq2_group(const float * xb, const float * qw, f
         }
         signs[k] = s & 127;
     }
-
     float max = xval[0];
     for (int i = 1; i < 32; ++i) max = DMAX(max, xval[i]);
+    return max;
+}
 
+__device__ __forceinline__ void iq_sum_q(const float * weight, const float * xval,
+                                         const int8_t * L, float & sumqx, float & sumq2) {
+    sumqx = 0;
+    sumq2 = 0;
+    for (int i = 0; i < 32; ++i) {
+        const float w = weight[i];
+        const float q = (float)(2 * L[i] + 1);
+        sumqx += w * xval[i] * q;
+        sumq2 += w * q * q;
+    }
+}
+
+__device__ __forceinline__ float iq_abs_scale(float scale, uint8_t * signs) {
+    if (scale < 0) {
+        scale = -scale;
+        for (int k = 0; k < 4; ++k) signs[k] = (uint8_t)((~signs[k]) & 127);
+    }
+    return scale;
+}
+
+template <int N, int Shift, int LMax, typename GridT>
+__device__ __forceinline__ int iq_quant_sub(const float * xval, const float * waux,
+                                            const GridT * grid, const int * map,
+                                            const uint16_t * neighbours, float id, float scale,
+                                            int8_t * L, bool * on_grid = nullptr) {
+    uint16_t u = 0;
+    for (int i = 0; i < N; ++i) {
+        int l = nearest_int_d(0.5f * (id * xval[i] - 1));
+        l = dmax_i(0, dmin_i(LMax, l));
+        L[i] = (int8_t)l;
+        u |= (uint16_t)((uint16_t)l << (Shift * i));
+    }
+    int grid_index = map[u];
+    if (on_grid) *on_grid = (grid_index >= 0);
+    if (grid_index < 0)
+        grid_index = find_best_iq<N>(neighbours - grid_index - 1, grid, xval, waux, scale, L);
+    return grid_index;
+}
+
+/* One IQ2_XXS 32-value group. qs is the group's 8-byte q2 slot; returns the group scale and
+ * leaves the scale nibble zero. */
+__device__ __forceinline__ float iq2_group(const float * xb, const float * qw, float sigma2,
+                                           const uint64_t * grid, const int * map,
+                                           const uint16_t * neighbours, uint8_t * qs) {
+    float weight[32], xval[32], waux[32];
+    int8_t L[32], Laux[32];
+    uint8_t signs[4];
+
+    for (int i = 0; i < 32; ++i) weight[i] = qw[i] * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
+    for (int i = 0; i < 32; ++i) waux[i] = __fsqrt_rn(weight[i]);
+
+    const float max = iq_flip_signs(xb, weight, xval, signs);
     if (max < 1e-15f) {
         for (int i = 0; i < 8; ++i) qs[i] = 0;
         return 0.0f;
@@ -252,29 +269,11 @@ __device__ __forceinline__ float iq2_group(const float * xb, const float * qw, f
     for (int is = -6; is <= 6; ++is) {
         const float id = FDIV((5.0f + (float)is * 0.1f), eff_max);
         const float this_scale = FDIV(1.0f, id);
-        for (int k = 0; k < 4; ++k) {
-            for (int i = 0; i < 8; ++i) {
-                int l = nearest_int_d(0.5f * (id * xval[8 * k + i] - 1));
-                Laux[8 * k + i] = (int8_t)dmax_i(0, dmin_i(2, l));
-            }
-            uint16_t u = 0;
-            for (int i = 0; i < 8; ++i) u |= (uint16_t)((uint16_t)Laux[8 * k + i] << (2 * i));
-            int grid_index = map[u];
-            if (grid_index < 0) {
-                const uint16_t * nb = neighbours - map[u] - 1;
-                grid_index = find_best_iq2(nb, grid, xval + 8 * k, waux + 8 * k, this_scale,
-                                           Laux + 8 * k);
-            }
-            (void)grid_index;
-        }
-        float sumqx = 0;
-        float sumq2 = 0;
-        for (int i = 0; i < 32; ++i) {
-            const float w = weight[i];
-            const float q = (float)(2 * Laux[i] + 1);
-            sumqx += w * xval[i] * q;
-            sumq2 += w * q * q;
-        }
+        for (int k = 0; k < 4; ++k)
+            (void)iq_quant_sub<8, 2, 2>(xval + 8 * k, waux + 8 * k, grid, map, neighbours, id,
+                                        this_scale, Laux + 8 * k);
+        float sumqx, sumq2;
+        iq_sum_q(weight, xval, Laux, sumqx, sumq2);
         if (sumq2 > 0 && sumqx * sumqx > best * sumq2) {
             scale = FDIV(sumqx, sumq2);
             best = scale * sumqx;
@@ -285,42 +284,22 @@ __device__ __forceinline__ float iq2_group(const float * xb, const float * qw, f
     if (scale > 0) {
         const float id = FDIV(1.0f, scale);
         for (int k = 0; k < 4; ++k) {
-            uint16_t u = 0;
-            for (int i = 0; i < 8; ++i) {
-                int l = nearest_int_d(0.5f * (id * xval[8 * k + i] - 1));
-                l = dmax_i(0, dmin_i(2, l));
-                u |= (uint16_t)((uint16_t)l << (2 * i));
-            }
-            int grid_index = map[u];
-            if (grid_index < 0) {
-                const uint16_t * nb = neighbours - map[u] - 1;
-                grid_index = find_best_iq2(nb, grid, xval + 8 * k, waux + 8 * k, scale, L + 8 * k);
-            }
+            const int grid_index = iq_quant_sub<8, 2, 2>(xval + 8 * k, waux + 8 * k, grid, map,
+                                                         neighbours, id, scale, L + 8 * k);
             const int8_t * pg = (const int8_t *)(grid + grid_index);
             for (int i = 0; i < 8; ++i) L[8 * k + i] = (int8_t)((pg[i] - 1) / 2);
         }
-        float sumqx = 0;
-        float sumq2 = 0;
-        for (int i = 0; i < 32; ++i) {
-            const float w = weight[i];
-            const float q = (float)(2 * L[i] + 1);
-            sumqx += w * xval[i] * q;
-            sumq2 += w * q * q;
-        }
+        float sumqx, sumq2;
+        iq_sum_q(weight, xval, L, sumqx, sumq2);
         if (sumq2 > 0) scale = FDIV(sumqx, sumq2);
     }
-    if (scale < 0) {
-        scale = -scale;
-        for (int k = 0; k < 4; ++k) signs[k] = (uint8_t)((~signs[k]) & 127);
-    }
+    scale = iq_abs_scale(scale, signs);
 
-    uint32_t lo = 0;
-    uint32_t hi = 0;
+    uint32_t lo = 0, hi = 0;
     for (int k = 0; k < 4; ++k) {
         uint16_t u = 0;
         for (int i = 0; i < 8; ++i) u |= (uint16_t)((uint16_t)L[8 * k + i] << (2 * i));
-        const int grid_index = map[u];
-        lo |= (uint32_t)grid_index << (8 * k);
+        lo |= (uint32_t)map[u] << (8 * k);
         hi |= (uint32_t)signs[k] << (7 * k);
     }
     for (int b = 0; b < 4; ++b) {
@@ -336,57 +315,21 @@ __device__ __forceinline__ float iq3_group(const float * xb, const float * qw, f
                                            const uint32_t * grid, const int * map,
                                            const uint16_t * neighbours, uint8_t * qs,
                                            uint8_t * sign_scale) {
-    float weight[32];
-    float xval[32];
-    float waux[32];
-    int8_t L[32];
-    int8_t Laux[32];
+    float weight[32], xval[32], waux[32];
+    int8_t L[32], Laux[32];
     uint8_t signs[4];
-    bool on_grid[8];
-    bool on_aux[8];
+    bool on_grid[8], on_aux[8];
 
     // Host memset(L, 0, 32) before the IQ3 grid search; leave no lane undefined.
     for (int i = 0; i < 32; ++i) L[i] = 0;
 
     for (int i = 0; i < 32; ++i) {
         /* Host IQ3 uses sqrtf; __fsqrt_rn differs on real imatrix values and can change a grid pick. */
-        if (qw)
-            weight[i] = qw[i] * sqrtf(sigma2 + xb[i] * xb[i]);
-        else
-            weight[i] = xb[i] * xb[i];
+        weight[i] = qw ? qw[i] * sqrtf(sigma2 + xb[i] * xb[i]) : xb[i] * xb[i];
     }
     for (int i = 0; i < 32; ++i) waux[i] = sqrtf(weight[i]);
 
-    for (int k = 0; k < 4; ++k) {
-        int nflip = 0;
-        uint8_t s = 0;
-        for (int i = 0; i < 8; ++i) {
-            if (xb[8 * k + i] >= 0) {
-                xval[8 * k + i] = xb[8 * k + i];
-            } else {
-                xval[8 * k + i] = -xb[8 * k + i];
-                ++nflip;
-                s |= (uint8_t)(1u << i);
-            }
-        }
-        if (nflip % 2) {
-            int imin = 0;
-            float min = weight[8 * k] * xb[8 * k] * xb[8 * k];
-            for (int i = 1; i < 8; ++i) {
-                const float ax = weight[8 * k + i] * xb[8 * k + i] * xb[8 * k + i];
-                if (ax < min) {
-                    min = ax;
-                    imin = i;
-                }
-            }
-            xval[8 * k + imin] = -xval[8 * k + imin];
-            s ^= (uint8_t)(1u << imin);
-        }
-        signs[k] = s & 127;
-    }
-
-    float max = xval[0];
-    for (int i = 1; i < 32; ++i) max = DMAX(max, xval[i]);
+    const float max = iq_flip_signs(xb, weight, xval, signs);
     if (max < 1e-8f) {
         for (int i = 0; i < 8; ++i) qs[i] = 0;
         for (int i = 0; i < 4; ++i) sign_scale[i] = 0;
@@ -399,29 +342,11 @@ __device__ __forceinline__ float iq3_group(const float * xb, const float * qw, f
     for (int is = -15; is <= 15; ++is) {
         const float id = (15.0f + (float)is * 0.2f) / max;
         const float this_scale = 1.0f / id;
-        for (int k = 0; k < 8; ++k) {
-            for (int i = 0; i < 4; ++i) {
-                int l = nearest_int_d(0.5f * (id * xval[4 * k + i] - 1));
-                Laux[4 * k + i] = (int8_t)dmax_i(0, dmin_i(7, l));
-            }
-            uint16_t u = 0;
-            for (int i = 0; i < 4; ++i) u |= (uint16_t)((uint16_t)Laux[4 * k + i] << (3 * i));
-            const int grid_index = map[u];
-            on_aux[k] = true;
-            if (grid_index < 0) {
-                on_aux[k] = false;
-                const uint16_t * nb = neighbours - map[u] - 1;
-                find_best_iq3(nb, grid, xval + 4 * k, waux + 4 * k, this_scale, Laux + 4 * k);
-            }
-        }
-        float sumqx = 0;
-        float sumq2 = 0;
-        for (int i = 0; i < 32; ++i) {
-            const float w = weight[i];
-            const float q = (float)(2 * Laux[i] + 1);
-            sumqx += w * xval[i] * q;
-            sumq2 += w * q * q;
-        }
+        for (int k = 0; k < 8; ++k)
+            (void)iq_quant_sub<4, 3, 7>(xval + 4 * k, waux + 4 * k, grid, map, neighbours, id,
+                                        this_scale, Laux + 4 * k, &on_aux[k]);
+        float sumqx, sumq2;
+        iq_sum_q(weight, xval, Laux, sumqx, sumq2);
         if (sumq2 > 0 && sumqx * sumqx > best * sumq2) {
             scale = FDIV(sumqx, sumq2);
             best = scale * sumqx;
@@ -435,41 +360,20 @@ __device__ __forceinline__ float iq3_group(const float * xb, const float * qw, f
         if (!on_grid[k]) ++n_not_ongrid;
     if (n_not_ongrid > 0 && scale > 0) {
         const float id = FDIV(1.0f, scale);
-        for (int k = 0; k < 8; ++k) {
-            if (on_grid[k]) continue;
-            uint16_t u = 0;
-            for (int i = 0; i < 4; ++i) {
-                int l = nearest_int_d(0.5f * (id * xval[4 * k + i] - 1));
-                l = dmax_i(0, dmin_i(7, l));
-                u |= (uint16_t)((uint16_t)l << (3 * i));
-                L[4 * k + i] = (int8_t)l;
-            }
-            const int grid_index = map[u];
-            if (grid_index < 0) {
-                const uint16_t * nb = neighbours - map[u] - 1;
-                find_best_iq3(nb, grid, xval + 4 * k, waux + 4 * k, scale, L + 4 * k);
-            }
-        }
-        float sumqx = 0;
-        float sumq2 = 0;
-        for (int i = 0; i < 32; ++i) {
-            const float w = weight[i];
-            const float q = (float)(2 * L[i] + 1);
-            sumqx += w * xval[i] * q;
-            sumq2 += w * q * q;
-        }
+        for (int k = 0; k < 8; ++k)
+            if (!on_grid[k])
+                (void)iq_quant_sub<4, 3, 7>(xval + 4 * k, waux + 4 * k, grid, map, neighbours, id,
+                                            scale, L + 4 * k);
+        float sumqx, sumq2;
+        iq_sum_q(weight, xval, L, sumqx, sumq2);
         if (sumq2 > 0) scale = FDIV(sumqx, sumq2);
     }
-    if (scale < 0) {
-        scale = -scale;
-        for (int k = 0; k < 4; ++k) signs[k] = (uint8_t)((~signs[k]) & 127);
-    }
+    scale = iq_abs_scale(scale, signs);
 
     for (int k = 0; k < 8; ++k) {
         uint16_t u = 0;
         for (int i = 0; i < 4; ++i) u |= (uint16_t)((uint16_t)L[4 * k + i] << (3 * i));
-        const int grid_index = map[u];
-        qs[k] = (uint8_t)grid_index;
+        qs[k] = (uint8_t)map[u];
     }
     uint32_t w = (uint32_t)signs[0] | ((uint32_t)signs[1] << 7) |
                  ((uint32_t)signs[2] << 14) | ((uint32_t)signs[3] << 21);
@@ -490,7 +394,9 @@ struct GgmlArgs {
     int64_t total_blocks;
 };
 
-__global__ void __launch_bounds__(kWgThreads) ggml_iq2_xxs_kernel(GgmlArgs a) {
+template <bool IsIQ3>
+__global__ void __launch_bounds__(kWgThreads) ggml_iq_xxs_kernel(GgmlArgs a) {
+    constexpr int64_t kBlockBytes = IsIQ3 ? 98 : 66;
     const int lane = threadIdx.x & 7;
     const int bg = threadIdx.x >> 3;
     const int64_t b = (int64_t)blockIdx.x * kBlocksPerWg + bg;
@@ -504,97 +410,55 @@ __global__ void __launch_bounds__(kWgThreads) ggml_iq2_xxs_kernel(GgmlArgs a) {
     const int64_t blk = valid ? b % a.nblocks_per_row : 0;
     const float * xbl = valid ? a.src + row * a.n_per_row + blk * kBlock : nullptr;
     const float * qw = valid && a.imp ? a.imp + blk * kBlock + lane * kGroup : nullptr;
-    uint8_t * qsblock = valid ? (uint8_t *)a.dst + b * 66 + 2 : nullptr;
+    uint8_t * qsblock = valid ? (uint8_t *)a.dst + b * kBlockBytes + 2 : nullptr;
 
     if (valid && lane == 0) {
         float sum = 0;
 #pragma unroll 1
         for (int i = 0; i < kBlock; ++i) sum += xbl[i] * xbl[i];
-        sigma[bg] = sum / (float)kBlock;
+        if constexpr (IsIQ3)
+            sigma[bg] = (2.0f * sum) / (float)kBlock;
+        else
+            sigma[bg] = sum / (float)kBlock;
     }
     __syncthreads();
 
     if (valid) {
-        const float s = iq2_group(xbl + lane * kGroup, qw, sigma[bg],
-                                  (const uint64_t *)a.grid, a.map, a.neighbours,
-                                  qsblock + lane * 8);
-        group_scale[bg][lane] = s;
+        if constexpr (IsIQ3) {
+            group_scale[bg][lane] = iq3_group(xbl + lane * kGroup, qw, sigma[bg],
+                                              (const uint32_t *)a.grid, a.map, a.neighbours,
+                                              qsblock + lane * 8, qsblock + 64 + lane * 4);
+        } else {
+            group_scale[bg][lane] = iq2_group(xbl + lane * kGroup, qw, sigma[bg],
+                                              (const uint64_t *)a.grid, a.map, a.neighbours,
+                                              qsblock + lane * 8);
+        }
     }
     __syncthreads();
 
     if (valid && lane == 0) {
         float m = 0;
         for (int i = 0; i < kGroups; ++i) m = DMAX(m, group_scale[bg][i]);
+        uint16_t * d_dst = (uint16_t *)((uint8_t *)a.dst + b * kBlockBytes);
         if (m > 0) {
             block_d[bg] = FDIV(m, 31.0f);
-            *(uint16_t *)((uint8_t *)a.dst + b * 66) = fp16_d(block_d[bg]);
+            if constexpr (IsIQ3)
+                *d_dst = fp16_d(block_d[bg] * 1.0125f);
+            else
+                *d_dst = fp16_d(block_d[bg]);
         } else {
             block_d[bg] = 0.0f;
-            *(uint16_t *)((uint8_t *)a.dst + b * 66) = fp16_d(0.0f);
+            *d_dst = fp16_d(0.0f);
         }
     }
     __syncthreads();
 
     if (valid && block_d[bg] > 0) {
-        uint8_t * qs = qsblock + lane * 8;
+        uint8_t * dst_byte = IsIQ3 ? (qsblock + 64 + lane * 4 + 3) : (qsblock + lane * 8 + 7);
         const float id = FDIV(1.0f, block_d[bg]);
         int l = nearest_int_d(0.5f * (id * group_scale[bg][lane] - 1));
         l = dmax_i(0, dmin_i(15, l));
-        qs[7] |= (uint8_t)(l << 4);
-    }
-}
-
-__global__ void __launch_bounds__(kWgThreads) ggml_iq3_xxs_kernel(GgmlArgs a) {
-    const int lane = threadIdx.x & 7;
-    const int bg = threadIdx.x >> 3;
-    const int64_t b = (int64_t)blockIdx.x * kBlocksPerWg + bg;
-    const bool valid = b < a.total_blocks;
-
-    __shared__ float sigma[kBlocksPerWg];
-    __shared__ float group_scale[kBlocksPerWg][kGroups];
-    __shared__ float block_d[kBlocksPerWg];
-
-    const int64_t row = valid ? b / a.nblocks_per_row : 0;
-    const int64_t blk = valid ? b % a.nblocks_per_row : 0;
-    const float * xbl = valid ? a.src + row * a.n_per_row + blk * kBlock : nullptr;
-    const float * qw = valid && a.imp ? a.imp + blk * kBlock + lane * kGroup : nullptr;
-    uint8_t * qsblock = valid ? (uint8_t *)a.dst + b * 98 + 2 : nullptr;
-
-    if (valid && lane == 0) {
-        float sum = 0;
-#pragma unroll 1
-        for (int i = 0; i < kBlock; ++i) sum += xbl[i] * xbl[i];
-        sigma[bg] = (2.0f * sum) / (float)kBlock;
-    }
-    __syncthreads();
-
-    if (valid) {
-        const float s = iq3_group(xbl + lane * kGroup, qw, sigma[bg],
-                                  (const uint32_t *)a.grid, a.map, a.neighbours,
-                                  qsblock + lane * 8, qsblock + 64 + lane * 4);
-        group_scale[bg][lane] = s;
-    }
-    __syncthreads();
-
-    if (valid && lane == 0) {
-        float m = 0;
-        for (int i = 0; i < kGroups; ++i) m = DMAX(m, group_scale[bg][i]);
-        if (m > 0) {
-            block_d[bg] = FDIV(m, 31.0f);
-            *(uint16_t *)((uint8_t *)a.dst + b * 98) = fp16_d(block_d[bg] * 1.0125f);
-        } else {
-            block_d[bg] = 0.0f;
-            *(uint16_t *)((uint8_t *)a.dst + b * 98) = fp16_d(0.0f);
-        }
-    }
-    __syncthreads();
-
-    if (valid && block_d[bg] > 0) {
-        uint8_t * sp = qsblock + 64 + lane * 4;
-        const float id = FDIV(1.0f, block_d[bg]);
-        int l = nearest_int_d(0.5f * (id * group_scale[bg][lane] - 1));
-        l = dmax_i(0, dmin_i(15, l));
-        sp[3] |= (uint8_t)(l << 4);
+        *dst_byte |= (uint8_t)(l << 4);
     }
 }
 
@@ -720,9 +584,11 @@ int quantize_gpu(enum ggml_type type, const float * src, void * dst, int64_t nro
 
     const int64_t wg = (blocks + kBlocksPerWg - 1) / kBlocksPerWg;
     if (type == GGML_TYPE_IQ2_XXS)
-        hipLaunchKernelGGL(ggml_iq2_xxs_kernel, dim3((unsigned)wg), dim3(kWgThreads), 0, stream, a);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_iq_xxs_kernel<false>), dim3((unsigned)wg),
+                           dim3(kWgThreads), 0, stream, a);
     else
-        hipLaunchKernelGGL(ggml_iq3_xxs_kernel, dim3((unsigned)wg), dim3(kWgThreads), 0, stream, a);
+        hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_iq_xxs_kernel<true>), dim3((unsigned)wg),
+                           dim3(kWgThreads), 0, stream, a);
     e = hipGetLastError();
     if (e != hipSuccess) return fail_stream("launching kernel");
 

@@ -87,25 +87,27 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         if (p.kind != RAD_PLUGIN_ARCH) continue;
         CHECK(p.arch_declare != nullptr);
         CHECK(p.arch_step != nullptr);
-        CHECK(keys.emplace(std::make_pair(p.arch_id, p.arch_quant), p.name).second);
+        CHECK(!p.arch_claims.empty());
+        for (const Plugin::ArchClaim& c : p.arch_claims)
+            CHECK(keys.emplace(std::make_pair(c.arch_id, c.quant), p.name).second);
     }
     const std::set<std::pair<std::string, std::string>> want = {
         { "anima", "" }, { "bailinghybrid", "" }, { "breeze", "" }, { "clef", "" },
         { "bailinghybrid", "gguf_ftype_7" }, { "bailinghybrid", "gguf_ftype_15" },
         { "bailinghybrid", "gguf_ftype_17" }, { "bailinghybrid", "gguf_ftype_18" },
         { "bailinghybrid", "gguf_ftype_25" },
-        { "clef", "fp8_e4m3" }, { "embeddinggemma2", "" }, { "ernie55", "" },
+        { "clef", "fp8_e4m3" }, { "clef", "w8a8_fwht128" }, { "embeddinggemma2", "" }, { "ernie55", "" },
         { "fishomni", "bsgemm-moe" }, { "flint", "" }, { "flux3", "" }, { "flux3distilled", "" },
         { "deepseek41", "" }, { "gemma3", "" }, { "gemma4", "" },
-        { "gemma4", "compressed-tensors" }, { "gemma4", "exl3" }, { "glm5next", "" },
+        { "gemma4", "compressed-tensors" }, { "glm5next", "" },
         { "hunyuan3d2", "" }, { "hyv3", "" }, { "hyv3", "fp8" }, { "hyv3", "gguf_ftype_15" },
         { "inkling2", "" }, { "laya", "" }, { "lfm2", "" }, { "lfm3", "" }, { "llama", "" }, { "mistral3", "" },
         { "llama", "fp8_e4m3" }, { "nemotronh", "" }, { "nomicbert", "" }, { "qwen3", "" },
         { "qwen3", "w8a8_ffn_fwht128" }, { "qwen35", "" },
         { "museglimmer", "" },
         { "museglimmer", "compressed-tensors" },
-        { "qwen35", "exl3" }, { "qwen35", "fp8_e4m3" }, { "qwen35", "w8a8_fwht128" },
-        { "qwen35moe", "exl3" }, { "qwen35moe", "fp8_e4m3" }, { "qwen35moe", "w8a8_fwht128" },
+        { "qwen35", "fp8_e4m3" }, { "qwen35", "w8a8_fwht128" },
+        { "qwen35moe", "fp8_e4m3" }, { "qwen35moe", "w8a8_fwht128" },
         { "qwen3asr", "" }, { "krea2", "" }, { "ltx2", "" }, { "minimaxh3", "" },
         { "minimaxmusic3", "" }, { "mossimage", "" }, { "qwen3vl", "" }, { "qwen4exp", "" },
         { "qwenimage21", "" },
@@ -126,7 +128,7 @@ TEST(hyv3_plugins_declare_the_checkpoint_native_tool_format) {
     if (st == RAD_E_IO && r.plugins().empty())
         ARTIFACT_MISSING("the architecture plugins under " + dir_of("architectures"));
     CHECK_OK(st);
-    for (const char* name : { "hyv3_bf16", "hyv3_fp8", "hyv3_gguf" }) {
+    for (const char* name : { "hyv3" }) {
         const Plugin* p = r.plugin(name);
         REQUIRE(p != nullptr);
         REQUIRE(p->arch_chat_format != nullptr);
@@ -163,9 +165,12 @@ TEST(every_shipped_family_has_at_most_one_plugin_for_an_imported_checkpoint) {
         ARTIFACT_MISSING("the architecture plugins under " + dir_of("architectures"));
     CHECK_OK(st);
     std::map<std::string, std::vector<std::string>> takers;
-    for (const Plugin& p : r.plugins())
-        if (p.kind == RAD_PLUGIN_ARCH && !p.arch_quant.empty() && p.arch_serves_imports)
-            takers[p.arch_id].push_back(p.name);
+    for (const Plugin& p : r.plugins()) {
+        if (p.kind != RAD_PLUGIN_ARCH) continue;
+        for (const Plugin::ArchClaim& c : p.arch_claims)
+            if (!c.quant.empty() && c.serves_imports)
+                takers[c.arch_id].push_back(p.name);
+    }
     for (const auto& [id, names] : takers) {
         if (names.size() > 1)
             for (const auto& n : names)
@@ -175,9 +180,15 @@ TEST(every_shipped_family_has_at_most_one_plugin_for_an_imported_checkpoint) {
     }
     REQUIRE(takers.count("qwen35"));
     CHECK_EQ(takers["qwen35"][0], std::string("qwen35_fp8"));
-    const Plugin* w8 = r.plugin("qwen35_w8a8");
-    REQUIRE(w8 != nullptr);
-    CHECK(!w8->arch_serves_imports);
+    const Plugin* q35 = r.plugin("qwen35_fp8");
+    REQUIRE(q35 != nullptr);
+    bool saw_w8 = false;
+    for (const Plugin::ArchClaim& c : q35->arch_claims)
+        if (c.arch_id == "qwen35" && c.quant == "w8a8_fwht128") {
+            saw_w8 = true;
+            CHECK(!c.serves_imports);
+        }
+    CHECK(saw_w8);
 }
 
 /* drama-3's input as fish-speech's server writes it (chunking.py, generate.py): each speaker's turn

@@ -2532,6 +2532,7 @@ int Engine::plan() {
         }
         /* ---- uneven worlds: each rank's own prefill staging ring ------------------------------
          *
+         * Not reached by a world whose lending cache pays for the common ring (vram_budget.cpp).
          * The common split sized none (VramBudget::stage_per_rank): its floor was the dearest
          * rank's against an even share of the host pool, which the block below re-splits by
          * overflow. Here each rank sizes its ring against its own final weights pool. A rank with

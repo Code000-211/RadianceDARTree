@@ -27,10 +27,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -38,52 +38,18 @@
 #define RAD_SPECHUB_LIB ""
 #endif
 
+#include "plugin_loader.h"
+#include "rad_dev_buf.h"
+
 namespace {
 
-struct Plugin {
-    void* handle = nullptr;
-    int (*count)() = nullptr;
-    const RadKernelInfo* (*at)(int) = nullptr;
-    bool open(const char* path) {
-        if (const char* o = std::getenv("RAD_SPECHUB_LIB_OVERRIDE")) path = o;   /* a baseline build, for RAD_BENCH */
-        handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!handle) return false;
-        count = (int (*)())dlsym(handle, "rad_kernel_count");
-        at    = (const RadKernelInfo* (*)(int))dlsym(handle, "rad_kernel_at");
-        return count && at;
-    }
-    const RadKernelInfo* row(const char* name) const {
-        for (int i = 0; i < count(); ++i) {
-            const RadKernelInfo* r = at(i);
-            if (r && r->name && std::string(r->name) == name) return r;
-        }
-        return nullptr;
-    }
-    ~Plugin() { if (handle) dlclose(handle); }
-};
+using Buf = RadDevBuf;
 
-/* A tensor over a host buffer or its device twin. */
-struct Buf {
-    std::vector<uint8_t> host;
-    void* dev = nullptr;
-    RadTensor t{};
-    Buf(uint32_t dtype, std::vector<int64_t> shape, size_t elem) {
-        t.dtype = dtype;
-        t.rank = (uint32_t)shape.size();
-        int64_t n = 1;
-        for (size_t i = 0; i < shape.size(); ++i) { t.shape[i] = shape[i]; n *= shape[i]; }
-        int64_t acc = 1;
-        for (int i = (int)shape.size() - 1; i >= 0; --i) { t.stride[i] = acc; acc *= shape[i]; }
-        host.assign((size_t)n * elem + 16, 0);
+struct Plugin : KernelPlugin {
+    bool open(const char* path) {
+        if (const char* o = std::getenv("RAD_SPECHUB_LIB_OVERRIDE")) path = o;
+        return KernelPlugin::open(path);
     }
-    ~Buf() { if (dev) rad_dev_free(dev, RAD_MEM_DEVICE); }
-    RadTensor on_host() { RadTensor x = t; x.data = host.data(); return x; }
-    RadTensor on_dev(RadStream s) {
-        if (!dev) dev = rad_dev_alloc((int64_t)host.size(), RAD_MEM_DEVICE);
-        rad_memcpy_async(dev, host.data(), (int64_t)host.size(), s);
-        RadTensor x = t; x.data = dev; return x;
-    }
-    void fetch(RadStream s) { rad_memcpy_async(host.data(), dev, (int64_t)host.size(), s); }
 };
 
 RadParam P(const char* k, long long v) { return RAD_INT(k, v); }
@@ -101,6 +67,67 @@ RadMtpCoupleDraw make_draw(uint64_t seed, uint64_t base, uint64_t seq, int card,
 bool have_card() {
     RadDeviceProps dp{};
     return rad_dev_count() >= 1 && rad_dev_props(0, &dp) == RAD_OK && !dp.is_host_backend;
+}
+
+struct ScopedStream {
+    RadStream s{};
+    bool ok = false;
+    ScopedStream() { ok = rad_stream_create(&s, 0) == RAD_OK; }
+    ~ScopedStream() { if (ok) rad_stream_destroy(s); }
+    operator RadStream() const { return s; }
+};
+
+int launch_row(const RadKernelInfo* k, RadTensor* ts, int n_t,
+               const std::vector<RadParam>& pr, RadStream s) {
+    RadArgs a{};
+    a.t = ts; a.n_t = n_t; a.p = pr.data(); a.n_p = (int)pr.size();
+    return k->launch(&a, s);
+}
+
+struct VerifyBufs {
+    Buf cid, cval, prm, sts, tok;
+    VerifyBufs(int M, int NC)
+        : cid(RAD_I32, { M, NC }, 4), cval(RAD_F32, { M, NC }, 4), prm(RAD_U32, { M, 24 }, 4),
+          sts(RAD_U32, { M, (int)RAD_MTP_COUPLE_STATE_WORDS }, 4), tok(RAD_I32, { M }, 4) {}
+    int32_t* pi() { return (int32_t*)cid.host.data(); }
+    float* pv() { return (float*)cval.host.data(); }
+    RadSampleParams* pp() { return (RadSampleParams*)prm.host.data(); }
+    RadMtpCoupleState* ps() { return (RadMtpCoupleState*)sts.host.data(); }
+    int32_t* pt() { return (int32_t*)tok.host.data(); }
+    void fill_empty(int M, int NC) {
+        int32_t* ids = pi(); float* vals = pv(); int32_t* t = pt();
+        for (int m = 0; m < M; ++m) {
+            t[m] = -9;
+            for (int c = 0; c < NC; ++c) { ids[m * NC + c] = -1; vals[m * NC + c] = -INFINITY; }
+        }
+    }
+    void run_host_and_dev(const RadKernelInfo* hrow, const RadKernelInfo* drow,
+                          const std::vector<RadParam>& pr, RadStream s,
+                          Buf& htok, Buf* hst = nullptr, Buf* topo = nullptr) {
+        const int nt = topo ? 6 : 5;
+        RadTensor th[6] = { cid.on_host(), cval.on_host(), prm.on_host(),
+                            (hst ? *hst : sts).on_host(), htok.on_host(),
+                            topo ? topo->on_host() : RadTensor{} };
+        REQUIRE_EQ(launch_row(hrow, th, nt, pr, s), RAD_OK);
+        RadTensor td[6] = { cid.on_dev(s), cval.on_dev(s), prm.on_dev(s),
+                            sts.on_dev(s), tok.on_dev(s),
+                            topo ? topo->on_dev(s) : RadTensor{} };
+        REQUIRE_EQ(launch_row(drow, td, nt, pr, s), RAD_OK);
+        tok.fetch(s);
+        if (hst) sts.fetch(s);
+        REQUIRE_EQ(rad_stream_sync(s), RAD_OK);
+    }
+};
+
+struct TravBufs : VerifyBufs {
+    Buf topo;
+    TravBufs(int M, int NC) : VerifyBufs(M, NC), topo(RAD_I32, { M, 2 }, 4) {}
+    int32_t* ptopo() { return (int32_t*)topo.host.data(); }
+};
+
+void check_state_eq(const Buf& a, const Buf& b, int m) {
+    const size_t off = (size_t)m * RAD_MTP_COUPLE_STATE_WORDS * 4;
+    CHECK(std::memcmp(a.host.data() + off, b.host.data() + off, sizeof(RadMtpCoupleState)) == 0);
 }
 
 }  /* namespace */
@@ -157,9 +184,8 @@ TEST(the_device_verify_row_agrees_with_the_host_row) {
     const RadKernelInfo* hver = pl.row("ref_mtp_couple_verify");
     if (!dver) SKIP("the plugin has no device rows");
     REQUIRE(hver);
-    RadStream s{};
-    REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
-    const int SW = (int)RAD_MTP_COUPLE_STATE_WORDS;
+    ScopedStream s;
+    REQUIRE(s.ok);
     const int64_t VOC = 50000;
 
     /* ---- verify over states with 1..4 children, at a 24-slot plane and at the sampler's full 1024-slot
@@ -168,13 +194,9 @@ TEST(the_device_verify_row_agrees_with_the_host_row) {
     for (const int NC : { 24, 1024, 1100 }) {
         const int M = 64;
         const bool wide = NC > 64;      /* 1100: past the workgroup's plane, one lane decides */
-        Buf cid(RAD_I32, { M, NC }, 4), cval(RAD_F32, { M, NC }, 4), prm(RAD_U32, { M, 24 }, 4);
-        Buf sts(RAD_U32, { M, SW }, 4), tok(RAD_I32, { M }, 4);
-        int32_t* pi = (int32_t*)cid.host.data();
-        float* pv = (float*)cval.host.data();
-        RadSampleParams* pp = (RadSampleParams*)prm.host.data();
-        RadMtpCoupleState* ps_ = (RadMtpCoupleState*)sts.host.data();
-        int32_t* pt = (int32_t*)tok.host.data();
+        VerifyBufs b(M, NC);
+        int32_t* pi = b.pi(); float* pv = b.pv();
+        RadSampleParams* pp = b.pp(); RadMtpCoupleState* ps_ = b.ps(); int32_t* pt = b.pt();
         for (int m = 0; m < M; ++m) {
             const int live = !wide || m % 2 == 0 ? NC : 40;
             for (int c = 0; c < NC; ++c) {
@@ -211,36 +233,19 @@ TEST(the_device_verify_row_agrees_with_the_host_row) {
             pt[m] = -9;
         }
         const std::vector<RadParam> pr = { P("M", M), P("n_cand", NC), P("n_vocab", (int)VOC) };
-        Buf htok = tok, hst2 = sts;
-        {
-            RadTensor ts[5] = { cid.on_host(), cval.on_host(), prm.on_host(), hst2.on_host(), htok.on_host() };
-            RadArgs a{}; a.t = ts; a.n_t = 5; a.p = pr.data(); a.n_p = (int)pr.size();
-            REQUIRE_EQ(hver->launch(&a, s), RAD_OK);
-        }
-        {
-            RadTensor ts[5] = { cid.on_dev(s), cval.on_dev(s), prm.on_dev(s), sts.on_dev(s), tok.on_dev(s) };
-            RadArgs a{}; a.t = ts; a.n_t = 5; a.p = pr.data(); a.n_p = (int)pr.size();
-            REQUIRE_EQ(dver->launch(&a, s), RAD_OK);
-            tok.fetch(s);
-            sts.fetch(s);
-            REQUIRE_EQ(rad_stream_sync(s), RAD_OK);
-        }
+        Buf htok = b.tok.clone_host(), hst2 = b.sts.clone_host();
+        b.run_host_and_dev(hver, dver, pr, s, htok, &hst2);
         int multi = 0, kept = 0;
         for (int m = 0; m < M; ++m) {
-            const int32_t g = ((int32_t*)tok.host.data())[m], w = ((int32_t*)htok.host.data())[m];
+            const int32_t g = b.pt()[m], w = ((int32_t*)htok.host.data())[m];
             CHECK_EQ(g, w);
-            /* the verify leaves the state plane alone */
-            RadMtpCoupleState dg, hw;
-            std::memcpy(&dg, sts.host.data() + (size_t)m * SW * 4, sizeof dg);
-            std::memcpy(&hw, hst2.host.data() + (size_t)m * SW * 4, sizeof hw);
-            CHECK(std::memcmp(&dg, &hw, sizeof dg) == 0);
+            check_state_eq(b.sts, hst2, m);   /* the verify leaves the state plane alone */
             multi += ps_[m].nkids >= 2 && w != -9;
             kept += w == -9;
         }
         CHECK(multi >= 20);
         CHECK_EQ(kept, 4);   /* the greedy rows keep the ordinary token */
     }
-    rad_stream_destroy(s);
 }
 
 /* --draft-verify block (abi/rad_mtp_block.h): the device verify row decides a whole chain from its
@@ -257,23 +262,18 @@ TEST(the_device_block_verify_agrees_with_the_host_row) {
     const RadKernelInfo* hver = pl.row("ref_mtp_couple_verify");
     if (!dver) SKIP("the plugin has no device rows");
     REQUIRE(hver);
-    RadStream s{};
-    REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
-    const int SW = (int)RAD_MTP_COUPLE_STATE_WORDS;
+    ScopedStream s;
+    REQUIRE(s.ok);
     const int64_t VOC = 50000;
     int shortened = 0, whole = 0, writes = 0;
     for (int NC : { 24, 1000, 1100, 1001 }) {   /* 1001: wide, 300..500 live slots a row */
         const bool wide = NC == 1001;
         const int NSEQ = 40, MAXROWS = 9;
         const int M = NSEQ * MAXROWS;
-        Buf cid(RAD_I32, { M, NC }, 4), cval(RAD_F32, { M, NC }, 4), prm(RAD_U32, { M, 24 }, 4);
-        Buf sts(RAD_U32, { M, SW }, 4), tok(RAD_I32, { M }, 4);
-        int32_t* pi = (int32_t*)cid.host.data();
-        float* pv = (float*)cval.host.data();
-        RadSampleParams* pp = (RadSampleParams*)prm.host.data();
-        RadMtpCoupleState* ps_ = (RadMtpCoupleState*)sts.host.data();
-        int32_t* pt = (int32_t*)tok.host.data();
-        for (int m = 0; m < M; ++m) { pt[m] = -9; for (int c = 0; c < NC; ++c) { pi[m * NC + c] = -1; pv[m * NC + c] = -INFINITY; } }
+        VerifyBufs b(M, NC);
+        b.fill_empty(M, NC);
+        int32_t* pi = b.pi(); float* pv = b.pv();
+        RadSampleParams* pp = b.pp(); RadMtpCoupleState* ps_ = b.ps();
         int row = 0;
         for (int q = 0; q < NSEQ; ++q) {
             const int g = 1 + q % 8;
@@ -314,25 +314,14 @@ TEST(the_device_block_verify_agrees_with_the_host_row) {
             }
         }
         const std::vector<RadParam> pr = { P("M", M), P("n_cand", NC), P("n_vocab", (int)VOC) };
-        Buf htok = tok;
-        {
-            RadTensor ts[5] = { cid.on_host(), cval.on_host(), prm.on_host(), sts.on_host(), htok.on_host() };
-            RadArgs a{}; a.t = ts; a.n_t = 5; a.p = pr.data(); a.n_p = (int)pr.size();
-            REQUIRE_EQ(hver->launch(&a, s), RAD_OK);
-        }
-        {
-            RadTensor ts[5] = { cid.on_dev(s), cval.on_dev(s), prm.on_dev(s), sts.on_dev(s), tok.on_dev(s) };
-            RadArgs a{}; a.t = ts; a.n_t = 5; a.p = pr.data(); a.n_p = (int)pr.size();
-            REQUIRE_EQ(dver->launch(&a, s), RAD_OK);
-            tok.fetch(s);
-            REQUIRE_EQ(rad_stream_sync(s), RAD_OK);
-        }
+        Buf htok = b.tok.clone_host();
+        b.run_host_and_dev(hver, dver, pr, s, htok);
         row = 0;
         for (int q = 0; q < NSEQ; ++q) {
             const int g = 1 + q % 8;
             int written = 0;
             for (int i = 0; i <= g; ++i) {
-                const int32_t gv = ((int32_t*)tok.host.data())[row + i], wv = ((int32_t*)htok.host.data())[row + i];
+                const int32_t gv = b.pt()[row + i], wv = ((int32_t*)htok.host.data())[row + i];
                 CHECK_EQ(gv, wv);
                 written += wv != -9;
             }
@@ -345,7 +334,6 @@ TEST(the_device_block_verify_agrees_with_the_host_row) {
     CHECK(writes >= 100);
     CHECK(shortened >= 10);
     CHECK(whole >= 10);
-    rad_stream_destroy(s);
 }
 
 /* Traversal verification (abi/rad_mtp_traversal.h): the device row against the host row, over
@@ -362,100 +350,81 @@ TEST(the_device_traversal_verify_agrees_with_the_host_row) {
     const RadKernelInfo* htr = pl.row("ref_mtp_trav_verify");
     if (!dtr) SKIP("the plugin has no traversal device row");
     REQUIRE(htr);
-    RadStream s{};
-    REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
-    const int SW = (int)RAD_MTP_COUPLE_STATE_WORDS;
+    ScopedStream s;
+    REQUIRE(s.ok);
     const int64_t VOC = 50000;
-  for (const int NC : { 12, 1024, 1100 }) {
-    const bool wide = NC > 64;
-    const int RQ = 12, NR = 7, M = RQ * NR;
-    const int par[NR] = { -1, 0, 0, 1, 1, 2, 5 };
-    const int nkid[NR] = { 2, 2, 1, 0, 0, 1, 0 };
-    Buf cid(RAD_I32, { M, NC }, 4), cval(RAD_F32, { M, NC }, 4), prm(RAD_U32, { M, 24 }, 4);
-    Buf sts(RAD_U32, { M, SW }, 4), tok(RAD_I32, { M }, 4), topo(RAD_I32, { M, 2 }, 4);
-    int32_t* pi = (int32_t*)cid.host.data();
-    float* pv = (float*)cval.host.data();
-    RadSampleParams* pp = (RadSampleParams*)prm.host.data();
-    RadMtpCoupleState* ps_ = (RadMtpCoupleState*)sts.host.data();
-    int32_t* pt = (int32_t*)tok.host.data();
-    int32_t* ptopo = (int32_t*)topo.host.data();
-    for (int q = 0; q < RQ; ++q) {
-        const uint64_t seed = 0x700ull + (uint64_t)q, p0 = 20 + (uint64_t)q;
-        int depth[NR] = {};
-        int32_t childtok[NR][4] = {};
-        for (int n = 0; n < NR; ++n) {
-            const int m = q * NR + n;
-            depth[n] = n ? depth[par[n]] + 1 : 0;
-            /* wide: the sampler's full plane at top_k 0 on even requests, 40 live slots and holes on odd */
-            const int live = !wide || q % 2 == 0 ? NC : 40;
-            for (int c = 0; c < NC; ++c) {
-                if (wide && c >= live) { pi[m * NC + c] = -1; pv[m * NC + c] = -INFINITY; continue; }
-                int id;
-                bool dup;
-                do {
-                    id = (int)(rnd() % (wide ? VOC : 14));
-                    dup = false;
-                    for (int z = 0; z < c; ++z) dup = dup || pi[m * NC + z] == id;
-                } while (dup);
-                pi[m * NC + c] = id;
-                pv[m * NC + c] = wide ? 2.0f - 0.01f * c - (rnd() % 100) * 0.01f
-                                      : (c < 10 ? 2.0f - 0.25f * c : -INFINITY) - (rnd() % 100) * 0.01f;
+    for (const int NC : { 12, 1024, 1100 }) {
+        const bool wide = NC > 64;
+        const int RQ = 12, NR = 7, M = RQ * NR;
+        const int par[NR] = { -1, 0, 0, 1, 1, 2, 5 };
+        const int nkid[NR] = { 2, 2, 1, 0, 0, 1, 0 };
+        TravBufs b(M, NC);
+        int32_t* pi = b.pi(); float* pv = b.pv();
+        RadSampleParams* pp = b.pp(); RadMtpCoupleState* ps_ = b.ps();
+        int32_t* pt = b.pt(); int32_t* ptopo = b.ptopo();
+        for (int q = 0; q < RQ; ++q) {
+            const uint64_t seed = 0x700ull + (uint64_t)q, p0 = 20 + (uint64_t)q;
+            int depth[NR] = {};
+            int32_t childtok[NR][4] = {};
+            for (int n = 0; n < NR; ++n) {
+                const int m = q * NR + n;
+                depth[n] = n ? depth[par[n]] + 1 : 0;
+                /* wide: the sampler's full plane at top_k 0 on even requests, 40 live slots and holes on odd */
+                const int live = !wide || q % 2 == 0 ? NC : 40;
+                for (int c = 0; c < NC; ++c) {
+                    if (wide && c >= live) { pi[m * NC + c] = -1; pv[m * NC + c] = -INFINITY; continue; }
+                    int id;
+                    bool dup;
+                    do {
+                        id = (int)(rnd() % (wide ? VOC : 14));
+                        dup = false;
+                        for (int z = 0; z < c; ++z) dup = dup || pi[m * NC + z] == id;
+                    } while (dup);
+                    pi[m * NC + c] = id;
+                    pv[m * NC + c] = wide ? 2.0f - 0.01f * c - (rnd() % 100) * 0.01f
+                                          : (c < 10 ? 2.0f - 0.25f * c : -INFINITY) - (rnd() % 100) * 0.01f;
+                }
+                int32_t qid[8];
+                float qv[8];
+                for (int c = 0; c < 8; ++c) {
+                    qid[c] = wide ? pi[m * NC + (int)(rnd() % (uint32_t)(live < 60 ? live : 60))] : (int)(rnd() % 14);
+                    qv[c] = 2.0f - 0.3f * c - (rnd() % 50) * 0.01f;
+                }
+                for (int c = 0; c < 8; ++c)
+                    for (int z = 0; z < c; ++z) if (qid[z] == qid[c]) qid[c] = 100 + c;
+                RadMtpCoupleState s0{};
+                rad_mtp_couple_build_q(qid, qv, VOC, &s0);
+                s0.draw = make_draw(seed, 3, 1, 0, 1u);
+                s0.status = 1; s0.round = depth[n] + 1; s0.pos = p0 + (uint64_t)depth[n];
+                if (nkid[n] >= 2) rad_mtp_rrs_draw(&s0, (uint64_t)n, nkid[n]);
+                else { s0.x = s0.ids[0]; s0.nkids = 0; }
+                for (int c = 0; c < nkid[n]; ++c) childtok[n][c] = s0.ids[c];
+                if (nkid[n] > 0) ps_[m] = s0; else ps_[m].status = 0;
+                pp[m].seed = seed;
+                pp[m].pos = p0 + (uint64_t)depth[n];
+                pp[m].flags = q == 5 ? RAD_SP_GREEDY : 0;   /* one request is greedy: untouched */
+                pt[m] = -9;
             }
-            int32_t qid[8];
-            float qv[8];
-            for (int c = 0; c < 8; ++c) {
-                qid[c] = wide ? pi[m * NC + (int)(rnd() % (uint32_t)(live < 60 ? live : 60))] : (int)(rnd() % 14);
-                qv[c] = 2.0f - 0.3f * c - (rnd() % 50) * 0.01f;
+            int seen[NR] = {};
+            for (int n = 0; n < NR; ++n) {
+                const int m = q * NR + n;
+                ptopo[2 * m] = n ? q * NR + par[n] : -1;
+                ptopo[2 * m + 1] = n ? childtok[par[n]][seen[par[n]]++] : 0;
             }
-            for (int c = 0; c < 8; ++c)
-                for (int z = 0; z < c; ++z) if (qid[z] == qid[c]) qid[c] = 100 + c;
-            RadMtpCoupleState s0{};
-            rad_mtp_couple_build_q(qid, qv, VOC, &s0);
-            s0.draw = make_draw(seed, 3, 1, 0, 1u);
-            s0.status = 1; s0.round = depth[n] + 1; s0.pos = p0 + (uint64_t)depth[n];
-            if (nkid[n] >= 2) rad_mtp_rrs_draw(&s0, (uint64_t)n, nkid[n]);
-            else { s0.x = s0.ids[0]; s0.nkids = 0; }
-            for (int c = 0; c < nkid[n]; ++c) childtok[n][c] = s0.ids[c];
-            if (nkid[n] > 0) ps_[m] = s0; else ps_[m].status = 0;
-            pp[m].seed = seed;
-            pp[m].pos = p0 + (uint64_t)depth[n];
-            pp[m].flags = q == 5 ? RAD_SP_GREEDY : 0;   /* one request is greedy: untouched */
-            pt[m] = -9;
         }
-        int seen[NR] = {};
-        for (int n = 0; n < NR; ++n) {
-            const int m = q * NR + n;
-            ptopo[2 * m] = n ? q * NR + par[n] : -1;
-            ptopo[2 * m + 1] = n ? childtok[par[n]][seen[par[n]]++] : 0;
+        const std::vector<RadParam> pr = { P("M", M), P("n_cand", NC), P("n_vocab", (int)VOC) };
+        Buf htok = b.tok.clone_host();
+        b.run_host_and_dev(htr, dtr, pr, s, htok, nullptr, &b.topo);
+        int written = 0, greedy_kept = 0;
+        for (int m = 0; m < M; ++m) {
+            const int32_t g = b.pt()[m], w = ((int32_t*)htok.host.data())[m];
+            CHECK_EQ(g, w);
+            written += w != -9;
+            if (m / NR == 5) greedy_kept += w == -9;
         }
+        CHECK(written >= RQ);
+        CHECK_EQ(greedy_kept, NR);
     }
-    const std::vector<RadParam> pr = { P("M", M), P("n_cand", NC), P("n_vocab", (int)VOC) };
-    Buf htok = tok;
-    {
-        RadTensor ts[6] = { cid.on_host(), cval.on_host(), prm.on_host(), sts.on_host(), htok.on_host(),
-                            topo.on_host() };
-        RadArgs a{}; a.t = ts; a.n_t = 6; a.p = pr.data(); a.n_p = (int)pr.size();
-        REQUIRE_EQ(htr->launch(&a, s), RAD_OK);
-    }
-    {
-        RadTensor ts[6] = { cid.on_dev(s), cval.on_dev(s), prm.on_dev(s), sts.on_dev(s), tok.on_dev(s),
-                            topo.on_dev(s) };
-        RadArgs a{}; a.t = ts; a.n_t = 6; a.p = pr.data(); a.n_p = (int)pr.size();
-        REQUIRE_EQ(dtr->launch(&a, s), RAD_OK);
-        tok.fetch(s);
-        REQUIRE_EQ(rad_stream_sync(s), RAD_OK);
-    }
-    int written = 0, greedy_kept = 0;
-    for (int m = 0; m < M; ++m) {
-        const int32_t g = ((int32_t*)tok.host.data())[m], w = ((int32_t*)htok.host.data())[m];
-        CHECK_EQ(g, w);
-        written += w != -9;
-        if (m / NR == 5) greedy_kept += w == -9;
-    }
-    CHECK(written >= RQ);
-    CHECK_EQ(greedy_kept, NR);
-  }
-    rad_stream_destroy(s);
 }
 
 /* The traversal verify over what a step can stage, device against host, bit for bit: requests of 1,
@@ -473,9 +442,8 @@ TEST(the_device_traversal_verify_agrees_with_the_host_row_on_mixed_requests) {
     const RadKernelInfo* htr = pl.row("ref_mtp_trav_verify");
     if (!dtr) SKIP("the plugin has no traversal device row");
     REQUIRE(htr);
-    RadStream s{};
-    REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
-    const int SW = (int)RAD_MTP_COUPLE_STATE_WORDS;
+    ScopedStream s;
+    REQUIRE(s.ok);
     const int64_t VOC = 60000;
     /* the request shapes: parents by row (root -1) */
     struct Shape { int nr; int par[24]; };
@@ -491,14 +459,10 @@ TEST(the_device_traversal_verify_agrees_with_the_host_row_on_mixed_requests) {
         const int REPS = NC > 2048 ? 6 : 24;
         int M = 0;
         for (int r = 0; r < REPS; ++r) M += shapes[r % 5].nr;
-        Buf cid(RAD_I32, { M, NC }, 4), cval(RAD_F32, { M, NC }, 4), prm(RAD_U32, { M, 24 }, 4);
-        Buf sts(RAD_U32, { M, SW }, 4), tok(RAD_I32, { M }, 4), topo(RAD_I32, { M, 2 }, 4);
-        int32_t* pi = (int32_t*)cid.host.data();
-        float* pv = (float*)cval.host.data();
-        RadSampleParams* pp = (RadSampleParams*)prm.host.data();
-        RadMtpCoupleState* ps_ = (RadMtpCoupleState*)sts.host.data();
-        int32_t* pt = (int32_t*)tok.host.data();
-        int32_t* ptopo = (int32_t*)topo.host.data();
+        TravBufs b(M, NC);
+        int32_t* pi = b.pi(); float* pv = b.pv();
+        RadSampleParams* pp = b.pp(); RadMtpCoupleState* ps_ = b.ps();
+        int32_t* pt = b.pt(); int32_t* ptopo = b.ptopo();
         int row0 = 0;
         for (int r = 0; r < REPS; ++r) {
             const Shape& sh = shapes[r % 5];
@@ -564,33 +528,18 @@ TEST(the_device_traversal_verify_agrees_with_the_host_row_on_mixed_requests) {
             row0 += sh.nr;
         }
         const std::vector<RadParam> pr = { P("M", M), P("n_cand", NC), P("n_vocab", (int)VOC) };
-        Buf htok = tok, hst = sts;
-        {
-            RadTensor ts[6] = { cid.on_host(), cval.on_host(), prm.on_host(), hst.on_host(), htok.on_host(), topo.on_host() };
-            RadArgs a{}; a.t = ts; a.n_t = 6; a.p = pr.data(); a.n_p = (int)pr.size();
-            REQUIRE_EQ(htr->launch(&a, s), RAD_OK);
-        }
-        {
-            RadTensor ts[6] = { cid.on_dev(s), cval.on_dev(s), prm.on_dev(s), sts.on_dev(s), tok.on_dev(s), topo.on_dev(s) };
-            RadArgs a{}; a.t = ts; a.n_t = 6; a.p = pr.data(); a.n_p = (int)pr.size();
-            REQUIRE_EQ(dtr->launch(&a, s), RAD_OK);
-            tok.fetch(s);
-            sts.fetch(s);
-            REQUIRE_EQ(rad_stream_sync(s), RAD_OK);
-        }
+        Buf htok = b.tok.clone_host(), hst = b.sts.clone_host();
+        b.run_host_and_dev(htr, dtr, pr, s, htok, &hst, &b.topo);
         row0 = 0;
         for (int r = 0; r < REPS; ++r) {
             const Shape& sh = shapes[r % 5];
             int wr = 0;
             for (int n = 0; n < sh.nr; ++n) {
                 const int m = row0 + n;
-                const int32_t g = ((int32_t*)tok.host.data())[m], w = ((int32_t*)htok.host.data())[m];
+                const int32_t g = b.pt()[m], w = ((int32_t*)htok.host.data())[m];
                 CHECK_EQ(g, w);
                 wr += w != -9;
-                RadMtpCoupleState dg, hw;
-                std::memcpy(&dg, sts.host.data() + (size_t)m * SW * 4, sizeof dg);
-                std::memcpy(&hw, hst.host.data() + (size_t)m * SW * 4, sizeof hw);
-                CHECK(std::memcmp(&dg, &hw, sizeof dg) == 0);   /* the walk leaves the plane alone */
+                check_state_eq(b.sts, hst, m);   /* the walk leaves the plane alone */
             }
             if (r == 7) CHECK_EQ(wr, 0);   /* the greedy request keeps every pick */
             written += wr;
@@ -604,7 +553,6 @@ TEST(the_device_traversal_verify_agrees_with_the_host_row_on_mixed_requests) {
     CHECK(written >= 100);
     CHECK(paths3 >= 10);
     CHECK(rheo_nodes >= 10);
-    rad_stream_destroy(s);
 }
 
 /* Microbenchmark of the block verify op (set RAD_BLOCK_BENCH=1; RAD_BENCH_LIB=<spechub.so> to time
@@ -620,27 +568,21 @@ TEST(block_verify_microbenchmark) {
     REQUIRE(pl.open(lib));
     const RadKernelInfo* dver = pl.row("spechub_mtp_couple_verify");
     REQUIRE(dver);
-    RadStream s{};
-    REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
-    const int SW = (int)RAD_MTP_COUPLE_STATE_WORDS;
+    ScopedStream s;
+    REQUIRE(s.ok);
     const int64_t VOC = 150000;
     const int NC = 1024, NV = 8;
     const int nrep = getenv("RAD_BENCH_REPS") ? atoi(getenv("RAD_BENCH_REPS")) : 400;
     const int divide = getenv("RAD_BENCH_DIV") ? atoi(getenv("RAD_BENCH_DIV")) : 1;   /* the plugin's in-kernel repeat count */
     for (int live : { 20, 1024 }) for (int g : { 3, 5, 7 }) {
         const int M = g + 1;
-        struct Var { Buf cid, cval, prm, sts, tok; Var(int M, int NC, int SW) :
-            cid(RAD_I32, { M, NC }, 4), cval(RAD_F32, { M, NC }, 4), prm(RAD_U32, { M, 24 }, 4),
-            sts(RAD_U32, { M, SW }, 4), tok(RAD_I32, { M }, 4) {} };
-        std::vector<Var*> vars;
+        std::vector<std::unique_ptr<VerifyBufs>> vars, inert;
         for (int v = 0; v < NV; ++v) {
-            Var* x = new Var(M, NC, SW);
-            vars.push_back(x);
-            int32_t* pi = (int32_t*)x->cid.host.data();
-            float* pv = (float*)x->cval.host.data();
-            RadSampleParams* pp = (RadSampleParams*)x->prm.host.data();
-            RadMtpCoupleState* ps_ = (RadMtpCoupleState*)x->sts.host.data();
-            for (int m = 0; m < M; ++m) for (int c = 0; c < NC; ++c) { pi[m * NC + c] = -1; pv[m * NC + c] = -INFINITY; }
+            vars.push_back(std::make_unique<VerifyBufs>(M, NC));
+            VerifyBufs* x = vars.back().get();
+            x->fill_empty(M, NC);
+            int32_t* pi = x->pi(); float* pv = x->pv();
+            RadSampleParams* pp = x->pp(); RadMtpCoupleState* ps_ = x->ps();
             const uint64_t seed = 0xbe00ull + (uint64_t)v, pos0 = 100;
             for (int i = 0; i < M; ++i) {
                 int ids[1024];
@@ -664,28 +606,22 @@ TEST(block_verify_microbenchmark) {
             }
         }
         const std::vector<RadParam> pr = { P("M", M), P("n_cand", NC), P("n_vocab", (int)VOC) };
-        std::vector<RadTensor> ts[NV];
-        std::vector<RadTensor> tn[NV];
+        std::vector<RadTensor> ts[NV], tn[NV];
         for (int v = 0; v < NV; ++v) {
-            Var* x = vars[(size_t)v];
+            VerifyBufs* x = vars[(size_t)v].get();
             ts[v] = { x->cid.on_dev(s), x->cval.on_dev(s), x->prm.on_dev(s), x->sts.on_dev(s), x->tok.on_dev(s) };
-        }
-        /* the floor: the same launch with every state inert (status 0) */
-        std::vector<Var*> inert;
-        for (int v = 0; v < NV; ++v) {
-            Var* x = new Var(M, NC, SW);
-            memcpy(x->cid.host.data(), vars[(size_t)v]->cid.host.data(), x->cid.host.size());
-            memcpy(x->cval.host.data(), vars[(size_t)v]->cval.host.data(), x->cval.host.size());
-            memcpy(x->prm.host.data(), vars[(size_t)v]->prm.host.data(), x->prm.host.size());
-            inert.push_back(x);
-            tn[v] = { x->cid.on_dev(s), x->cval.on_dev(s), x->prm.on_dev(s), x->sts.on_dev(s), x->tok.on_dev(s) };
+            /* the floor: the same launch with every state inert (status 0) */
+            inert.push_back(std::make_unique<VerifyBufs>(M, NC));
+            VerifyBufs* in = inert.back().get();
+            memcpy(in->cid.host.data(), x->cid.host.data(), in->cid.host.size());
+            memcpy(in->cval.host.data(), x->cval.host.data(), in->cval.host.size());
+            memcpy(in->prm.host.data(), x->prm.host.data(), in->prm.host.size());
+            tn[v] = { in->cid.on_dev(s), in->cval.on_dev(s), in->prm.on_dev(s), in->sts.on_dev(s), in->tok.on_dev(s) };
         }
         auto run = [&](std::vector<RadTensor>* t, int reps) {
             const auto t0 = std::chrono::steady_clock::now();
-            for (int r = 0; r < reps; ++r) {
-                RadArgs a{}; a.t = t[r % NV].data(); a.n_t = 5; a.p = pr.data(); a.n_p = (int)pr.size();
-                if (dver->launch(&a, s) != RAD_OK) return -1.0;
-            }
+            for (int r = 0; r < reps; ++r)
+                if (launch_row(dver, t[r % NV].data(), 5, pr, s) != RAD_OK) return -1.0;
             rad_stream_sync(s);
             return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
         };
@@ -693,10 +629,7 @@ TEST(block_verify_microbenchmark) {
         double best = 1e9, floor_ = 1e9;
         for (int rep = 0; rep < 5; ++rep) { best = std::min(best, run(ts, nrep)); floor_ = std::min(floor_, run(tn, nrep)); }
         fprintf(stderr, "  BENCH live=%4d g=%d  block %.1f us/call  floor %.1f us  net per block decision %.1f us\n", live, g, best, floor_, (best - floor_) / divide);
-        for (auto* x : vars) delete x;
-        for (auto* x : inert) delete x;
     }
-    rad_stream_destroy(s);
 }
 
 /* Microbenchmark of the traversal verify op (RAD_TRAV_BENCH=1). One request a launch (max-num-seqs 1):
@@ -719,22 +652,13 @@ const TravShape kTravShapes[] = {
     { "tree6",  7,  { -1, 0, 1, 2, 0, 1, 2 } },                   /* chain 3 + a sibling at every depth */
     { "tree10", 11, { -1, 0, 0, 1, 1, 2, 3, 3, 5, 6, 6 } },       /* a width-2 grower's tree */
 };
-struct TravReq {
-    Buf cid, cval, prm, sts, tok, topo;
-    TravReq(int M, int NC, int SW)
-        : cid(RAD_I32, { M, NC }, 4), cval(RAD_F32, { M, NC }, 4), prm(RAD_U32, { M, 24 }, 4),
-          sts(RAD_U32, { M, SW }, 4), tok(RAD_I32, { M }, 4), topo(RAD_I32, { M, 2 }, 4) {}
-};
 /* kind 0 acc, 1 mix, 2 rej, 3 inert (no bound state: the op's early out) */
-void fill_trav_req(TravReq* x, const TravShape& sh, int NC, int live, int kind, uint64_t seed, int64_t VOC,
+void fill_trav_req(TravBufs* x, const TravShape& sh, int NC, int live, int kind, uint64_t seed, int64_t VOC,
                    int deep = -1) {
     const int NR = sh.nr;
-    int32_t* pi = (int32_t*)x->cid.host.data();
-    float* pv = (float*)x->cval.host.data();
-    RadSampleParams* pp = (RadSampleParams*)x->prm.host.data();
-    RadMtpCoupleState* ps_ = (RadMtpCoupleState*)x->sts.host.data();
-    int32_t* pt = (int32_t*)x->tok.host.data();
-    int32_t* ptopo = (int32_t*)x->topo.host.data();
+    int32_t* pi = x->pi(); float* pv = x->pv();
+    RadSampleParams* pp = x->pp(); RadMtpCoupleState* ps_ = x->ps();
+    int32_t* pt = x->pt(); int32_t* ptopo = x->ptopo();
     int depth[16] = {}, nkid[16] = {}, seen[16] = {};
     int32_t childtok[16][8] = {};
     for (int n = 1; n < NR; ++n) ++nkid[sh.par[n]];
@@ -799,9 +723,8 @@ TEST(trav_verify_microbenchmark) {
         drep = plr.row("spechub_mtp_trav_verify");
         REQUIRE(drep);
     }
-    RadStream s{};
-    REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
-    const int SW = (int)RAD_MTP_COUPLE_STATE_WORDS;
+    ScopedStream s;
+    REQUIRE(s.ok);
     const int64_t VOC = 150000;
     const int NC = 1024, NV = 8;
     const int nrep = getenv("RAD_BENCH_REPS") ? atoi(getenv("RAD_BENCH_REPS")) : 200;
@@ -815,26 +738,19 @@ TEST(trav_verify_microbenchmark) {
         const int deep = deep_series ? deeps[di] : -1;
         if (deep_series && (live != 1024 || kind != 2 || &sh != &kTravShapes[0])) continue;
         const int M = sh.nr;
-        std::vector<TravReq*> vars;
+        std::vector<std::unique_ptr<TravBufs>> vars;
         std::vector<RadTensor> ts[NV];
         const std::vector<RadParam> pr = { P("M", M), P("n_cand", NC), P("n_vocab", (int)VOC) };
         int path_rows = 0, mism = 0;
         for (int v = 0; v < NV; ++v) {
-            TravReq* x = new TravReq(M, NC, SW);
-            vars.push_back(x);
+            vars.push_back(std::make_unique<TravBufs>(M, NC));
+            TravBufs* x = vars.back().get();
             fill_trav_req(x, sh, NC, live, kind, 0x7a00ull + 131ull * (uint64_t)v + (uint64_t)live, VOC, deep);
-            /* the host row, on copies */
-            Buf htok = x->tok, hst = x->sts;
-            RadTensor th[6] = { x->cid.on_host(), x->cval.on_host(), x->prm.on_host(), hst.on_host(), htok.on_host(), x->topo.on_host() };
-            RadArgs ah{}; ah.t = th; ah.n_t = 6; ah.p = pr.data(); ah.n_p = (int)pr.size();
-            REQUIRE_EQ(htr->launch(&ah, s), RAD_OK);
+            Buf htok = x->tok.clone_host(), hst = x->sts.clone_host();
+            x->run_host_and_dev(htr, dtr, pr, s, htok, &hst, &x->topo);
             ts[v] = { x->cid.on_dev(s), x->cval.on_dev(s), x->prm.on_dev(s), x->sts.on_dev(s), x->tok.on_dev(s), x->topo.on_dev(s) };
-            RadArgs a{}; a.t = ts[v].data(); a.n_t = 6; a.p = pr.data(); a.n_p = (int)pr.size();
-            REQUIRE_EQ(dtr->launch(&a, s), RAD_OK);
-            x->tok.fetch(s);
-            REQUIRE_EQ(rad_stream_sync(s), RAD_OK);
             for (int m = 0; m < M; ++m) {
-                const int32_t g = ((int32_t*)x->tok.host.data())[m], w = ((int32_t*)htok.host.data())[m];
+                const int32_t g = x->pt()[m], w = ((int32_t*)htok.host.data())[m];
                 mism += g != w;
                 path_rows += w != -9;
             }
@@ -842,10 +758,8 @@ TEST(trav_verify_microbenchmark) {
         CHECK_EQ(mism, 0);
         auto run = [&](const RadKernelInfo* k, int reps) {
             const auto t0 = std::chrono::steady_clock::now();
-            for (int r = 0; r < reps; ++r) {
-                RadArgs a{}; a.t = ts[r % NV].data(); a.n_t = 6; a.p = pr.data(); a.n_p = (int)pr.size();
-                if (k->launch(&a, s) != RAD_OK) return -1.0;
-            }
+            for (int r = 0; r < reps; ++r)
+                if (launch_row(k, ts[r % NV].data(), 6, pr, s) != RAD_OK) return -1.0;
             rad_stream_sync(s);
             return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
         };
@@ -863,9 +777,7 @@ TEST(trav_verify_microbenchmark) {
         else
             fprintf(stderr, "  TRAVBENCH live=%4d %-6s %-5s rows=%2d  launch %.1f us (path rows/req %.2f, mism %d)\n",
                     live, sh.name, kinds[kind], M, one, (double)path_rows / NV, mism);
-        for (auto* x : vars) delete x;
     }
-    rad_stream_destroy(s);
 }
 
 RAD_TEST_MAIN()

@@ -43,6 +43,7 @@ struct ApiError {
 };
 
 ApiError err_bad(const std::string& param, const std::string& why);
+ApiError err_not_found(const std::string& param, const std::string& msg);
 ApiError err_unsupported(const std::string& param, const std::string& why);
 ApiError err_forbidden(const std::string& why);
 ApiError err_not_implemented(const std::string& what);
@@ -369,6 +370,11 @@ int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError
 /* A media part's bytes out of a data: URL; any other URL is refused, never fetched. */
 int decode_media_url(const std::string& url, const std::string& field,
                      std::vector<uint8_t>* out, ApiError* err);
+/* Decode a base64 string or a base64-encoded data: URL into `out`. When `require_data_url` is
+ * true, non-data: inputs are refused (SSRF guard for URL fields). */
+int decode_base64_or_data_url(const std::string& s, const std::string& field,
+                              std::vector<uint8_t>* out, ApiError* err,
+                              bool require_data_url = false);
 /* Tokenise a prompt holding one RAD_MEDIA_MARKER per media part, replacing each marker with its
  * part's processed token run; `media` is consumed in order. */
 int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
@@ -759,6 +765,20 @@ int64_t     unix_now();
 /* `s` with every occurrence of `from` replaced by `to`; text a replacement brings in is not
  * scanned again. */
 std::string replace_all(std::string s, const std::string& from, const std::string& to);
+
+/* Reject any key of `b` not in `allowed`, populating `*err` with a 400 naming `route`. */
+inline bool vet_known_fields(const json& b, std::initializer_list<const char*> allowed,
+                             const std::string& route, ApiError* err) {
+    for (auto it = b.begin(); it != b.end(); ++it) {
+        bool known = false;
+        for (const char* k : allowed) known = known || it.key() == k;
+        if (!known) {
+            *err = err_bad(it.key(), "'" + it.key() + "' is not a field of " + route);
+            return false;
+        }
+    }
+    return true;
+}
 
 }  /* namespace server */
 }  /* namespace rad */

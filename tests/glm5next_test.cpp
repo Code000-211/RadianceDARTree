@@ -3,6 +3,7 @@
 #define RAD_ARCH_NO_EXPORTS 1
 
 #include "arch_fakes.h"
+#include "plugin_loader.h"
 
 #include <array>
 #include <dlfcn.h>
@@ -73,6 +74,52 @@ static RadModelMeta glm_meta() {
     meta.kv_val = vals;
     return meta;
 }
+
+/* The shipped MXFP4 + block-FP8 container's encodings. */
+static std::vector<std::pair<std::string, RadEncoding>> glm_mx_encs() {
+    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+    return { { "mtp.blk.45.ffn_gate_up_exps", fp8 },
+             { "mtp.blk.45.ffn_down_exps", fp8 },
+             { "ffn_gate_up_exps", mx },
+             { "ffn_down_exps", mx },
+             { "ffn_gate_up_shexp", mx },
+             { "ffn_down_shexp", mx },
+             { "ffn_gate_up.weight", fp8 },
+             { "ffn_down.weight", fp8 } };
+}
+
+/* One GLM-5.3 declare harness: meta + builder + build context, defaulted for either the 2.x
+ * IQ8R/IQR container (`v2`) or the shipped MXFP4/FP8 container (`mx`). */
+struct GlmRig {
+    RadModelMeta meta = glm_meta();
+    RadBuilder b;
+    RadBuildCtx ctx{};
+
+    static GlmRig v2(int rank = 0, int world = 4, int max_spec = 0,
+                     int64_t max_tok = 256, int64_t max_seqs = 4, int64_t max_ctx = 32768) {
+        GlmRig r;
+        r.b.kv_block = 4;
+        r.b.encs = glm_v2_encs(glm_iqr());
+        r.ctx = spec_ctx(rank, world, max_spec);
+        r.ctx.max_tok = max_tok;
+        r.ctx.max_seqs = max_seqs;
+        r.ctx.max_ctx = max_ctx;
+        return r;
+    }
+    static GlmRig mx(int rank = 0, int world = 4, int max_spec = 3,
+                     int64_t max_tok = 512, int64_t max_seqs = 4, int64_t max_ctx = 4096) {
+        GlmRig r;
+        r.b.kv_block = 4;
+        r.b.encs = glm_mx_encs();
+        r.ctx = spec_ctx(rank, world, max_spec);
+        r.ctx.max_tok = max_tok;
+        r.ctx.max_seqs = max_seqs;
+        r.ctx.max_ctx = max_ctx;
+        return r;
+    }
+    int declare() { return glm5next::declare(&b, &meta, &ctx); }
+};
 
 /* Every declared weight is resolved by one map. A repeated target would make conversion-time
  * resolution order-dependent; the checkpoint resolver takes maps for one name in declaration
@@ -587,38 +634,12 @@ TEST(
     glm53_native_graph_declares_all_layers_preserves_mixed_formats_and_runs_mtp_only_in_draft_passes) {
     SKIP("%s", kGlmContainerUnserved);
     using namespace rad::arch;
-    const char* keys[] = { "num_nextn_predict_layers", "hc_mult", "n_routed_experts",
-                           "index_topk" };
-    const char* vals[] = { "1", "4", "288", "2048" };
-    RadModelMeta meta{};
-    meta.n_layers = 45;
-    meta.n_embd = 4096;
-    meta.n_vocab = 154880;
-    meta.rms_eps = 1e-5f;
-    meta.n_kv = 4;
-    meta.kv_key = keys;
-    meta.kv_val = vals;
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
-    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+    RadModelMeta meta = glm_meta();
     for (int world : { 1, 4, 8 })
         for (int rank = 0; rank < world; ++rank) {
-            RadBuilder b;
-            b.kv_block = 4;
-            b.encs = { { "mtp.blk.45.ffn_gate_up_exps", fp8 },
-                       { "mtp.blk.45.ffn_down_exps", fp8 },
-                       { "ffn_gate_up_exps", mx },
-                       { "ffn_down_exps", mx },
-                       { "ffn_gate_up_shexp", mx },
-                       { "ffn_down_shexp", mx },
-                       { "ffn_gate_up.weight", fp8 },
-                       { "ffn_down.weight", fp8 } };
-            RadBuildCtx build{};
-            build.rank = rank;
-            build.world_size = world;
-            build.max_tok = rank == 0 ? 512 : 16;
-            build.max_seqs = 4;
-            build.max_ctx = 4096;
-            build.max_spec = 3;
+            GlmRig rig = GlmRig::mx(rank, world, 3, rank == 0 ? 512 : 16, 4, 4096);
+            RadBuilder& b = rig.b;
+            RadBuildCtx& build = rig.ctx;
             // With the row form opted into (--tp-attn-split rows).
             build.tp_attn_rows = 1;
             REQUIRE_EQ(glm5next::declare(&b, &meta, &build), RAD_OK);
@@ -840,38 +861,12 @@ TEST(
 TEST(glm53_indexer_scores_and_selects_one_run_of_query_rows_per_rank) {
     SKIP("%s", kGlmContainerUnserved);
     using namespace rad::arch;
-    const char* keys[] = { "num_nextn_predict_layers", "hc_mult", "n_routed_experts",
-                           "index_topk" };
-    const char* vals[] = { "1", "4", "288", "2048" };
-    RadModelMeta meta{};
-    meta.n_layers = 45;
-    meta.n_embd = 4096;
-    meta.n_vocab = 154880;
-    meta.rms_eps = 1e-5f;
-    meta.n_kv = 4;
-    meta.kv_key = keys;
-    meta.kv_val = vals;
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
-    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+    RadModelMeta meta = glm_meta();
     for (int world : { 2, 8 })
         for (int rank : { 0, world - 1 }) {
-            RadBuilder b;
-            b.kv_block = 4;
-            b.encs = { { "mtp.blk.45.ffn_gate_up_exps", fp8 },
-                       { "mtp.blk.45.ffn_down_exps", fp8 },
-                       { "ffn_gate_up_exps", mx },
-                       { "ffn_down_exps", mx },
-                       { "ffn_gate_up_shexp", mx },
-                       { "ffn_down_shexp", mx },
-                       { "ffn_gate_up.weight", fp8 },
-                       { "ffn_down.weight", fp8 } };
-            RadBuildCtx build{};
-            build.rank = rank;
-            build.world_size = world;
-            build.max_tok = 512;
-            build.max_seqs = 8;
-            build.max_ctx = 65536;
-            build.max_spec = 5;
+            GlmRig rig = GlmRig::mx(rank, world, 5, 512, 8, 65536);
+            RadBuilder& b = rig.b;
+            RadBuildCtx& build = rig.ctx;
             REQUIRE_EQ(glm5next::declare(&b, &meta, &build), RAD_OK);
             const auto& m = *glm5next::models[rank];
             const auto& cache = m.layers[3].index.cache;
@@ -1129,17 +1124,7 @@ TEST(glm53_sizing_declares_match_the_real_graph_at_every_arena_level) {
  * setting and the reason, not a bare status. */
 TEST(glm53_refusals_name_what_was_refused) {
     SKIP("%s", kGlmContainerUnserved);
-    const char* keys[] = { "num_nextn_predict_layers", "hc_mult", "n_routed_experts",
-                           "index_topk" };
-    const char* vals[] = { "1", "4", "288", "2048" };
-    RadModelMeta meta{};
-    meta.n_layers = 45;
-    meta.n_embd = 4096;
-    meta.n_vocab = 154880;
-    meta.rms_eps = 1e-5f;
-    meta.n_kv = 4;
-    meta.kv_key = keys;
-    meta.kv_val = vals;
+    RadModelMeta meta = glm_meta();
     RadBuildCtx ok{};
     ok.rank = 0;
     ok.world_size = 8;
@@ -1193,38 +1178,12 @@ TEST(glm53_refusals_name_what_was_refused) {
  * attention states no kv_dtype, the op it always declared. */
 TEST(glm53_fp8_kv_cache_narrows_the_latent_group_only) {
     SKIP("%s", kGlmContainerUnserved);
-    const char* keys[] = { "num_nextn_predict_layers", "hc_mult", "n_routed_experts",
-                           "index_topk" };
-    const char* vals[] = { "1", "4", "288", "2048" };
-    RadModelMeta meta{};
-    meta.n_layers = 45;
-    meta.n_embd = 4096;
-    meta.n_vocab = 154880;
-    meta.rms_eps = 1e-5f;
-    meta.n_kv = 4;
-    meta.kv_key = keys;
-    meta.kv_val = vals;
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
-    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+    RadModelMeta meta = glm_meta();
     for (int kv_dtype : { (int)RAD_DT_INVALID, (int)RAD_BF16, (int)RAD_F8E4M3 }) {
         const bool narrow = kv_dtype == RAD_F8E4M3;
-        RadBuilder b;
-        b.kv_block = 4;
-        b.encs = { { "mtp.blk.45.ffn_gate_up_exps", fp8 },
-                   { "mtp.blk.45.ffn_down_exps", fp8 },
-                   { "ffn_gate_up_exps", mx },
-                   { "ffn_down_exps", mx },
-                   { "ffn_gate_up_shexp", mx },
-                   { "ffn_down_shexp", mx },
-                   { "ffn_gate_up.weight", fp8 },
-                   { "ffn_down.weight", fp8 } };
-        RadBuildCtx build{};
-        build.rank = 0;
-        build.world_size = 4;
-        build.max_tok = 512;
-        build.max_seqs = 4;
-        build.max_ctx = 4096;
-        build.max_spec = 3;
+        GlmRig rig = GlmRig::mx(0, 4, 3, 512, 4, 4096);
+        RadBuilder& b = rig.b;
+        RadBuildCtx& build = rig.ctx;
         build.tp_attn_rows = 1;
         build.kv_dtype = kv_dtype;
         REQUIRE_EQ(glm5next::declare(&b, &meta, &build), RAD_OK);
@@ -1258,19 +1217,7 @@ TEST(glm53_fp8_kv_cache_narrows_the_latent_group_only) {
  * row (`moe_scatter_inv`) and the gather reads it (`moe_gather_inv`) in every MoE pass. */
 TEST(glm53_moe_decode_fusions_replace_their_launches_where_they_fit) {
     SKIP("%s", kGlmContainerUnserved);
-    const char* keys[] = { "num_nextn_predict_layers", "hc_mult", "n_routed_experts",
-                           "index_topk" };
-    const char* vals[] = { "1", "4", "288", "2048" };
-    RadModelMeta meta{};
-    meta.n_layers = 45;
-    meta.n_embd = 4096;
-    meta.n_vocab = 154880;
-    meta.rms_eps = 1e-5f;
-    meta.n_kv = 4;
-    meta.kv_key = keys;
-    meta.kv_val = vals;
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
-    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+    RadModelMeta meta = glm_meta();
     using Counts = std::map<std::string, int>;
     /* Launches per step: trunk, draft pass, prefill. The trunk has 42 MoE layers, each a routed
      * and a shared clamped SwiGLU, and three dense ones. */
@@ -1284,23 +1231,9 @@ TEST(glm53_moe_decode_fusions_replace_their_launches_where_they_fit) {
         { "moe_scatter", 0, 0, 0 },                  { "moe_gather", 0, 0, 0 },
     };
     for (int world : { 1, 8 }) {
-        RadBuilder b;
-        b.kv_block = 4;
-        b.encs = { { "mtp.blk.45.ffn_gate_up_exps", fp8 },
-                   { "mtp.blk.45.ffn_down_exps", fp8 },
-                   { "ffn_gate_up_exps", mx },
-                   { "ffn_down_exps", mx },
-                   { "ffn_gate_up_shexp", mx },
-                   { "ffn_down_shexp", mx },
-                   { "ffn_gate_up.weight", fp8 },
-                   { "ffn_down.weight", fp8 } };
-        RadBuildCtx build{};
-        build.rank = 0;
-        build.world_size = world;
-        build.max_tok = 512;
-        build.max_seqs = 4;
-        build.max_ctx = 4096;
-        build.max_spec = 3;
+        GlmRig rig = GlmRig::mx(0, world, 3, 512, 4, 4096);
+        RadBuilder& b = rig.b;
+        RadBuildCtx& build = rig.ctx;
         REQUIRE_EQ(glm5next::declare(&b, &meta, &build), RAD_OK);
         int32_t cu[] = { 0, 2 }, positions[] = { 0, 1 }, ctxlens[] = { 0 }, ids[] = { 7, 9 },
                 slots[] = { 0, 1 }, out[] = { 1 };
@@ -1825,19 +1758,7 @@ TEST(kda_state_core_splits_mixed_batches_and_preserves_absolute_prefill_offsets)
  * MLA forms. */
 TEST(glm53_is_the_pinned_graph_and_steps) {
     SKIP("%s", kGlmContainerUnserved);
-    const char* keys[] = { "num_nextn_predict_layers", "hc_mult", "n_routed_experts",
-                           "index_topk" };
-    const char* vals[] = { "1", "4", "288", "2048" };
-    RadModelMeta meta{};
-    meta.n_layers = 45;
-    meta.n_embd = 4096;
-    meta.n_vocab = 154880;
-    meta.rms_eps = 1e-5f;
-    meta.n_kv = 4;
-    meta.kv_key = keys;
-    meta.kv_val = vals;
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
-    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+    RadModelMeta meta = glm_meta();
     struct Case {
         int world;
         uint64_t graph, steps;
@@ -1860,20 +1781,9 @@ TEST(glm53_is_the_pinned_graph_and_steps) {
                            { 8, 0x553f81a93cec76bfull, 0x17f0a90d3bed9713ull, false, true },
                            { 8, 0x9685be82c8d55813ull, 0x75e775f0568636b5ull, true, true } };
     for (const Case& cs : cases) {
-        RadBuilder b;
-        b.kv_block = 4;
-        b.encs = { { "mtp.blk.45.ffn_gate_up_exps", fp8 },
-                   { "mtp.blk.45.ffn_down_exps", fp8 },
-                   { "ffn_gate_up_exps", mx },
-                   { "ffn_down_exps", mx },
-                   { "ffn_gate_up_shexp", mx },
-                   { "ffn_down_shexp", mx },
-                   { "ffn_gate_up.weight", fp8 },
-                   { "ffn_down.weight", fp8 } };
-        RadBuildCtx ctx = spec_ctx(0, cs.world, 3);
-        ctx.max_tok = 4096;
-        ctx.max_seqs = 8;
-        ctx.max_ctx = 200000;
+        GlmRig rig = GlmRig::mx(0, cs.world, 3, 4096, 8, 200000);
+        RadBuilder& b = rig.b;
+        RadBuildCtx& ctx = rig.ctx;
         ctx.tp_attn_rows = cs.heads_only ? 0 : 1;
         ctx.expert_file_tier = cs.file_tier;
         REQUIRE_EQ(glm5next::declare(&b, &meta, &ctx), RAD_OK);
@@ -1896,14 +1806,10 @@ TEST(glm53_v2_declares_an_iq8r_trunk_with_iqr_experts) {
     for (const int max_spec : { 0, 3 })
         for (const bool fed : { true, false })
             for (const int world : { 1, 2, 4, 8 }) {
-                RadBuilder b;
-                b.kv_block = 4;
-                b.encs = glm_v2_encs(glm_iqr());
+                GlmRig rig = GlmRig::v2(0, world, max_spec);
+                RadBuilder& b = rig.b;
+                RadBuildCtx& ctx = rig.ctx;
                 if (!fed) b.undeclared = { "rmsnorm_had_quant_i8g" };
-                RadBuildCtx ctx = spec_ctx(0, world, max_spec);
-                ctx.max_tok = 256;
-                ctx.max_seqs = 4;
-                ctx.max_ctx = 32768;
                 REQUIRE_EQ(glm5next::declare(&b, &meta, &ctx), RAD_OK);
                 CHECK(glm_maps_are_unique(b));
                 const int64_t T = 256;
@@ -2003,13 +1909,9 @@ TEST(glm53_v2_kv_cache_dtype_narrows_the_latent_group_only) {
         for (const Want& w : wants)
             for (const int world : { 1, 4, 8 })
                 for (int rank = 0; rank < world; rank += world > 1 ? world - 1 : 1) {
-                    RadBuilder b;
-                    b.kv_block = 4;
-                    b.encs = glm_v2_encs(glm_iqr());
-                    RadBuildCtx ctx = spec_ctx(rank, world, max_spec);
-                    ctx.max_tok = 256;
-                    ctx.max_seqs = 4;
-                    ctx.max_ctx = 32768;
+                    GlmRig rig = GlmRig::v2(rank, world, max_spec);
+                    RadBuilder& b = rig.b;
+                    RadBuildCtx& ctx = rig.ctx;
                     ctx.kv_dtype = w.dtype;
                     REQUIRE_EQ(glm5next::declare(&b, &meta, &ctx), RAD_OK);
                     std::map<std::string, RadKVGroupDecl> groups;
@@ -2037,13 +1939,9 @@ TEST(glm53_v2_kv_cache_dtype_narrows_the_latent_group_only) {
                     CHECK(stores >= n_mla);
                     CHECK_EQ(attns, n_mla);
                 }
-    RadBuilder b;
-    b.kv_block = 4;
-    b.encs = glm_v2_encs(glm_iqr());
-    RadBuildCtx ctx = spec_ctx(0, 4, 0);
-    ctx.max_tok = 256;
-    ctx.max_seqs = 4;
-    ctx.max_ctx = 32768;
+    GlmRig rig = GlmRig::v2(0, 4, 0);
+    RadBuilder& b = rig.b;
+    RadBuildCtx& ctx = rig.ctx;
     ctx.kv_dtype = RAD_F16;
     CHECK_EQ(glm5next::declare(&b, &meta, &ctx), RAD_E_UNSUPPORTED);
 }
@@ -2055,14 +1953,10 @@ TEST(glm53_v2_kv_cache_dtype_narrows_the_latent_group_only) {
 TEST(glm53_v2_fuses_the_clamped_swiglu_where_a_library_declares_it) {
     const RadModelMeta meta = glm_meta();
     for (const bool declared : { true, false }) {
-        RadBuilder b;
-        b.kv_block = 4;
-        b.encs = glm_v2_encs(glm_iqr());
+        GlmRig rig = GlmRig::v2(0, 4, 0);
+        RadBuilder& b = rig.b;
+        RadBuildCtx& ctx = rig.ctx;
         if (!declared) b.undeclared = { "swiglu_clamped_had_quant_i8g" };
-        RadBuildCtx ctx = spec_ctx(0, 4, 0);
-        ctx.max_tok = 256;
-        ctx.max_seqs = 4;
-        ctx.max_ctx = 32768;
         REQUIRE_EQ(glm5next::declare(&b, &meta, &ctx), RAD_OK);
         int fused = 0, clamped = 0, quant = 0;
         std::set<long long> groups;
@@ -2112,14 +2006,10 @@ TEST(glm53_v2_refuses_mixed_trunks_and_the_row_form) {
     /* Native MTP on IQ8R + IQR declares at every rank count with and without norm-fed codes. */
     for (const bool fed : { true, false })
         for (const int world : { 1, 2, 4, 8 }) {
-            RadBuilder b;
-            b.kv_block = 4;
-            b.encs = glm_v2_encs(glm_iqr());
+            GlmRig rig = GlmRig::v2(0, world, 3);
+            RadBuilder& b = rig.b;
+            RadBuildCtx& ctx = rig.ctx;
             if (!fed) b.undeclared = { "rmsnorm_had_quant_i8g" };
-            RadBuildCtx ctx = spec_ctx(0, world, 3);
-            ctx.max_tok = 256;
-            ctx.max_seqs = 4;
-            ctx.max_ctx = 32768;
             CHECK_EQ(glm5next::declare(&b, &meta, &ctx), RAD_OK);
             CHECK(glm_maps_are_unique(b));
         }
@@ -2171,13 +2061,9 @@ TEST(glm53_v2_expert_parallel_declares_one_expert_window_per_rank) {
     for (const int world : { 4, 8 }) {
         const int64_t n_local = 288 / world;
         for (int rank = 0; rank < world; ++rank) {
-            RadBuilder b;
-            b.kv_block = 4;
-            b.encs = glm_v2_encs(glm_iqr());
-            RadBuildCtx ctx = spec_ctx(rank, world, 0);
-            ctx.max_tok = 256;
-            ctx.max_seqs = 4;
-            ctx.max_ctx = 32768;
+            GlmRig rig = GlmRig::v2(rank, world, 0);
+            RadBuilder& b = rig.b;
+            RadBuildCtx& ctx = rig.ctx;
             /* IQR experts split by width at four and eight ranks; the drive tier keeps them whole. */
             ctx.expert_file_tier = 1;
             REQUIRE_EQ(glm5next::declare(&b, &meta, &ctx), RAD_OK);
@@ -2333,17 +2219,7 @@ TEST(glm53_v2_protected_bf16_experts_need_a_full_pair) {
  * and up, because a plain bf16 expert, even one protected among MXFP4 ones, cannot be sliced. */
 TEST(glm53_lays_out_its_experts_by_their_format) {
     SKIP("%s", kGlmContainerUnserved);
-    const char* keys[] = { "num_nextn_predict_layers", "hc_mult", "n_routed_experts",
-                           "index_topk" };
-    const char* vals[] = { "1", "4", "288", "2048" };
-    RadModelMeta meta{};
-    meta.n_layers = 45;
-    meta.n_embd = 4096;
-    meta.n_vocab = 154880;
-    meta.rms_eps = 1e-5f;
-    meta.n_kv = 4;
-    meta.kv_key = keys;
-    meta.kv_val = vals;
+    RadModelMeta meta = glm_meta();
     const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
     const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
     const auto bf = rad_enc_plain(RAD_BF16);
@@ -2426,14 +2302,7 @@ void glm53_encs(RadBuilder& b) {
     const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
     const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
     b.kv_block = 4;
-    b.encs = { { "mtp.blk.45.ffn_gate_up_exps", fp8 },
-               { "mtp.blk.45.ffn_down_exps", fp8 },
-               { "ffn_gate_up_exps", mx },
-               { "ffn_down_exps", mx },
-               { "ffn_gate_up_shexp", mx },
-               { "ffn_down_shexp", mx },
-               { "ffn_gate_up.weight", fp8 },
-               { "ffn_down.weight", fp8 } };
+    b.encs = glm_mx_encs();
 }
 
 RadBuildCtx glm53_vl_ctx(int rank, int world, int64_t patches, int max_spec = 3) {
@@ -2459,13 +2328,9 @@ TEST(glm53_declares_its_latent_and_index_caches_replicated) {
     };
     for (int world : { 1, 2, 8 }) {
         for (int rank : { 0, world - 1 }) {
-            RadBuilder b;
-            b.kv_block = 4;
-            b.encs = glm_v2_encs(glm_iqr());
-            RadBuildCtx ctx = spec_ctx(rank, world, 0);
-            ctx.max_tok = 512;
-            ctx.max_seqs = 4;
-            ctx.max_ctx = 4096;
+            GlmRig rig = GlmRig::v2(rank, world, 0, 512, 4, 4096);
+            RadBuilder& b = rig.b;
+            RadBuildCtx& ctx = rig.ctx;
             REQUIRE_EQ(glm5next::declare(&b, &meta, &ctx), RAD_OK);
             REQUIRE_EQ(b.kv_groups.size(), 5u);
             int replicated = 0;
@@ -2780,25 +2645,10 @@ TEST(glm53_sizing_declares_with_the_vision_tower_match_the_real_graph) {
 
 TEST(glm53_declaring_without_streamed_ops_ignores_the_flag) {
     SKIP("%s", kGlmContainerUnserved);
-    const char* keys[] = { "num_nextn_predict_layers", "hc_mult", "n_routed_experts",
-                           "index_topk" };
-    const char* vals[] = { "1", "4", "288", "2048" };
-    RadModelMeta meta{};
-    meta.n_layers = 45;
-    meta.n_embd = 4096;
-    meta.n_vocab = 154880;
-    meta.rms_eps = 1e-5f;
-    meta.n_kv = 4;
-    meta.kv_key = keys;
-    meta.kv_val = vals;
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
-    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+    RadModelMeta meta = glm_meta();
     RadBuilder b;
     b.kv_block = 4;
-    b.encs = { { "mtp.blk.45.ffn_gate_up_exps", fp8 }, { "mtp.blk.45.ffn_down_exps", fp8 },
-               { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx },
-               { "ffn_gate_up_shexp", mx }, { "ffn_down_shexp", mx },
-               { "ffn_gate_up.weight", fp8 }, { "ffn_down.weight", fp8 } };
+    b.encs = glm_mx_encs();
     b.undeclared = { "kv_resolve", "kv_store_streamed" };
     RadBuildCtx build{};
     build.rank = 0;
@@ -2818,32 +2668,10 @@ TEST(glm53_declaring_without_streamed_ops_ignores_the_flag) {
 
 TEST(glm53_streamed_decode_resolves_after_select_and_before_attention_with_the_entry_count) {
     SKIP("%s", kGlmContainerUnserved);
-    const char* keys[] = { "num_nextn_predict_layers", "hc_mult", "n_routed_experts",
-                           "index_topk" };
-    const char* vals[] = { "1", "4", "288", "2048" };
-    RadModelMeta meta{};
-    meta.n_layers = 45;
-    meta.n_embd = 4096;
-    meta.n_vocab = 154880;
-    meta.rms_eps = 1e-5f;
-    meta.n_kv = 4;
-    meta.kv_key = keys;
-    meta.kv_val = vals;
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
-    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
-    RadBuilder b;
-    b.kv_block = 4;
-    b.encs = { { "mtp.blk.45.ffn_gate_up_exps", fp8 }, { "mtp.blk.45.ffn_down_exps", fp8 },
-               { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx },
-               { "ffn_gate_up_shexp", mx }, { "ffn_down_shexp", mx },
-               { "ffn_gate_up.weight", fp8 }, { "ffn_down.weight", fp8 } };
-    RadBuildCtx build{};
-    build.rank = 0;
-    build.world_size = 1;
-    build.max_tok = 512;
-    build.max_seqs = 2;
-    build.max_ctx = 4096;
-    build.max_spec = 3;                 /* so the drafter's layer 45 is the twelfth full layer */
+    RadModelMeta meta = glm_meta();
+    GlmRig rig = GlmRig::mx(0, 1, 3, 512, 2, 4096);
+    RadBuilder& b = rig.b;
+    RadBuildCtx& build = rig.ctx;                 /* so the drafter's layer 45 is the twelfth full layer */
     build.kv_resident_blocks = 32768;   /* the ring floor, 8 192 blocks: above this fixture's spec-3
                                          * raise of 2 x 4 x 513 = 4 104 blocks, so the engine raises
                                          * nothing. The declared slots are the context's 2048 blocks
@@ -3023,52 +2851,9 @@ namespace {
  * home or a library, as arch_test's libref vocabulary is. `n_required` is the count below which
  * an issue is refused: the schema's operands less its trailing optional ones, which a caller may
  * leave off (core/runtime/issue.cpp, the trailing-optional rule). */
-struct OpSpec {
-    int n_operands = 0, n_required = 0, w_req = 0, w_max = 0, n_tab = 0;
-};
-struct LoadedSchemas {
-    std::map<std::string, OpSpec> ops;
-    bool r4d = false;
-};
-const LoadedSchemas& loaded_schemas() {
-    static LoadedSchemas s;
-    static bool tried = false;
-    if (tried) return s;
-    tried = true;
-    const char* home = std::getenv("RADIANCE_HOME");
-    if (!home) return s;
-    for (const char* lib : { "libr4d.so", "libref.so", "glm.so" }) {
-        const std::string path = std::string(home) + "/kernels/" + lib;
-        void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!h && !std::strcmp(lib, "glm.so")) continue;   /* the plugin is optional */
-        if (!h) {
-            fprintf(stderr, "    cannot load %s: %s\n", path.c_str(), dlerror());
-            continue;
-        }
-        auto count = (int (*)(void))dlsym(h, "rad_kernel_schema_count");
-        auto at = (const RadOpSchema* (*)(int))dlsym(h, "rad_kernel_schema_at");
-        if (!count || !at) continue;
-        for (int i = 0; i < count(); ++i) {
-            const RadOpSchema* sc = at(i);
-            if (!sc || !sc->op || s.ops.count(sc->op)) continue;
-            OpSpec spec;
-            spec.n_operands = sc->n_operands;
-            spec.n_required = sc->n_operands;
-            while (sc->operands && spec.n_required > 0 &&
-                   sc->operands[spec.n_required - 1].optional)
-                --spec.n_required;
-            for (int k = 0; sc->operands && k < sc->n_operands; ++k) {
-                if (sc->operands[k].role == RAD_OPD_WTAB) {
-                    ++spec.n_tab;
-                } else if (sc->operands[k].role == RAD_OPD_WEIGHT) {
-                    ++spec.w_max;
-                    if (!sc->operands[k].optional) ++spec.w_req;
-                }
-            }
-            s.ops[sc->op] = spec;
-        }
-        if (!std::strcmp(lib, "libr4d.so")) s.r4d = true;
-    }
+static const LoadedSchemas& glm_loaded_schemas() {
+    static const LoadedSchemas s =
+        load_kernel_schemas({ "libr4d.so", "libgeneric.so", "libref.so", "glm.so" });
     return s;
 }
 
@@ -3085,7 +2870,7 @@ const LoadedSchemas& loaded_schemas() {
  * which the recording fakes do not check, so a missing optional operand reaches no other host
  * test. */
 TEST(glm53_issues_every_op_with_the_operand_count_its_schema_declares) {
-    const LoadedSchemas& lib = loaded_schemas();
+    const LoadedSchemas& lib = glm_loaded_schemas();
     if (lib.ops.empty()) {
         fprintf(stderr, "    no kernel library under $RADIANCE_HOME/kernels; nothing to count\n");
         return;
@@ -3094,13 +2879,9 @@ TEST(glm53_issues_every_op_with_the_operand_count_its_schema_declares) {
     std::set<std::string> uncovered, wrong;
     for (int world : { 8, 1 }) {
         const int rank = world == 8 ? 3 : 0;
-        RadBuilder b;
-        b.kv_block = 4;
-        b.encs = glm_v2_encs(glm_iqr());
-        RadBuildCtx ctx = spec_ctx(rank, world, 3);
-        ctx.max_tok = 4096;
-        ctx.max_seqs = 8;
-        ctx.max_ctx = 65536;
+        GlmRig rig = GlmRig::v2(rank, world, 3, 4096, 8, 65536);
+        RadBuilder& b = rig.b;
+        RadBuildCtx& ctx = rig.ctx;
         ctx.kv_dtype = RAD_I8;
         ctx.max_out_rows = 48;
         REQUIRE_EQ(glm5next::declare(&b, &meta, &ctx), RAD_OK);

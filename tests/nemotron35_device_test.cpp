@@ -4,41 +4,29 @@
 #include "rad_abi.h"
 #include "rad_device.h"
 #include "rad_plugin.h"
-#include <dlfcn.h>
+#include "plugin_loader.h"
+#include "rad_dev_buf.h"
 #include <memory>
 #include <random>
 
 namespace {
-struct Library {
-    void* h;
-    explicit Library(const char* name) {
-        const char* home = std::getenv("RADIANCE_HOME");
-        h = dlopen((std::string(home ? home : "") + "/kernels/" + name + ".so").c_str(),
-                   RTLD_NOW | RTLD_LOCAL);
-        if (!h) throw std::runtime_error(dlerror());
-    }
-    ~Library() { dlclose(h); }
-    const RadKernelInfo* get(const char* op, int dim) {
-        auto count = (int (*)())dlsym(h, "rad_kernel_count");
-        auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
-        for (int i = 0; i < count(); ++i) {
-            auto k = at(i);
-            if (std::strcmp(k->op, op)) continue;
-            bool match = true;
-            for (int j = 0; j < k->n_constraints; ++j) {
-                auto& c = k->constraints[j];
-                if (!std::strcmp(c.key, "head_dim") && c.op == RAD_C_EQ && c.ival != dim)
-                    match = false;
-                if (!std::strcmp(op, "gemm_nt") &&
-                    std::strcmp(k->name, "gemm_bf16_pixtral_patch") &&
-                    k->domain == RAD_DOMAIN_DEVICE)
-                    match = false;
-            }
-            if (match) return k;
+const RadKernelInfo* find_op(const KernelPlugin& plug, const char* op, int dim) {
+    const RadKernelInfo* found = plug.find_if([op, dim](const RadKernelInfo* k) {
+        if (!k->op || std::strcmp(k->op, op)) return false;
+        for (int j = 0; j < k->n_constraints; ++j) {
+            auto& c = k->constraints[j];
+            if (!std::strcmp(c.key, "head_dim") && c.op == RAD_C_EQ && c.ival != dim)
+                return false;
+            if (!std::strcmp(op, "gemm_nt") &&
+                std::strcmp(k->name, "gemm_bf16_pixtral_patch") &&
+                k->domain == RAD_DOMAIN_DEVICE)
+                return false;
         }
-        throw std::runtime_error(std::string("missing row ") + op);
-    }
-};
+        return true;
+    });
+    if (!found) throw std::runtime_error(std::string("missing row ") + op);
+    return found;
+}
 struct Buffer {
     std::vector<uint8_t> bytes;
     RadTensor t{};
@@ -74,37 +62,13 @@ struct Buffer {
                     rad_f32_to_bf16(((int)(gen() % 2001) - 1000) / 1700.f);
     }
 };
-RadParam pi(const char* k, int64_t v) {
-    RadParam p{};
-    p.key = k;
-    p.kind = RAD_P_INT;
-    p.ival = v;
-    return p;
-}
-RadParam pf(const char* k, double v) {
-    RadParam p{};
-    p.key = k;
-    p.kind = RAD_P_F64;
-    p.dval = v;
-    return p;
-}
-RadParam ps(const char* k, const char* v) {
-    RadParam p{};
-    p.key = k;
-    p.kind = RAD_P_STR;
-    p.sval = v;
-    return p;
-}
-bool device() {
-    RadDeviceProps p{};
-    return rad_dev_props(0, &p) == RAD_OK && !p.is_host_backend && rad_dev_set(0) == RAD_OK;
-}
 void compare(const char* op, std::vector<Buffer*> b, std::vector<RadParam> params, int output,
              int dim = 128, bool exact = true) {
-    Library ref("libref"), gpu("libr4d");
-    auto kr = ref.get(op, dim), kg = gpu.get(op, dim);
-    RadStream stream = nullptr;
-    REQUIRE_OK(rad_stream_create(&stream, 0));
+    KernelPlugin ref, gpu;
+    ref.open_named_or_throw("libref", false);
+    gpu.open_named_or_throw("libr4d", false);
+    auto kr = find_op(ref, op, dim), kg = find_op(gpu, op, dim);
+    RadStreamGuard stream;
     std::vector<RadTensor> ht, dt;
     std::vector<std::vector<uint8_t>> oracle;
     std::vector<void*> alloc;
@@ -197,11 +161,10 @@ void compare(const char* op, std::vector<Buffer*> b, std::vector<RadParam> param
     for (void* p : alloc)
         rad_dev_free(p, RAD_MEM_DEVICE);
     rad_dev_free(scratch, RAD_MEM_DEVICE);
-    rad_stream_destroy(stream);
 }
 }
 TEST(nemotron35_device_position_scale_boundary_and_row_grid_tail) {
-    if (!device()) SKIP("explicit R9700 card run required");
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
     for (int M : {4, 65539}) {
         Buffer x(RAD_BF16, M, 5, 19, 2);
         x.fill(3);
@@ -210,13 +173,13 @@ TEST(nemotron35_device_position_scale_boundary_and_row_grid_tail) {
             p[i] = i % 4 == 0 ? 0 : i % 4 == 1 ? 16383 : i % 4 == 2 ? 16384 : 32767;
         auto pos = Buffer::ids(p);
         compare("position_scale", {&x, pos.get()},
-                {pi("M", M + 128), pi("n", 5), pi("original", 16384), pf("beta", 0.1),
-                 ps("dtype", "bf16")},
+                {RAD_INT("M", M + 128), RAD_INT("n", 5), RAD_INT("original", 16384),
+                 RAD_F64("beta", 0.1), RAD_STR("dtype", "bf16")},
                 0);
     }
 }
 TEST(nemotron35_device_rotary_pitches_active_rows_and_reference_seams) {
-    if (!device()) SKIP("explicit R9700 card run required");
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
     for (bool pix : {false, true})
         for (int D : {64, 128}) {
             const int M = 17, H = 4, K = pix ? 4 : 1;
@@ -230,23 +193,23 @@ TEST(nemotron35_device_rotary_pitches_active_rows_and_reference_seams) {
                        : i % 4 == 2 ? 16384
                                     : 32767;
             auto pos = Buffer::ids(p, pix ? 2 : 1);
-            std::vector<RadParam> pars = {pi("M", 32),
-                                          pi("head_dim", D),
-                                          pi("n_head", H),
-                                          pi("n_head_kv", K),
-                                          pf("theta", pix ? 10000 : 1000000),
-                                          ps("dtype", "bf16")};
+            std::vector<RadParam> pars = {RAD_INT("M", 32),
+                                          RAD_INT("head_dim", D),
+                                          RAD_INT("n_head", H),
+                                          RAD_INT("n_head_kv", K),
+                                          RAD_F64("theta", pix ? 10000 : 1000000),
+                                          RAD_STR("dtype", "bf16")};
             if (!pix) {
-                pars.push_back(pf("yarn_factor", 16));
-                pars.push_back(pf("yarn_low", 1));
-                pars.push_back(pf("yarn_high", 27));
-                pars.push_back(pf("yarn_magnitude", 1));
+                pars.push_back(RAD_F64("yarn_factor", 16));
+                pars.push_back(RAD_F64("yarn_low", 1));
+                pars.push_back(RAD_F64("yarn_high", 27));
+                pars.push_back(RAD_F64("yarn_magnitude", 1));
             }
             compare(pix ? "pixtral_rope" : "ministral_rope", {&x, pos.get()}, pars, 0, D, true);
         }
 }
 TEST(nemotron35_device_merger_ragged_rectangular_images) {
-    if (!device()) SKIP("explicit R9700 card run required");
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
     const int M = 32, N = 37;
     Buffer x(RAD_BF16, M, N, 91, 2), y(RAD_BF16, M / 4, N * 4, 307, 2);
     x.fill(91);
@@ -264,10 +227,10 @@ TEST(nemotron35_device_merger_ragged_rectangular_images) {
     }
     auto pos = Buffer::ids(p, 4);
     compare("pixtral_merge", {&x, pos.get(), &y},
-            {pi("M", 64), pi("n", N), pi("merge", 2), ps("dtype", "bf16")}, 2);
+            {RAD_INT("M", 64), RAD_INT("n", N), RAD_INT("merge", 2), RAD_STR("dtype", "bf16")}, 2);
 }
 TEST(nemotron35_device_attention_ragged_pitches_and_partial_tiles) {
-    if (!device()) SKIP("explicit R9700 card run required");
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
     for (int D : {64, 128})
         for (int G : {1, 3, 4})
             for (int M : {1, 17, 73, 129}) {
@@ -281,13 +244,13 @@ TEST(nemotron35_device_attention_ragged_pitches_and_partial_tiles) {
                     M > 17 ? std::vector<int>{0, 1, 17, M} : std::vector<int>{0, M};
                 auto c = Buffer::ids(cu);
                 compare("embed_attn", {&q, &k, &v, c.get(), &o},
-                        {pi("M", M + 256), pi("head_dim", D), pi("gqa", G), pi("causal", 0),
-                         pi("max_seqlen", M), ps("dtype", "bf16")},
+                        {RAD_INT("M", M + 256), RAD_INT("head_dim", D), RAD_INT("gqa", G),
+                         RAD_INT("causal", 0), RAD_INT("max_seqlen", M), RAD_STR("dtype", "bf16")},
                         4, D, false);
             }
 }
 TEST(nemotron35_device_1b_exact_attention_head_geometry) {
-    if (!device()) SKIP("explicit R9700 card run required");
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
     const int M = 49, D = 128, H = 24, G = 3;
     Buffer q(RAD_BF16, M, H * D, H * D + 13), k(RAD_BF16, M, 8 * D, 8 * D + 7),
         v(RAD_BF16, M, 8 * D, 8 * D + 11), o(RAD_BF16, M, H * D, H * D + 5);
@@ -296,12 +259,12 @@ TEST(nemotron35_device_1b_exact_attention_head_geometry) {
     v.fill(85);
     auto cu = Buffer::ids({0, 1, 18, M});
     compare("embed_attn", {&q, &k, &v, cu.get(), &o},
-            {pi("M", M), pi("head_dim", D), pi("gqa", G), pi("causal", 0), pi("max_seqlen", 31),
-             ps("dtype", "bf16")},
+            {RAD_INT("M", M), RAD_INT("head_dim", D), RAD_INT("gqa", G), RAD_INT("causal", 0),
+             RAD_INT("max_seqlen", 31), RAD_STR("dtype", "bf16")},
             4, D, false);
 }
 TEST(nemotron35_device_combined_tokens_exceed_context_without_splitting_segments) {
-    if (!device()) SKIP("explicit R9700 card run required");
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
     const int M = 32770, D = 64;
     Buffer q(RAD_BF16, M, D, D + 3), k(RAD_BF16, M, D, D + 5), v(RAD_BF16, M, D, D + 7),
         o(RAD_BF16, M, D, D + 11);
@@ -313,36 +276,38 @@ TEST(nemotron35_device_combined_tokens_exceed_context_without_splitting_segments
         cu[i] = i;
     auto c = Buffer::ids(cu);
     compare("embed_attn", {&q, &k, &v, c.get(), &o},
-            {pi("M", 65536), pi("head_dim", D), pi("gqa", 1), pi("causal", 0), pi("max_seqlen", 1),
-             ps("dtype", "bf16")},
+            {RAD_INT("M", 65536), RAD_INT("head_dim", D), RAD_INT("gqa", 1), RAD_INT("causal", 0),
+             RAD_INT("max_seqlen", 1), RAD_STR("dtype", "bf16")},
             4, D, true);
 }
 TEST(nemotron35_device_patch_projection_588_tail_and_pitched_rows) {
-    if (!device()) SKIP("explicit R9700 card run required");
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
     for (int M : {1, 17, 65})
         for (int N : {37, 64, 1024}) {
             Buffer a(RAD_BF16, M, 588, 599), w(RAD_BF16, N, 588, 607), y(RAD_BF16, M, N, N + 5);
             a.fill(17);
             w.fill(91);
             compare("gemm_nt", {&a, &w, &y},
-                    {pi("M", 128), pi("N", N), pi("K", 588), ps("dtype", "bf16")}, 2, 128, true);
+                    {RAD_INT("M", 128), RAD_INT("N", N), RAD_INT("K", 588),
+                     RAD_STR("dtype", "bf16")},
+                    2, 128, true);
         }
 }
 
 TEST(nemotron35_device_rerank_pool_bf16_sum_rounding_ragged_strides_and_tails) {
-    if (!device())
+    if (!rad_has_device())
         SKIP("explicit R9700 card run required");
     for (int N : {7, 37, 257, 4096}) {
         Buffer x(RAD_BF16, 10, N, 2 * N + 3, 2), y(RAD_BF16, 3, N, 2 * N + 7, 2);
         x.fill(3508);
         auto cu = Buffer::ids({0, 3, 9, 10});
         compare("seg_mean_bf16_sum", {&x, cu.get(), &y},
-                {pi("M", 64), pi("n", N), ps("dtype", "bf16")}, 2, 0, true);
+                {RAD_INT("M", 64), RAD_INT("n", N), RAD_STR("dtype", "bf16")}, 2, 0, true);
     }
 }
 
 TEST(nemotron35_device_rerank_pool_full_context_and_sequence_grid_boundary) {
-    if (!device())
+    if (!rad_has_device())
         SKIP("explicit R9700 card run required");
     for (bool many : {false, true}) {
         const int M = many ? 65539 : 32768, S = many ? M : 3, N = 7;
@@ -356,7 +321,7 @@ TEST(nemotron35_device_rerank_pool_full_context_and_sequence_grid_boundary) {
         }
         auto cu = Buffer::ids(lengths);
         compare("seg_mean_bf16_sum", {&x, cu.get(), &y},
-                {pi("M", M), pi("n", N), ps("dtype", "bf16")}, 2, 0, true);
+                {RAD_INT("M", M), RAD_INT("n", N), RAD_STR("dtype", "bf16")}, 2, 0, true);
     }
 }
 

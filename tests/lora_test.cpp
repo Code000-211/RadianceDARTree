@@ -15,6 +15,7 @@
  * model semantics (which heads and ff columns a rank owns), not by anything lora.cpp computes.
  */
 #include "rad_test.h"
+#include "lora_fixture.h"
 
 #include "build/rad_build.h"
 #include "lora/declare.h"
@@ -50,10 +51,10 @@ using ojson = Json;
 
 namespace {
 
-Registry& empty_registry() {
-    static Registry r;   /* no plugin is ever loaded into it */
-    return r;
-}
+using rad_loratest::empty_registry;
+using rad_loratest::put;
+using rad_loratest::stored_then_bf16;
+using rad_loratest::val;
 
 /* ------------------------------------------------------------------ temp dirs */
 /* Under the harness's directory (radtest::tmpdir), which it removes when the binary passes. */
@@ -61,31 +62,6 @@ std::string new_dir(const std::string& name) {
     const std::string d = radtest::tmp_path(name);
     mkdir(d.c_str(), 0755);
     return d;
-}
-
-/* ------------------------------------------------------------------ deterministic values */
-float val(uint32_t seed, uint64_t i) {
-    uint64_t x = (uint64_t)seed * 0x9E3779B97F4A7C15ull + i * 0xBF58476D1CE4E5B9ull + 1;
-    x ^= x >> 31; x *= 0x94D049BB133111EBull; x ^= x >> 29;
-    return (float)((double)(x >> 11) / (double)(1ull << 53) - 0.5) * 0.5f;
-}
-
-/* What the stored element is, read back the way any reader would, and rounded to bf16 RNE -- the
- * value a packed slot can hold. */
-float stored_then_bf16(const std::string& dt, float f) {
-    float v = f;
-    if (dt == "F16") v = rad_f16_to_f32(rad_f32_to_f16(f));
-    else if (dt == "BF16") v = rad_bf16_to_f32(rad_f32_to_bf16(f));
-    return rad_bf16_to_f32(rad_f32_to_bf16(v));
-}
-
-void put(std::vector<uint8_t>* b, const std::string& dt, float f) {
-    if (dt == "F32") {
-        uint8_t x[4]; std::memcpy(x, &f, 4); b->insert(b->end(), x, x + 4);
-    } else {
-        const uint16_t h = dt == "F16" ? rad_f32_to_f16(f) : rad_f32_to_bf16(f);
-        uint8_t x[2]; std::memcpy(x, &h, 2); b->insert(b->end(), x, x + 2);
-    }
 }
 
 /* ------------------------------------------------------------------ a safetensors writer */

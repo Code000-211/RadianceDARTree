@@ -136,7 +136,7 @@ docker run ... -v /srv/radiance-plugins:/plugins:ro \
 
 `/plugins` holds any of `kernels/`, `architectures/` and `quantizers/`, built against the same
 radiance version (`docs/PLUGIN.md` §13). The engine in the image starts on any AMD GPU family: the
-image's `GPU_TARGETS` are what its bundled kernel libraries (`libr4d`, `libhalo`, `libr3d`, `exl3i`)
+image's `GPU_TARGETS` are what its bundled kernel libraries (`libr4d`, `libhalo`, `libr3d`)
 are compiled for, not a limit on the cards the engine runs on.
 
 ## Compose

@@ -44,6 +44,9 @@ class KVStreamStore {
 public:
     using Map = RadKVStream;
 
+    KVStreamStore() = default;
+    ~KVStreamStore();
+
     /* The tokens of `group`'s context its device pool backs; 0 (the default) is all of it. Only the
      * named group: its neighbours (an indexer's block keys, read over the whole history) stay
      * resident. */
@@ -103,10 +106,11 @@ public:
     }
 
 private:
-    std::vector<int64_t> resident_tokens_;   /* by group handle: its pool's depth in tokens */
-    int64_t              host_tokens_ = 0;   /* set_host_tokens(); 0 is no budget */
-    std::vector<Map>     maps_;              /* set_map(), by group handle */
-    std::atomic<uint64_t> misses_{0};        /* note_traffic() */
+    std::vector<int64_t>  resident_tokens_;   /* by group handle: its pool's depth in tokens */
+    int64_t               host_tokens_ = 0;   /* set_host_tokens(); 0 is no budget */
+    std::vector<Map>      maps_;              /* set_map(), by group handle */
+    MemAllocator*         host_alloc_ = nullptr; /* allocator that backed maps_[].host */
+    std::atomic<uint64_t> misses_{0};         /* note_traffic() */
     std::atomic<uint64_t> bytes_in_{0};
 };
 

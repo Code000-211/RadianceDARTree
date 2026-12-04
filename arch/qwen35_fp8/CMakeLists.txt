@@ -7,4 +7,4 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_add_plugin(qwen35_fp8 architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/qwen35_fp8.cpp)
+rad_add_plugin(qwen35_fp8 architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/qwen35_fp8_plugin.cpp)

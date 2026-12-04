@@ -191,6 +191,56 @@ static inline const void* rad_planes_find(const void* base, const char* role,
     return 0;
 }
 
+/* Shared codebook-expert multi-plane layout validation for moe_gemm_q / moe_gemm_q_mod4
+ * (libref and libavx). `allow_u6` admits 6-bit w6nl64a8h (libref). */
+static inline int rad_moe_cb_check(const RadParam* p, int n_p, int operand,
+                                   const RadEncoding* enc, const int* sel, int n_planes,
+                                   int allow_u6) {
+    int bits = 0, level = 0;
+    int64_t group = 0;
+    uint32_t sdt = 0;
+    const char* s = 0;
+    int i;
+    for (i = 0; p && i < n_p; ++i)
+        if (p[i].key && strcmp(p[i].key, "dtype") == 0 && p[i].kind == RAD_P_STR) {
+            s = p[i].sval;
+            break;
+        }
+    if (s && strcmp(s, "w4nla8h") == 0)          { bits = 4; group = 128; sdt = RAD_BF16;   level = 0; }
+    else if (s && strcmp(s, "w4nl64a8h") == 0)   { bits = 4; group = 64;  sdt = RAD_F8E4M3; level = 1; }
+    else if (s && strcmp(s, "w4nl32a8h") == 0)   { bits = 4; group = 32;  sdt = RAD_F8E4M3; level = 1; }
+    else if (s && strcmp(s, "w5nl64a8h") == 0)   { bits = 5; group = 64;  sdt = RAD_F8E4M3; level = 1; }
+    else if (allow_u6 && s && strcmp(s, "w6nl64a8h") == 0) { bits = 6; group = 64; sdt = RAD_F8E4M3; level = 1; }
+    else if (s && strcmp(s, "w4nl64a8i8h") == 0) { bits = 4; group = 64;  sdt = RAD_F8E4M3; level = 1; }
+    else if (s && strcmp(s, "w4nl32a8i8h") == 0) { bits = 4; group = 32;  sdt = RAD_F8E4M3; level = 1; }
+    {
+        const int codes = operand == 2 || operand == 6 || operand == 8 || operand == 10;
+        const int scale = operand == 3 || operand == 7 || operand == 9 || operand == 11;
+        if (!bits || (!codes && !scale) || !enc || !sel || n_planes != 2 ||
+            strcmp(enc->transform, "fwht128") != 0)
+            return RAD_E_DTYPE;
+        for (i = 0; i < 2; ++i)
+            if (sel[i] < 0 || sel[i] >= enc->n_planes) return RAD_E_SHAPE;
+        {
+            const RadEncPlane* a = &enc->plane[sel[0]];
+            const RadEncPlane* b = &enc->plane[sel[1]];
+            if (codes)
+                return strcmp(a->role, "codes") == 0 && a->kind == RAD_PLANE_TILED &&
+                       a->dtype == (bits == 6 ? (uint32_t)RAD_U6 : bits == 5 ? (uint32_t)RAD_U5
+                                   : (uint32_t)RAD_U4) &&
+                       a->block[0] == 1 && a->block[1] == 1 && strcmp(b->role, "table") == 0 &&
+                       b->kind == RAD_PLANE_TABLE && b->dtype == RAD_F32 && b->extent[0] == 1 &&
+                       b->extent[1] == ((int64_t)1 << bits)
+                           ? RAD_OK : RAD_E_DTYPE;
+            return level && strcmp(a->role, "scale") == 0 && a->kind == RAD_PLANE_TILED &&
+                   a->dtype == sdt && a->block[0] == 1 && a->block[1] == group &&
+                   strcmp(b->role, "scale.1") == 0 && b->kind == RAD_PLANE_TILED &&
+                   b->dtype == RAD_F32 && b->block[0] == 0 && b->block[1] == 0
+                       ? RAD_OK : RAD_E_DTYPE;
+        }
+    }
+}
+
 #ifdef __cplusplus
 }   /* extern "C" */
 #endif

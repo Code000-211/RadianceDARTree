@@ -374,9 +374,7 @@ long halo_cfg_ar_ts_min(const RadArgs*);
 int  halo_cfg_prefetch_nb(const RadArgs*);
 void halo_cfg_topk   (const RadArgs*, struct HaloTopkCfg*);
 void halo_cfg_mv     (const RadArgs*, struct HaloMvCfg*);
-/* rmsnorm_quant_i8's decode form: 1 the row's operands in registers before the reductions, 0 the
- * pass-per-read kernel; the row's `reg` axis. */
-int  halo_cfg_rmsq8_reg(const RadArgs*);
+/* Non-AR rmsnorm_quant_i8{,g} live in libgeneric/gen_rmsnorm_quant_i8.hip. */
 
 }  /* extern "C" */
 

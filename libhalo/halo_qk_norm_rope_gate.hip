@@ -62,10 +62,9 @@ struct QkKvStore {
   int                   blocks;
 };
 
-/* The cache forms KV selects. The two streamed forms are the same store into two planes, E4M3
- * and bf16. */
-enum { QK_KV_NONE = 0, QK_KV_FP8 = 1, QK_KV_BF16 = 2, QK_KV_F8V4 = 3, QK_KV_K6V4 = 4,
-       QK_KV_STREAMED = 5, QK_KV_STREAMED_BF16 = 6, QK_KV_I8 = 7, QK_KV_STREAMED_I8 = 8 };
+/* Backend-only tail for fp8_v4 / k6_v4 paged caches. Neutral qk_norm_rope_gate, bf16/i8/fp8 KV
+ * store, and rope_table live in libgeneric/gen_qk_norm_rope_gate.hip. */
+enum { QK_KV_F8V4 = 3, QK_KV_K6V4 = 4 };
 
 /* KV folds kv_store in: a k head's block, holding the token's rotated k one element per lane, also
  * writes that element and the head's v element into the cache at the token's slot, as E4M3 with
@@ -80,7 +79,7 @@ enum { QK_KV_NONE = 0, QK_KV_FP8 = 1, QK_KV_BF16 = 2, QK_KV_F8V4 = 3, QK_KV_K6V4
     const void* __restrict__ WK, const void* __restrict__ CS, const void* __restrict__ POS,     \
     long cs_rows, int nq, int nkv, int rot, float eps, float wadd, int qg_pitch,                \
     int k_pitch, int cs_f32, int pos_i64, int w_f32, QkKvStore kvs
-template <int HD, int KV = QK_KV_NONE>
+template <int HD, int KV>
 __device__ __forceinline__ void halo_qk_norm_rope_gate_body(HALO_QK_NORM_ROPE_GATE_PARAMS) {
   constexpr int THR = 256;
   __shared__ float lds[THR / 32];
@@ -163,179 +162,51 @@ __device__ __forceinline__ void halo_qk_norm_rope_gate_body(HALO_QK_NORM_ROPE_GA
   // element a lane gives the same byte. The bf16 form stores the values as kv_store_bf16 does.
   // Layout [n_blocks, kv_heads, block_size, 2*head_dim], k then v; a negative or out-of-range slot
   // stores nothing.
-  if constexpr (KV == QK_KV_I8 || KV == QK_KV_STREAMED_I8) {
-    // The int8 cache (kv_store_i8's bytes): the head's k and v each as int8 codes against one f16
-    // scale, the head's absmax / 127, taken over the block through LDS. `isk` is uniform over the
-    // block, so every thread of a k head's block meets the barrier.
-    if (isk) {
-      __shared__ float s_m[2][THR / 32];
-      const bool in = t < HD;
-      const float kf = in ? __bfloat162float(__float2bfloat16(res)) : 0.0f;
-      const float vf =
-          in ? __bfloat162float(kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t]) : 0.0f;
-      float km = halo_wave_max(fabsf(kf)), vm = halo_wave_max(fabsf(vf));
-      if ((t & 31) == 0) { s_m[0][t >> 5] = km; s_m[1][t >> 5] = vm; }
-      __syncthreads();
-      km = 0.0f; vm = 0.0f;
-#pragma unroll
-      for (int wv = 0; wv < THR / 32; ++wv) {
-        km = fmaxf(km, s_m[0][wv]);
-        vm = fmaxf(vm, s_m[1][wv]);
+  if (isk && t < HD) {
+    const int32_t sl = kvs.slot[tok];
+    if (sl >= 0 && (uint32_t)sl / (uint32_t)kvs.block_size < (uint32_t)kvs.n_blocks) {
+      const uint32_t blk = (uint32_t)sl / (uint32_t)kvs.block_size;
+      const uint32_t off = (uint32_t)sl % (uint32_t)kvs.block_size;
+      const size_t rowb = (size_t)kvs.row;
+      const size_t at = ((size_t)blk * nkv * kvs.block_size + off) * rowb +
+                        (size_t)lh * kvs.block_size * rowb;
+      const __hip_bfloat16 kb = __float2bfloat16(res);
+      const __hip_bfloat16 vb = kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t];
+      unsigned char* c = (unsigned char*)kvs.cache + at;
+      const float kf = __bfloat162float(kb) * kvs.k_inv;
+      constexpr int voff = KV == QK_KV_K6V4 ? HD * 3 / 4 : HD;
+      constexpr int vsoff = KV == QK_KV_K6V4 ? HD * 21 / 16 : HD * 3 / 2;
+      if constexpr (KV == QK_KV_K6V4) {
+        float kmax = fabsf(kf);
+        for (int m = 16; m >= 1; m >>= 1) kmax = fmaxf(kmax, __shfl_xor(kmax, m, 32));
+        const __fp16 k16 = (__fp16)fminf(kmax / 31.0f, 2112.0f);
+        const float ksc = (float)k16;
+        const float r = ksc > 0.0f ? rintf(kf / ksc) : 0.0f;
+        const int q = ((int)fminf(fmaxf(r, -31.0f), 31.0f)) & 0x3F;
+        const int qn = __shfl_xor(q & 15, 1, 32);
+        if ((t & 1) == 0) c[t / 2] = (unsigned char)((q & 15) | (qn << 4));
+        const int h01 = (q >> 4) | (__shfl_xor(q >> 4, 1, 32) << 2);
+        const int hb  = h01 | (__shfl_xor(h01, 8, 32) << 4);
+        if ((t & 1) == 0 && (t & 15) < 8) c[HD / 2 + (t / 16) * 4 + (t & 7) / 2] = (unsigned char)hb;
+        if ((t & 31) == 0) *(uint16_t*)(c + HD * 5 / 4 + (t / 32) * 2) = __builtin_bit_cast(uint16_t, k16);
+      } else {
+        const int pk = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(kf, -448.0f), 448.0f), 0.0f, 0, false);
+        c[t] = (unsigned char)(pk & 0xFF);
       }
-      const int32_t sl = kvs.slot[tok];
-      constexpr bool STREAMED = KV == QK_KV_STREAMED_I8;
-      const uint32_t id_space = (uint32_t)(STREAMED ? kvs.blocks : kvs.n_blocks);
-      if (in && sl >= 0 && (uint32_t)sl / (uint32_t)kvs.block_size < id_space) {
-        const uint32_t blk = (uint32_t)sl / (uint32_t)kvs.block_size;
-        const uint32_t off = (uint32_t)sl % (uint32_t)kvs.block_size;
-        const size_t rowb = (size_t)(2 * HD + 4);
-        const __fp16 k16 = (__fp16)fminf(km / 127.0f, 515.0f);
-        const __fp16 v16 = (__fp16)fminf(vm / 127.0f, 515.0f);
-        const float ksc = (float)k16, vsc = (float)v16;
-        const float kr = ksc > 0.0f ? rintf(kf / ksc) : 0.0f;
-        const float vr = vsc > 0.0f ? rintf(vf / vsc) : 0.0f;
-        const unsigned char kc = (unsigned char)(signed char)(int)fminf(fmaxf(kr, -127.0f), 127.0f);
-        const unsigned char vc = (unsigned char)(signed char)(int)fminf(fmaxf(vr, -127.0f), 127.0f);
-        auto put = [&](unsigned char* c) {
-          c[t]      = kc;
-          c[HD + t] = vc;
-          if (t == 0) {
-            *(uint16_t*)(c + 2 * HD)     = __builtin_bit_cast(uint16_t, k16);
-            *(uint16_t*)(c + 2 * HD + 2) = __builtin_bit_cast(uint16_t, v16);
-          }
-        };
-        if constexpr (STREAMED) {
-          const size_t o = ((size_t)lh * kvs.block_size + off) * rowb;
-          const size_t brow = (size_t)nkv * kvs.block_size * rowb;
-          put((unsigned char*)kvs.host + (size_t)blk * brow + o);
-          const int32_t rs = kvs.res[blk];
-          if (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
-            put((unsigned char*)kvs.cache + (size_t)rs * brow + o);
-        } else {
-          put((unsigned char*)kvs.cache + (((size_t)blk * nkv + lh) * kvs.block_size + off) * rowb);
-        }
-      }
-    }
-  } else if constexpr (KV != QK_KV_NONE) {
-    if (isk && t < HD) {
-      const int32_t sl = kvs.slot[tok];
-      /* A streamed group's cache is the ring and its truth is the host mirror: the token goes to
-       * the mirror's block row ALWAYS and to the ring slot only where the residency map says the
-       * block is resident, exactly as kv_store_streamed writes it (libref/ref_attn.cpp states why
-       * the test belongs in the writer). The block id bounds the mirror, the map bounds the ring,
-       * and a slot names a ring block only through `res`. */
-      if constexpr (KV == QK_KV_STREAMED || KV == QK_KV_STREAMED_BF16) {
-        if (sl >= 0 && (uint32_t)sl / (uint32_t)kvs.block_size < (uint32_t)kvs.blocks) {
-          const uint32_t blk = (uint32_t)sl / (uint32_t)kvs.block_size;
-          const uint32_t off = (uint32_t)sl % (uint32_t)kvs.block_size;
-          /* One element of each plane. The mirror and the ring are byte planes of the same paged
-           * layout and `block_bytes` is their pitch, so a bf16 element is two bytes at twice the
-           * fp8 offset. */
-          const size_t EB = KV == QK_KV_STREAMED_BF16 ? 2 : 1;
-          const size_t rowb = (size_t)(2 * HD) * EB;
-          const size_t at = ((size_t)blk * nkv * kvs.block_size + off) * rowb +
-                            (size_t)lh * kvs.block_size * rowb;
-          const __hip_bfloat16 kb = __float2bfloat16(res);
-          const __hip_bfloat16 vb = kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t];
-          const int32_t rs = kvs.res[blk];
-          unsigned char* const m = (unsigned char*)kvs.host + at;
-          unsigned char* const c =
-              (rs >= 0 && (uint32_t)rs < (uint32_t)kvs.n_blocks)
-                  ? (unsigned char*)kvs.cache +
-                        (((size_t)rs * nkv * kvs.block_size + off) * rowb +
-                         (size_t)lh * kvs.block_size * rowb)
-                  : nullptr;
-          if constexpr (KV == QK_KV_STREAMED_BF16) {
-            /* kv_store_bf16 writes the values themselves: no descales. */
-            *(__hip_bfloat16*)(m + EB * t)      = kb;
-            *(__hip_bfloat16*)(m + EB * (HD + t)) = vb;
-            if (c) {
-              *(__hip_bfloat16*)(c + EB * t)      = kb;
-              *(__hip_bfloat16*)(c + EB * (HD + t)) = vb;
-            }
-          } else {
-            const float kf = __bfloat162float(kb) * kvs.k_inv;
-            const float vf = __bfloat162float(vb) * kvs.v_inv;
-            const int pk = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(kf, -448.0f), 448.0f), 0.0f,
-                                                           0, false);
-            const int pv = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(vf, -448.0f), 448.0f), 0.0f,
-                                                           0, false);
-            m[t]      = (unsigned char)(pk & 0xFF);
-            m[HD + t] = (unsigned char)(pv & 0xFF);
-            if (c) {
-              c[t]      = (unsigned char)(pk & 0xFF);
-              c[HD + t] = (unsigned char)(pv & 0xFF);
-            }
-          }
-        }
-      } else if (sl >= 0 && (uint32_t)sl / (uint32_t)kvs.block_size < (uint32_t)kvs.n_blocks) {
-        const uint32_t blk = (uint32_t)sl / (uint32_t)kvs.block_size;
-        const uint32_t off = (uint32_t)sl % (uint32_t)kvs.block_size;
-        const size_t rowb = (KV == QK_KV_F8V4 || KV == QK_KV_K6V4) ? (size_t)kvs.row : (size_t)(2 * HD);
-        const size_t at = ((size_t)blk * nkv * kvs.block_size + off) * rowb +
-                          (size_t)lh * kvs.block_size * rowb;
-        const __hip_bfloat16 kb = __float2bfloat16(res);
-        const __hip_bfloat16 vb = kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t];
-        if constexpr (KV == QK_KV_BF16) {
-          __hip_bfloat16* c = (__hip_bfloat16*)kvs.cache + at;
-          c[t]      = kb;
-          c[HD + t] = vb;
-        } else if constexpr (KV == QK_KV_F8V4 || KV == QK_KV_K6V4) {
-          // fp8_v4: K as the E4M3 form writes it. k6_v4: K as int6 in groups of 32 (one wave)
-          // with an f16 scale, absmax / 31, in kv_store_k6v4's layout. V as int4 in groups of 32
-          // with an f16 scale, absmax / 7. The even lane of a pair writes the pair's nibble byte.
-          unsigned char* c = (unsigned char*)kvs.cache + at;
-          const float kf = __bfloat162float(kb) * kvs.k_inv;
-          constexpr int voff = KV == QK_KV_K6V4 ? HD * 3 / 4 : HD;
-          constexpr int vsoff = KV == QK_KV_K6V4 ? HD * 21 / 16 : HD * 3 / 2;
-          if constexpr (KV == QK_KV_K6V4) {
-            float kmax = fabsf(kf);
-            for (int m = 16; m >= 1; m >>= 1) kmax = fmaxf(kmax, __shfl_xor(kmax, m, 32));
-            const __fp16 k16 = (__fp16)fminf(kmax / 31.0f, 2112.0f);   // finite codes, as kv_store_k6v4
-            const float ksc = (float)k16;
-            const float r = ksc > 0.0f ? rintf(kf / ksc) : 0.0f;
-            const int q = ((int)fminf(fmaxf(r, -31.0f), 31.0f)) & 0x3F;
-            const int qn = __shfl_xor(q & 15, 1, 32);
-            if ((t & 1) == 0) c[t / 2] = (unsigned char)((q & 15) | (qn << 4));
-            // High bits: a pair's four into bits 0-3 at its even lane, then the pair eight dims on
-            // into bits 4-7; lane 2j of a 16-dim chunk writes byte j.
-            const int h01 = (q >> 4) | (__shfl_xor(q >> 4, 1, 32) << 2);
-            const int hb  = h01 | (__shfl_xor(h01, 8, 32) << 4);
-            if ((t & 1) == 0 && (t & 15) < 8) c[HD / 2 + (t / 16) * 4 + (t & 7) / 2] = (unsigned char)hb;
-            if ((t & 31) == 0) *(uint16_t*)(c + HD * 5 / 4 + (t / 32) * 2) = __builtin_bit_cast(uint16_t, k16);
-          } else {
-            const int pk = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(kf, -448.0f), 448.0f), 0.0f,
-                                                           0, false);
-            c[t] = (unsigned char)(pk & 0xFF);
-          }
-          const float vf = __bfloat162float(vb) * kvs.v_inv;
-          float amax = fabsf(vf);
-          for (int m = 16; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor(amax, m, 32));
-          const __fp16 s16 = (__fp16)fminf(amax / 7.0f, 8188.0f);   // finite codes, as kv_store_fp8v4
-          const float sc = (float)s16;
-          const float r = sc > 0.0f ? rintf(vf / sc) : 0.0f;
-          const int q = ((int)fminf(fmaxf(r, -7.0f), 7.0f)) & 0xF;
-          const int qn = __shfl_xor(q, 1, 32);
-          if ((t & 1) == 0) c[voff + t / 2] = (unsigned char)(q | (qn << 4));
-          if ((t & 31) == 0) *(uint16_t*)(c + vsoff + (t / 32) * 2) = __builtin_bit_cast(uint16_t, s16);
-        } else {
-          unsigned char* c = (unsigned char*)kvs.cache + at;
-          const float kf = __bfloat162float(kb) * kvs.k_inv;
-          const float vf = __bfloat162float(vb) * kvs.v_inv;
-          const int pk = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(kf, -448.0f), 448.0f), 0.0f,
-                                                         0, false);
-          const int pv = halo_fp8::cvt_pk_fp8_f32(fminf(fmaxf(vf, -448.0f), 448.0f), 0.0f,
-                                                         0, false);
-          c[t]      = (unsigned char)(pk & 0xFF);
-          c[HD + t] = (unsigned char)(pv & 0xFF);
-        }
-      }
+      const float vf = __bfloat162float(vb) * kvs.v_inv;
+      float amax = fabsf(vf);
+      for (int m = 16; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor(amax, m, 32));
+      const __fp16 s16 = (__fp16)fminf(amax / 7.0f, 8188.0f);
+      const float sc = (float)s16;
+      const float r = sc > 0.0f ? rintf(vf / sc) : 0.0f;
+      const int q = ((int)fminf(fmaxf(r, -7.0f), 7.0f)) & 0xF;
+      const int qn = __shfl_xor(q, 1, 32);
+      if ((t & 1) == 0) c[voff + t / 2] = (unsigned char)(q | (qn << 4));
+      if ((t & 31) == 0) *(uint16_t*)(c + vsoff + (t / 32) * 2) = __builtin_bit_cast(uint16_t, s16);
     }
   }
 }
 
-// The kernel around the body: CH `r4dchain` is the chained form (halo_chain.h), HaloUnchained the
-// plain one, which is the kernel this was before the chained form existed.
 template <int HD, int KV, class CH>
 __global__ __launch_bounds__(256)
 void halo_qk_norm_rope_gate_kernel(HALO_QK_NORM_ROPE_GATE_PARAMS) {
@@ -346,60 +217,6 @@ void halo_qk_norm_rope_gate_kernel(HALO_QK_NORM_ROPE_GATE_PARAMS) {
 }
 #undef HALO_QK_NORM_ROPE_GATE_PARAMS
 
-// ============================================================ the cos/sin table
-//
-// The fused kernel reads a precomputed table instead of theta, and this fills it: one launch per
-// step for every attention layer, instead of a rope launch per layer (~7 us of dispatch for ~1 us
-// of work at head_dim 256).
-//
-// Each position is written at its own row, so the table has a row per nameable position and only
-// the rows a step touches are filled (kilobytes at decode, not the whole ~6 MB table). Rows nothing
-// addresses are never read.
-//
-// The arithmetic is halo_model_bf16.hip's rope_kernel line for line, which makes the fusion
-// bit-identical: `1.0f / powf(theta, 2i/den)` with `den` the ladder's width (`rot` for `rotary`,
-// `head_dim` for `head`), the position divided by `rscale` in f32, `sincosf`, and the products
-// consumed in f32 by the caller. Changing any of it changes the model's output.
-#define HALO_QK_ROPE_TABLE_PARAMS                                                                \
-    const void* __restrict__ POS, void* __restrict__ CS, long rows, int rot, int den,           \
-    float theta, float rscale, int cs_f32, int pos_i64, RadYarn yarn
-__device__ __forceinline__ void halo_qk_rope_table_body(HALO_QK_ROPE_TABLE_PARAMS) {
-  const int m = blockIdx.x;
-  const long pp = pos_i64 ? ((const long*)POS)[m] : (long)((const int*)POS)[m];
-  // A padded row addresses no table row, and a position at or past the table's height writes
-  // nothing (it would land in whatever the arena placed after the plane). libref and libavx skip
-  // the same rows.
-  if (pp < 0 || pp >= rows) return;
-  const int half = rot >> 1;
-  const float p = (float)pp / (rscale != 0.0f ? rscale : 1.0f);
-  const size_t o = (size_t)pp * rot;
-  for (int i = threadIdx.x; i < half; i += (int)blockDim.x) {
-    const float inv = yarn.frequency(1.0f / powf(theta, (float)(2 * i) / (float)den), i);
-    float c, s;
-    sincosf(p * inv, &s, &c);
-    if (yarn.factor != 0.0f) { c *= yarn.magnitude; s *= yarn.magnitude; }
-    if (cs_f32) {
-      ((float*)CS)[o + i] = c;
-      ((float*)CS)[o + half + i] = s;
-    } else {
-      ((__hip_bfloat16*)CS)[o + i] = __float2bfloat16(c);
-      ((__hip_bfloat16*)CS)[o + half + i] = __float2bfloat16(s);
-    }
-  }
-}
-
-// The kernel around the body: CH `r4dchain` is the chained form (halo_chain.h).
-template <class CH>
-__global__ __launch_bounds__(64)
-void halo_qk_rope_table_kernel(HALO_QK_ROPE_TABLE_PARAMS) {
-  if (CH::on) halo_chain_wait();
-  halo_qk_rope_table_body(POS, CS, rows, rot, den, theta, rscale, cs_f32, pos_i64, yarn);
-  if (CH::on) halo_chain_done();
-}
-#undef HALO_QK_ROPE_TABLE_PARAMS
-
-// The two launches, as the plugin ABI's RadLaunchFn. See the note at the head of
-// halo_quant_act_i8.hip on the argument list and status return.
 enum { QK_QGATE = 0, QK_K, QK_COSSIN, QK_POS, QK_WQ, QK_WK, QK_QOUT, QK_KOUT, QK_GOUT,
        QK_V, QK_SLOT, QK_CACHE, QK_RES, QK_HOST };
 
@@ -479,128 +296,6 @@ static int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) 
   return emit_rc;
 }
 
-extern "C" int halo_rad_qk_norm_rope_gate(const RadArgs* args, RadStream stream) {
-  return qk_body<QK_KV_NONE>(args, stream, QkKvStore{});
-}
-
-/* The prologue with the KV store folded in: qk_norm_rope_gate's operands, then kv_store's `v`,
- * `slot_mapping` and `kv_cache`, and its parameters. The cache is E4M3 or bf16 as `kv_dtype`
- * names, checked as kv_store checks it, one slot per prologue row. The k kv_store would read is the
- * prologue's own output, so it is not a separate operand. */
-extern "C" int halo_rad_qk_norm_rope_gate_kv_store(const RadArgs* args, RadStream stream) {
-  const RadTensor* k  = halo_opt(args, QK_K);
-  const RadTensor* qg = halo_opt(args, QK_QGATE);
-  const RadTensor* v  = halo_opt(args, QK_V);
-  const RadTensor* sm = halo_opt(args, QK_SLOT);
-  const RadTensor* kv = halo_opt(args, QK_CACHE);
-  if (!k || !v || !sm || !kv) return HALO_NO(RAD_E_INVAL);
-  const char* kvd = halo_gets(args, "kv_dtype");
-  const uint32_t want = kvd ? rad_dtype_parse(kvd) : (uint32_t)RAD_DT_INVALID;
-  if (v->dtype != RAD_BF16 || sm->dtype != RAD_I32 || kv->dtype != want ||
-      (kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_BF16 && kv->dtype != RAD_I8))
-    return HALO_NO(RAD_E_DTYPE);
-  if (!halo_contig(sm) || !halo_contig(kv)) return HALO_NO(RAD_E_STRIDE);
-  const bool i8 = kv->dtype == RAD_I8;   /* the int8 cache: a row of 2 * HD + 4 bytes */
-
-  const long long hd  = halo_geti_or(args, "head_dim", 0);
-  const long long nkv = halo_geti_or(args, "n_head_kv", 0);
-  const long long bs  = halo_geti_or(args, "block_size", 0);
-  if (hd <= 0 || nkv <= 0 || bs <= 0) return HALO_NO(RAD_E_SHAPE);
-  if (kv->rank != 4 || kv->shape[1] != nkv || kv->shape[2] != bs ||
-      kv->shape[3] != (i8 ? 2 * hd + 4 : 2 * hd))
-    return HALO_NO(RAD_E_SHAPE);
-  const long long M = qg ? qg->shape[0] : k->shape[0];
-  long long Mv = 0;
-  const long long v_ld = halo_rows_pitch(v, nkv * hd, &Mv);
-  if (v_ld < 0) return HALO_NO(RAD_E_STRIDE);
-  if (Mv < M || halo_numel(sm) != M) return HALO_NO(RAD_E_SHAPE);
-
-  const double ks = halo_getf(args, "k_scale", 1.0);
-  const double vs = halo_getf(args, "v_scale", 1.0);
-  if (!(ks > 0.0) || !(vs > 0.0)) return HALO_NO(RAD_E_INVAL);
-
-  QkKvStore kvs{};
-  kvs.v          = (const __hip_bfloat16*)halo_p(v);
-  kvs.slot       = (const int32_t*)halo_p(sm);
-  kvs.cache      = halo_wp(kv);
-  kvs.v_pitch    = (int)v_ld;
-  kvs.block_size = (int)bs;
-  kvs.n_blocks   = (int)kv->shape[0];
-  kvs.k_inv      = 1.0f / (float)ks;
-  kvs.v_inv      = 1.0f / (float)vs;
-  if (i8) return qk_body<QK_KV_I8>(args, stream, kvs);
-  return kv->dtype == RAD_BF16 ? qk_body<QK_KV_BF16>(args, stream, kvs)
-                               : qk_body<QK_KV_FP8>(args, stream, kvs);
-}
-
-/* The prologue with the streamed store folded in (docs/OPS.md "kv_store_streamed"): each token's
- * rotated k and its v go to the mirror's block row always and to `kv_cache[res[block]]` only where
- * the block is resident, one launch where qk_norm_rope_gate + kv_store_streamed were two. The bytes
- * are the pair's: `k_out`'s bf16 value is what the conversion reads, and both planes share one
- * layout. E4M3, or bf16 storing the values themselves. */
-extern "C" int halo_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs* args, RadStream stream) {
-  const RadTensor* k   = halo_opt(args, QK_K);
-  const RadTensor* qg  = halo_opt(args, QK_QGATE);
-  const RadTensor* v   = halo_opt(args, QK_V);
-  const RadTensor* sm  = halo_opt(args, QK_SLOT);
-  const RadTensor* kv  = halo_opt(args, QK_CACHE);
-  const RadTensor* res = halo_opt(args, QK_RES);
-  const RadTensor* ho  = halo_opt(args, QK_HOST);
-  if (!k || !v || !sm || !kv || !res || !ho) return HALO_NO(RAD_E_INVAL);
-  const char* kvd = halo_gets(args, "kv_dtype");
-  const uint32_t want = kvd ? rad_dtype_parse(kvd) : (uint32_t)RAD_DT_INVALID;
-  if (v->dtype != RAD_BF16 || sm->dtype != RAD_I32 || kv->dtype != want ||
-      (kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_BF16 && kv->dtype != RAD_I8) ||
-      res->dtype != RAD_I32 || ho->dtype != RAD_U8)
-    return HALO_NO(RAD_E_DTYPE);
-  if (!halo_contig(sm) || !halo_contig(kv) || !halo_contig(res) || !halo_contig(ho) ||
-      ho->rank != 2)
-    return HALO_NO(RAD_E_STRIDE);
-  const bool i8 = kv->dtype == RAD_I8;   /* the int8 cache: a row of 2 * HD + 4 bytes */
-
-  const long long hd  = halo_geti_or(args, "head_dim", 0);
-  const long long nkv = halo_geti_or(args, "n_head_kv", 0);
-  const long long bs  = halo_geti_or(args, "block_size", 0);
-  if (hd <= 0 || nkv <= 0 || bs <= 0) return HALO_NO(RAD_E_SHAPE);
-  if (kv->rank != 4 || kv->shape[1] != nkv || kv->shape[2] != bs ||
-      kv->shape[3] != (i8 ? 2 * hd + 4 : 2 * hd))
-    return HALO_NO(RAD_E_SHAPE);
-  const long long M = qg ? qg->shape[0] : k->shape[0];
-  long long Mv = 0;
-  const long long v_ld = halo_rows_pitch(v, nkv * hd, &Mv);
-  if (v_ld < 0) return HALO_NO(RAD_E_STRIDE);
-  if (Mv < M || halo_numel(sm) != M) return HALO_NO(RAD_E_SHAPE);
-
-  /* One block of one layer: the mirror's row pitch and the ring's slot pitch are the same bytes,
-   * so the store addresses both with one row arithmetic. */
-  const long long row    = i8 ? nkv * bs * (2 * hd + 4)
-                               : nkv * bs * 2 * hd * (kv->dtype == RAD_BF16 ? 2 : 1);
-  const long long blocks = ho->shape[0], slots = kv->shape[0];
-  if (blocks <= 0 || slots <= 0 || row <= 0) return HALO_NO(RAD_E_SHAPE);
-  if (ho->shape[1] != row || ho->stride[0] != row) return HALO_NO(RAD_E_STRIDE);
-  if (halo_numel(res) < blocks) return HALO_NO(RAD_E_SHAPE);
-
-  const double ks = halo_getf(args, "k_scale", 1.0);
-  const double vs = halo_getf(args, "v_scale", 1.0);
-  if (!(ks > 0.0) || !(vs > 0.0)) return HALO_NO(RAD_E_INVAL);
-
-  QkKvStore kvs{};
-  kvs.v          = (const __hip_bfloat16*)halo_p(v);
-  kvs.slot       = (const int32_t*)halo_p(sm);
-  kvs.cache      = halo_wp(kv);
-  kvs.v_pitch    = (int)v_ld;
-  kvs.block_size = (int)bs;
-  kvs.n_blocks   = (int)slots;
-  kvs.k_inv      = 1.0f / (float)ks;
-  kvs.v_inv      = 1.0f / (float)vs;
-  kvs.res        = (const int32_t*)halo_p(res);
-  kvs.host       = halo_wp(ho);
-  kvs.blocks     = (int)blocks;
-  if (i8) return qk_body<QK_KV_STREAMED_I8>(args, stream, kvs);
-  return kv->dtype == RAD_BF16 ? qk_body<QK_KV_STREAMED_BF16>(args, stream, kvs)
-                               : qk_body<QK_KV_STREAMED>(args, stream, kvs);
-}
-
 /* The fp8_v4 and k6_v4 forms: the same operands, the cache [n_blocks, kv_heads, block_size,
  * 25 or 22 * HD / 16] E4M3-typed bytes (fp8_v4: E4M3 K; k6_v4: int6 K; both int4 V, f16 scales). */
 static int qk_kv_q4(const RadArgs* args, RadStream stream, int k6) {
@@ -645,53 +340,4 @@ extern "C" int halo_rad_qk_norm_rope_gate_kv_store_fp8v4(const RadArgs* args, Ra
 }
 extern "C" int halo_rad_qk_norm_rope_gate_kv_store_k6v4(const RadArgs* args, RadStream stream) {
   return qk_kv_q4(args, stream, 1);
-}
-
-// The cos/sin plane the fused prologue reads: one launch a step, against `rope`'s one per layer.
-// `qk_norm_rope_gate` takes a table, not a theta, so this row is what makes it usable.
-//
-// Only the rows `positions` names are written, each at its own row of a [rows, rot] plane whose
-// height is the operand's. A row nothing addresses keeps its contents, which is correct because
-// nothing reads it.
-extern "C" int halo_rad_rope_table(const RadArgs* args, RadStream stream) {
-  const RadTensor* po = halo_opt(args, 0);
-  const RadTensor* cs = halo_opt(args, 1);
-  if (!po || !cs) return HALO_NO(RAD_E_INVAL);
-  if (!halo_contig(po) || !halo_contig(cs)) return HALO_NO(RAD_E_STRIDE);
-  if (cs->dtype != RAD_F32 && cs->dtype != RAD_BF16) return HALO_NO(RAD_E_DTYPE);
-  if (po->dtype != RAD_I32 && po->dtype != RAD_I64) return HALO_NO(RAD_E_DTYPE);
-
-  // The row count is the operand's: `M` is declared as a band ceiling, but the call carries a
-  // step's rows.
-  const long long M   = halo_numel(po);
-  const long long rot = halo_geti_or(args, "rot", 0);
-  if (M < 1 || rot < 2 || (rot & 1)) return HALO_NO(RAD_E_SHAPE);
-  if (halo_numel(cs) % rot) return HALO_NO(RAD_E_SHAPE);
-
-  /* `ladder`: `rotary` (default) measures the base ladder in `rot`; `head` in `head_dim`, the
-   * proportional variant. `rope_table` has no head_dim by default, so `head` needs the parameter. */
-  const long long head_dim = halo_geti_or(args, "head_dim", 0);
-  const char* lad = halo_gets(args, "ladder");
-  long long den = rot;
-  if (lad) {
-      if (!std::strcmp(lad, "head")) {
-          if (head_dim <= 0) return HALO_NO(RAD_E_SHAPE);
-          den = head_dim;
-      } else if (std::strcmp(lad, "rotary")) {
-          return HALO_NO(RAD_E_UNSUPPORTED);
-      }
-  }
-
-  const float theta  = (float)halo_getf(args, "theta", 10000.0);
-  const float rscale = (float)halo_getf(args, "scale", 1.0);
-  const RadYarn yarn = rad_yarn_args(args);
-  if (!rad_yarn_valid(yarn) || (yarn.factor != 0.0f && rscale != 1.0f)) return HALO_NO(RAD_E_INVAL);
-#define HALO_RT(CH_)                                                                             \
-  HALO_EMIT(stream, halo_qk_rope_table_kernel<CH_>, dim3((int)M), dim3(64), 0,                   \
-            halo_p(po), halo_wp(cs), (long)(halo_numel(cs) / rot), (int)rot, (int)den, theta,     \
-            rscale, cs->dtype == RAD_F32 ? 1 : 0, po->dtype == RAD_I64 ? 1 : 0, yarn)
-  const int rc = halo_geti_or(args, "chain", 0) != 0 && M <= 64 ? HALO_RT(r4dchain)
-                                                                : HALO_RT(HaloUnchained);
-#undef HALO_RT
-  return rc;
 }

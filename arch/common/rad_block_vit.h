@@ -421,6 +421,133 @@ struct MediaRows {
     }
 };
 
+/* Standard pre-LayerNorm + fused-QKV attn_dense + biased MLP transformer stack shared by
+ * SigLIP2 (lfm2_bf16/siglip2.h) and RADIO (nemotronh/radio.h). */
+struct VitStack {
+    struct Layer {
+        rad_weight n1w = 0, n1b = 0, n2w = 0, n2b = 0;
+        rad_weight qkv_w = 0, qkv_b = 0, out_w = 0, out_b = 0;
+        rad_weight up_w = 0, up_b = 0, down_w = 0, down_b = 0;
+        rad_op     ln1 = 0, qkv = 0, attn = 0, proj = 0, ln2 = 0, up = 0, down = 0;
+    };
+
+    struct Layout {
+        const char* blk_fmt  = nullptr;  /* e.g. "model.vision_tower...layers.%d.%s" */
+        const char* n1       = "norm1";
+        const char* n2       = "norm2";
+        const char* qkv      = "attn.qkv"; /* non-null: fused qkv; null: split q/k/v below */
+        const char* q        = nullptr;
+        const char* k        = nullptr;
+        const char* v        = nullptr;
+        const char* out      = "attn.proj";
+        const char* fc1      = "mlp.fc1";
+        const char* fc2      = "mlp.fc2";
+    };
+
+    std::vector<Layer> L;
+
+    int declare_weights(RadBuilder* b, Names& nm, int64_t depth, int64_t width, int64_t ff,
+                        int first_group, const Layout& lay) {
+        const int ACC = RAD_ACCESS_PER_REQUEST;
+        auto bw = [&](const char* dn, const char* src, std::initializer_list<int64_t> shp,
+                      RadWeightGroup g) -> rad_weight {
+            if (map_copy(b, dn, src) < 0) return 0;
+            return decl_w(b, dn, RAD_BF16, shp, ACC, RAD_SHARD_NONE, g);
+        };
+        L.assign((size_t)depth, Layer{});
+        for (int64_t i = 0; i < depth; ++i) {
+            Layer& l = L[(size_t)i];
+            const RadWeightGroup g = grp_layer(first_group + (int)i);
+            const int li = (int)i;
+            auto src = [&](const char* sub, const char* suf) {
+                return nm.ckpt(lay.blk_fmt, li, nm.f("%s.%s", sub, suf));
+            };
+            l.n1w = bw(nm.f("v.blk.%d.norm1.weight", li), src(lay.n1, "weight"), { width }, g);
+            l.n1b = bw(nm.f("v.blk.%d.norm1.bias", li),   src(lay.n1, "bias"),   { width }, g);
+            l.n2w = bw(nm.f("v.blk.%d.norm2.weight", li), src(lay.n2, "weight"), { width }, g);
+            l.n2b = bw(nm.f("v.blk.%d.norm2.bias", li),   src(lay.n2, "bias"),   { width }, g);
+            if (lay.qkv) {
+                l.qkv_w = bw(nm.f("v.blk.%d.qkv.weight", li), src(lay.qkv, "weight"),
+                             { 3 * width, width }, g);
+                l.qkv_b = bw(nm.f("v.blk.%d.qkv.bias", li),   src(lay.qkv, "bias"),
+                             { 3 * width }, g);
+            } else {
+                const char* qw = nm.f("v.blk.%d.qkv.weight", li);
+                const char* qb = nm.f("v.blk.%d.qkv.bias", li);
+                if (map_concat(b, qw, { src(lay.q, "weight"), src(lay.k, "weight"),
+                                        src(lay.v, "weight") }) < 0 ||
+                    map_concat(b, qb, { src(lay.q, "bias"), src(lay.k, "bias"),
+                                        src(lay.v, "bias") }) < 0)
+                    return RAD_E_INVAL;
+                l.qkv_w = decl_w(b, qw, RAD_BF16, { 3 * width, width }, ACC, RAD_SHARD_NONE, g);
+                l.qkv_b = decl_w(b, qb, RAD_BF16, { 3 * width }, ACC, RAD_SHARD_NONE, g);
+            }
+            l.out_w  = bw(nm.f("v.blk.%d.proj.weight", li), src(lay.out, "weight"), { width, width }, g);
+            l.out_b  = bw(nm.f("v.blk.%d.proj.bias", li),   src(lay.out, "bias"),   { width }, g);
+            l.up_w   = bw(nm.f("v.blk.%d.fc1.weight", li),  src(lay.fc1, "weight"), { ff, width }, g);
+            l.up_b   = bw(nm.f("v.blk.%d.fc1.bias", li),    src(lay.fc1, "bias"),   { ff }, g);
+            l.down_w = bw(nm.f("v.blk.%d.fc2.weight", li),  src(lay.fc2, "weight"), { width, ff }, g);
+            l.down_b = bw(nm.f("v.blk.%d.fc2.bias", li),    src(lay.fc2, "bias"),   { width }, g);
+            if (!l.n1w || !l.n1b || !l.n2w || !l.n2b || !l.qkv_w || !l.qkv_b || !l.out_w ||
+                !l.out_b || !l.up_w || !l.up_b || !l.down_w || !l.down_b)
+                return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+
+    void declare_ops(RadBuilder* b, int64_t P, int64_t width, int64_t head_dim, int64_t ff,
+                     float eps, int64_t max_seg, const char* act, rad_buf b_x, rad_buf b_h,
+                     rad_buf b_qkv, rad_buf b_att, rad_buf b_ff) {
+        auto gemm = [&](int64_t N, int64_t K, const char* a, rad_weight w, rad_weight bias) {
+            return RAD_OP(b, "gemm_nt_bias",
+                          RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("N", N), RAD_INT("K", K),
+                                     RAD_STR("dtype", "bf16"), RAD_STR("act", a)),
+                          RAD_WEIGHTS(w, bias));
+        };
+        auto lnorm = [&](rad_weight w, rad_weight bias) {
+            return RAD_OP(b, "layernorm",
+                          RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),
+                                     RAD_F64("eps", eps), RAD_STR("dtype", "bf16")),
+                          RAD_WEIGHTS(w, bias));
+        };
+        for (Layer& l : L) {
+            l.ln1  = rw(b, lnorm(l.n1w, l.n1b), { b_x }, { b_h });
+            l.qkv  = rw(b, gemm(3 * width, width, "none", l.qkv_w, l.qkv_b), { b_h }, { b_qkv });
+            l.attn = rw(b, RAD_OP(b, "attn_dense",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("head_dim", head_dim),
+                                             RAD_INT("gqa", 1), RAD_INT("causal", 0),
+                                             RAD_STR("dtype", "bf16"),
+                                             RAD_F64("scale", 1.0 / std::sqrt((double)head_dim)),
+                                             RAD_INT("max_seqlen", max_seg)),
+                                  RAD_NOWEIGHTS),
+                        { b_qkv }, { b_att });
+            l.proj = rw(b, gemm(width, width, "none", l.out_w, l.out_b), { b_att, b_x }, { b_x });
+            l.ln2  = rw(b, lnorm(l.n2w, l.n2b), { b_x }, { b_h });
+            l.up   = rw(b, gemm(ff, width, act, l.up_w, l.up_b), { b_h }, { b_ff });
+            l.down = rw(b, gemm(width, ff, "none", l.down_w, l.down_b), { b_ff, b_x }, { b_x });
+        }
+    }
+
+    void step(RadCtx* c, int64_t Pn, int64_t width, rad_buf b_x, rad_buf b_h, rad_buf b_qkv,
+              rad_buf b_att, rad_buf b_ff, const RadOperand& cu) const {
+        for (const Layer& l : L) {
+            RAD_ISSUE_N(c, l.ln1, Pn, brows(b_x, Pn), RAD_W(l.n1w), RAD_W(l.n1b), brows(b_h, Pn));
+            RAD_ISSUE_N(c, l.qkv, Pn, brows(b_h, Pn), RAD_W(l.qkv_w), RAD_W(l.qkv_b), RAD_NONE,
+                        brows(b_qkv, Pn));
+            RAD_ISSUE_N(c, l.attn, Pn,
+                        bcol(b_qkv, 0, width, Pn), bcol(b_qkv, width, width, Pn),
+                        bcol(b_qkv, 2 * width, width, Pn), cu, brows(b_att, Pn));
+            RAD_ISSUE_N(c, l.proj, Pn, brows(b_att, Pn), RAD_W(l.out_w), RAD_W(l.out_b),
+                        brows(b_x, Pn), brows(b_x, Pn));
+            RAD_ISSUE_N(c, l.ln2, Pn, brows(b_x, Pn), RAD_W(l.n2w), RAD_W(l.n2b), brows(b_h, Pn));
+            RAD_ISSUE_N(c, l.up, Pn, brows(b_h, Pn), RAD_W(l.up_w), RAD_W(l.up_b), RAD_NONE,
+                        brows(b_ff, Pn));
+            RAD_ISSUE_N(c, l.down, Pn, brows(b_ff, Pn), RAD_W(l.down_w), RAD_W(l.down_b),
+                        brows(b_x, Pn), brows(b_x, Pn));
+        }
+    }
+};
+
 }  /* namespace arch */
 }  /* namespace rad */
 

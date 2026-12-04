@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <numeric>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace rad {
@@ -695,73 +696,63 @@ void PrefixCache::begin_step() {
 int64_t PrefixCache::sweep_dead() {
     dead_pending_ = false;
     if (!enabled_ || !has_linear_ || !tiers_ || block_size_ <= 0) return 0;
-    /* Rows are kept until they expire (--prefix-cache-ttl) or are released, so a long-running
-     * server holds many, most of them sound. A sound row ends on a block the cache holds with a
-     * valid snapshot right there: nothing past its snapshot to give up, decided in constant time
-     * and without copying the chain. The rest are looked at one by one below, and a row cleaned
-     * is cut to what it can resume from, so the next sweep finds it sound. A row whose end is
-     * held but a block inside it is not is passed over: that only leaves it uncleaned. */
-    auto sound = [&](const std::vector<BlockHash>& c) {
-        const BlockHash& tip = c.back();
-        if (!map_.count(tip)) return false;
-        auto ck = ck_by_prefix_.find(tip);
-        return ck != ck_by_prefix_.end() && ck->second.valid &&
-               ck->second.pos == (int64_t)c.size() * block_size_;
+    /* Only rows that lost a cached block can have dead tail entries/checkpoints past reach: intact
+     * chat or windowed-attention rows often keep their deepest snapshot below the tip while all
+     * blocks remain cached. Scan once to collect damaged rows and hash their reachable prefixes,
+     * then count owners across all sessions in linear time instead of O(rows^2 * head). */
+    struct DamagedRow {
+        uint64_t id;
+        std::vector<BlockHash> chain;
+        int64_t reach;
     };
-    std::vector<uint64_t> suspects;
-    tiers_->for_each_session([&](uint64_t id, const std::vector<BlockHash>& c) {
-        if (!c.empty() && !sound(c)) suspects.push_back(id);
+    std::vector<DamagedRow> damaged;
+    std::unordered_map<BlockHash, unsigned char, BlockHashHash> owners;
+    tiers_->for_each_session([&](uint64_t id, const std::vector<BlockHash>& chain) {
+        size_t reach = 0;
+        while (reach < chain.size() && map_.count(chain[reach])) ++reach;
+        if (reach == chain.size()) return;
+        damaged.push_back({ id, chain, static_cast<int64_t>(reach) });
+        for (size_t i = 0; i < reach; ++i) owners.emplace(chain[i], 0);
     });
+    if (damaged.empty()) return 0;
+    if (!owners.empty()) {
+        tiers_->for_each_session([&](uint64_t, const std::vector<BlockHash>& chain) {
+            for (const BlockHash& h : chain) {
+                auto it = owners.find(h);
+                if (it == owners.end()) break;
+                if (it->second < 2) ++it->second;
+            }
+        });
+    }
 
     int64_t gone = 0, ck_gone = 0;
-    std::vector<IdleTiers::SessionChain> rows;
-    for (uint64_t id : suspects) {
-        tiers_->find_sessions(std::string(), id, &rows);
-        if (rows.empty()) continue;
-        const IdleTiers::SessionChain& row = rows[0];
-        const int64_t n = (int64_t)row.chain.size();
-        if (n == 0) continue;
-        /* How far a lookup reaches: the first block the cache no longer holds in any tier. */
-        int64_t reach = 0;
-        while (reach < n && map_.count(row.chain[(size_t)reach])) ++reach;
-        /* Snapshots past it are unreachable: retire them (their slot serves another session). */
-        for (auto pit = ck_positions_.upper_bound(reach * block_size_); pit != ck_positions_.end();) {
-            const int64_t pos = pit->first;
-            ++pit;   /* retire_ckpt may erase the position */
-            if (pos <= 0 || pos % block_size_ != 0 || pos / block_size_ > n) continue;
-            const BlockHash& h = row.chain[(size_t)(pos / block_size_ - 1)];
-            auto ck = ck_by_prefix_.find(h);
-            /* Not one still being written, nor one a live sequence made: a request mid-prefill
-             * snapshots past what it has published, and reaches it with its own blocks. */
-            if (ck == ck_by_prefix_.end() || ck->second.pos != pos || !ck->second.valid ||
-                handed(h) || reserved(h) || kv_->has_sequence(ck->second.session))
-                continue;
-            const uint64_t session = ck->second.session;
-            retire_ckpt(ck);
-            unindex_ckpt(session, h);
-            ++ck_gone;
-        }
-        /* The deepest snapshot a hit can resume from, at or below the reach. */
+    for (const DamagedRow& row : damaged) {
+        const int64_t n = static_cast<int64_t>(row.chain.size());
+        const int64_t reach = row.reach;
         int64_t resume = 0;
-        for (auto pit = ck_positions_.upper_bound(reach * block_size_); pit != ck_positions_.begin();) {
-            --pit;
-            const int64_t pos = pit->first;
-            if (pos <= 0 || pos % block_size_ != 0) continue;
-            auto ck = ck_by_prefix_.find(row.chain[(size_t)(pos / block_size_ - 1)]);
-            if (ck != ck_by_prefix_.end() && ck->second.pos == pos && ck->second.valid) {
-                resume = pos / block_size_;
-                break;
+        for (int64_t i = 0; i < n; ++i) {
+            const BlockHash& h = row.chain[static_cast<size_t>(i)];
+            auto ck = ck_by_prefix_.find(h);
+            if (ck == ck_by_prefix_.end() || !ck->second.valid ||
+                ck->second.pos != (i + 1) * block_size_)
+                continue;
+            if (i < reach) {
+                resume = i + 1;
+            } else if (!handed(h) && !reserved(h) && !kv_->has_sequence(ck->second.session)) {
+                const uint64_t session = ck->second.session;
+                retire_ckpt(ck);
+                unindex_ckpt(session, h);
+                ++ck_gone;
             }
         }
-        /* Blocks [resume, reach) are cached and unusable, but a prefix another session walks is
-         * that session's too: it may hold a snapshot of its own deeper in it. */
         int64_t kept = reach;     /* blocks [0, kept) of the row are what is left of it */
-        if (resume < reach) {
-            const int64_t shared = tiers_->shared_prefix_blocks(row.chain, { row.id });
-            for (int64_t b = reach - 1; b >= std::max(resume, shared); --b) {
-                const BlockHash& h = row.chain[(size_t)b];
-                auto it = map_.find(h);
-                if (it == map_.end()) { kept = b; continue; }
+        for (int64_t b = reach; b > resume;) {
+            --b;
+            const BlockHash& h = row.chain[static_cast<size_t>(b)];
+            auto oit = owners.find(h);
+            if (oit != owners.end() && oit->second > 1) break;
+            auto it = map_.find(h);
+            if (it != map_.end()) {
                 Entry& e = it->second;
                 if (e.in_lru && (shared_with_live(e) || held_.count(h) > 0)) break;
                 if (e.in_lru) {
@@ -773,11 +764,13 @@ int64_t PrefixCache::sweep_dead() {
                 map_.erase(it);
                 kept = b;
                 ++gone;
+            } else {
+                kept = b;
             }
         }
-        /* Cut the row to what it can still resume from, so the next sweep finds it sound. Not
-         * when something live stopped the walk above it, nor to nothing: a row with no snapshot
-         * left still says, in the session view, that its conversation will restart. */
+        /* Cut the row to what it can still resume from. Not when something live stopped the
+         * walk above it, nor to nothing: a row with no snapshot left still says, in the session
+         * view, that its conversation will restart. */
         if (kept == resume && resume > 0 && resume < n)
             tiers_->cut_session(row.id, resume, resume * block_size_);
     }

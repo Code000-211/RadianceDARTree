@@ -691,7 +691,8 @@ int rad_gemm_run(const RadArgs* a, RadStream s, int y_is_f32, const char* nkey, 
 
 /* The reference's `enc_scaled_rows` and `float_scale_dt`, transcribed (libref keeps them static
  * inline), checks in its order: affine, untransformed, two planes, the roles in order, codes tiled
- * with block {1,1} in an admitted dtype, the scale tiled with a float dtype. */
+ * with block {1,1} in an admitted dtype, the scale tiled with a float dtype (and, added here,
+ * 128x128 blocks). */
 bool float_scale_dt(uint32_t dt)
 {
     return dt == RAD_BF16 || dt == RAD_F16 || dt == RAD_F32;
@@ -708,9 +709,11 @@ bool enc_scaled_rows(const RadEncoding* enc, const int* sel, int n)
     }
     const RadEncPlane& c = enc->plane[sel[0]];
     const RadEncPlane& sc = enc->plane[sel[1]];
+    /* The scale block is 128x128, the only grid the shim reads (:637): a per-row grid is the int8
+     * head's (logits_gemm_i8), and the hook must say so here or this row is picked and refuses. */
     return c.kind == RAD_PLANE_TILED && c.block[0] == 1 && c.block[1] == 1 &&
            (c.dtype == RAD_F8E4M3 || c.dtype == RAD_I8) && sc.kind == RAD_PLANE_TILED &&
-           float_scale_dt(sc.dtype);
+           sc.block[0] == kFp8Block && sc.block[1] == kFp8Block && float_scale_dt(sc.dtype);
 }
 
 }  // namespace
@@ -749,8 +752,6 @@ extern "C" int r3d_rad_logits_gemm_bf16(const RadArgs* a, RadStream s)
     r3d_cfg_gemm(a, &c);
     return r3d_logits_gemm_bf16_dispatch(a, s, c.impl);
 }
-extern "C" int r3d_rad_logits_gemm_bf16_alu(const RadArgs* a, RadStream s)
-{ return r3d_logits_gemm_bf16_dispatch(a, s, 1); }
 extern "C" int r3d_rad_gemm_nt_bf16_tiled(const RadArgs* a, RadStream s)
 {
     R3dGemmCfg c;
@@ -759,8 +760,6 @@ extern "C" int r3d_rad_gemm_nt_bf16_tiled(const RadArgs* a, RadStream s)
     if (c.impl == 2) return r3d_rad_gemm_nt_bf16_tiled_wmma(a, s);
     return r3d_rad_gemm_nt_bf16_m64_wmma(a, s);
 }
-extern "C" int r3d_rad_gemm_nt_bf16_tiled_alu(const RadArgs* a, RadStream s)
-{ return r3d_gemm_nt_bf16_tiled_dispatch(a, s, 1); }
 
 /* The head's relayout writer. A layout query that answers RAD_OK promises the loader that
  * relayout will produce the described form (rad_abi.h). The container stores the quantiser's

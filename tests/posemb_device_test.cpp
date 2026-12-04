@@ -7,7 +7,8 @@
  * argument, --hw-only, runs grid_embed_hw alone, for a plugin without posemb_resample (libhalo). */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include <hip/hip_runtime.h>
+#include "device_test_util.h"
+#include "plugin_loader.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,31 +16,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <random>
 #include <vector>
 
 namespace {
 
-void hipcheck(hipError_t e, const char* what) {
-    if (e != hipSuccess) { std::fprintf(stderr, "HIP %s: %s\n", what, hipGetErrorString(e)); std::exit(1); }
-}
-
-/* A device copy of a host byte buffer, freed with the object. */
-struct Device {
-    void* p = nullptr;
-    size_t bytes = 0;
-    explicit Device(const std::vector<uint8_t>& v) : bytes(v.size()) {
-        hipcheck(hipMalloc(&p, std::max<size_t>(bytes, 1)), "malloc");
-        hipcheck(hipMemcpy(p, v.data(), bytes, hipMemcpyHostToDevice), "h2d");
-    }
-    ~Device() { (void)hipFree(p); }
-    std::vector<uint8_t> get() const {
-        std::vector<uint8_t> v(bytes);
-        hipcheck(hipMemcpy(v.data(), p, bytes, hipMemcpyDeviceToHost), "d2h");
-        return v;
-    }
-};
+using Device = rad_devtest::Device<uint8_t>;
+using rad_devtest::hipcheck;
+using rad_devtest::open_r4d_and_ref;
+using rad_devtest::pint;
+using rad_devtest::pstr;
+using rad_devtest::require_hip_device;
+using rad_devtest::tens;
 
 struct Case {
     const char* name;
@@ -47,44 +35,16 @@ struct Case {
     uint32_t tdt, ydt;      /* the table's and the output's dtypes */
 };
 
-/* A row of a plugin by its name in the kernel table. */
-int (*find_row(void* h, const char* name))(const RadArgs*, RadStream) {
-    auto count = reinterpret_cast<int (*)(void)>(dlsym(h, "rad_kernel_count"));
-    auto at = reinterpret_cast<const RadKernelInfo* (*)(int)>(dlsym(h, "rad_kernel_at"));
-    if (!count || !at) return nullptr;
-    for (int i = 0; i < count(); ++i) {
-        const RadKernelInfo* k = at(i);
-        if (k && std::strcmp(k->name, name) == 0) return k->launch;
-    }
-    return nullptr;
-}
-
 RadTensor mat(void* p, uint32_t dt, int64_t rows, int64_t cols) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = dt;
-    t.rank = 2;
-    t.shape[0] = rows;
-    t.shape[1] = cols;
-    t.stride[0] = cols;
-    t.stride[1] = 1;
-    return t;
+    return tens(p, dt, { rows, cols });
 }
-
-RadParam pint(const char* k, long long v) { RadParam p{}; p.key = k; p.kind = RAD_P_INT; p.ival = v; return p; }
-RadParam pstr(const char* k, const char* v) { RadParam p{}; p.key = k; p.kind = RAD_P_STR; p.sval = v; return p; }
 
 /* One launch of a row over the given table and output buffers. */
 int launch(int (*fn)(const RadArgs*, RadStream), const Case& c, void* tab, void* out) {
-    RadTensor t[2] = { mat(tab, c.tdt, c.S * c.S, c.n), mat(out, c.ydt, c.Th * c.Tw, c.n) };
-    RadParam p[6] = { pint("S_h", c.S), pint("S_w", c.S), pint("T_h", c.Th), pint("T_w", c.Tw),
-                      pint("n", c.n), pstr("dtype", c.ydt == RAD_F32 ? "f32" : "bf16") };
-    RadArgs a{};
-    a.t = t;
-    a.n_t = 2;
-    a.p = p;
-    a.n_p = 6;
-    return fn(&a, nullptr);
+    return rad_devtest::launch(fn,
+        { mat(tab, c.tdt, c.S * c.S, c.n), mat(out, c.ydt, c.Th * c.Tw, c.n) },
+        { pint("S_h", c.S), pint("S_w", c.S), pint("T_h", c.Th), pint("T_w", c.Tw),
+          pint("n", c.n), pstr("dtype", c.ydt == RAD_F32 ? "f32" : "bf16") });
 }
 
 /* The values of a dtype's buffer, widened to f32. */
@@ -123,22 +83,12 @@ std::vector<uint8_t> table_bytes(int64_t count, uint32_t dt, std::mt19937& rng) 
 int main(int argc, char** argv) {
     if (argc < 3) { std::fprintf(stderr, "usage: %s libr4d.so libref.so [--hw-only]\n", argv[0]); return 2; }
     const bool hw_only = argc > 3 && std::strcmp(argv[3], "--hw-only") == 0;
-    int ndev = 0;
-    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) { std::printf("no card visible: skipped\n"); return 77; }
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
-        if (std::strstr(argv[1], "libhalo") && !std::strstr(prop.gcnArchName, "gfx1151")) {
-            std::printf("card %s is not gfx1151: skipped\n", prop.gcnArchName); return 77;
-        }
-        if (std::strstr(argv[1], "libr4d") && std::strncmp(prop.gcnArchName, "gfx12", 5) != 0) {
-            std::printf("card %s is not gfx12: skipped\n", prop.gcnArchName); return 77;
-        }
-    }
-    void* hr4d = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    void* href = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
-    if (!hr4d || !href) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
-    int (*dev_fn)(const RadArgs*, RadStream) = find_row(hr4d, "posemb_resample");
-    int (*ref_fn)(const RadArgs*, RadStream) = find_row(href, "ref_posemb_resample");
+    if (int skip = require_hip_device(argv[1])) return skip;
+    KernelPlugin r4d, ref;
+    if (!open_r4d_and_ref(r4d, ref, argv[1], argv[2])) return 1;
+    auto launch_of = [](const RadKernelInfo* k) { return k ? k->launch : nullptr; };
+    int (*dev_fn)(const RadArgs*, RadStream) = launch_of(r4d.row("posemb_resample"));
+    int (*ref_fn)(const RadArgs*, RadStream) = launch_of(ref.row("ref_posemb_resample"));
     if (!hw_only && (!dev_fn || !ref_fn)) { std::fprintf(stderr, "posemb_resample row missing (libr4d %p, libref %p)\n", (void*)dev_fn, (void*)ref_fn); return 1; }
 
     const uint32_t F = RAD_F32, B = RAD_BF16;
@@ -187,8 +137,8 @@ int main(int argc, char** argv) {
 
     /* grid_embed_hw: x [M, n] bf16 in place, the 32 x 32 table bf16, coord [4, M] i32 for one or
      * two pictures, each a class row at (-1, -1) then its h x w patches, and the class prefix row. */
-    int (*hw_dev)(const RadArgs*, RadStream) = find_row(hr4d, "grid_embed_hw_bf16");
-    int (*hw_ref)(const RadArgs*, RadStream) = find_row(href, "ref_grid_embed_hw");
+    int (*hw_dev)(const RadArgs*, RadStream) = launch_of(r4d.row("grid_embed_hw_bf16"));
+    int (*hw_ref)(const RadArgs*, RadStream) = launch_of(ref.row("ref_grid_embed_hw"));
     if (!hw_dev || !hw_ref) { std::fprintf(stderr, "grid_embed_hw row missing\n"); return 1; }
     struct Pics { const char* name; std::vector<std::pair<int, int>> grids; };
     const std::vector<Pics> pics = {

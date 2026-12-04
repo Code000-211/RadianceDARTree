@@ -65,7 +65,6 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
  * Extra fence scope for the next dispatch on this thread, beyond the agent scope every kernel
  * gets. Set by the backend around its own blits; cleared by the dispatch that consumes it. */
 enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2 };
-void set_next_fence(uint8_t f);
 
 /* ------------------------------------------------------------------ test hooks */
 
@@ -90,6 +89,12 @@ int chain_marks(void* stream, unsigned* seen, unsigned n);
  * none still counts, so the launches behind it are not left waiting (tests/device_test.cpp).
  * RAD_E_UNSUPPORTED in a build without the backend. */
 int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigned* seen, unsigned n);
+
+/* Whether launches on `stream` chain now: the engine asked for them (rad_dev_chain_infer), the
+ * backend writes the record a chained form reads, and the argument ring is in VRAM. A card that
+ * keeps its ring in pinned host memory does not chain, so a test whose subject is what a chained
+ * launch finds there skips on it (tests/device_test.cpp). */
+int chains(void* stream);
 
 }  // namespace aql
 }  // namespace rad

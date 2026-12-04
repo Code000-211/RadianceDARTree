@@ -610,6 +610,16 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
     }
     if (k == "ttl") return duration(it, &e->ttl_ms);
     if (k == "flex") {
+        if (scalar(it.node)) {
+            bool on = false;
+            if (int s = boolean(it, &on); s < 0) return s;
+            e->flex = FlexSpec{};
+            if (!on) {
+                e->flex.kv_max_tokens = 0;
+                e->flex.experts_max_mib = 0;
+            }
+            return RAD_OK;
+        }
         std::vector<Item> parts;
         if (int s = children(it.node, it.path, &parts); s < 0) return s;
         for (const Item& p : parts) {
@@ -645,6 +655,17 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         return RAD_OK;
     }
     if (k == "park") {
+        if (scalar(it.node)) {
+            std::string v;
+            if (int s = scalar_text(it, &v); s < 0) return s;
+            e->park = ParkSpec{};
+            if      (v == "ram")    e->park.ram = ParkSpec::Ram::Required;
+            else if (v == "disk")   e->park.ram = ParkSpec::Ram::Allowed;
+            else if (v == "unload") e->park.ram = ParkSpec::Ram::Never;
+            else return fail(it.node, it.path + " takes ram, disk, unload or a mapping of "
+                                      "{vram, ram, restore}, not '" + v + "'");
+            return RAD_OK;
+        }
         std::vector<Item> fields;
         if (int s = children(it.node, it.path, &fields); s < 0) return s;
         for (const Item& f : fields) {
@@ -997,8 +1018,8 @@ void print_reference(FILE* to) {
         "    pin: true|false                    never leaves VRAM\n"
         "    cards: all | [N, ...]              the cards this model may be placed on (all)\n"
         "    ttl: DURATION                      park after this long without requests\n"
-        "    flex: {kv: {min-tokens, max-tokens, weight}, experts: {min-mib, max-mib}}\n"
-        "    park: {vram: none|statics|MIB, ram: required|allowed|never, restore: auto|full|live}\n");
+        "    flex: true|false | {kv: {min-tokens, max-tokens, weight}, experts: {min-mib, max-mib}}\n"
+        "    park: ram|disk|unload | {vram: none|statics|MIB, ram: required|allowed|never, restore: auto|full|live}\n");
     print_keys(to, model, "    ");
     fprintf(to,
         "\ngroups:\n"

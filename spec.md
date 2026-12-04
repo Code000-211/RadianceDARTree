@@ -8,8 +8,8 @@ Device code belongs to plugins, not to the core. `RAD_WITH_HIP` is `ON | OFF | A
 host-only build with no device kernels is a supported configuration that exercises everything
 except the device kernels. Five core kernel libraries are in the tree — three HIP (`libr4d` for
 AMD RDNA4, `libhalo` for RDNA 3/3.5 WMMA, and `libr3d` for RDNA3), `libavx` in hand-written x86
-SIMD, and `libref` in plain C++ — alongside specialized kernel plugins under `plugin/` (`exl3i`,
-`glm`, `spechub`, `lora_plain`).
+SIMD, and `libref` in plain C++ — alongside specialized kernel plugins under `plugin/` (`glm`,
+`spechub`).
 
 ## Why
 
@@ -58,9 +58,9 @@ none is designed for.
 **Hardware.** Everything above the device layer learns the machine at run time (architecture,
 compute units, wave width, LDS, VRAM). Everything that must be written per card is a kernel
 library, a plugin selected per op against declared constraints (§2.1). The shipped device
-libraries cover AMD RDNA4 (`libr4d`: `gfx12xx`), RDNA 3/3.5 (`libhalo` and `libr3d`: `gfx11xx`),
-and RDNA4 EXL3-V3 linears (`plugin/exl3i`). A card no installed library covers is refused at
-startup with the unserved ops named (§17).
+libraries cover AMD RDNA4 (`libr4d`: `gfx12xx`) and RDNA 3/3.5 (`libhalo` and `libr3d`: `gfx11xx`),
+with out-of-tree plugins covering formats such as EXL3-V3. A card no installed library covers is
+refused at startup with the unserved ops named (§17).
 
 ---
 
@@ -1379,7 +1379,7 @@ leaves unpadded, so an image prompt tokenises to the reference's ids.
 
 **The encoder is the language model's plugin.** The tower is declared last by the language model's
 plugin (for Qwen, `arch/common/rad_block_vit.h` in `qwen35_bf16`, `qwen35_fp8`, `qwen35moe_fp8` and
-`qwen4exp_fp8`; for GLM-5.3, `arch/common/rad_block_glm_vision.h` in `glm5next`) when the container
+`qwen4exp_fp8`; for GLM-5.3, `arch/glm5next/rad_block_glm_vision.h` in `glm5next`) when the container
 carries its weights and the deployment asks for an encoder
 (`mm-max-patches`; `auto` is 16384 patches a pass when the container has a tower, a 2048 x 2048
 picture at 16x16 patches; a larger picture is resized to fit, since a segment is never split). Its
@@ -1749,8 +1749,7 @@ radiance/
                    kernels, built on every x86-64 build
   libquant/        the built-in quantisers (§4.5), host C++ and trellis GPTQ on the card, a plugin
                    like any other
-  plugin/          first-party optional/specialized plugins (exl3i, exl3quant, *_exl3, glm,
-                   spechub, lora_plain)
+  plugin/          first-party optional/specialized plugins (glm, spechub)
   tools/           rad-convert, rad-sidecar, rad-kbench, rad-tune, rad-info, rad-schemas,
                    rad-tokcheck, rad-yaml, rad-export, rad-chatparse, rad-gbnf-check
   dashboard/       React/Vite web UI, embedded into the server binary

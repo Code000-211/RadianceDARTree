@@ -214,11 +214,14 @@ inline bool match_partial_char(const GbnfElement* pos, PartialUtf8 partial) {
     if (n_remain < 0 || (n_remain == 1 && partial_value < 2)) return false;
 
     uint32_t low  = partial_value << (n_remain * 6);
-    const uint32_t high = low | (uint32_t)((1 << (n_remain * 6)) - 1);
+    uint32_t high = low | (uint32_t)((1 << (n_remain * 6)) - 1);
     if (low == 0) {
         if (n_remain == 2)      low = 1u << 11;
         else if (n_remain == 3) low = 1u << 16;
     }
+    if (n_remain == 2 && partial_value == 0xDu) high = 0xD7FFu;
+    if (high > 0x10FFFFu) high = 0x10FFFFu;
+    if (low > high || (low >= 0xD800u && high <= 0xDFFFu)) return false;
 
     do {
         if (pos[1].type == GRE_CHAR_RNG_UPPER) {

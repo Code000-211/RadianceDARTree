@@ -2086,6 +2086,26 @@ int main(int argc, char** argv) {
              jobs.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
                               .count(), small.size(), large.size());
 
+    /* What the calibratable fits could not calibrate: those weights rounded to nearest, one line
+     * per stem somewhere in this run's stderr (rad_quant.h, RadQuantCalibMissesFn). Total and
+     * names are reported after the seal and put in the container, so a convert whose log was
+     * lost still tells the tale. */
+    int64_t rtn_missing = 0;
+    std::vector<std::string> rtn_names;
+    for (const Plugin& p : reg.plugins()) {
+        if (p.kind != RAD_PLUGIN_QUANT || !p.handle) continue;
+        const auto fn = (RadQuantCalibMissesFn)dlsym(p.handle, "rad_quant_calib_misses");
+        if (!fn) continue;
+        const char* nm[16] = {};
+        int got = 0;
+        const int t = fn(nm, 16, &got);
+        if (t < 0) continue;
+        rtn_missing += t;
+        for (size_t i = 0; i < (size_t)got && rtn_names.size() < sizeof nm / sizeof nm[0]; ++i)
+            rtn_names.emplace_back(nm[i]);
+    }
+    if (rtn_missing) w.meta_i("radiance.rtn-without-calib", rtn_missing);
+
     const auto tf = std::chrono::steady_clock::now();
     if (w.finish() < 0) return 1;
     if (!jpath.empty()) ::unlink(jpath.c_str());   /* sealed: no resume is needed */
@@ -2115,6 +2135,20 @@ int main(int argc, char** argv) {
         RAD_INFO("--reuse: %lld weight(s), %s, copied from %s; the other %lld were written",
                  (long long)n_reused.load(), humanb(reused.load()).c_str(), reuse_path.c_str(),
                  (long long)(w.weight_count() - n_reused.load()));
+
+    if (rtn_missing) {
+        std::string listed;
+        for (size_t i = 0; i < rtn_names.size(); ++i) {
+            if (i) listed += ", ";
+            listed += rtn_names[i];
+        }
+        RAD_WARN("calibration: %lld weight(s) whose quantiser asked for calib= found no Hessian "
+                 "and rounded to the nearest value (every stem is named by a 'no calibration "
+                 "for' line above; the count is in the container as radiance.rtn-without-calib): "
+                 "%s%s",
+                 (long long)rtn_missing, listed.c_str(),
+                 rtn_missing > (int64_t)rtn_names.size() ? ", ..." : "");
+    }
 
     if (n_deferred)
         RAD_WARN("--defer: %lld weight(s) left out. The container does not load until --in-place "

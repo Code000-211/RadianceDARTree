@@ -18,6 +18,7 @@
 
 #include "rad_builder.h"
 #include "rad_device.h"
+#include "rad_encoding.h"
 #include "rad_runtime.h"
 
 #include <algorithm>
@@ -1449,5 +1450,30 @@ uint64_t pinned_steps(RadBuilder& b, StepFn step, int rank, int world) {
 }
 
 }  /* namespace rad_fake */
+
+/* IQ8R trunk encoding: fwht128-rotated int8 codes, uint8 per-group scales (default group 256 =
+ * RAD_I8_GROUP_WIDE), and bf16 per-row second-level scale. */
+inline RadEncoding rad_enc_iq8r(int64_t group = 256) {
+    RadEncoding e{};
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_copy_str(e.transform, "fwht128");
+    e.n_planes = 3;
+    rad_enc_copy_str(e.plane[0].role, "codes");
+    e.plane[0].kind = RAD_PLANE_TILED;
+    e.plane[0].dtype = RAD_I8;
+    e.plane[0].block[0] = 1;
+    e.plane[0].block[1] = 1;
+    rad_enc_copy_str(e.plane[1].role, "scale");
+    e.plane[1].kind = RAD_PLANE_TILED;
+    e.plane[1].dtype = RAD_U8;
+    e.plane[1].block[0] = 1;
+    e.plane[1].block[1] = group;
+    rad_enc_copy_str(e.plane[2].role, "scale.1");
+    e.plane[2].kind = RAD_PLANE_TILED;
+    e.plane[2].dtype = RAD_BF16;
+    e.plane[2].block[0] = 1;
+    e.plane[2].block[1] = 0;
+    return e;
+}
 
 #endif /* RAD_ARCH_FAKES_H */

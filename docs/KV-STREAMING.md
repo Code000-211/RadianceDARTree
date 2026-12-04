@@ -163,7 +163,7 @@ names (`kvstream_view_key`), never by the view's address, which the builder's ro
 change every step.
 
 **Three implementations.** `libref/ref_kvstream.cpp` is the oracle; `libavx/avx_kvstream.cpp`
-follows it step for step and vectorises only the rewrite and the copy; `libr4d/r4d_kv_resolve.hip`
+follows it step for step and vectorises only the rewrite and the copy; `libgeneric/gen_kv_resolve.hip`
 is the card's row, checked against libref by `r4d_selftest --case kv_resolve` (hits, ascending
 misses, eviction, free before live, second chance, saturation, overflow, 2052 claims, the copy, the
 refusals).

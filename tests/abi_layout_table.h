@@ -1,7 +1,12 @@
-/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 45 and
+/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 47 and
  * RAD_FORMAT_VER 2, as { type, field, offset, size } rows ("" is the struct itself). A snapshot
  * of the headers on x86-64 Linux, which abi_layout_test.cpp holds the layout to; regenerate it
  * from the test's printout only together with a version bump. */
+{ "RadArchClaim", "", 0, 24 },
+{ "RadArchClaim", "arch_id", 0, 8 },
+{ "RadArchClaim", "quant", 8, 8 },
+{ "RadArchClaim", "flags", 16, 4 },
+{ "RadArchClaim", "pad", 20, 4 },
 { "RadArchProbe", "", 0, 128 },
 { "RadArchProbe", "draft_depth", 0, 4 },
 { "RadArchProbe", "draft_depth_fixed", 4, 4 },
@@ -377,7 +382,9 @@
 { "RadFileHeader", "prof_count", 160, 8 },
 { "RadFileHeader", "data_off", 168, 8 },
 { "RadFileHeader", "data_bytes", 176, 8 },
-{ "RadFileHeader", "reserved", 184, 64 },
+{ "RadFileHeader", "aux_vocab_off", 184, 8 },
+{ "RadFileHeader", "aux_vocab_bytes", 192, 8 },
+{ "RadFileHeader", "reserved", 200, 48 },
 { "RadFileKV", "", 0, 24 },
 { "RadFileKV", "key", 0, 8 },
 { "RadFileKV", "type", 8, 4 },

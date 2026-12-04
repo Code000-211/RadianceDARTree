@@ -718,15 +718,11 @@ extern "C" int r3d_rad_gemm_nt_q_mxfp4a8_m16(const RadArgs* a, RadStream s)
     r3d_cfg_gemm(a, &c);
     return r3d_mxfp4a8_m16_dispatch(a, s, c.impl);
 }
-extern "C" int r3d_rad_gemm_nt_q_mxfp4a8_m16_alu(const RadArgs* a, RadStream s)
-{ return r3d_mxfp4a8_m16_dispatch(a, s, 1); }
 extern "C" int r3d_rad_gemm_nt_q_mxfp4a8_tiled(const RadArgs* a, RadStream s)
 {
     R3dGemmCfg c;
     r3d_cfg_gemm(a, &c);
     return r3d_mxfp4a8_tiled_dispatch(a, s, c.impl);
 }
-extern "C" int r3d_rad_gemm_nt_q_mxfp4a8_tiled_alu(const RadArgs* a, RadStream s)
-{ return r3d_mxfp4a8_tiled_dispatch(a, s, 1); }
 
 }  // namespace

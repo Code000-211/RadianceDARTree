@@ -1717,6 +1717,25 @@ int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d);
 void rad_note(RadBuilder* b, const char* fmt, ...);
 
 /* ================================================================== the arch plugin exports */
+enum {
+    /* This claim does NOT participate in imported-checkpoint fallback selection (per-key
+     * replacement for whole-plugin rad_arch_serves_imports() == 0). Zero means it serves
+     * imports. */
+    RAD_ARCH_CLAIM_NO_IMPORTS = 1u << 0,
+};
+
+typedef struct RadArchClaim {
+    const char* arch_id;   /* non-empty, e.g. "bailinghybrid", "qwen35", "qwen35moe" */
+    const char* quant;     /* "" or NULL for unquantised; e.g. "fp8_e4m3", "gguf_ftype_15" */
+    uint32_t    flags;     /* RAD_ARCH_CLAIM_* */
+    uint32_t    pad;       /* 0 */
+} RadArchClaim;
+
+/* Optional multi-claim export. When exported, supersedes rad_arch_id / rad_arch_quant /
+ * rad_arch_serves_imports. Returns a static array of *n_out claims (*n_out >= 1). Single-key
+ * plugins need no changes and continue exporting rad_arch_id [+ rad_arch_quant]. */
+const RadArchClaim* rad_arch_claims(int* n_out);
+
 const char* rad_arch_id(void);
 
 /* The quantisation this plugin serves: the second half of the key that selects it.

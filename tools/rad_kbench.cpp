@@ -668,11 +668,14 @@ int write_report(const std::string& path, const std::vector<Row>& rows,
          "`XNACK enabled: NO`),\nso the margins stand in for it.\n\n";
     s += fmt("- %d case(s) ran inside guarded allocations\n", st.guarded);
     s += fmt("- %d wrote outside one\n", st.overrun);
-    if (!overruns.empty()) {
-        s += "\n| what | cases |\n|---|---|\n";
-        for (const auto& [what, n] : overruns)
+    auto add_count_table = [&](const std::map<std::string, int>& m, const char* lead = "") {
+        if (m.empty()) return;
+        s += lead;
+        s += "| what | cases |\n|---|---|\n";
+        for (const auto& [what, n] : m)
             s += "| " + md_escape(what) + " | " + fmt("%d", n) + " |\n";
-    }
+    };
+    add_count_table(overruns, "\n");
     /* ================================================================ 5. the gaps */
     s += "\n## Not covered\n\n";
     s += "A skip means the tool declined a case rather than invent an extent, a dtype or an "
@@ -684,29 +687,21 @@ int write_report(const std::string& path, const std::vector<Row>& rows,
          "forms\nrendezvous with peer ranks over peer memory; in a single process a kernel waiting "
          "for a peer\nhangs. They appear in the completeness matrix but carry no correctness or "
          "speed number.\n\n";
-    if (!skipped.empty()) {
-        s += "| what | cases |\n|---|---|\n";
-        for (const auto& [what, n] : skipped)
-            s += "| " + md_escape(what) + " | " + fmt("%d", n) + " |\n";
-    }
+    add_count_table(skipped);
     if (!diverged.empty()) {
         s += "\n## Divergences\n\n";
         s += "Two libraries implement the same op name but describe an output differently. These "
              "cases are\ncounted apart from passes and failures, since comparing "
              "them would compare "
              "two different\ntensors. One of the two libraries needs a different op name.\n\n";
-        s += "| what | cases |\n|---|---|\n";
-        for (const auto& [what, n] : diverged)
-            s += "| " + md_escape(what) + " | " + fmt("%d", n) + " |\n";
+        add_count_table(diverged);
     }
     if (!fuse_skipped.empty()) {
         s += "\n## Fusions not checked\n\n";
         s += "A kernel that declares `replaces` is run against that chain from its own library "
              "and the outputs\ncompared byte for byte. These are the cases where the chain could "
              "not be assembled.\n\n";
-        s += "| what | cases |\n|---|---|\n";
-        for (const auto& [what, n] : fuse_skipped)
-            s += "| " + md_escape(what) + " | " + fmt("%d", n) + " |\n";
+        add_count_table(fuse_skipped);
     }
 
     /* ================================================================ 6. what the analysers say
@@ -827,6 +822,105 @@ RadTensor host_tensor(const KfOperand& d, const void* data) {
     for (size_t i = 0; i < d.shape.size() && i < RAD_MAX_RANK; ++i) x.shape[i] = d.shape[i];
     rad_tensor_pack(&x);
     return x;
+}
+
+void release_dev_bufs(RadStream stream, std::vector<DevBuf>& dev, DevBuf& scratch) {
+    if (stream) (void)rad_stream_sync(stream);
+    for (auto& d : dev) if (d.base && d.owned) rad_dev_free(d.base, RAD_MEM_DEVICE);
+    if (scratch.base) rad_dev_free(scratch.base, RAD_MEM_DEVICE);
+}
+
+/* Allocate scratch, run per-instance init/launch/sync/fini on either host or device. */
+int run_kernel(const KernelRow* row, const Geometry& g, std::vector<RadTensor>& tv, int dom,
+               RadStream stream, DevBuf* dev_scratch, std::vector<uint8_t>* host_scratch,
+               double* launch_sec = nullptr, bool* scratch_oom = nullptr) {
+    RadArgs a = case_args(tv, g);
+    if (row->info->scratch) {
+        const int64_t need = row->info->scratch(&a);
+        if (need > 0) {
+            if (dom == RAD_DOMAIN_DEVICE) {
+                if (!guarded_alloc(*dev_scratch, need, stream)) {
+                    if (scratch_oom) *scratch_oom = true;
+                    return RAD_E_NOMEM;
+                }
+                if (rad_memset_async(dev_scratch->p, 0, need, stream) < 0) return RAD_E_DEVICE;
+                a.scratch = dev_scratch->p;
+            } else {
+                host_scratch->assign((size_t)need, 0);
+                a.scratch = host_scratch->data();
+            }
+            a.scratch_bytes = need;
+        }
+    }
+    void* inst = nullptr;
+    int s = row->info->init ? row->info->init(a.p, a.n_p, 0, 1, &inst) : RAD_OK;
+    if (s >= 0) {
+        a.instance = inst;
+        const auto t0 = std::chrono::steady_clock::now();
+        s = row->info->launch(&a, dom == RAD_DOMAIN_DEVICE ? stream : nullptr);
+        if (s >= 0 && dom == RAD_DOMAIN_DEVICE) s = rad_stream_sync(stream);
+        if (launch_sec)
+            *launch_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    if (row->info->init && row->info->fini) row->info->fini(inst);
+    return s;
+}
+
+/* Hand a prepared TimedCase to either the batched DeviceTimer (transferring device buffer
+ * ownership) or the caller's host timing slot. */
+int64_t handover_to_timer(kb::TimedCase&& tc, int dom, RadStream stream, std::vector<DevBuf>& dev,
+                          DevBuf& dev_scratch, std::vector<uint8_t>& host_scratch,
+                          const kb::TimerOpts& topts, kb::Phases* ph,
+                          std::unique_ptr<kb::DeviceTimer>& timer, kb::TimedCase* host_case,
+                          bool* host_pending) {
+    if (dom == RAD_DOMAIN_DEVICE) {
+        tc.scratch = dev_scratch.p;
+        tc.scratch_bytes = dev_scratch.bytes;
+        for (DevBuf& d : dev) {
+            if (!d.base || !d.owned) continue;
+            tc.frees.push_back(d.base);
+            tc.held += d.bytes + 2 * RED_BYTES;
+            d.owned = false;
+        }
+        if (dev_scratch.base) {
+            tc.frees.push_back(dev_scratch.base);
+            tc.held += dev_scratch.bytes + 2 * RED_BYTES;
+            dev_scratch.base = nullptr;
+        }
+        if (!timer) timer = std::make_unique<kb::DeviceTimer>(topts, stream, ph);
+        return timer->add(std::move(tc));
+    }
+    tc.scratch = host_scratch.empty() ? nullptr : host_scratch.data();
+    tc.scratch_bytes = (int64_t)host_scratch.size();
+    *host_case = std::move(tc);
+    *host_pending = true;
+    return -1;
+}
+
+template <class GetIn>
+const kb::TieView* build_tie_view(const std::string& op, const char* opd_name, const Geometry& g,
+                                  const RadOpSchema* schema, size_t n_opd, int64_t out_rows,
+                                  int64_t out_numel, GetIn&& get_in, kb::TieView* tv) {
+    const kb::TieRule* rule = kb::tie_rule(op, opd_name);
+    if (!rule) return nullptr;
+    for (size_t j = 0; j < n_opd; ++j) {
+        const char* jn = schema->operands[j].name;
+        if (!jn || std::strcmp(jn, rule->input) != 0) continue;
+        const void* ptr = nullptr;
+        uint32_t dt = 0;
+        int64_t rows = 0, width = 0;
+        if (!get_in(j, &ptr, &dt, &rows, &width)) continue;
+        tv->in = ptr;
+        tv->in_dtype = dt;
+        tv->in_rows = rows;
+        tv->in_width = width;
+        tv->out_width = out_rows <= 0 ? 1 : out_numel / out_rows;
+        tv->lane_stride = rule->lane_stride;
+        long long off = 0;
+        if (g.get_i("vocab_off", &off)) tv->id_base = off;
+        return tv;
+    }
+    return nullptr;
 }
 
 /* The library the others are checked against: the one --ref names (it must be loaded, see
@@ -1507,16 +1601,11 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
     DevBuf scr;
     RadStream stream = nullptr;
     std::vector<uint8_t> host_scratch;
-    RadArgs a{};
     bool launched = false;
     bool wrote_input = false;        /* a host kernel changed an input: its timing would too */
     double checked_s = 0;            /* the checked launch's wall time */
 
-    auto release = [&]() {
-        if (stream) (void)rad_stream_sync(stream);
-        for (auto& d : dev) if (d.base && d.owned) rad_dev_free(d.base, RAD_MEM_DEVICE);
-        if (scr.base) rad_dev_free(scr.base, RAD_MEM_DEVICE);
-    };
+    auto release = [&]() { release_dev_bufs(stream, dev, scr); };
 
     if (!from_cache) {
         for (size_t k = 0; k < n_opd; ++k) {
@@ -1603,45 +1692,21 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
             }
         }
 
-        a = case_args(t, g);
-        if (row->info->scratch) {
-            const int64_t need = row->info->scratch(&a);
-            if (need > 0) {
-                if (dom == RAD_DOMAIN_DEVICE) {
-                    if (!guarded_alloc(scr, need, stream)) { ++st_.skipped; release(); return; }
-                    rad_memset_async(scr.p, 0, need, stream);
-                    a.scratch = scr.p;
-                } else {
-                    host_scratch.assign((size_t)need, 0);
-                    a.scratch = host_scratch.data();
-                }
-                a.scratch_bytes = need;
-            }
-        }
-
-        /* A row with per-instance state is set up as the engine sets it up (one rank here) and
-         * torn down once the launch has drained. */
-        void* inst = nullptr;
-        int s = row->info->init ? row->info->init(a.p, a.n_p, 0, 1, &inst) : RAD_OK;
-        int sync = RAD_OK;
-        if (s >= 0) {
-            a.instance = inst;
-            const auto l0 = std::chrono::steady_clock::now();
-            s = row->info->launch(&a, dom == RAD_DOMAIN_DEVICE ? stream : nullptr);
-            sync = (s >= 0 && dom == RAD_DOMAIN_DEVICE) ? rad_stream_sync(stream) : RAD_OK;
-            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                                             l0).count();
+        double sec = -1.0;
+        bool scratch_oom = false;
+        const int s = run_kernel(row, g, t, dom, stream, &scr, &host_scratch, &sec, &scratch_oom);
+        if (scratch_oom) { ++st_.skipped; release(); return; }
+        if (sec >= 0.0) {
             ph_.add(kb::PH_LAUNCH, sec);
             ph_.launch_by_lib[lib] += sec;
             checked_s = sec;
         }
-        if (row->info->init && row->info->fini) row->info->fini(inst);
-        if (s < 0 || sync < 0) {
+        if (s < 0) {
             /* A kernel refusing a geometry its own constraints accepted is a bug in the row
              * (spec §17). */
             std::printf("  %-22s %-44s FAIL  %s/%s refused a geometry its constraints accept: %s\n",
                         c.op.c_str(), g.str().c_str(), lib.c_str(), row->info->name,
-                        rad_strerror(s < 0 ? s : sync));
+                        rad_strerror(s));
             ++st_.failed;
             cov_[fi][lib].reached.insert(row->info->name);
             ran_keys_.insert(run.cap);
@@ -1713,27 +1778,18 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
         const char* nm = name_of(k);
         const double tk = o_.tol_override >= 0 ? o_.tol_override
                                                : kb::tolerance_for(c.op, g, nm).rel_l2;
-        /* Where the op lets a tie go either way, the ids are judged by the values they index. */
         kb::TieView tv;
-        const kb::TieView* tie = nullptr;
-        if (const kb::TieRule* rule = kb::tie_rule(c.op, nm)) {
-            for (size_t j = 0; j < n_opd; ++j) {
-                if (std::strcmp(name_of(j), rule->input) != 0 || !in[j].bytes) continue;
+        const kb::TieView* tie = build_tie_view(
+            c.op, nm, g, schema, n_opd, d.shape.empty() ? 0 : d.shape[0], rad_numel(d.shape),
+            [&](size_t j, const void** ptr, uint32_t* dt, int64_t* rows, int64_t* width) {
                 const KfOperand& id = c.opd[j];
-                if (id.shape.size() < 2) break;
-                tv.in = in[j].bytes->data();
-                tv.in_dtype = id.dtype;
-                tv.in_rows = id.shape[0];
-                tv.in_width = rad_numel(id.shape) / id.shape[0];
-                tv.out_width = d.shape.empty() || d.shape[0] <= 0
-                                   ? 1 : rad_numel(d.shape) / d.shape[0];
-                tv.lane_stride = rule->lane_stride;
-                long long off = 0;
-                if (g.get_i("vocab_off", &off)) tv.id_base = off;
-                tie = &tv;
-                break;
-            }
-        }
+                if (!in[j].bytes || id.shape.size() < 2) return false;
+                *ptr = in[j].bytes->data();
+                *dt = id.dtype;
+                *rows = id.shape[0];
+                *width = rad_numel(id.shape) / id.shape[0];
+                return true;
+            }, &tv);
         /* The digest above is computed with the sketch only where the recording has one. */
         kb::Digest cmp = mine;
         if (d.sketch.empty()) cmp.sketch.clear();
@@ -1808,28 +1864,8 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
             }
             tc.opd.push_back(std::move(d));
         }
-        if (dom == RAD_DOMAIN_DEVICE) {
-            tc.scratch = scr.p;
-            tc.scratch_bytes = scr.bytes;
-            for (DevBuf& d : dev) {
-                if (!d.base || !d.owned) continue;
-                tc.frees.push_back(d.base);
-                tc.held += d.bytes + 2 * RED_BYTES;
-                d.owned = false;
-            }
-            if (scr.base) {
-                tc.frees.push_back(scr.base);
-                tc.held += scr.bytes + 2 * RED_BYTES;
-                scr.base = nullptr;
-            }
-            if (!timer_) timer_ = std::make_unique<kb::DeviceTimer>(o_.timer, stream, &ph_);
-            timing_id = timer_->add(std::move(tc));
-        } else {
-            tc.scratch = host_scratch.empty() ? nullptr : host_scratch.data();
-            tc.scratch_bytes = (int64_t)host_scratch.size();
-            host_case = std::move(tc);
-            host_timed = true;
-        }
+        timing_id = handover_to_timer(std::move(tc), dom, stream, dev, scr, host_scratch,
+                                      o_.timer, &ph_, timer_, &host_case, &host_timed);
     }
     release();
 
@@ -1906,27 +1942,16 @@ int Replay::record_case(const KfCase& base, KfCase* out, std::string* why) {
             t[k].data = own[k].data();
         }
     }
-    RadArgs a = case_args(t, run.g);
     std::vector<uint8_t> scratch;
-    if (run.row->info->scratch) {
-        const int64_t need = run.row->info->scratch(&a);
-        if (need > 0) {
-            scratch.assign((size_t)need, 0);
-            a.scratch = scratch.data();
-            a.scratch_bytes = need;
-        }
-    }
-    {
-        const auto l0 = std::chrono::steady_clock::now();
-        const int s = run.row->info->launch(&a, nullptr);
-        const double sec =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - l0).count();
+    double sec = -1.0;
+    const int s = run_kernel(run.row, run.g, t, RAD_DOMAIN_HOST, nullptr, nullptr, &scratch, &sec);
+    if (sec >= 0.0) {
         ph_.add(kb::PH_LAUNCH, sec);
         ph_.launch_by_lib[ref_name_] += sec;
-        if (s < 0) {
-            *why = std::string(run.row->info->name) + " refused it: " + rad_strerror(s);
-            return s;
-        }
+    }
+    if (s < 0) {
+        *why = std::string(run.row->info->name) + " refused it: " + rad_strerror(s);
+        return s;
     }
     PhaseTimer pt(&ph_, kb::PH_COMPARE);
     for (size_t k = 0; k < n; ++k) {
@@ -2403,16 +2428,54 @@ int main(int argc, char** argv) {
     int      n_spec = -1;   /* -1 = the container's own operating point */
     bool     verbose = false;
 
+    struct StrOpt  { const char* flag; std::string* dst; };
+    struct BoolOpt { const char* flag; bool* dst; bool val; };
+    struct IntOpt  { const char* flag; int* dst; int64_t lo; };
+    const StrOpt str_opts[] = {
+        { "--model", &model },              { "--home", &home },
+        { "--ref", &ref_name },             { "--record", &record_path },
+        { "--skeleton", &skeleton_path },   { "--rerecord", &ro.rerecord_path },
+        { "--record-rows", &ro.record_rows_path }, { "--cache-dir", &ro.cache_dir },
+        { "--coverage", &ro.coverage_dir }, { "--analysis", &analysis_path },
+        { "--report", &report_path },
+    };
+    const BoolOpt bool_opts[] = {
+        { "--strict", &ro.strict, true },          { "--no-ref", &ro.no_ref, true },
+        { "--no-cache", &ro.no_cache, true },      { "--all-rows", &ro.all_rows, true },
+        { "--coverage-write", &ro.coverage_write, true }, { "--no-fusion", &fuse_check, false },
+        { "--bench", &bench, true },               { "--timing-only", &timing_only, true },
+    };
+    const IntOpt int_opts[] = {
+        { "--max-cases", &max_cases, 0 },
+        { "--bench-iters", &topts.fixed, 0 },
+        { "--bench-reps", &topts.max_reps, 1 },
+        { "--bench-warm-ms", &topts.warm_ms, 0 },
+        { "--num-speculative-tokens", &n_spec, 0 },
+    };
+
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&](const char* w) { return rad_flag_value("rad-kbench", argc, argv, &i, w); };
+        auto rint = [&](const char* w, int64_t lo) {
+            return rad_flag_int("rad-kbench", w, next(w), lo, INT32_MAX);
+        };
         if (a == "-h" || a == "--help") { usage(); return 0; }
-        else if (a == "-m" || a == "--model") model = next("--model");
-        else if (a == "--home")    home = next("--home");
-        else if (a == "--kernels") hierarchy = rad_split_list(next("--kernels"));
-        else if (a == "--op")      op_filters.push_back(next("--op"));
-        else if (a == "--ref")     ref_name = next("--ref");
-        else if (a == "--seed")    seed = (uint64_t)std::strtoull(next("--seed"), nullptr, 10);
+        bool matched = false;
+        for (const StrOpt& o : str_opts)
+            if (a == o.flag || (a == "-m" && std::strcmp(o.flag, "--model") == 0)) {
+                *o.dst = next(o.flag); matched = true; break;
+            }
+        if (matched) continue;
+        for (const BoolOpt& o : bool_opts)
+            if (a == o.flag) { *o.dst = o.val; matched = true; break; }
+        if (matched) continue;
+        for (const IntOpt& o : int_opts)
+            if (a == o.flag) { *o.dst = (int)rint(o.flag, o.lo); matched = true; break; }
+        if (matched) continue;
+        if (a == "--kernels") hierarchy = rad_split_list(next("--kernels"));
+        else if (a == "--op") op_filters.push_back(next("--op"));
+        else if (a == "--fixture") fixture_paths.push_back(next("--fixture"));
+        else if (a == "--seed") seed = (uint64_t)std::strtoull(next("--seed"), nullptr, 10);
         else if (a == "--tol") {
             const char* v = next("--tol");
             char* end = nullptr;
@@ -2422,14 +2485,11 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
-        else if (a == "--max-tok")
-            max_tok = rad_flag_int("rad-kbench", "--max-tok", next("--max-tok"), 1, INT32_MAX);
-        else if (a == "--max-ctx")
-            max_ctx_flag = rad_flag_int("rad-kbench", "--max-ctx", next("--max-ctx"), 0,
-                                        INT32_MAX);
-        else if (a == "--mm-max-patches")
-            mm_max_patches = rad_flag_int("rad-kbench", "--mm-max-patches",
-                                          next("--mm-max-patches"), 0, INT32_MAX);
+        else if (a == "--max-tok") max_tok = rint("--max-tok", 1);
+        else if (a == "--max-ctx") max_ctx_flag = rint("--max-ctx", 0);
+        else if (a == "--mm-max-patches") mm_max_patches = rint("--mm-max-patches", 0);
+        else if (a == "--max-bytes") max_case_bytes = rint("--max-bytes", 1) << 20;
+        else if (a == "--bench-flush") { topts.footprint = rint("--bench-flush", 0) << 20; bench = true; }
         else if (a == "--kv-cache-dtype") {
             const std::string v = next("--kv-cache-dtype");
             if (v == "i8")        kv_dtype = RAD_I8;
@@ -2437,46 +2497,6 @@ int main(int argc, char** argv) {
                                                          "or i8, not '%s'\n", v.c_str());
                                     return 2; }
         }
-        else if (a == "--record")  record_path  = next("--record");
-        else if (a == "--fixture") fixture_paths.push_back(next("--fixture"));
-        else if (a == "--skeleton") skeleton_path = next("--skeleton");
-        else if (a == "--rerecord") ro.rerecord_path = next("--rerecord");
-        else if (a == "--record-rows") ro.record_rows_path = next("--record-rows");
-        else if (a == "--strict")  ro.strict = true;
-        else if (a == "--no-ref")  ro.no_ref = true;
-        else if (a == "--no-cache") ro.no_cache = true;
-        else if (a == "--cache-dir") ro.cache_dir = next("--cache-dir");
-        else if (a == "--all-rows") ro.all_rows = true;
-        else if (a == "--coverage") ro.coverage_dir = next("--coverage");
-        else if (a == "--coverage-write") ro.coverage_write = true;
-        else if (a == "--analysis") analysis_path = next("--analysis");
-        else if (a == "--max-cases")
-            max_cases = (int)rad_flag_int("rad-kbench", "--max-cases", next("--max-cases"), 0,
-                                          INT32_MAX);
-        else if (a == "--max-bytes")
-            max_case_bytes = rad_flag_int("rad-kbench", "--max-bytes", next("--max-bytes"), 1,
-                                          INT32_MAX) << 20;
-        else if (a == "--no-fusion") fuse_check = false;
-        else if (a == "--bench")   bench = true;
-        else if (a == "--timing-only") timing_only = true;
-        else if (a == "--bench-flush") {
-            topts.footprint = rad_flag_int("rad-kbench", "--bench-flush", next("--bench-flush"),
-                                           0, INT32_MAX) << 20;
-            bench = true;
-        }
-        else if (a == "--bench-iters")
-            topts.fixed = (int)rad_flag_int("rad-kbench", "--bench-iters", next("--bench-iters"),
-                                            0, INT32_MAX);
-        else if (a == "--bench-reps")
-            topts.max_reps = (int)rad_flag_int("rad-kbench", "--bench-reps", next("--bench-reps"),
-                                               1, INT32_MAX);
-        else if (a == "--bench-warm-ms")
-            topts.warm_ms = (int)rad_flag_int("rad-kbench", "--bench-warm-ms",
-                                              next("--bench-warm-ms"), 0, INT32_MAX);
-        else if (a == "--report")  report_path = next("--report");
-        else if (a == "--num-speculative-tokens")
-            n_spec = (int)rad_flag_int("rad-kbench", "--num-speculative-tokens",
-                                       next("--num-speculative-tokens"), 0, INT32_MAX);
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
         else { std::fprintf(stderr, "rad-kbench: unrecognised argument '%s'. Try --help.\n",
                             a.c_str()); return 2; }
@@ -3171,13 +3191,7 @@ int main(int argc, char** argv) {
                 std::vector<uint8_t> scratch_a, scratch_b;
                 auto launch = [&](const KernelRow* row, std::vector<RadTensor>& tv,
                                   std::vector<uint8_t>& scratch) {
-                    RadArgs a = case_args(tv, g);
-                    if (row->info->scratch) {
-                        const int64_t need = row->info->scratch(&a);
-                        if (need > 0) { scratch.assign((size_t)need, 0);
-                                        a.scratch = scratch.data(); a.scratch_bytes = need; }
-                    }
-                    return row->info->launch(&a, nullptr);
+                    return run_kernel(row, g, tv, RAD_DOMAIN_HOST, nullptr, nullptr, &scratch);
                 };
 
                 /* ---- Device kernels need device memory: the host vectors above suit the oracle
@@ -3218,11 +3232,7 @@ int main(int argc, char** argv) {
                             inout0[k] = bufs[k];
                 }
 
-                auto dev_release = [&]() {
-                    if (stream) (void)rad_stream_sync(stream);
-                    for (auto& d : dev) if (d.base && d.owned) rad_dev_free(d.base, RAD_MEM_DEVICE);
-                    if (dev_scratch.base) rad_dev_free(dev_scratch.base, RAD_MEM_DEVICE);
-                };
+                auto dev_release = [&]() { release_dev_bufs(stream, dev, dev_scratch); };
 
                 if (!dev_ok) {
                     std::printf("  %-22s %-40s SKIP  no device memory for this case: %s\n",
@@ -3234,30 +3244,7 @@ int main(int argc, char** argv) {
 
                 /* Device launch, with device scratch. */
                 auto launch_dev = [&](const KernelRow* row, std::vector<RadTensor>& tv) -> int {
-                    RadArgs a = case_args(tv, g);
-                    if (row->info->scratch) {
-                        const int64_t need = row->info->scratch(&a);
-                        if (need > 0) {
-                            /* Guarded too: the size comes from the kernel's own RadScratchFn, so an
-                             * overrun means the kernel disagrees with itself. */
-                            if (!guarded_alloc(dev_scratch, need, stream)) return RAD_E_NOMEM;
-                            if (rad_memset_async(dev_scratch.p, 0, need, stream) < 0)
-                                return RAD_E_DEVICE;
-                            a.scratch = dev_scratch.p;
-                            a.scratch_bytes = need;
-                        }
-                    }
-                    /* Per-instance state, as the replay sets it up (one rank). */
-                    void* inst = nullptr;
-                    if (row->info->init) {
-                        const int is = row->info->init(a.p, a.n_p, 0, 1, &inst);
-                        if (is < 0) return is;
-                        a.instance = inst;
-                    }
-                    int s = row->info->launch(&a, stream);
-                    if (s >= 0) s = rad_stream_sync(stream);
-                    if (row->info->init && row->info->fini) row->info->fini(inst);
-                    return s;
+                    return run_kernel(row, g, tv, RAD_DOMAIN_DEVICE, stream, &dev_scratch, nullptr);
                 };
 
                 /* The oracle's launch counts toward its library's share of the launch phase. */
@@ -3556,28 +3543,9 @@ int main(int argc, char** argv) {
                         }
                         tc.opd.push_back(std::move(d));
                     }
-                    if (dom == RAD_DOMAIN_DEVICE) {
-                        tc.scratch = dev_scratch.p;
-                        tc.scratch_bytes = dev_scratch.bytes;
-                        for (DevBuf& d : dev) {
-                            if (!d.base || !d.owned) continue;
-                            tc.frees.push_back(d.base);
-                            tc.held += d.bytes + 2 * RED_BYTES;
-                            d.owned = false;
-                        }
-                        if (dev_scratch.base) {
-                            tc.frees.push_back(dev_scratch.base);
-                            tc.held += dev_scratch.bytes + 2 * RED_BYTES;
-                            dev_scratch.base = nullptr;
-                        }
-                        if (!timer) timer = std::make_unique<kb::DeviceTimer>(topts, stream, &ph);
-                        timing_id = timer->add(std::move(tc));
-                    } else {
-                        tc.scratch = scratch_a.empty() ? nullptr : scratch_a.data();
-                        tc.scratch_bytes = (int64_t)scratch_a.size();
-                        host_case = std::move(tc);
-                        host_pending = true;
-                    }
+                    timing_id = handover_to_timer(std::move(tc), dom, stream, dev, dev_scratch,
+                                                  scratch_a, topts, &ph, timer, &host_case,
+                                                  &host_pending);
                 }
                 /* A case is timed only if it passed: a host case after its verdict, a device
                  * case handed over now and dropped if the verdict fails it. */
@@ -3674,26 +3642,18 @@ int main(int argc, char** argv) {
                     int64_t id_wrong = 0;
                     if (kb::is_index_dtype(sh[k].dtype)) {
                         kb::TieView tv;
-                        const kb::TieView* tie = nullptr;
-                        if (const kb::TieRule* rule = kb::tie_rule(o.op, nm)) {
-                            for (size_t j = 0; j < sh.size(); ++j) {
-                                const char* jn = o.schema->operands[j].name;
-                                if (!jn || std::strcmp(jn, rule->input) != 0 || sh[j].absent ||
-                                    sh[j].shape.size() < 2)
-                                    continue;
-                                tv.in = ref_out[j].data();
-                                tv.in_dtype = sh[j].dtype;
-                                tv.in_rows = sh[j].shape[0];
-                                tv.in_width = rad_numel(sh[j].shape) / sh[j].shape[0];
-                                tv.out_width = sh[k].shape.empty() || sh[k].shape[0] <= 0
-                                                   ? 1 : n / sh[k].shape[0];
-                                tv.lane_stride = rule->lane_stride;
-                                long long off = 0;
-                                if (g.get_i("vocab_off", &off)) tv.id_base = off;
-                                tie = &tv;
-                                break;
-                            }
-                        }
+                        const kb::TieView* tie = build_tie_view(
+                            o.op, nm, g, o.schema, sh.size(),
+                            sh[k].shape.empty() ? 0 : sh[k].shape[0], n,
+                            [&](size_t j, const void** ptr, uint32_t* dt, int64_t* rows,
+                                int64_t* width) {
+                                if (sh[j].absent || sh[j].shape.size() < 2) return false;
+                                *ptr = ref_out[j].data();
+                                *dt = sh[j].dtype;
+                                *rows = sh[j].shape[0];
+                                *width = rad_numel(sh[j].shape) / sh[j].shape[0];
+                                return true;
+                            }, &tv);
                         for (int64_t i = 0; i < n; ++i)
                             if (!kb::index_matches(tie, i, (int64_t)a[(size_t)i],
                                                    (int64_t)bref[(size_t)i]))

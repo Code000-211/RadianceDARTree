@@ -22,7 +22,7 @@
 #include "ref_common.h"
 #include "ref_gemm.h"
 #include "ref_ops.h"
-#include "ref_planes.h"
+#include "rad_host_planes.h"
 
 using namespace ref;
 
@@ -139,7 +139,7 @@ int m2_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc, c
     const long long N = rad_param_geti(p, n_p, "N", 0), K = rad_param_geti(p, n_p, "K", 0);
     if (!m2_enc_planes(enc) || group != 32 || N <= 0 || K <= 0 || K % 32) return RAD_E_DTYPE;
     if (operand == 2) {
-        if (!sel_roles(enc, sel, n, "codes", "meta")) return RAD_E_DTYPE;
+        if (!rad_host_planes::sel_roles(enc, sel, n, "codes", "meta")) return RAD_E_DTYPE;
         if (planes[0].shape[0] != N || planes[0].shape[1] != K ||
             planes[1].shape[0] != N || planes[1].shape[1] != K / 32)
             return RAD_E_SHAPE;
@@ -212,8 +212,9 @@ int ref_gemm_nt_q_m2_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* 
 
 int ref_layout_gemm_q_m2(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                          const int* sel, const RadTensor* planes, int n, RadLayout* out) {
-    return is_m2xfp4(p, n_p) ? m2_layout(p, n_p, operand, enc, sel, planes, n, out)
-                             : ref_layout_gemm_q(p, n_p, operand, enc, sel, planes, n, out);
+    return is_m2xfp4(p, n_p)
+               ? m2_layout(p, n_p, operand, enc, sel, planes, n, out)
+               : rad_host_planes::host_layout_gemm_q(p, n_p, operand, enc, sel, planes, n, out);
 }
 
 int ref_relayout_gemm_q_m2(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
@@ -221,8 +222,8 @@ int ref_relayout_gemm_q_m2(const RadParam* p, int n_p, int operand, const RadEnc
                            int64_t dst_bytes) {
     return is_m2xfp4(p, n_p)
                ? m2_relayout(p, n_p, operand, enc, sel, planes, n, dst, dst_bytes)
-               : ref_relayout_planes<ref_layout_gemm_q>(p, n_p, operand, enc, sel, planes, n, dst,
-                                                        dst_bytes);
+               : rad_host_planes::host_relayout_planes<rad_host_planes::host_layout_gemm_q>(
+                     p, n_p, operand, enc, sel, planes, n, dst, dst_bytes);
 }
 
 int ref_unrelayout_gemm_q_m2(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
@@ -230,6 +231,6 @@ int ref_unrelayout_gemm_q_m2(const RadParam* p, int n_p, int operand, const RadE
                              const RadTensor* planes, int n) {
     return is_m2xfp4(p, n_p)
                ? m2_unrelayout(p, n_p, operand, enc, sel, src, src_bytes, planes, n)
-               : ref_unrelayout_planes<ref_layout_gemm_q>(p, n_p, operand, enc, sel, src,
-                                                          src_bytes, planes, n);
+               : rad_host_planes::host_unrelayout_planes<rad_host_planes::host_layout_gemm_q>(
+                     p, n_p, operand, enc, sel, src, src_bytes, planes, n);
 }

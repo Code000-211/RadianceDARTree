@@ -16,8 +16,8 @@
  */
 #include "systemone.h"
 
-#include "llama/src/unicode.h"
 #include "mm/processor.h"
+#include "text/utf8_unicode.h"
 
 #include "util/json.h"
 
@@ -58,21 +58,6 @@ void add_answer(DecisionQuestion* q, const ITokenizer& tok, const std::vector<st
     q->groups.push_back(std::move(group));
 }
 
-/* Python's str.strip() and str.isalpha() over one stripped label. */
-std::string strip(const std::string& s) {
-    const std::vector<uint32_t> c = unicode_cpts_from_utf8(s);
-    size_t a = 0, b = c.size();
-    while (a < b && unicode_cpt_flags_from_cpt(c[a]).is_whitespace) ++a;
-    while (b > a && unicode_cpt_flags_from_cpt(c[b - 1]).is_whitespace) --b;
-    std::string out;
-    for (size_t i = a; i < b; ++i) out += unicode_cpt_to_utf8(c[i]);
-    return out;
-}
-bool one_letter(const std::string& s) {
-    const std::vector<uint32_t> c = unicode_cpts_from_utf8(s);
-    return c.size() == 1 && unicode_cpt_flags_from_cpt(c[0]).is_letter;
-}
-
 std::string two_digits(size_t i) { return (i < 10 ? "0" : "") + std::to_string(i); }
 
 /* prompt.py, option_codes: the labels themselves when every one is a single letter, else A..Z,
@@ -80,9 +65,10 @@ std::string two_digits(size_t i) { return (i < 10 ? "0" : "") + std::to_string(i
 std::vector<std::string> option_codes(const std::vector<std::string>& labels) {
     std::vector<std::string> codes;
     bool letters = !labels.empty();
-    for (const std::string& l : labels) letters = letters && one_letter(strip(l));
+    for (const std::string& l : labels)
+        letters = letters && utf8_is_single_letter(utf8_trim_unicode(l));
     for (size_t i = 0; i < labels.size(); ++i)
-        codes.push_back(letters ? strip(labels[i])
+        codes.push_back(letters ? utf8_trim_unicode(labels[i])
                         : labels.size() <= 26 ? std::string(1, (char)('A' + i)) : two_digits(i));
     return codes;
 }

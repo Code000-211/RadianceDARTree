@@ -6,6 +6,11 @@
  * A struct or field added to abi/ is added here too: abi_layout_test fails on a struct whose
  * listed fields do not account for its size. Included once per table, so it has no include guard.
  */
+ABI_STRUCT(RadArchClaim)
+ABI_FIELD(RadArchClaim, arch_id)
+ABI_FIELD(RadArchClaim, quant)
+ABI_FIELD(RadArchClaim, flags)
+ABI_FIELD(RadArchClaim, pad)
 ABI_STRUCT(RadArchProbe)
 ABI_FIELD(RadArchProbe, draft_depth)
 ABI_FIELD(RadArchProbe, draft_depth_fixed)
@@ -391,6 +396,8 @@ ABI_FIELD(RadFileHeader, prof_off)
 ABI_FIELD(RadFileHeader, prof_count)
 ABI_FIELD(RadFileHeader, data_off)
 ABI_FIELD(RadFileHeader, data_bytes)
+ABI_FIELD(RadFileHeader, aux_vocab_off)
+ABI_FIELD(RadFileHeader, aux_vocab_bytes)
 ABI_FIELD(RadFileHeader, reserved)
 ABI_STRUCT(RadFileKV)
 ABI_FIELD(RadFileKV, key)

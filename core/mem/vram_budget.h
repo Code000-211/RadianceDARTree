@@ -127,7 +127,9 @@ struct VramBudget {
      * arena differ): the floor above is against an even share of the host pool, which
      * Engine::plan then re-splits by each rank's overflow, and one rank's ring is not another's
      * need. The common split sizes no ring (`stage` stays 0) and each rank sizes its own against
-     * its own terms once its pools are final (vram_budget_rank_stage). */
+     * its own terms once its pools are final (vram_budget_rank_stage). Not set, and the common
+     * ring kept, when the cache lends and can pay for it while the per-rank path would refuse a
+     * rank: ranks that all sit at the host-pool floor leave the pool no room to pay from. */
     bool    stage_per_rank = false;
     int64_t weights = 0;              /* statics + experts: what vram_weights is set to */
     bool    unified = false;          /* a unified-memory device: one RAM ledger */

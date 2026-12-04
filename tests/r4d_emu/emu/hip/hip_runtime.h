@@ -201,6 +201,10 @@ inline float emu_fdot2(V a, V b, float c, bool) {
 #define HALO_KLAUNCH(kernel, grid, block, stream, ...) emu_launch(&kernel, grid, block, __VA_ARGS__)
 #define HALO_EMIT(stream, kernel, grid, block, lds, ...) \
     emu_emit(#kernel, (kernel), (grid), (block), (size_t)(lds), __VA_ARGS__)
+#define GEN_DYN_LDS(type, name) type* const name = (type*)emu_dyn_lds()
+#define GEN_KLAUNCH(kernel, grid, block, stream, ...) emu_launch(&kernel, grid, block, __VA_ARGS__)
+#define GEN_EMIT(stream, kernel, grid, block, lds, ...) \
+    emu_emit(#kernel, (kernel), (grid), (block), (size_t)(lds), __VA_ARGS__)
 /* global_load_tr_b128: not emulated; reported when reached */
 emu_v8s emu_load_tr_b128(const void* p);
 #define __builtin_amdgcn_global_load_tr_b128_v8i16(p) emu_load_tr_b128((const void*)(p))
@@ -257,6 +261,10 @@ inline float __shfl_down(float v, unsigned delta, int width = 32) {
     const int lane = (int)threadIdx.x & 31, in_group = lane & (width - 1);
     return emu_shfl_from(v, in_group + (int)delta < width ? lane + (int)delta : lane);
 }
+inline float __shfl_up(float v, unsigned delta, int width = 32) {
+    const int lane = (int)threadIdx.x & 31, in_group = lane & (width - 1);
+    return emu_shfl_from(v, in_group >= (int)delta ? lane - (int)delta : lane);
+}
 /* HIP's integer shuffles move the 32 bits as they are (ds_bpermute). Without these, an int or
  * unsigned argument would convert to float and back through the overloads above, keeping 24
  * significant bits: a dword of two packed 16-bit values would lose the low one's mantissa. */
@@ -279,6 +287,13 @@ inline int __shfl_down(int v, unsigned delta, int width = 32) {
 }
 inline unsigned __shfl_down(unsigned v, unsigned delta, int width = 32) {
     return (unsigned)__shfl_down((int)v, delta, width);
+}
+inline int __shfl_up(int v, unsigned delta, int width = 32) {
+    const int lane = (int)threadIdx.x & 31, in_group = lane & (width - 1);
+    return emu_shfl_from_i(v, in_group >= (int)delta ? lane - (int)delta : lane);
+}
+inline unsigned __shfl_up(unsigned v, unsigned delta, int width = 32) {
+    return (unsigned)__shfl_up((int)v, delta, width);
 }
 /* HIP declares the classification functions in the global namespace */
 using std::isfinite;

@@ -53,6 +53,7 @@
 #include "front.h"
 #include "server.h"
 #include "loras.h"
+#include "media_req.h"
 #include "oai.h"
 
 #include "gen/video.h"
@@ -125,14 +126,6 @@ namespace {
 /* The largest picture `input_reference` may decode to, which bounds the memory a request can make
  * the server allocate before the resize. */
 constexpr int64_t kMaxRefPixels = (int64_t)1 << 26;
-
-std::string new_video_id() {
-    static const char* hex = "0123456789abcdef";
-    std::random_device rd;
-    std::string id = "video_";
-    for (int i = 0; i < 32; ++i) id.push_back(hex[rd() & 15]);
-    return id;
-}
 
 /* "1344x768" -> (1344, 768); false for anything else. */
 bool parse_size(const std::string& s, int64_t* w, int64_t* h) {
@@ -350,12 +343,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             if (p.name == "target" || p.name == "conditions" ||
                 ((p.name == "loras" || p.name == "lora") && !p.data.empty() &&
                  (p.data[0] == '[' || p.data[0] == '{'))) {
-                /* Bounded like every other untrusted parse: a form field under the body cap can
-                 * be brackets alone, and the deep tree's teardown would take the process with
-                 * it. Over-budget or over-deep reads as a bad parse. */
-                bool over = false, deep = false;
-                v = parse_json_bounded(p.data, 0, &over, &deep);
-                if (v.is_discarded() || over || deep)
+                if (!parse_form_json(p.data, &v))
                     return error_response(err_bad(p.name, "expected JSON"), req.peer);
             }
             body[p.name] = v;
@@ -365,33 +353,18 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         if (parse_request_object(req.body, lim_, &body, &err) < 0)
             return error_response(err, req.peer);
     }
-    static const char* kKnown[] = {
-        "model", "prompt", "seconds", "size", "input_reference", "seed", "num_inference_steps",
-        "task", "target", "conditions", "user", "latent_upscale", "upscale_refine_steps",
-        "sampler", "shift", "audio_shift", "first_frame_mode",
-        "negative_prompt", "decoder", "loras", "lora", "guide_frame",
-        /* RadVideoGenBatch::guidance_h's order */
-        "guidance_scale", "stg_scale", "modality_scale", "guidance_rescale",
-        "audio_guidance_scale", "audio_stg_scale", "audio_modality_scale", "audio_guidance_rescale",
-    };
-    for (auto it = body.begin(); it != body.end(); ++it) {
-        bool known = false;
-        for (const char* k : kKnown) known = known || it.key() == k;
-        if (!known)
-            return error_response(err_bad(it.key(), "'" + it.key() + "' is not a field of "
-                                                     "/v1/videos"), req.peer);
-    }
+    if (ApiError verr; !vet_known_fields(body, {
+            "model", "prompt", "seconds", "size", "input_reference", "seed", "num_inference_steps",
+            "task", "target", "conditions", "user", "latent_upscale", "upscale_refine_steps",
+            "sampler", "shift", "audio_shift", "first_frame_mode",
+            "negative_prompt", "decoder", "loras", "lora", "guide_frame",
+            "guidance_scale", "stg_scale", "modality_scale", "guidance_rescale",
+            "audio_guidance_scale", "audio_stg_scale", "audio_modality_scale",
+            "audio_guidance_rescale" }, "/v1/videos", &verr))
+        return error_response(verr, req.peer);
     auto bad = [&](const char* k, const std::string& why) { return error_response(err_bad(k, why), req.peer); };
-    auto has = [&](const json& o, const char* k) { return o.contains(k) && !o[k].is_null(); };
-    /* A number, or a string holding one (a form's fields are strings). */
-    auto number = [&](const json& v, double* out) {
-        if (v.is_number()) { *out = v.get<double>(); return true; }
-        if (!v.is_string()) return false;
-        const std::string s = v.get<std::string>();
-        char* e = nullptr;
-        *out = std::strtod(s.c_str(), &e);
-        return !s.empty() && *e == '\0';
-    };
+    auto has = [](const json& o, const char* k) { return has_nonnull(o, k); };
+    auto number = [](const json& v, double* out) { return json_or_str_num(v, out); };
 
     if (!has(body, "prompt") || !body["prompt"].is_string() ||
         body["prompt"].get<std::string>().find_first_not_of(" \t\r\n") == std::string::npos)
@@ -409,15 +382,8 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     }
     if (has(body, "input_reference")) {
         /* JSON: a data URL, as a string or an image_url object. */
-        const json& v = body["input_reference"];
         std::string u;
-        if (v.is_string()) u = v.get<std::string>();
-        else if (v.is_object() && v.contains("image_url") && v["image_url"].is_string())
-            u = v["image_url"].get<std::string>();
-        else if (v.is_object() && v.contains("image_url") && v["image_url"].is_object() &&
-                 v["image_url"].contains("url") && v["image_url"]["url"].is_string())
-            u = v["image_url"]["url"].get<std::string>();
-        else
+        if (!extract_image_url(body["input_reference"], &u))
             return bad("input_reference", "a picture is a file, a data: URL, or an object with an "
                                           "image_url");
         ApiError err;
@@ -1034,7 +1000,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     }
     if (auto no = admit(1, req.peer)) return *no;
     auto j = std::make_shared<VideoJob>();
-    j->id = new_video_id();
+    j->id = random_id("video_");
     j->model = opt_.model_id;
     j->prompt = prompt;
     j->seconds = auto_len ? std::string("auto") : rad::fmt("%.2f", (double)frames / fps);
@@ -1352,10 +1318,8 @@ HttpResponse Server::handle_video_get(const HttpRequest& req) {
     for (const auto& j : videos_)
         if (j->id == id && !j->deleted.load())
             return HttpResponse::json_body(200, json_dump(video_json(*j)));
-    ApiError e = err_bad("id", "no video '" + id + "'; it may have expired");
-    e.status = 404;
-    e.type = "not_found_error";
-    return error_response(e, req.peer);
+    return error_response(err_not_found("id", "no video '" + id + "'; it may have expired"),
+                          req.peer);
 }
 
 HttpResponse Server::handle_video_list(const HttpRequest& req) {
@@ -1411,10 +1375,7 @@ HttpResponse Server::handle_video_delete(const HttpRequest& req) {
             break;
         }
     if (!j) {
-        ApiError e = err_bad("id", "no video '" + id + "'");
-        e.status = 404;
-        e.type = "not_found_error";
-        return error_response(e, req.peer);
+        return error_response(err_not_found("id", "no video '" + id + "'"), req.peer);
     }
     /* A running job is cancelled, and its thread ends once the driver has seen that (at its next
      * pass, which may be seconds away); it is joined then. */
@@ -1478,10 +1439,8 @@ HttpResponse Server::handle_video_content(const HttpRequest& req) {
             ApiError e;
             return video_content(*j, req, &res, &e) ? res : error_response(e, req.peer);
         }
-    ApiError e = err_bad("id", "no video '" + id + "'; it may have expired");
-    e.status = 404;
-    e.type = "not_found_error";
-    return error_response(e, req.peer);
+    return error_response(err_not_found("id", "no video '" + id + "'; it may have expired"),
+                          req.peer);
 }
 
 }  /* namespace server */

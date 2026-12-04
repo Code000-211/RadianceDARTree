@@ -266,10 +266,10 @@ public:
      * experts print as one line (spec §16). */
     std::vector<std::string> notes;
     struct Unfit {
-        std::string what;    /* the weight class key */
+        std::string what;    /* the unit label: widest weight class, " +N more in the unit" if it groups several */
         std::string why;
         int64_t     count = 0;
-        int64_t     bytes = 0;
+        int64_t     bytes = 0;  /* unit bytes, not the label class's */
     };
     std::vector<Unfit> unfit;
     bool fits() const { return notes.empty() && unfit.empty(); }
@@ -345,7 +345,8 @@ private:
     void enforce_op_site_agreement(const Program& prog, Plan* p);
     void schedule_prefetch(Plan* p);
     void finish(const Program& prog, Plan* p);
-    /* Folds one stranded unit into the list aggregated by (class, reason). */
+    /* Folds one stranded unit into the list aggregated by (unit label, reason). The label names
+     * the unit's widest weight class plus its other classes, since the bytes are the unit's. */
     void note_unfit(Plan* p, const MoveUnit& mu, const char* why) const;
 };
 

@@ -1,4 +1,4 @@
-/* Spark X2.6 (Spark2_5ForCausalLM), BF16 weights and activations.
+/* Spark X2.6 (Spark2_5ForCausalLM), BF16 or rotated int8 (SPARK25_W8A8) weights and activations.
  *
  * The checkpoint has one [q | k | v] projection per layer. Conversion splits its rows into
  * contiguous matrices because paged attention needs a contiguous query. The MLP's two matrices
@@ -12,12 +12,12 @@
  *
  * A container built with `--draft-model` also carries a DSpark drafter, which reads the residual
  * stream after the trunk layers its config names and denoises a block of masked positions in one
- * pass. The trunk's part of that is the taps and the drafter pass dispatch (see
- * arch/rad_block_dspark_bf16.h for the drafter itself).
+ * pass. The drafter itself is bf16 whatever the trunk's quantisation (arch/rad_block_muse_dflash.h
+ * says why); the trunk's part is the taps and the drafter pass dispatch below.
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_linear.h>
-#include <arch/rad_block_dspark_bf16.h>
+#include <arch/rad_block_dflash1.h>
 #include "chat.h"
 #include "spark25_common.h"
 #include "spark25_prefill_pass_key.h"
@@ -26,16 +26,28 @@
 #include <cmath>
 #include <vector>
 
+#if defined(SPARK25_W8A8)
+namespace spark25_w8a8 {
+#else
 namespace spark25_bf16 {
+#endif
 using namespace rad::arch;
 using namespace spark25_common;
 
 struct Layer {
     rad_kvgroup kv = 0;
+#if defined(SPARK25_W8A8)
+    rad_weight an = 0, gate = 0, fn = 0;
+    LinearQ q{}, k{}, v{}, o{}, gu{}, down{};
+    rad_op anorm = 0, gp = 0, rq = 0, rk = 0, store = 0, attn = 0;
+    rad_op sigmoid = 0, gate_heads = 0, widen_attn = 0, reduce_attn = 0, add_attn = 0;
+    rad_op fnorm = 0, act = 0, widen_ffn = 0, reduce_ffn = 0, add_ffn = 0;
+#else
     rad_weight an = 0, q = 0, k = 0, v = 0, gate = 0, o = 0, fn = 0, gu = 0, down = 0;
     rad_op anorm = 0, qp = 0, kp = 0, vp = 0, gp = 0, rq = 0, rk = 0, store = 0, attn = 0;
     rad_op sigmoid = 0, gate_heads = 0, op = 0, widen_attn = 0, reduce_attn = 0, add_attn = 0;
     rad_op fnorm = 0, gup = 0, act = 0, dp = 0, widen_ffn = 0, reduce_ffn = 0, add_ffn = 0;
+#endif
     CalibTap tap_in{}, tap_o{}, tap_gu{}, tap_down{};
 };
 
@@ -45,8 +57,15 @@ struct Model {
     rad_kvgroup kv = 0;
     rad_buf x = 0, delta = 0, h = 0, q = 0, k = 0, v = 0, gate = 0, attn = 0, gu = 0, ff = 0;
     rad_buf hout = 0, logits = 0;
+#if defined(SPARK25_W8A8)
+    ActQ a_h{}, a_attn{}, a_ff{};
+#endif
     rad_weight tok = 0, norm = 0, head = 0;
+#if defined(SPARK25_W8A8)
+    rad_op embed = 0, widen = 0, reduce_embed = 0, had = 0, final_norm = 0, gather = 0, logits_op = 0;
+#else
     rad_op embed = 0, widen = 0, reduce_embed = 0, final_norm = 0, gather = 0, logits_op = 0;
+#endif
     std::vector<Layer> layers;
     bool tap_live = false;
     long long calib_rows = 0;
@@ -61,10 +80,27 @@ struct Model {
 };
 static Model models[MAX_SLOTS];
 
+#if defined(SPARK25_W8A8)
+static int check_format(const RadModelMeta* meta) {
+    const char* method = rad_meta_gets(meta, "quantization_config.quant_method", nullptr);
+    const char* fmt = rad_meta_gets(meta, "quantization_config.fmt", nullptr);
+    if (!method || std::strcmp(method, "w8a8") != 0 || !fmt || std::strcmp(fmt, "fwht128") != 0) {
+        fprintf(stderr, "radiance: spark25_w8a8 serves a rotated int8 trunk (quant_method "
+                        "'w8a8', fmt 'fwht128'); this container says '%s' / '%s'\n",
+                method ? method : "(none)", fmt ? fmt : "(none)");
+        return RAD_E_UNSUPPORTED;
+    }
+    return RAD_OK;
+}
+
+#endif
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
         rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
+#if defined(SPARK25_W8A8)
+    RAD_ARCH_TRY(check_format(meta));
+#endif
     Model& m = models[rad_build_slot(ctx)];
     m = Model{};
     m.nm = Names(ctx->scope);
@@ -77,6 +113,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Geom& g = m.g;
     Shards shards;
     RAD_ARCH_TRY(shard_geometry(g, ctx, shards));
+#if defined(SPARK25_W8A8)
+    /* A column-sharded int8 linear slices its input's scale groups, so every rank's
+     * feed-forward span must be whole 128-column groups. shard_geometry prefers whole blocks
+     * even for ragged worlds such as TP=3; refuse a geometry that cannot be split that way. */
+    if (g.world > 1 && shards.ff.count % RAD_SCALE_GROUP) {
+        fprintf(stderr, "radiance: spark25_w8a8 cannot shard %lld FFN channels over %d ranks: a "
+                        "rank's %lld are not whole %d-column scale groups. An int8 down projection "
+                        "sliced inside a group would read its scale plane at the wrong width\n",
+                (long long)g.n_ff_all, g.world, (long long)shards.ff.count, RAD_SCALE_GROUP);
+        return RAD_E_UNSUPPORTED;
+    }
+#endif
     Names& nm = m.nm;
     if (g.n_head_kv <= 0 || g.n_head % g.n_head_kv || g.head_dim % 2 || meta->n_expert ||
         rad_meta_geti(meta, "attention_bias", 0) || rad_meta_geti(meta, "mlp_bias", 0) ||
@@ -159,6 +207,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.logits = decl_b(b, nm.f("logits"), RAD_F32, {g.max_logit_rows, g.n_vocab});
     if (!m.x || !m.delta || !m.h || !m.q || !m.k || !m.v || !m.gate || !m.attn || !m.gu || !m.ff ||
         !m.hout || !m.logits) return RAD_E_INVAL;
+#if defined(SPARK25_W8A8)
+    m.a_h.x = m.h;
+    RAD_ARCH_TRY(m.a_h.declare_qs(b, nm, g, "h", E, 0, true, false));
+    m.a_h.q8_fed = true;
+    m.a_h.q8_rot = true;
+    m.a_attn.x = m.attn;
+    RAD_ARCH_TRY(m.a_attn.declare_qs(b, nm, g, "attn_out", Q, 0, true, false));
+    m.a_ff.x = m.ff;
+    RAD_ARCH_TRY(m.a_ff.declare_qs(b, nm, g, "ff", F, 0, true, false));
+    m.had = rw(b, RAD_OP(b, "had_quant_act_i8g",
+        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E), RAD_INT("group", RAD_SCALE_GROUP),
+                   RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS),
+        {m.h}, {m.a_h.q8, m.a_h.s8});
+    if (!m.had) return RAD_E_INVAL;
+#endif
     RAD_ARCH_TRY(rad_declare_logits(b, m.logits));
 
     /* ---- the drafter's taps, when the container carries a drafter and this serve speculates.
@@ -173,7 +236,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "only layers past this target's last (`draft.target_layer_ids`)\n");
             return RAD_E_FORMAT;
         }
-        RAD_ARCH_TRY(m.taps.declare(b, nm, g, g.max_tok, m.x));
+        RAD_ARCH_TRY(m.taps.declare(b, nm, g, g.max_tok, m.x, RAD_F32, RAD_F32));
     }
 
     auto weight = [&](const char* name, const char* src, uint32_t dt,
@@ -184,8 +247,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     };
     m.tok = weight(nm.f("token_embd.weight"), nm.ckpt("model.embedding.weight"), RAD_BF16,
                    {g.n_vocab, E}, grp_model(), RAD_ACCESS_VOCAB, RAD_SHARD_ROW);
+#if defined(SPARK25_W8A8)
+    /* The head is the tied table again, at whatever the container holds it: bf16 as shipped, or
+     * the int8 grid where the recipe quantised it, which is the widest GEMM a decode step runs. */
+    if (map_copy(b, nm.f("output.weight"), nm.ckpt("model.embedding.weight")) != RAD_OK)
+        return RAD_E_INVAL;
+    m.head = decl_w(b, nm.f("output.weight"),
+                    weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                    {g.n_vocab, E}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+#else
     m.head = weight(nm.f("output.weight"), nm.ckpt("model.embedding.weight"), RAD_BF16,
                     {g.n_vocab, E}, grp_model(), RAD_ACCESS_VOCAB, RAD_SHARD_ROW);
+#endif
     m.norm = weight(nm.f("output_norm.weight"), nm.ckpt("model.norm.weight"), RAD_F32,
                     {E}, grp_model());
     if (!m.tok || !m.head || !m.norm) return RAD_E_INVAL;
@@ -223,7 +296,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     };
     m.reduce_embed = reduce(m.x, "fp32");
     if (g.world > 1 && !m.reduce_embed) {
+#if defined(SPARK25_W8A8)
+        fprintf(stderr, "radiance: spark25_w8a8 requires an exact fp32 all-reduce for TP=%d\n", g.world);
+#else
         fprintf(stderr, "radiance: spark25 requires an exact fp32 all-reduce for TP=%d\n", g.world);
+#endif
         return RAD_E_UNSUPPORTED;
     }
 
@@ -238,16 +315,75 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         };
         a.an = w("attn_norm.weight", "input_layernorm.weight", RAD_F32, {E});
         a.gate = w("attn_gate.weight", "self_attn.g_proj.weight", RAD_BF16, {g.n_head, E}, RAD_SHARD_ROW);
+#if !defined(SPARK25_W8A8)
         a.o = w("attn_output.weight", "self_attn.out_proj.weight", RAD_BF16, {E, Q}, RAD_SHARD_COL);
+#endif
         a.fn = w("ffn_norm.weight", "post_attention_layernorm.weight", RAD_F32, {E});
+#if !defined(SPARK25_W8A8)
         a.down = w("ffn_down.weight", "mlp.down_proj.weight", RAD_BF16, {E, F}, RAD_SHARD_COL);
+#endif
         const char* qkv = src("self_attn.q_k_v_proj.weight");
+#if defined(SPARK25_W8A8)
+        const int64_t qall = g.n_head_all * g.head_dim, kall = g.n_head_kv_all * g.head_dim;
+        const int64_t qlo = needs_span(shards.q, g.n_head_all, g) ? shards.q.first * g.head_dim : 0;
+        const int64_t qhi = needs_span(shards.q, g.n_head_all, g)
+                                ? (shards.q.first + shards.q.count) * g.head_dim : 0;
+        const int64_t kvlo = needs_span(shards.kv, g.n_head_kv_all, g)
+                                 ? shards.kv.first * g.head_dim : 0;
+        const int64_t kvhi = needs_span(shards.kv, g.n_head_kv_all, g)
+                                 ? (shards.kv.first + shards.kv.count) * g.head_dim : 0;
+        auto map_part = [&](const char* name, int64_t first, int64_t rows) {
+#else
         auto part = [&](const char* name, int first, int64_t all_rows, int64_t rows) {
+#endif
             const char* target = nm.f("blk.%d.attn_%s.weight", l, name);
+#if defined(SPARK25_W8A8)
+            return map_rows(b, target, {{qkv, (int)first, rows}});
+#else
             if (map_rows(b, target, {{qkv, first, all_rows}}) != RAD_OK) return (rad_weight)0;
             return decl_w(b, target, RAD_BF16, {rows, E}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,
                           grp_layer(l));
+#endif
         };
+#if defined(SPARK25_W8A8)
+        const char* qb = nm.f("blk.%d.attn_q", l);
+        const char* kb = nm.f("blk.%d.attn_k", l);
+        const char* vb = nm.f("blk.%d.attn_v", l);
+        RAD_ARCH_TRY(map_part("q", 0, qall));
+        RAD_ARCH_TRY(map_part("k", qall, kall));
+        RAD_ARCH_TRY(map_part("v", qall + kall, kall));
+        a.q.mapped = a.k.mapped = a.v.mapped = true;
+        RAD_ARCH_TRY(a.q.declare(b, nm, g, qb, Q, E, RAD_SHARD_ROW, grp_layer(l), {qkv},
+                                 m.a_h, m.q, 0, {}, qlo, qhi));
+        RAD_ARCH_TRY(a.k.declare(b, nm, g, kb, K, E, RAD_SHARD_ROW, grp_layer(l), {qkv},
+                                 m.a_h, m.k, 0, {}, kvlo, kvhi));
+        RAD_ARCH_TRY(a.v.declare(b, nm, g, vb, K, E, RAD_SHARD_ROW, grp_layer(l), {qkv},
+                                 m.a_h, m.v, 0, {}, kvlo, kvhi));
+        const int64_t olo = qlo, ohi = qhi;
+        RAD_ARCH_TRY(a.o.declare(b, nm, g, nm.f("blk.%d.attn_output", l), E, Q,
+                                 RAD_SHARD_COL, grp_layer(l), {src("self_attn.out_proj.weight")},
+                                 m.a_attn, m.h, 0, {}, olo, ohi));
+        RAD_ARCH_TRY(a.gu.declare(b, nm, g, nm.f("blk.%d.ffn_gate_up", l), 2 * F, E,
+                                 RAD_SHARD_ROW, grp_layer(l),
+                                 {src("mlp.gate_proj.weight"), src("mlp.up_proj.weight")},
+                                 m.a_h, m.gu, 0, {F, F}));
+        const int64_t flo = needs_span(shards.ff, g.n_ff_all, g) ? shards.ff.first : 0;
+        const int64_t fhi = needs_span(shards.ff, g.n_ff_all, g)
+                                ? shards.ff.first + shards.ff.count : 0;
+        if (needs_span(shards.ff, g.n_ff_all, g)) {
+            const int64_t lo[2] = {shards.ff.first, shards.ff.first};
+            const int64_t hi[2] = {shards.ff.first + shards.ff.count,
+                                   shards.ff.first + shards.ff.count};
+            const int64_t total[2] = {g.n_ff_all, g.n_ff_all};
+            RAD_ARCH_TRY(a.gu.span_parts(b, lo, hi, total, 2));
+        }
+        RAD_ARCH_TRY(a.down.declare(b, nm, g, nm.f("blk.%d.ffn_down", l), E, F,
+                                   RAD_SHARD_COL, grp_layer(l), {src("mlp.down_proj.weight")},
+                                   m.a_ff, m.h, 0, {}, flo, fhi));
+        if (!a.an || !a.gate || !a.fn || !a.q.w || !a.k.w || !a.v.w || !a.o.w ||
+            !a.gu.w || !a.down.w) return RAD_E_INVAL;
+        if (g.world > 1 && needs_span(shards.q, g.n_head_all, g))
+#else
         const int64_t qall = g.n_head_all * g.head_dim, kall = g.n_head_kv_all * g.head_dim;
         a.q = part("q", 0, qall, Q);
         a.k = part("k", (int)qall, kall, K);
@@ -261,8 +397,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (g.world > 1 && needs_span(shards.q, g.n_head_all, g)) {
             RAD_ARCH_TRY(rad_weight_shard_span(b, a.q, shards.q.first * g.head_dim,
                                                (shards.q.first + shards.q.count) * g.head_dim));
+#endif
             RAD_ARCH_TRY(rad_weight_shard_span(b, a.gate, shards.q.first,
                                                shards.q.first + shards.q.count));
+#if !defined(SPARK25_W8A8)
             RAD_ARCH_TRY(rad_weight_shard_span(b, a.o, shards.q.first * g.head_dim,
                                                (shards.q.first + shards.q.count) * g.head_dim));
         }
@@ -276,12 +414,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ARCH_TRY(rad_weight_shard_span(b, h, shards.ff.first,
                                                    shards.ff.first + shards.ff.count));
         }
+#endif
         a.kv = m.kv;
         RAD_ARCH_TRY(rad_bind_layer_kv(b, l, a.kv));
         a.anorm = norm(a.an, m.x, m.h);
+#if !defined(SPARK25_W8A8)
         a.qp = gemm(Q, E, a.q, m.h, m.q);
         a.kp = gemm(K, E, a.k, m.h, m.k);
         a.vp = gemm(K, E, a.v, m.h, m.v);
+#endif
         a.gp = gemm(g.n_head, E, a.gate, m.h, m.gate);
         Geom rope = g;
         const int kind = local[(size_t)l] ? 1 : 0;
@@ -305,18 +446,28 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         a.gate_heads = rw(b, RAD_OP(b, "scale_rows", RAD_PARAMS(RAD_RANGE("M", 1, T * g.n_head),
             RAD_INT("n", g.head_dim), RAD_STR("act", "none"), RAD_STR("dtype", "bf16")),
             RAD_NOWEIGHTS), {m.attn, m.gate}, {m.attn});
+#if !defined(SPARK25_W8A8)
         a.op = gemm(E, Q, a.o, m.attn, m.h);
+#endif
         a.reduce_attn = reduce(m.h, "bf16");
         a.widen_attn = widen(m.delta);
         a.add_attn = add();
         a.fnorm = norm(a.fn, m.x, m.h);
+#if !defined(SPARK25_W8A8)
         a.gup = gemm(2 * F, E, a.gu, m.h, m.gu);
+#endif
         a.act = rw(b, RAD_OP(b, "act_mul", RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", F),
             RAD_STR("act", "gelu"), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), {m.gu}, {m.ff});
+#if !defined(SPARK25_W8A8)
         a.dp = gemm(E, F, a.down, m.ff, m.h);
+#endif
         a.reduce_ffn = reduce(m.h, "bf16");
         if (g.world > 1 && (!a.reduce_attn || !a.reduce_ffn)) {
+#if defined(SPARK25_W8A8)
+            fprintf(stderr, "radiance: spark25_w8a8 requires exact bf16 all-reduces for TP=%d\n", g.world);
+#else
             fprintf(stderr, "radiance: spark25 requires exact bf16 all-reduces for TP=%d\n", g.world);
+#endif
             return RAD_E_UNSUPPORTED;
         }
         a.widen_ffn = widen(m.delta);
@@ -384,11 +535,21 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const int32_t* table = kvb ? kvb->block_table : nullptr;
         const int32_t* used = kvb ? kvb->seqused : nullptr;
         RAD_ISSUE(c, a.anorm, brows(m.x, T), RAD_W(a.an), brows(m.h, T));
+#if defined(SPARK25_W8A8)
+        a.tap_in.step(c, m.h, T, m.tap_live);
+        RAD_ISSUE(c, m.had, brows(m.h, T), brows(m.a_h.q8, T), brows(m.a_h.s8, T));
+        a.q.step(c, m.a_h, m.q, T);
+        a.k.step(c, m.a_h, m.k, T);
+        a.v.step(c, m.a_h, m.v, T);
+#else
         RAD_ISSUE(c, a.qp, brows(m.h, T), RAD_W(a.q), brows(m.q, T));
         RAD_ISSUE(c, a.kp, brows(m.h, T), RAD_W(a.k), brows(m.k, T));
         RAD_ISSUE(c, a.vp, brows(m.h, T), RAD_W(a.v), brows(m.v, T));
+#endif
         RAD_ISSUE(c, a.gp, brows(m.h, T), RAD_W(a.gate), brows(m.gate, T));
+#if !defined(SPARK25_W8A8)
         a.tap_in.step(c, m.h, T, m.tap_live);
+#endif
         RAD_ISSUE(c, a.rq, brows(m.q, T), pos);
         RAD_ISSUE(c, a.rk, brows(m.k, T), pos);
         RAD_ISSUE(c, a.store, brows(m.k, T), brows(m.v, T), praw(slot, RAD_I32, T),
@@ -402,16 +563,30 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const RadOperand gates = RAD_P_T2(rad_buf_ptr(c, m.gate), RAD_BF16, T * g.n_head, 1);
         RAD_ISSUE_N(c, a.gate_heads, T * g.n_head, heads, gates, RAD_NONE, heads);
         a.tap_o.step(c, m.attn, T, m.tap_live);
+#if defined(SPARK25_W8A8)
+        a.o.step(c, m.a_attn, m.h, T);
+#else
         RAD_ISSUE(c, a.op, brows(m.attn, T), RAD_W(a.o), brows(m.h, T));
+#endif
         if (a.reduce_attn) RAD_ISSUE_N(c, a.reduce_attn, T * g.n_embd, brows(m.h, T), RAD_NONE);
         RAD_ISSUE(c, a.widen_attn, brows(m.h, T), brows(m.delta, T));
         RAD_ISSUE(c, a.add_attn, brows(m.x, T), brows(m.delta, T), brows(m.x, T));
         RAD_ISSUE(c, a.fnorm, brows(m.x, T), RAD_W(a.fn), brows(m.h, T));
+#if !defined(SPARK25_W8A8)
         RAD_ISSUE(c, a.gup, brows(m.h, T), RAD_W(a.gu), brows(m.gu, T));
+#endif
         a.tap_gu.step(c, m.h, T, m.tap_live);
+#if defined(SPARK25_W8A8)
+        RAD_ISSUE(c, m.had, brows(m.h, T), brows(m.a_h.q8, T), brows(m.a_h.s8, T));
+        a.gu.step(c, m.a_h, m.gu, T);
+#endif
         RAD_ISSUE(c, a.act, bcol(m.gu, 0, g.n_ff, T), bcol(m.gu, g.n_ff, g.n_ff, T), brows(m.ff, T));
         a.tap_down.step(c, m.ff, T, m.tap_live);
+#if defined(SPARK25_W8A8)
+        a.down.step(c, m.a_ff, m.h, T);
+#else
         RAD_ISSUE(c, a.dp, brows(m.ff, T), RAD_W(a.down), brows(m.h, T));
+#endif
         if (a.reduce_ffn) RAD_ISSUE_N(c, a.reduce_ffn, T * g.n_embd, brows(m.h, T), RAD_NONE);
         RAD_ISSUE(c, a.widen_ffn, brows(m.h, T), brows(m.delta, T));
         RAD_ISSUE(c, a.add_ffn, brows(m.x, T), brows(m.delta, T), brows(m.x, T));
@@ -500,18 +675,37 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     return RAD_OK;
 }
 
+#if defined(SPARK25_W8A8)
+static const RadChatFormat* chat_format(const RadModelMeta*) { return spark25_bf16::spark_chat_format(); }
+#else
 static const RadChatFormat* chat_format(const RadModelMeta*) { return spark_chat_format(); }
+#endif
 }
 #ifndef RAD_ARCH_NO_EXPORTS
+#if defined(SPARK25_W8A8)
+RAD_ARCH_PROBE(spark25_w8a8)
+#else
 RAD_ARCH_PROBE(spark25_bf16)
+#endif
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
+#if defined(SPARK25_W8A8)
+RAD_ARCH_PLUGIN(spark25_w8a8, "spark25", "w8a8_fwht128", "0.1.0",
+                "Spark X2.6 with an int8 trunk: i8 weights with a bf16 scale a 128 of K, rotated "
+                "by a 128-wide Hadamard, against int8 activations the same rotation quantises")
+RAD_ARCH_CHAT_FORMAT(spark25_w8a8)
+#else
 RAD_ARCH_PLUGIN(spark25_bf16, "spark25", "", "0.1.0", "Spark X2.6 BF16")
 RAD_ARCH_CHAT_FORMAT(spark25_bf16)
+#endif
 #ifdef SPARK25_HAVE_PREFILL_SPLIT
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
                                       const int32_t* used_max_h) {
+#if defined(SPARK25_W8A8)
+    return spark25_w8a8::pass_key(c, batch, used_max_h);
+#else
     return spark25_bf16::pass_key(c, batch, used_max_h);
+#endif
 }
 #endif
 #endif

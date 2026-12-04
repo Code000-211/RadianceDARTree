@@ -12,26 +12,21 @@
  * positions and every cuw boundary follow from that order.
  */
 #include "rad_abi.h"
+#include "gen_plugin.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
 #include "ref_host.h"
+#include "emu_test_util.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
-static RadTensor rows(void* p, uint32_t dt, int64_t r0, int64_t r1, int64_t ld) {
-    RadTensor t{}; t.data = p; t.dtype = dt; t.rank = 2; t.shape[0] = r0; t.shape[1] = r1;
-    t.stride[0] = ld; t.stride[1] = 1;
-    return t;
-}
-static RadTensor vec(void* p, uint32_t dt, int64_t n) {
-    RadTensor t{}; t.data = p; t.dtype = dt; t.rank = 1; t.shape[0] = n; t.stride[0] = 1;
-    return t;
-}
-static RadParam pi_(const char* k, long long v) { RadParam p{}; p.key = k; p.kind = RAD_P_INT; p.ival = v; return p; }
-static RadParam ps_(const char* k, const char* v) { RadParam p{}; p.key = k; p.kind = RAD_P_STR; p.sval = v; return p; }
+using emu_test::rows;
+using emu_test::vec;
+static RadParam pi_(const char* k, long long v) { return emu_test::pint(k, (int64_t)v); }
+static RadParam ps_(const char* k, const char* v) { return emu_test::pstr(k, v); }
 
 // ------------------------------------------------------------------ grid_embed_pad
 
@@ -62,7 +57,7 @@ static int test_pad() {
                        rows(crd.data(), RAD_I32, 4, M, M) };
     RadParam p[4] = { pi_("M", M), pi_("n", n), pi_("side", side), ps_("dtype", "bf16") };
     RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 4;
-    if (r4d_rad_grid_embed_pad(&a, nullptr) != RAD_OK) { std::puts("grid_embed_pad: launch failed"); return 1; }
+    if (gen_rad_grid_embed_pad(&a, nullptr) != RAD_OK) { std::puts("grid_embed_pad: launch failed"); return 1; }
 
     /* Hand-computed: each axis's in-range weight (the off-table tap contributes nothing), the
      * joint weight the product h*w, the taps summed in libref's order (top-left, top-right,
@@ -115,7 +110,7 @@ static int test_pad() {
                         rows(crd2.data(), RAD_I32, 4, M2, M2) };
     RadParam p2[4] = { pi_("M", M2), pi_("n", n), pi_("side", side), ps_("dtype", "bf16") };
     RadArgs a2{}; a2.t = t2; a2.n_t = 3; a2.p = p2; a2.n_p = 4;
-    if (r4d_rad_grid_embed_pad(&a2, nullptr) != RAD_OK) { std::puts("grid_embed_pad in-range: launch failed"); return 1; }
+    if (gen_rad_grid_embed_pad(&a2, nullptr) != RAD_OK) { std::puts("grid_embed_pad in-range: launch failed"); return 1; }
     for (int m = 0; m < 2; ++m)
         for (int c = 0; c < n; ++c) {
             const int h = m == 0 ? 2 : 3, w = m == 0 ? 1 : 2;
@@ -197,7 +192,7 @@ static int test_window(int window, const std::vector<std::pair<int, int>>& grids
                        rows(pos.data(), RAD_I32, 2, P, P),   rows(cuw.data(), RAD_I32, 1, P + 1, P + 1) };
     RadParam p[2] = { pi_("M", P), pi_("window", window) };
     RadArgs a{}; a.t = t; a.n_t = 6; a.p = p; a.n_p = 2;
-    if (r4d_rad_window_order(&a, nullptr) != RAD_OK) {
+    if (gen_rad_window_order(&a, nullptr) != RAD_OK) {
         std::printf("window_order w=%d: launch failed\n", window);
         return 1;
     }
@@ -241,7 +236,7 @@ static int test_posemb() {
         RadParam p[6] = { pi_("S_h", side), pi_("S_w", side), pi_("T_h", Th), pi_("T_w", Tw),
                           pi_("n", n), ps_("dtype", ydt == RAD_F32 ? "f32" : "bf16") };
         RadArgs a{}; a.t = t; a.n_t = 2; a.p = p; a.n_p = 6;
-        return r4d_rad_posemb_resample(&a, nullptr);
+        return gen_rad_posemb_resample(&a, nullptr);
     };
 
     /* The same grid: the table, bit for bit. */

@@ -6,5 +6,3 @@ if(NOT COMMAND rad_add_plugin)
 endif()
 
 rad_add_plugin(qwen3_embed architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/qwen3_embed.cpp)
-rad_add_plugin(qwen3_embed_ffn_iq8r architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/qwen3_embed.cpp)
-target_compile_definitions(qwen3_embed_ffn_iq8r PRIVATE RAD_QWEN3_EMBED_FFN_IQ8R)

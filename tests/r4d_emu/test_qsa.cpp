@@ -19,7 +19,8 @@
  * fixtures are the same as without the parameter. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include "r4d_plugin.h"
+#include "emu_backend.h"
+#include "emu_test_util.h"
 
 #include <algorithm>
 #include <chrono>
@@ -33,7 +34,9 @@
 #include <string>
 #include <vector>
 
-extern "C" void r4d_qsa_select_pin_form(int form);
+extern "C" void gen_qsa_select_pin_form(int form);
+extern "C" int64_t gen_rad_qsa_select_scratch(const RadArgs*);
+extern "C" int gen_rad_qsa_select(const RadArgs*, RadStream);
 extern int emu_grids;
 extern const char* emu_last_kernel;
 
@@ -229,13 +232,7 @@ void note_paths(const Fix& f, int m, Form form, bool split) {
         : in <= Path::kWideCand ? "wide: the threshold's bin in LDS" : "wide: the threshold's bin over global memory");
 }
 
-RadTensor tens(void* p, uint32_t dt, std::vector<int64_t> shape, int64_t ld = 0) {
-    RadTensor t{}; t.data = p; t.dtype = dt; t.rank = (uint32_t)shape.size();
-    int64_t st = 1;
-    for (int i = (int)shape.size() - 1; i >= 0; --i) { t.shape[i] = shape[i]; t.stride[i] = st; st *= shape[i]; }
-    if (ld && t.rank == 2) t.stride[0] = ld;
-    return t;
-}
+using emu_test::tens;
 
 /* One launch of `form` against the port. Returns the failures (0 or 1). */
 int run(Fix& f, Form form) {
@@ -253,13 +250,13 @@ int run(Fix& f, Form form) {
     p[0] = {"M", RAD_P_INT, M}; p[1] = {"blocks", RAD_P_INT, f.nb()}; p[2] = {"topk", RAD_P_INT, f.topk};
     p[3] = {"ratio", RAD_P_INT, f.ratio}; p[4] = {"seqs", RAD_P_INT, f.S}; p[5] = {"signed", RAD_P_INT, 1};
     RadArgs a{}; a.t = t; a.n_t = 8; a.p = p; a.n_p = f.sgn ? 6 : 5;
-    const int64_t need = r4d_rad_qsa_select_scratch(&a);
+    const int64_t need = gen_rad_qsa_select_scratch(&a);
     std::vector<uint32_t> scratch((size_t)(need / 4 + 1), 0xA5A5A5A5u);
     if (form == kAuto) { a.scratch = scratch.data(); a.scratch_bytes = need; }
-    r4d_qsa_select_pin_form(form == kSingle ? 1 : form == kWide ? 2 : 0);
+    gen_qsa_select_pin_form(form == kSingle ? 1 : form == kWide ? 2 : 0);
     const int g0 = emu_grids;
-    const int rc = r4d_rad_qsa_select(&a, nullptr);
-    r4d_qsa_select_pin_form(0);
+    const int rc = gen_rad_qsa_select(&a, nullptr);
+    gen_qsa_select_pin_form(0);
     const int grids = emu_grids - g0;
     const bool split = form == kAuto && split_applies(f);
     const char* expect = split ? "qsa_merge_kernel"
@@ -269,8 +266,8 @@ int run(Fix& f, Form form) {
     if (rc != RAD_OK) { std::printf("FAIL %-48s %-6s launch returned %d\n", f.name.c_str(), fn, rc); return 1; }
     /* The launch site names the template in parentheses, `(kernel<Signed, form>)`: the name is
      * what stands between the parenthesis and the arguments. */
-    const char* const kname = emu_last_kernel + (emu_last_kernel[0] == '(' ? 1 : 0);
-    const std::string ran(kname, std::strcspn(kname, "<"));
+    std::string ran(emu_last_kernel, std::strcspn(emu_last_kernel, "<"));
+    if (const size_t at = ran.find_last_of(" (?"); at != std::string::npos) ran.erase(0, at + 1);
     if (ran != expect || grids != (split ? 2 : 1)) {
         std::printf("FAIL %-48s %-6s ran %s in %d grid(s), expected %s in %d\n", f.name.c_str(), fn,
                     emu_last_kernel, grids, expect, split ? 2 : 1);

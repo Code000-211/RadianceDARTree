@@ -17,6 +17,7 @@
 #include "rad_plugin.h"
 #include "halo_plugin.h"
 #include "halo_mxfp4.h"
+#include "emu_test_util.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -95,15 +96,7 @@ static size_t first_diff(const std::vector<uint16_t>& a, const std::vector<uint1
 
 static RadTensor ten(void* p, uint32_t dt, std::vector<int64_t> shape,
                      std::vector<int64_t> stride) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = dt;
-    t.rank = (uint32_t)shape.size();
-    for (size_t i = 0; i < shape.size(); ++i) {
-        t.shape[i] = shape[i];
-        t.stride[i] = stride[i];
-    }
-    return t;
+    return emu_test::view(p, dt, std::move(shape), std::move(stride));
 }
 
 /* GLM's 288 experts: the given runs at experts spread over both classes, every other one empty. */

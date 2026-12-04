@@ -1253,50 +1253,50 @@ TEST(mc_a_reply_with_no_call_is_just_content) {
  * per step, so {{ range(4000000000) }} would exhaust memory on every render. The budgets
  * refuse; the refusals cross this seam as the error values the block above promises, and
  * templates far past any real nesting still render. */
+static std::string render_inline(const std::string& tmpl, bool add_gen = false) {
+    ChatTemplate t;
+    CHECK_OK(t.load(tmpl, "", ""));
+    const json msgs = json::array({ { { "role", "user" }, { "content", "hi" } } });
+    ChatPrompt p;
+    ChatOptions opt;
+    opt.add_generation_prompt = add_gen;
+    CHECK_OK(t.apply(msgs, json(), opt, &p));
+    return p.prompt;
+}
+
 TEST(template_budgets_refuse_as_values_never_as_crashes) {
-    json msgs = json::array();
-    msgs.push_back({{"role", "user"}, {"content", "x"}});
+    const json msgs = json::array({ { { "role", "user" }, { "content", "x" } } });
     ChatOptions opt;
     opt.add_generation_prompt = true;
     ChatPrompt p;
+    auto refused = [&](const std::string& src) {
+        ChatTemplate t;
+        CHECK(t.load(src, "", "") < 0 || t.apply(msgs, json(), opt, &p) < 0);
+    };
 
-    ChatTemplate parens;
-    const std::string deep = "{{ " + std::string(5000, '(') + "1" + std::string(5000, ')') + " }}";
-    CHECK(parens.load(deep, "", "") < 0 || parens.apply(msgs, json(), opt, &p) < 0);
+    refused("{{ " + std::string(5000, '(') + "1" + std::string(5000, ')') + " }}");
 
-    ChatTemplate ifs;
     std::string nested;
     for (int i = 0; i < 5000; ++i) nested += "{% if 1 %}";
     nested += "ok";
     for (int i = 0; i < 5000; ++i) nested += "{% endif %}";
-    CHECK(ifs.load(nested, "", "") < 0 || ifs.apply(msgs, json(), opt, &p) < 0);
+    refused(nested);
 
     /* An elif chain descends once per elif without opening a block of its own. */
-    ChatTemplate elifs;
     std::string chain = "{% if 0 %}a";
     for (int i = 0; i < 50000; ++i) chain += "{% elif 0 %}a";
     chain += "{% endif %}";
-    CHECK(elifs.load(chain, "", "") < 0 || elifs.apply(msgs, json(), opt, &p) < 0);
+    refused(chain);
 
-    /* The engine constant-folds at load, so the huge range is refused at load already; the
-     * seam's promise is that SOME step refuses with an error value -- same shape as above. */
-    ChatTemplate big;
-    CHECK(big.load("{{ range(4000000000)|length }}", "", "") < 0 ||
-          big.apply(msgs, json(), opt, &p) < 0);
-
-    /* Repetition is range()'s sibling: "x" * 4e9 materialises a byte per step. The cap
-     * refuses at load or at render; the seam answers with an error value either way. */
-    ChatTemplate rep;
-    CHECK(rep.load("{{ 'x' * 4000000000 }}", "", "") < 0 ||
-          rep.apply(msgs, json(), opt, &p) < 0);
+    /* Constant-folded huge range and string repetition both refuse with an error value. */
+    refused("{{ range(4000000000)|length }}");
+    refused("{{ 'x' * 4000000000 }}");
 
     /* The shape no real template reaches is refused; what real ones do still renders. */
-    ChatTemplate sane;
-    CHECK_OK(sane.load("A{{ (((1))) }}{% if 1 %}{% if 1 %}B{% endif %}{% endif %}{{ range(10)|length }}"
-                       "{% if 0 %}x{% elif 0 %}y{% elif 1 %}C{% else %}z{% endif %}",
-                       "", ""));
-    CHECK_OK(sane.apply(msgs, json(), opt, &p));
-    CHECK(p.prompt.find("A1B10C") != std::string::npos);
+    const std::string ok = render_inline(
+        "A{{ (((1))) }}{% if 1 %}{% if 1 %}B{% endif %}{% endif %}{{ range(10)|length }}"
+        "{% if 0 %}x{% elif 0 %}y{% elif 1 %}C{% else %}z{% endif %}", true);
+    CHECK(ok.find("A1B10C") != std::string::npos);
 }
 
 TEST(an_empty_template_is_the_chatml_fallback_and_says_which_one_it_is) {
@@ -1375,68 +1375,37 @@ TEST(a_replayed_reasoning_field_reaches_the_template_as_reasoning_content) {
         CHECK(t.apply(msgs, json(), ChatOptions(), &p) >= 0);
         return p;
     };
-    const ChatPrompt canonical = ask(json{
-        { "role", "assistant" }, { "content", "a" }, { "reasoning_content", "thought" } });
-    CHECK_EQ(canonical.prompt, std::string("user<>q;assistant<thought>a;user<>next;"));
-
-    /* The alias renders exactly as the canonical spelling does. */
-    const ChatPrompt aliased = ask(json{
-        { "role", "assistant" }, { "content", "a" }, { "reasoning", "thought" } });
-    CHECK_EQ(aliased.prompt, canonical.prompt);
-
-    /* Both spellings present: the canonical one the template reads wins. */
-    const ChatPrompt both = ask(json{
-        { "role", "assistant" }, { "content", "a" },
-        { "reasoning_content", "thought" }, { "reasoning", "other" } });
-    CHECK_EQ(both.prompt, canonical.prompt);
-
-    /* A non-string `reasoning` (a flag or an effort object in other APIs) is not reasoning
-     * text: it renders as none rather than refusing the request. */
-    const ChatPrompt flag = ask(json{
-        { "role", "assistant" }, { "content", "a" }, { "reasoning", true } });
-    CHECK_EQ(flag.prompt, std::string("user<>q;assistant<>a;user<>next;"));
-    const ChatPrompt effort = ask(json{
-        { "role", "assistant" }, { "content", "a" },
-        { "reasoning", { { "effort", "low" } } } });
-    CHECK_EQ(effort.prompt, flag.prompt);
-
-    /* Null or empty canonical fields are the serializers beside a router at work, not a
-     * refusal: the alias fills them, and a lone null renders as no reasoning. */
-    const ChatPrompt null_alias = ask(json{
-        { "role", "assistant" }, { "content", "a" },
-        { "reasoning_content", nullptr }, { "reasoning", "thought" } });
-    CHECK_EQ(null_alias.prompt, canonical.prompt);
-    const ChatPrompt null_only = ask(json{
-        { "role", "assistant" }, { "content", "a" }, { "reasoning_content", nullptr } });
-    CHECK_EQ(null_only.prompt, flag.prompt);
-    const ChatPrompt empty_alias = ask(json{
-        { "role", "assistant" }, { "content", "a" },
-        { "reasoning_content", "" }, { "reasoning", "thought" } });
-    CHECK_EQ(empty_alias.prompt, canonical.prompt);
-
-    /* The other carriers: a `thinking` field, OpenRouter's details (their text, never the
-     * text and its summary both), and a thinking content part. */
-    const ChatPrompt thinking = ask(json{
-        { "role", "assistant" }, { "content", "a" }, { "thinking", "thought" } });
-    CHECK_EQ(thinking.prompt, canonical.prompt);
-    const ChatPrompt details = ask(json{
-        { "role", "assistant" }, { "content", "a" },
-        { "reasoning_details", json::array({
-              { { "type", "reasoning.summary" }, { "summary", "short" } },
-              { { "type", "reasoning.text" }, { "text", "thought" } },
-              { { "type", "reasoning.encrypted" }, { "data", "opaque" } } }) } });
-    CHECK_EQ(details.prompt, canonical.prompt);
-    const ChatPrompt summary_only = ask(json{
-        { "role", "assistant" }, { "content", "a" },
-        { "reasoning_details", json::array({
-              { { "type", "reasoning.summary" }, { "summary", "thought" } } }) } });
-    CHECK_EQ(summary_only.prompt, canonical.prompt);
-    const ChatPrompt part = ask(json{
-        { "role", "assistant" },
-        { "content", json::array({
-              { { "type", "thinking" }, { "thinking", "thought" } },
-              { { "type", "output_text" }, { "text", "a" } } }) } });
-    CHECK_EQ(part.prompt, canonical.prompt);
+    const std::string want_thought = "user<>q;assistant<thought>a;user<>next;";
+    const std::string want_plain   = "user<>q;assistant<>a;user<>next;";
+    /* Canonical, aliases, precedence, non-string/null/empty fallbacks, thinking/details/part. */
+    const std::pair<json, const std::string&> cases[] = {
+        { { { "role", "assistant" }, { "content", "a" }, { "reasoning_content", "thought" } }, want_thought },
+        { { { "role", "assistant" }, { "content", "a" }, { "reasoning", "thought" } }, want_thought },
+        { { { "role", "assistant" }, { "content", "a" }, { "reasoning_content", "thought" },
+            { "reasoning", "other" } }, want_thought },
+        { { { "role", "assistant" }, { "content", "a" }, { "reasoning", true } }, want_plain },
+        { { { "role", "assistant" }, { "content", "a" },
+            { "reasoning", { { "effort", "low" } } } }, want_plain },
+        { { { "role", "assistant" }, { "content", "a" },
+            { "reasoning_content", nullptr }, { "reasoning", "thought" } }, want_thought },
+        { { { "role", "assistant" }, { "content", "a" }, { "reasoning_content", nullptr } }, want_plain },
+        { { { "role", "assistant" }, { "content", "a" },
+            { "reasoning_content", "" }, { "reasoning", "thought" } }, want_thought },
+        { { { "role", "assistant" }, { "content", "a" }, { "thinking", "thought" } }, want_thought },
+        { { { "role", "assistant" }, { "content", "a" },
+            { "reasoning_details", json::array({
+                  { { "type", "reasoning.summary" }, { "summary", "short" } },
+                  { { "type", "reasoning.text" }, { "text", "thought" } },
+                  { { "type", "reasoning.encrypted" }, { "data", "opaque" } } }) } }, want_thought },
+        { { { "role", "assistant" }, { "content", "a" },
+            { "reasoning_details", json::array({
+                  { { "type", "reasoning.summary" }, { "summary", "thought" } } }) } }, want_thought },
+        { { { "role", "assistant" },
+            { "content", json::array({
+                  { { "type", "thinking" }, { "thinking", "thought" } },
+                  { { "type", "output_text" }, { "text", "a" } } }) } }, want_thought },
+    };
+    for (const auto& [assistant, want] : cases) CHECK_EQ(ask(assistant).prompt, want);
 
     /* Two replayed turns keep their own reasoning, in order. */
     ChatPrompt two;
@@ -1564,17 +1533,7 @@ TEST(a_dotted_integer_is_an_index_as_in_jinja2) {
  * where one is given. GLM-5.3-Flash's template checks its tool-call ids with it; while the filter
  * threw, the capability probe reported the model as having no tool support. */
 TEST(unique_keeps_first_occurrences_as_jinja2_does) {
-    auto render = [](const char* expr) {
-        ChatTemplate t;
-        CHECK_OK(t.load(std::string("{{ ") + expr + " }}", "", ""));
-        json msgs = json::array();
-        msgs.push_back({{"role", "user"}, {"content", "hi"}});
-        ChatPrompt p;
-        ChatOptions opt;
-        opt.add_generation_prompt = false;
-        CHECK_OK(t.apply(msgs, json(), opt, &p));
-        return p.prompt;
-    };
+    auto render = [](const char* expr) { return render_inline(std::string("{{ ") + expr + " }}"); };
     CHECK_EQ(render("['a','b','a','c','b'] | unique | list"), std::string("['a', 'b', 'c']"));
     CHECK_EQ(render("['a','A','b'] | unique | list"), std::string("['a', 'b']"));
     CHECK_EQ(render("['a','A','b'] | unique(case_sensitive=true) | list"),
@@ -1687,8 +1646,8 @@ TEST(a_template_that_does_not_parse_is_a_value_and_not_a_throw) {
  * does not throw out of load(). */
 TEST(a_template_that_cannot_render_is_refused_at_load_and_not_thrown) {
     ChatTemplate t;
-    CHECK(t.load("{%- for m in messages -%}{{- dict(m, x=1).content -}}{%- endfor -%}", "", "") ==
-          RAD_E_FORMAT);
+    CHECK(t.load("{%- for m in messages -%}{{- no_such_function(m, x=1).content -}}{%- endfor -%}",
+                 "", "") == RAD_E_FORMAT);
     CHECK(!t.ready());
 }
 
@@ -1733,22 +1692,33 @@ TEST(a_schema_nested_past_the_limit_is_refused_before_it_is_rendered) {
     CHECK_EQ(t.apply(msgs, tools, ChatOptions{}, &q), RAD_E_INVAL);
 }
 
+/* DeepSeek-V4.1's chat template builds each message as dict(message, key=value); without the
+ * builtin the template compiled but could not render, so every chat request was refused. */
+TEST(dict_builds_a_mapping_as_python_does) {
+    auto render = [](const char* body) {
+        return render_inline(std::string("{% set obj = {'a': 3, 'b': 1} %}") + body);
+    };
+    CHECK_EQ(render("{{ dict(obj)|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":3,"b":1})"));
+    CHECK_EQ(render("{{ dict(a=3, b=1, c=2)|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":3,"b":1,"c":2})"));
+    CHECK_EQ(render("{{ dict(obj|items|list, c=2)|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":3,"b":1,"c":2})"));
+    CHECK_EQ(render("{{ dict(obj, b=5, c=2)|tojson(separators=(',',':')) }}"),
+             std::string(R"({"a":3,"b":5,"c":2})"));
+    CHECK_EQ(render("{%- for m in messages -%}{{- dict(m, content='x').content -}}{%- endfor -%}"),
+             std::string("x"));
+    CHECK_EQ(render("{{ obj.b }}"), std::string("1"));   /* the copy left the original alone */
+}
+
 /* Inkling 2 Mini's template writes its tool list with `tools | tojson(sort_keys=true, ...)`, which
  * the vendored engine threw "tojson sort_keys=true not implemented" on: the probe swallowed the
  * throw, reported the model without tool support, and tools were off for it. */
 TEST(tojson_sorts_object_keys_when_sort_keys_is_true) {
     auto render = [](const char* filter) {
-        ChatTemplate t;
-        CHECK_OK(t.load(
+        return render_inline(
             std::string("{% set data = {'name':'f','args':{'z':1,'a':[{'y':2,'b':3}]}} %}"
-                        "{{ data|tojson(") + filter + ") }}", "", ""));
-        json msgs = json::array();
-        msgs.push_back({{"role", "user"}, {"content", "hi"}});
-        ChatPrompt p;
-        ChatOptions opt;
-        opt.add_generation_prompt = false;
-        CHECK_OK(t.apply(msgs, json(), opt, &p));
-        return p.prompt;
+                        "{{ data|tojson(") + filter + ") }}");
     };
     CHECK_EQ(render("sort_keys=true, separators=(',',':')"),
              std::string(R"({"args":{"a":[{"b":3,"y":2}],"z":1},"name":"f"})"));

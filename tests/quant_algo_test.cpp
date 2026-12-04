@@ -226,6 +226,35 @@ TEST(a_hessian_is_brought_into_the_domain_its_grid_quantises_in) {
     CHECK(std::fabs(ec - ed) <= 1e-3 * ec);
 }
 
+TEST(a_weight_the_calib_dir_lacks_is_counted_for_the_tool) {
+    /* A calib dir without this weight's stem: the fit still rounds to nearest, as it always has
+     * and with the same bytes, but the plugin remembers the miss per weight so rad-convert can
+     * total them at the end of the run (rad_quant.h, RadQuantCalibMissesFn). The per-stem stderr
+     * line alone hides in a multi-hour log; this is what puts the tale in the container. */
+    NEED_LIBQUANT();
+    void* lib = dlopen((home() + "/quantizers/libquant.so").c_str(), RTLD_NOLOAD | RTLD_NOW);
+    REQUIRE(lib != nullptr);
+    const auto fn = (RadQuantCalibMissesFn)dlsym(lib, "rad_quant_calib_misses");
+    REQUIRE(fn != nullptr);
+
+    int got = 0;
+    const int before = fn(nullptr, 0, &got);
+    REQUIRE(before >= 0);
+
+    Opts o;
+    o.s("codes", "i4").i("group", 128).s("scale", "f16").s("calib", calib_dir().c_str());
+    const Quantised q = quantise(quantizer("gptq"), o, "blk.9.attn_q.weight", kR, kC, weight());
+    REQUIRE_EQ(q.status, RAD_OK);
+
+    CHECK_EQ(fn(nullptr, 0, &got), before + 1);
+    const char* nm[64] = {};
+    fn(nm, 64, &got);
+    bool listed = false;
+    for (int i = 0; i < got; ++i)
+        if (std::strcmp(nm[i], "blk.9.attn_q.weight") == 0) listed = true;
+    CHECK(listed);
+}
+
 TEST(an_expert_reads_its_own_hessian_before_its_layers) {
     /* A layer's pooled Gram and one expert's own (the pooled one with its channels reversed). An
      * expert with its own file quantises exactly as against that Gram alone, whatever rank wrote

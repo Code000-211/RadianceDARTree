@@ -136,10 +136,6 @@ private:
     static constexpr int64_t text_rows = TextConditioning::prompt_rows;
     static_assert(width == heads * rad_wan_dit::head_width);
 
-    struct Linear {
-        rad_weight w = 0, b = 0;
-        rad_op op = 0;
-    };
     struct QkNorm {
         rad_weight weight = 0;
         rad_op norm = 0, gain = 0;
@@ -244,30 +240,8 @@ private:
                               std::initializer_list<const char*> sources, RadWeightGroup group,
                               const char* type, int64_t n_in, int64_t n_out, int64_t rows,
                               rad_buf input, rad_buf output, Linear& linear, const char* act = "none") {
-        using namespace rad::arch;
-        const char* weight_name = names.ckpt("%s.weight", name);
-        const char* bias_name = names.ckpt("%s.bias", name);
-        const int mode = sources.size() > 1 ? RAD_MAP_CONCAT : RAD_MAP_COPY;
-        RadNameMap weight = map_base(weight_name, mode), bias = map_base(bias_name, mode);
-        for (const char* source : sources) {
-            weight.src[weight.n_src++] = names.ckpt("%s.weight", source);
-            bias.src[bias.n_src++] = names.ckpt("%s.bias", source);
-        }
-        RAD_ARCH_TRY(rad_decl_name_map(b, &weight));
-        RAD_ARCH_TRY(rad_decl_name_map(b, &bias));
-        const uint32_t dtype = rad_dtype_parse(type);
-        linear.w = decl_w(b, weight_name, dtype, {n_out, n_in}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, group);
-        linear.b = decl_w(b, bias_name, dtype, {n_out}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, group);
-        if (!linear.w || !linear.b) return RAD_E_INVAL;
-        linear.op = rw(b, RAD_OP(b, "gemm_nt_bias",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", n_out),
-                                            RAD_INT("K", n_in), RAD_STR("dtype", type), RAD_STR("act", act)),
-                                 RAD_WEIGHTS(linear.w, linear.b)), {input}, {output});
-        return linear.op ? RAD_OK : RAD_E_NOKERNEL;
-    }
-
-    static void issue_linear(RadCtx* c, const Linear& linear, int64_t rows, RadOperand x, RadOperand y) {
-        RAD_ISSUE_N(c, linear.op, rows, x, RAD_W(linear.w), RAD_W(linear.b), RAD_NONE, y);
+        return wan::declare_linear(b, names, name, sources, group, RAD_ACCESS_PER_TOKEN, type,
+                                   n_in, n_out, 1, rows, input, output, linear, act);
     }
 
     int declare_qk_norm(RadBuilder* b, const char* name, const char* source, RadWeightGroup group,

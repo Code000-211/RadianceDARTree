@@ -2315,7 +2315,8 @@ bool Scheduler::preempt_wait_overdue(const SchedReq& s) const {
 }
 
 /* ------------------------------------------------------------------ the step */
-const RadBatch* Scheduler::step() {
+const RadBatch* Scheduler::step(int* status) {
+    if (status) *status = RAD_OK;
     std::lock_guard<std::mutex> lk(mu_);
     /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle). */
     draft_cycle();
@@ -3020,33 +3021,6 @@ const RadBatch* Scheduler::step() {
             if (e.is_prefill && !e.produces_token) mixed_target_prefill_continues_ = true;
     }
 
-    /* Step-shape counters. `steps_mixed` / `steps` shows how often a step carries both kinds of
-     * row. `decode_rows_unspeculated` counts every decode row that took no draft, whatever the
-     * reason (depth 0, an ineligible request, nothing to propose). */
-    switch (plan_.phase) {
-        case RAD_PHASE_PREFILL: ++m_.steps_prefill; break;
-        case RAD_PHASE_MIXED:   ++m_.steps_mixed;   break;
-        default:                ++m_.steps_decode;  break;
-    }
-    if (cfg_.prefill_interleave != 0) {
-        /* Armed only while a prompt continues past this step: after a last chunk nothing is left
-         * to interleave, and holding would only keep the next request out. Nor after a chunk cut
-         * at a chat prompt's history end (plan_chunk): what is left is the generation prompt and
-         * under a quantum of history, a last chunk in all but name, which runs in the next step. */
-        bool continues = false;
-        for (const StepEntry& e : plan_.e) {
-            if (!e.is_prefill || e.produces_token) continue;
-            if (e.req && e.req->history_end > 0 && e.req->output.empty() &&
-                (int64_t)e.ctx_len + e.n_tokens == e.req->history_end / geo_.quantum * geo_.quantum)
-                continue;
-            continues = true;
-        }
-        if (any_pf) interleave_left_ = any_decoding && continues ? interleave_steps() : 0;
-        else if (interleave_left_ > 0) --interleave_left_;
-        if (held_prefill_ > 0) ++m_.steps_held;
-    }
-    for (const StepEntry& e : plan_.e)
-        if (!e.is_prefill && e.n_spec == 0) ++m_.decode_rows_unspeculated;
     plan_.n_seq_decode = n_dec;
     plan_.n_tok_decode = 0;
     for (int64_t i = 0; i < n_dec; ++i) plan_.n_tok_decode += plan_.e[(size_t)i].n_tokens;
@@ -3080,18 +3054,30 @@ const RadBatch* Scheduler::step() {
     }
 
     step_start_ = std::chrono::steady_clock::now();
-    const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_);
+    BatchBuilder::BuildFault fault;
+    const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_, &fault);
     if (!b) {
         /* Staging failed. Nothing was computed, so nothing is committed and n_computed did not
-         * advance: the next step re-schedules the same chunks on the KV already allocated. The
-         * step is not left open, or the engine would deadlock waiting for its commit.
+         * advance. If the failure belongs to one request (fault.seq != 0), close only that
+         * request with an error so its blocks are released and the remaining requests keep
+         * stepping on the next pass. Otherwise, propagate the step-wide or device error status
+         * to the caller so the step loop does not mistake a failed build for idle.
          *
          * A restore cannot be re-scheduled: the entry consumed its checkpoint slot, and the next
          * step would run on as if the recurrent state were in place. Such a request gives its
          * hit back and returns to the queue for a fresh lookup. */
+        bool closed_offender = false;
         for (StepEntry& e : plan_.e) {
             SchedReq& s = *reqs_[(size_t)e.slot];
             s.entry = -1;
+            if (!lost_restore && fault.status < 0 && fault.seq != 0 &&
+                e.seq == fault.seq && s.req) {
+                close_request(s, ReqState::Failed, "batch_build_failed",
+                              /*defer_free=*/false, /*publish=*/false,
+                              fault.status, fault.why ? fault.why : "step batch build failed");
+                closed_offender = true;
+                continue;
+            }
             if (e.ckpt_restore < 0 || !s.req) continue;
             undo_hit(s);
             drop_card(s);
@@ -3102,8 +3088,39 @@ const RadBatch* Scheduler::step() {
         }
         plan_.reset();
         step_open_ = false;
+        if (!lost_restore && fault.status < 0 && !closed_offender && status)
+            *status = fault.status;
         return nullptr;
     }
+
+    /* Step-shape counters, updated only once the batch exists so failed builds never inflate
+     * them. `steps_mixed` / `steps` shows how often a step carries both kinds of row.
+     * `decode_rows_unspeculated` counts every decode row that took no draft, whatever the reason
+     * (depth 0, an ineligible request, nothing to propose). */
+    switch (plan_.phase) {
+        case RAD_PHASE_PREFILL: ++m_.steps_prefill; break;
+        case RAD_PHASE_MIXED:   ++m_.steps_mixed;   break;
+        default:                ++m_.steps_decode;  break;
+    }
+    if (cfg_.prefill_interleave != 0) {
+        /* Armed only while a prompt continues past this step: after a last chunk nothing is left
+         * to interleave, and holding would only keep the next request out. Nor after a chunk cut
+         * at a chat prompt's history end (plan_chunk): what is left is the generation prompt and
+         * under a quantum of history, a last chunk in all but name, which runs in the next step. */
+        bool continues = false;
+        for (const StepEntry& e : plan_.e) {
+            if (!e.is_prefill || e.produces_token) continue;
+            if (e.req && e.req->history_end > 0 && e.req->output.empty() &&
+                (int64_t)e.ctx_len + e.n_tokens == e.req->history_end / geo_.quantum * geo_.quantum)
+                continue;
+            continues = true;
+        }
+        if (any_pf) interleave_left_ = any_decoding && continues ? interleave_steps() : 0;
+        else if (interleave_left_ > 0) --interleave_left_;
+        if (held_prefill_ > 0) ++m_.steps_held;
+    }
+    for (const StepEntry& e : plan_.e)
+        if (!e.is_prefill && e.n_spec == 0) ++m_.decode_rows_unspeculated;
     ++step_;
     step_open_ = true;
     open_start_ns_.store(step_start_.time_since_epoch().count(), std::memory_order_relaxed);
@@ -3525,14 +3542,7 @@ int Scheduler::commit(StepResult& res) {
             /* Not while a step issued ahead writes past `valid`; that step's commit rolls back to
              * the end it reaches. */
             if (a < e.n_spec && !(next_open_ && s.entry_next >= 0)) {
-#ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
-                if (kv_rollback_test_hook_) kv_rollback_test_hook_(r.id, e.n_spec, a, valid, true);
-#endif
                 int st = kv_->rollback(r.id, valid);
-#ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
-                if (st >= 0 && kv_rollback_test_hook_)
-                    kv_rollback_test_hook_(r.id, e.n_spec, a, valid, false);
-#endif
                 if (st < 0) RAD_WARN("kv rollback for request %llu: %s",
                                      (unsigned long long)r.id, rad_strerror(st));
             }
@@ -3875,6 +3885,52 @@ uint64_t Scheduler::step_records(uint64_t from, std::vector<diag::StepRecord>* o
  * writes K and V at position i, and predicts i + 2. After a step that committed `n_computed`
  * positions the newest index the head can serve is n_computed - 1; that is draft round 1, and
  * each later round is one position further. */
+/* ------------------------------------------------------------------- shared drafter helpers */
+SchedReq* Scheduler::draft_slot_locked(int32_t slot, uint64_t seq, bool need_running) const {
+    if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) return nullptr;
+    SchedReq* s = reqs_[(size_t)slot].get();
+    if (!s->req) return nullptr;
+    if (seq != 0 && s->req->id != seq) return nullptr;
+    if (need_running && (s->req->state != ReqState::Running || !s->running)) return nullptr;
+    return s;
+}
+
+bool Scheduler::draft_spec_eligible(const Request& r) const {
+    return r.may_speculate && !kv_->has_runtime_window(r.id);
+}
+
+void Scheduler::init_draft_plan(StepPlan& p, int draft_pass, int tok_shift, int n_spec,
+                                size_t reserve) {
+    p.reset();
+    p.phase      = RAD_PHASE_DECODE;
+    p.n_spec     = n_spec;
+    p.draft_pass = draft_pass;
+    p.tok_shift  = tok_shift;
+    p.e.reserve(reserve);
+}
+
+StepEntry Scheduler::make_draft_entry(const Request* rq, uint64_t seq, int32_t slot, int32_t card,
+                                      int32_t n_tokens, int32_t ctx_len) {
+    StepEntry e;
+    e.req            = rq;
+    e.seq            = seq;
+    e.slot           = slot;
+    e.card           = card;
+    e.n_tokens       = n_tokens;
+    e.ctx_len        = ctx_len;
+    e.n_spec         = 0;
+    e.n_accepted     = 1;
+    e.produces_token = false;
+    return e;
+}
+
+template <class Row>
+static void emit_draft_row(Row& dst, uint64_t seq, int32_t slot, int32_t card) {
+    dst.seq  = seq;
+    dst.slot = slot;
+    dst.card = card;
+}
+
 int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
     std::lock_guard<std::mutex> lk(mu_);
     serial_.clear();
@@ -3898,12 +3954,10 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
     if (may_draft && draft_.adaptive()) {
         int want = 0;
         for (const StepEntry& e : plan_.e) {
-            if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
-            SchedReq& s = *reqs_[(size_t)e.slot];
-            if (!s.req || s.req->state != ReqState::Running || !s.running ||
-                !s.req->may_speculate)
-                continue;
-            const int c = draft_cap(s);
+            if (!e.produces_token) continue;
+            SchedReq* sp = draft_slot_locked(e.slot);
+            if (!sp || !sp->req->may_speculate) continue;
+            const int c = draft_cap(*sp);
             if (c > want) want = c;
         }
         if (want > 0 && *rounds > want) *rounds = want;
@@ -3917,9 +3971,9 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
         cu += e.n_tokens;
 
         if ((int)serial_.size() >= max) continue;
-        if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
-        SchedReq& s = *reqs_[(size_t)e.slot];
-        if (!s.req || s.req->state != ReqState::Running || !s.running) continue;
+        SchedReq* sp = draft_slot_locked(e.slot);
+        if (!sp) continue;
+        SchedReq& s = *sp;
         Request& r = *s.req;
 
         /* The verified positions are the entry's last 1 + n_spec. Round 1 continues from the last
@@ -3930,15 +3984,15 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
         /* A runtime-window (R-SWA) sequence is never drafted for: its rollback refuses (the ring
          * rewrites slots KVManager::rollback cannot unwind), so a rejected draft would only warn
          * and waste the draft compute. This is the gate kv.cpp's rollback comment states. */
-        bool can_draft = may_draft && e.produces_token && r.may_speculate && !kv_->has_runtime_window(r.id);
+        bool can_draft = may_draft && e.produces_token && draft_spec_eligible(r);
 
         /* Lookahead KV: round k writes the head's K and V at head + k - 1, past the committed end,
          * so blocks must exist up to the furthest head acceptance could leave. The next verify
          * writes the trunk's K and V there, so it would reserve them anyway. A row refused
          * lookahead (or too near the context end) still owes its history, which writes positions
          * it already has blocks for; skipping it would leave them unwritten in the head's layer. */
-        if (can_draft && ctx_limit_ > 0 && head_max + *rounds > ctx_limit_) can_draft = false;
-        if (can_draft && kv_->ensure_from(r.id, head_max + *rounds, r.n_computed) < 0)
+        if (can_draft && (!draft_ctx_fits(head_max + *rounds) ||
+                          kv_->ensure_from(r.id, head_max + *rounds, r.n_computed) < 0))
             can_draft = false;
 
         /* The history this step owes: first the positions whose next token the host holds (a
@@ -3986,12 +4040,7 @@ int Scheduler::serial_begin(int* rounds, SerialRow* out, int max) {
         m.draft_idx  = can_draft ? n_draft_rows : -1;
         serial_.push_back(m);
 
-        if (can_draft) {
-            out[n_draft_rows].seq  = m.seq;
-            out[n_draft_rows].slot = m.slot;
-            out[n_draft_rows].card = m.card;
-            ++n_draft_rows;
-        }
+        if (can_draft) emit_draft_row(out[n_draft_rows++], m.seq, m.slot, m.card);
     }
     return n_draft_rows;
 }
@@ -4006,16 +4055,10 @@ const RadBatch* Scheduler::serial_batch(int round, int step) {
     /* Round 1 has no pass of its own: the history pass carries it (RadBatch::draft_out_ids). */
     if (round == 1) return nullptr;
 
-    serial_plan_.reset();
-    serial_plan_.phase      = RAD_PHASE_DECODE;
-    /* The deployment's window, though no draft-pass entry verifies: the pass's KV view is chosen
-     * from its row shape against 1 + n_spec (kv_pass_view). */
-    serial_plan_.n_spec     = cfg_.n_spec > 0 ? cfg_.n_spec : 0;
     /* Negative is the history pass; positive is draft round r. The sign is what the plugin reads
      * to decide whether the pass ends in the lm_head (rad_runtime.h). */
-    serial_plan_.draft_pass = round == 0 ? -1 : round;
-    serial_plan_.tok_shift  = 1;           /* the head's own indexing; see StepPlan::tok_shift */
-    serial_plan_.e.reserve(serial_.size());
+    init_draft_plan(serial_plan_, round == 0 ? -1 : round, /*tok_shift=*/1,
+                    cfg_.n_spec > 0 ? cfg_.n_spec : 0, serial_.size());
 
     /* Drafting sequences first, in draft order, then history-only ones. Every round's rows are
      * the drafting sequences in that order, and at depth 1 the history pass is the group's last
@@ -4032,37 +4075,23 @@ const RadBatch* Scheduler::serial_batch(int round, int step) {
          * costing one step's draft. */
         if (!rq) return nullptr;
 
-        StepEntry e;
-        e.req      = rq;
-        e.seq      = m.seq;
-        e.slot     = m.slot;
-        e.card     = m.card;
-        e.n_tokens = round == 0 ? m.hist_n : 1;
         /* A round's position is the card's; the host stages the furthest it can be, which every
          * host-side ceiling reads. History positions are exact. A head with no cache of its own
          * does not step forward, so neither does its ceiling. */
-        e.ctx_len  = (int32_t)(round == 0 ? m.hist_pos
-                                          : m.base_pos + (serial_shared_ ? 0 : round - 1));
-        e.n_spec   = 0;
-        /* One-based and constant: a head pass commits exactly the tokens it was given. The head
-         * has no linear-state op to read it; it is set to a value the kernels accept. */
-        e.n_accepted  = 1;
-        e.conv_cursor = 0;
-        /* No draft array: a history row's tokens past its lead, and every round's token, come
-         * from the card (advance.h); token_at() stages 0 for them, and the positions before the
-         * lead are the prompt, staged exactly. */
-        e.draft   = nullptr;
-        e.n_draft = 0;
+        const int32_t ctx_len = (int32_t)(round == 0 ? m.hist_pos
+                                                     : m.base_pos + (serial_shared_ ? 0 : round - 1));
+        StepEntry e = make_draft_entry(rq, m.seq, m.slot, m.card, round == 0 ? m.hist_n : 1, ctx_len);
+        e.conv_cursor    = 0;
+        e.draft          = nullptr;
+        e.n_draft        = 0;
         e.is_prefill     = false;
         e.produces_token = round > 0;
-        /* The history pass gathers the trunk's hidden states, a whole run of them. Later rounds
-         * read the head's own output, which it left in the same buffer. */
-        e.hidden_row = round == 0 ? m.hist_row : -1;
-        e.draft_out  = round == 0 && m.draft_idx >= 0;
-        e.dev      = m.dev;
-        e.dev_tok  = m.dev_tok;
-        e.dev_out  = m.dev_out;
-        e.dev_aux  = round == 0 ? m.lead : 0;
+        e.hidden_row     = round == 0 ? m.hist_row : -1;
+        e.draft_out      = round == 0 && m.draft_idx >= 0;
+        e.dev            = m.dev;
+        e.dev_tok        = m.dev_tok;
+        e.dev_out        = m.dev_out;
+        e.dev_aux        = round == 0 ? m.lead : 0;
         serial_plan_.e.push_back(e);
         serial_plan_.n_tok += e.n_tokens;
     }
@@ -4095,13 +4124,11 @@ const RadBatch* Scheduler::serial_batch(int round, int step) {
 void Scheduler::serial_end(int rounds_done) {
     std::lock_guard<std::mutex> lk(mu_);
     for (const SerialSeq& m : serial_) {
-        if (m.slot < 0 || (size_t)m.slot >= reqs_.size()) continue;
-        SchedReq& s = *reqs_[(size_t)m.slot];
-        if (!s.req || s.req->id != m.seq) continue;
-        const int64_t filled = m.dev ? s.req->n_computed
-                                     : m.hist_pos + m.hist_n;
+        SchedReq* sp = draft_slot_locked(m.slot, m.seq, /*need_running=*/false);
+        if (!sp) continue;
+        const int64_t filled = m.dev ? sp->req->n_computed : m.hist_pos + m.hist_n;
         const bool counts = m.dev ? (rounds_done >= 1 || m.draft_idx < 0) : true;
-        if (counts && filled > s.draft_filled) s.draft_filled = filled;
+        if (counts && filled > sp->draft_filled) sp->draft_filled = filled;
     }
     /* The snapshot ends here: every pass naming these rows is built, and keeping them would keep
      * deferring the release of a request cancelled or reaped while the rounds ran. */
@@ -4152,11 +4179,9 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
     if (cfg_.draft_max_lanes > 0) {
         for (const StepEntry& e : plan_.e) {
             /* a mid-prompt chunk produces no token and is not counted */
-            if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
-            const SchedReq& g = *reqs_[(size_t)e.slot];
-            if (g.req && g.req->id == e.seq && g.req->state == ReqState::Running && g.running &&
-                g.req->may_speculate)
-                ++gate_load;
+            if (!e.produces_token) continue;
+            const SchedReq* gp = draft_slot_locked(e.slot, e.seq);
+            if (gp && gp->req->may_speculate) ++gate_load;
         }
         const bool gated = gate_load > cfg_.draft_max_lanes;
         if (gated && may_draft) {
@@ -4198,10 +4223,8 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
          * row i must be the trunk's row i, so leaving out a sequence the commit just finished
          * would shift every later one onto its neighbour's hidden states. It stays as a
          * placeholder (BlockSeq::mirror). */
-        SchedReq* sp = (e.slot >= 0 && (size_t)e.slot < reqs_.size()) ? reqs_[(size_t)e.slot].get()
-                                                                        : nullptr;
-        if (!sp || !sp->req || sp->req->id != e.seq || sp->req->state != ReqState::Running ||
-            !sp->running) {
+        SchedReq* sp = draft_slot_locked(e.slot, e.seq);
+        if (!sp) {
             d.mirror = true;
             block_.push_back(d);
             continue;
@@ -4215,37 +4238,20 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
         d.base_pos = next_hi;
         d.dev      = on_card;
 
-        /* May it propose? It needs an anchor token (the one the sampler just chose, so the entry
-         * produced one) and a draft cache covering what the block's attention reads. The high end
-         * is this step's context pass, about to cover everything up to the trunk's end. The low
-         * end is draft_lo, non-zero only after a prefix-cache hit that left a hole. On the card
-         * the anchor is the card's, and a request that may not speculate is left out here rather
-         * than at set_draft, since the step issued ahead verifies what this pass proposes. */
-        const bool can_spec = r.may_speculate && !kv_->has_runtime_window(r.id);
+        const bool can_spec = draft_spec_eligible(r);
         const bool have_tok = on_card ? e.produces_token && can_spec
                                       : e.produces_token && can_spec && !r.output.empty() && r.n_computed >= 1;
-        /* Where this sequence's draft cache starts once the context pass has run: its own floor,
-         * or for a sequence that never had one, this step's first row (0 for an ordinary prefill,
-         * the hit length after a prefix-cache hit). The binding query row is the lowest, at
-         * n_computed, and it reads back to n_computed - window + 1. */
         const int64_t lo = draft_floor(s, (int64_t)d.ctx_len);
-        /* A drafter with no staged window of its own but a window group (draft_local_window_)
-         * reads only that far back through it; the rest of its cache is whole. */
         const int64_t reach_win = window > 0 ? (int64_t)window : draft_local_window_;
         const bool reach = lo <= 0 ? true
                                    : (reach_win > 0 && next_lo - reach_win + 1 >= lo);
 
-        /* RADIANCE_DEBUG_DRAFT counts which gate declined. A drafter that silently stops
-         * proposing looks like collapsed acceptance downstream (accept% is conditional on
-         * drafting), and no other counter tells the gates apart. */
         /* --draft-min-accept: a sequence the drafter has stopped for proposes only when its probe
          * is due. The context pass above still covers it, so no hole opens. */
         const bool probe_due = s.spec_off && (int64_t)r.output.size() >= s.probe_at;
         const bool acc_off = cfg_.draft_min_accept > 0 && s.spec_off && !probe_due;
         const bool ok_room = n_draft_rows < max;
-        /* The query block writes positions n_computed .. n_computed + block - 1, and none of them
-         * may be at or past the end of the context. */
-        const bool ok_ctx  = ctx_limit_ <= 0 || next_hi + block <= ctx_limit_;
+        const bool ok_ctx  = draft_ctx_fits(next_hi + block);
         const bool ok_kv   = ok_room && ok_ctx && !acc_off &&
                              kv_->ensure_from(r.id, next_hi + block, r.n_computed) >= 0;
         static const bool dbg = [] { const char* v = std::getenv("RADIANCE_DEBUG_DRAFT");
@@ -4272,10 +4278,7 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
         if (may_draft && have_tok && reach && ok_kv) {
             if (probe_due) { s.probing = true; s.probe_at = (int64_t)r.output.size() + s.probe_gap; }
             d.can_draft = true;
-            out[n_draft_rows].seq  = d.seq;
-            out[n_draft_rows].slot = d.slot;
-            out[n_draft_rows].card = d.card;
-            ++n_draft_rows;
+            emit_draft_row(out[n_draft_rows++], d.seq, d.slot, d.card);
         }
         block_.push_back(d);
     }
@@ -4285,11 +4288,8 @@ int Scheduler::block_begin(int block, int depth, int window, int32_t mask, Block
 int Scheduler::decoded_seqs() const {
     std::lock_guard<std::mutex> lk(mu_);
     int n = 0;
-    for (const StepEntry& e : plan_.e) {
-        if (!e.produces_token || e.slot < 0 || (size_t)e.slot >= reqs_.size()) continue;
-        const SchedReq& s = *reqs_[(size_t)e.slot];
-        if (s.req && s.req->state == ReqState::Running && s.running) ++n;
-    }
+    for (const StepEntry& e : plan_.e)
+        if (e.produces_token && draft_slot_locked(e.slot)) ++n;
     return n;
 }
 
@@ -4320,10 +4320,7 @@ const RadBatch* Scheduler::block_context(int step) {
     std::lock_guard<std::mutex> lk(mu_);
     if (block_.empty()) return nullptr;
 
-    block_plan_.reset();
-    block_plan_.phase      = RAD_PHASE_DECODE;
-    block_plan_.draft_pass = -1;           /* the sign is what the plugin reads (rad_runtime.h) */
-    block_plan_.e.reserve(block_.size());
+    init_draft_plan(block_plan_, /*draft_pass=*/-1, /*tok_shift=*/0, /*n_spec=*/0, block_.size());
 
     for (const BlockSeq& d : block_) {
         const Request* rq = block_req(d);
@@ -4332,18 +4329,7 @@ const RadBatch* Scheduler::block_context(int step) {
          * before block_begin (the server reaps a finished request as soon as its sink is done)
          * and needs none: this pass reads no token ids and the builder stages it as padding. */
         if (!rq && !d.mirror) return nullptr;
-        StepEntry e;
-        e.req        = rq;
-        e.seq        = d.seq;
-        e.slot       = d.slot;
-        e.card       = d.card;
-        e.n_tokens   = d.n_tokens;
-        e.ctx_len    = d.ctx_len;
-        e.n_spec     = 0;
-        e.n_accepted = 1;               /* one-based; nothing in this pass reads it */
-        /* The context pass reads tapped hidden states, not token ids: nothing to shift and no
-         * draft. */
-        e.produces_token = false;
+        StepEntry e = make_draft_entry(rq, d.seq, d.slot, d.card, d.n_tokens, d.ctx_len);
         /* A tree verify's rows are restaged on the card from its accepted path (ADV_CTXTREE):
          * only that path is context, each node at its committed position. Not a placeholder,
          * whose blocks may already be free. */
@@ -4360,47 +4346,23 @@ const RadBatch* Scheduler::block_context(int step) {
     return builder_.build(block_plan_, *kv_, step);
 }
 
-/* One entry per drafting sequence, `block` tokens: the anchor at the sequence's next position,
- * then `block - 1` masks. `out_ids` names the last `depth` rows.
- *
- * At block = depth + 1 those are the mask rows: the anchor predicts nothing and each mask row
- * predicts the token at its own position (vLLM's _prepare_dflash_inputs_kernel: is_sample =
- * query_off >= 1, sample_pos = query_pos). At block = depth it is every row, anchor included,
- * each predicting the token after it: the ordinary next-token relation that a drafter whose
- * reference reads `hidden[:, -block_size:, :]` was trained in. rad_builder.h explains why the
- * plugin states which. */
 const RadBatch* Scheduler::block_query(int step) {
     std::lock_guard<std::mutex> lk(mu_);
     if (block_.empty() || block_len_ < 2 || block_depth_ <= 0) return nullptr;
     const int32_t block = block_len_, steps = block - 1, depth = block_depth_;
 
-    block_plan_.reset();
-    block_plan_.phase      = RAD_PHASE_DECODE;
-    block_plan_.draft_pass = 1;
-    block_plan_.tok_shift  = 0;            /* the anchor sits at its own row; see StepPlan */
-    block_plan_.e.reserve(block_.size());
+    init_draft_plan(block_plan_, /*draft_pass=*/1, /*tok_shift=*/0, /*n_spec=*/0, block_.size());
 
     int32_t row = 0;
     for (const BlockSeq& d : block_) {
         if (!d.can_draft) continue;
         const Request* rq = block_req(d);
         if (!rq) return nullptr;   /* see block_context */
-        StepEntry e;
-        e.req        = rq;
-        e.seq        = d.seq;
-        e.slot       = d.slot;
-        e.card       = d.card;
-        e.n_tokens   = block;
-        e.ctx_len    = (int32_t)d.base_pos;
-        e.n_spec     = 0;
-        e.n_accepted = 1;
+        StepEntry e = make_draft_entry(rq, d.seq, d.slot, d.card, block, (int32_t)d.base_pos);
         /* token_at() walks prompt ++ output ++ draft: index base_pos is the token the sampler just
          * chose (the anchor) and everything past it falls into the mask array. */
         e.draft      = block_mask_.data();
         e.n_draft    = steps;
-        e.produces_token = false;
-        /* The last `depth` rows of the block: at block = depth + 1 this skips the anchor; at
-         * block = depth it starts on it. */
         e.hidden_row = row + block - depth;
         e.hidden_n   = depth;
         /* On the card the anchor, its position and every mask come from the card (ADV_BLOCK),
@@ -4425,12 +4387,11 @@ void Scheduler::block_end() {
     std::lock_guard<std::mutex> lk(mu_);
     for (const BlockSeq& d : block_) {
         if (d.mirror) continue;                /* finished; it has no draft cache to track */
-        if (d.slot < 0 || (size_t)d.slot >= reqs_.size() || !reqs_[(size_t)d.slot]) continue;
-        SchedReq& s = *reqs_[(size_t)d.slot];
-        if (!s.req || s.req->id != d.seq) continue;
-        if (s.draft_hi == 0 && s.draft_lo == 0) s.draft_lo = draft_floor(s, d.ctx_len);
+        SchedReq* sp = draft_slot_locked(d.slot, d.seq, /*need_running=*/false);
+        if (!sp) continue;
+        if (sp->draft_hi == 0 && sp->draft_lo == 0) sp->draft_lo = draft_floor(*sp, d.ctx_len);
         const int64_t hi = (int64_t)d.ctx_len + d.n_tokens;
-        if (hi > s.draft_hi) s.draft_hi = hi;
+        if (hi > sp->draft_hi) sp->draft_hi = hi;
     }
     /* The snapshot ends here: both passes are built, and keeping the rows would keep deferring
      * the release of a request cancelled or reaped while the passes ran. */

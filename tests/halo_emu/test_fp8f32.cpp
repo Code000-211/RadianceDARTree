@@ -15,6 +15,7 @@
 #include "rad_plugin.h"
 #include "halo_plugin.h"
 #include "ref_host.h"
+#include "emu_test_util.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -23,17 +24,7 @@
 
 extern const char* emu_last_kernel;
 
-static RadTensor mat(void* p, uint32_t dt, int64_t rows, int64_t cols, int64_t ld) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = dt;
-    t.rank = 2;
-    t.shape[0] = rows;
-    t.shape[1] = cols;
-    t.stride[0] = ld;
-    t.stride[1] = 1;
-    return t;
-}
+using emu_test::mat;
 
 /* The grouped row at GLM's MTP slices (288 experts, top 8) below 384 routed rows -- the small-M
  * form at gate_up, the expert-major form at down -- against a host restatement of the

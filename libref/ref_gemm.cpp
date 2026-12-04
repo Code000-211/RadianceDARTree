@@ -18,9 +18,10 @@
 #include "ref_common.h"
 #include "ref_gemm.h"
 #include "ref_ops.h"
-#include "ref_planes.h"
+#include "rad_host_planes.h"
 
 using namespace ref;
+using namespace rad_host_planes;
 
 namespace {
 

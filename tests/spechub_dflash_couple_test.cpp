@@ -27,6 +27,7 @@
  *   4. A greedy request's row keeps the selector's tokens (status 0).
  */
 #include "rad_test.h"
+#include "spechub_couple_util.h"
 
 #include "rad_sample.h"
 #include "rad_spechub.h"
@@ -42,75 +43,10 @@
 
 namespace {
 
-/* Upper tail of a chi-square with k degrees of freedom (Wilson-Hilferty). */
-double chi2_tail(double x, int k) {
-    if (k <= 0) return 1.0;
-    const double z = (std::cbrt(x / k) - (1 - 2.0 / (9 * k))) / std::sqrt(2.0 / (9 * k));
-    return 0.5 * std::erfc(z / std::sqrt(2.0));
-}
-
-/* P as the verify computes it: the FP64 softmax over live ids at finite values, by token id. */
-std::vector<double> target_law(const std::vector<int32_t>& ids, const std::vector<float>& v,
-                               int vocab) {
-    std::vector<double> P((size_t)vocab, 0.0);
-    float top = -INFINITY;
-    for (size_t j = 0; j < ids.size(); ++j)
-        if (ids[j] >= 0 && v[j] > top) top = v[j];
-    double s = 0;
-    for (size_t j = 0; j < ids.size(); ++j)
-        if (ids[j] >= 0 && v[j] != -INFINITY) {
-            const double w = std::exp((double)v[j] - top);
-            P[(size_t)ids[j]] += w;
-            s += w;
-        }
-    for (double& p : P) p /= s;
-    return P;
-}
-
-/* The sampler's candidate plane over logits `l`: temperature, top-k, then top-p (f32 cumulative in
- * descending order, keeping at least one), dropped entries as (-1, -inf), the plane sorted. */
-void cut_plane(const std::vector<float>& l, float temp, int top_k, float top_p,
-               std::vector<int32_t>* ids, std::vector<float>* v) {
-    const int n = (int)l.size();
-    std::vector<int> ord((size_t)n);
-    std::iota(ord.begin(), ord.end(), 0);
-    std::sort(ord.begin(), ord.end(), [&](int a, int b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
-    const int k = top_k > 0 && top_k < n ? top_k : n;
-    ids->assign((size_t)n, -1);
-    v->assign((size_t)n, -INFINITY);
-    for (int i = 0; i < k; ++i) { (*ids)[(size_t)i] = ord[(size_t)i]; (*v)[(size_t)i] = l[ord[(size_t)i]] / temp; }
-    if (top_p < 1.0f) {
-        const float mx = (*v)[0];
-        float sum = 0;
-        for (int i = 0; i < k; ++i) sum += std::exp((*v)[(size_t)i] - mx);
-        float cum = 0;
-        int cut = k;
-        for (int i = 0; i < k; ++i) {
-            cum += std::exp((*v)[(size_t)i] - mx) / sum;
-            if (cum >= top_p) { cut = i + 1; break; }
-        }
-        for (int i = cut; i < k; ++i) { (*ids)[(size_t)i] = -1; (*v)[(size_t)i] = -INFINITY; }
-    }
-}
-
-/* sample_pick's rule (the bonus row and an uncoupled row): an f32 inverse CDF at the seed's own
- * stream. */
-int32_t f32_pick(const std::vector<int32_t>& ids, const std::vector<float>& v, uint64_t seed,
-                 uint64_t pos) {
-    float mx = -INFINITY, sum = 0;
-    for (size_t i = 0; i < ids.size(); ++i) if (ids[i] >= 0) mx = std::max(mx, v[i]);
-    for (size_t i = 0; i < ids.size(); ++i) if (ids[i] >= 0) sum += std::exp(v[i] - mx);
-    const float u = rad_sample_uniform01(seed ^ RAD_SAMPLE_KEY_PICK, pos);
-    float cum = 0;
-    int32_t last = -1;
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (ids[i] < 0) continue;
-        if (v[i] > -INFINITY) last = ids[i];
-        cum += std::exp(v[i] - mx) / sum;
-        if (u < cum) return ids[i];
-    }
-    return last;
-}
+using rad_couple::chi2_tail;
+using rad_couple::cut_plane;
+using rad_couple::f32_pick;
+using rad_couple::target_law;
 
 uint16_t f2bf(float f) {
     uint32_t u;

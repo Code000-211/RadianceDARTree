@@ -1,7 +1,7 @@
 /* Recording tests of Breeze's reference encoder and prompt assembly; no weights or GPU. */
 #define RAD_ARCH_NO_EXPORTS 1
 #include "arch_fakes.h"
-#include <dlfcn.h>
+#include "plugin_loader.h"
 #include "../arch/breeze/breeze.cpp"
 
 extern "C" int rad_declare_audio_generator(RadBuilder*, const RadAudioGenDecl*) { return RAD_OK; }
@@ -115,15 +115,8 @@ TEST(breeze_reference_direction_uses_actual_unequal_branch_boundaries) {
 }
 
 TEST(breeze_reference_declarations_use_the_real_kernel_vocabulary) {
-    const char* home = std::getenv("RADIANCE_HOME");
-    REQUIRE(home != nullptr);
-    void* lib = dlopen((std::string(home) + "/kernels/libref.so").c_str(), RTLD_NOW | RTLD_LOCAL);
-    REQUIRE(lib != nullptr);
-    auto count = (int (*)())dlsym(lib, "rad_kernel_schema_count");
-    auto at = (const RadOpSchema* (*)(int))dlsym(lib, "rad_kernel_schema_at");
-    REQUIRE(count && at);
-    std::map<std::string, const RadOpSchema*> schemas;
-    for (int i = 0; i < count(); ++i) schemas[at(i)->op] = at(i);
+    const auto schemas = load_raw_schemas("libref.so");
+    REQUIRE(!schemas.empty());
     Fixture f;
     for (const auto& op : f.b.ops) {
         REQUIRE(schemas.count(op.op) != 0);
@@ -144,7 +137,6 @@ TEST(breeze_reference_declarations_use_the_real_kernel_vocabulary) {
         CHECK(op.w.size() >= min_w && op.w.size() <= max_w);
         for (auto w : op.w) CHECK(w != 0 && w <= f.b.weights.size());
     }
-    dlclose(lib);
 }
 
 RAD_TEST_MAIN()

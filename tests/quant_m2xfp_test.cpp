@@ -15,6 +15,7 @@
  * hand decode, the second over a fused projection's parts.
  */
 #include "quant_fixture.h"
+#include "plugin_loader.h"
 
 #include <dlfcn.h>
 
@@ -344,14 +345,12 @@ TEST(m2xfp4_wide_bias_sweep_contains_the_narrow_one_and_round_trips_bit_exact) {
 static void libref_m2xfp4_gemm(int64_t M, int64_t N, int64_t K, int64_t pb1, int64_t pb2) {
     NEED_LIBQUANT();
     const std::string lib = home() + "/kernels/libref.so";
-    void* so = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!so) ARTIFACT_MISSING(lib + " (does not load: " + dlerror() + ")");
-    const auto count = (int (*)(void))dlsym(so, "rad_kernel_count");
-    const auto at = (const RadKernelInfo* (*)(int))dlsym(so, "rad_kernel_at");
-    REQUIRE(count && at);
-    const RadKernelInfo* k = nullptr;
-    for (int i = 0; i < count(); ++i)
-        if (std::strcmp(at(i)->name, "ref_gemm_nt_q") == 0) k = at(i);
+    KernelPlugin plug;
+    if (!plug.open(lib.c_str(), false)) {
+        const char* err = dlerror();
+        ARTIFACT_MISSING(lib + " (does not load: " + (err ? err : "missing tables") + ")");
+    }
+    const RadKernelInfo* k = plug.row("ref_gemm_nt_q");
     REQUIRE(k && k->layout && k->relayout && k->launch);
 
     const int64_t kb = K / 32, akb = K / 128;
@@ -428,7 +427,6 @@ static void libref_m2xfp4_gemm(int64_t M, int64_t N, int64_t K, int64_t pb1, int
         }
     CHECK(mag > 0);
     CHECK(err <= 1e-5 * mag);
-    dlclose(so);
 }
 
 /* N = 40 and M = 13 are not multiples of anything; K = 384 is three activation scale blocks. */

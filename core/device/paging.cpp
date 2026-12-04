@@ -153,6 +153,18 @@ void for_owned_chunks(int owner, F&& f) {
         for (size_t i = 0; i < pg.ch.size(); ++i) f(base, pg, i);
     }
 }
+
+/* The page containing `lo`, under g_mu; null if `lo` lies outside every allocation. */
+Page* find_page(const char* lo, char** base_out = nullptr, int64_t* off_out = nullptr) {
+    auto it = g_pages.upper_bound(const_cast<char*>(lo));
+    if (it == g_pages.begin()) return nullptr;
+    --it;
+    const int64_t off = lo - it->first;
+    if (off < 0 || off >= it->second.span) return nullptr;
+    if (base_out) *base_out = it->first;
+    if (off_out) *off_out = off;
+    return &it->second;
+}
 /* Containers named by dev_page_file, opened for reading on first use. */
 std::vector<std::string>                  g_files;
 std::vector<std::unique_ptr<DirectFile>>  g_dio;
@@ -480,35 +492,29 @@ int dev_page_file(const char* path) {
 
 void dev_page_source(const void* dst, int fid, int64_t foff, int64_t wb, int64_t ny, int64_t sp) {
     if (!dst || fid < 0 || wb <= 0 || ny <= 0) return;
-    const char* lo = static_cast<const char*>(dst);
     std::lock_guard<std::mutex> lk(g_mu);
-    auto it = g_pages.upper_bound(const_cast<char*>(lo));
-    if (it == g_pages.begin()) return;
-    --it;
-    Page& pg = it->second;
-    const int64_t off = lo - it->first;
-    if (off >= pg.span || pg.refill) return;
+    int64_t off = 0;
+    Page* pg = find_page(static_cast<const char*>(dst), nullptr, &off);
+    if (!pg || pg->refill) return;
     Src x{ off, fid, foff, wb, ny, ny > 1 ? sp : 0 };
-    if (x.end() > pg.span) return;
-    if (!pg.src.empty() && pg.src.back().off > off) pg.src_sorted = false;
-    pg.src.push_back(x);
-    for (size_t i = (size_t)(off / kChunk); i < pg.ch.size() && pg.off(i) < x.end(); ++i) pg.ch[i].src = true;
+    if (x.end() > pg->span) return;
+    if (!pg->src.empty() && pg->src.back().off > off) pg->src_sorted = false;
+    pg->src.push_back(x);
+    for (size_t i = (size_t)(off / kChunk); i < pg->ch.size() && pg->off(i) < x.end(); ++i)
+        pg->ch[i].src = true;
 }
 
 void dev_page_discard(int owner, const std::vector<std::pair<const void*, int64_t>>& ranges) {
     std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& [base, pg] : g_pages) {
-        if (pg.owner != owner) continue;
-        for (size_t i = 0; i < pg.ch.size(); ++i) {
-            const char* lo = base + pg.off(i);
-            const char* hi = lo + pg.len(i);
-            for (const auto& [r, n] : ranges)
-                if (lo >= static_cast<const char*>(r) && hi <= static_cast<const char*>(r) + n) {
-                    pg.ch[i].discard = true;
-                    break;
-                }
-        }
-    }
+    for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+        const char* lo = base + pg.off(i);
+        const char* hi = lo + pg.len(i);
+        for (const auto& [r, n] : ranges)
+            if (lo >= static_cast<const char*>(r) && hi <= static_cast<const char*>(r) + n) {
+                pg.ch[i].discard = true;
+                break;
+            }
+    });
 }
 
 int dev_page_out(int owner, const PageOut& req, PageResult* out) {
@@ -517,21 +523,18 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
     std::vector<Pick> picks;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner) continue;
-            for (size_t i = 0; i < pg.ch.size(); ++i) {
-                if (pg.ch[i].out) continue;
-                /* Cheapest first: nothing to keep, then a chunk its owner refills (one whose host
-                 * copy, filled from the container, is still exact leaves by the swap), then a copy
-                 * that already exists, then a copy exact but for a few blocks, then a copy. */
-                const Chunk& c = pg.ch[i];
-                const int cls = c.discard ? 0
-                              : (pg.refill && c.sealed) ? (c.hloc == kAtShadow && !c.any_dirty() ? 1 : 4)
-                              : (c.sealed && pg.has_copy(i)) ? 1
-                              : pg.patchable(i) ? 2 : 3;
-                picks.push_back({ base, &pg, i, cls, cls == 2 ? pg.ch[i].dirty_bytes() : 0 });
-            }
-        }
+        for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+            const Chunk& c = pg.ch[i];
+            if (c.out) return;
+            /* Cheapest first: nothing to keep, then a chunk its owner refills (one whose host
+             * copy, filled from the container, is still exact leaves by the swap), then a copy
+             * that already exists, then a copy exact but for a few blocks, then a copy. */
+            const int cls = c.discard ? 0
+                          : (pg.refill && c.sealed) ? (c.hloc == kAtShadow && !c.any_dirty() ? 1 : 4)
+                          : (c.sealed && pg.has_copy(i)) ? 1
+                          : pg.patchable(i) ? 2 : 3;
+            picks.push_back({ base, &pg, i, cls, cls == 2 ? c.dirty_bytes() : 0 });
+        });
     }
     /* Within a class, the fewest dirty blocks first, then from the top of the largest
      * allocations down. */
@@ -1180,14 +1183,12 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
     int64_t want = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner) continue;
-            for (size_t i = 0; i < pg.ch.size() && want < max_bytes; ++i)
-                if (pg.ch[i].out && pg.ch[i].hloc == kAtBase) {
-                    picks.push_back({ base, &pg, i, 0 });
-                    want += pg.len(i);
-                }
-        }
+        for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+            if (want < max_bytes && pg.ch[i].out && pg.ch[i].hloc == kAtBase) {
+                picks.push_back({ base, &pg, i, 0 });
+                want += pg.len(i);
+            }
+        });
     }
     if (picks.empty()) return 0;
     const DeviceBackend* d = be();
@@ -1267,10 +1268,10 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
 int64_t dev_page_live_bytes(int owner, int device) {
     int64_t n = 0;
     std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& [base, pg] : g_pages)
-        if (pg.owner == owner && (device < 0 || pg.device == device))
-            for (size_t i = 0; i < pg.ch.size(); ++i)
-                if (pg.ch[i].out && pg.ch[i].hloc == kAtBase) n += pg.len(i);
+    for_owned_chunks(owner, [&](char*, Page& pg, size_t i) {
+        if ((device < 0 || pg.device == device) && pg.ch[i].out && pg.ch[i].hloc == kAtBase)
+            n += pg.len(i);
+    });
     return n;
 }
 
@@ -1307,17 +1308,14 @@ std::map<int, int64_t> dev_page_out_bytes(int owner, bool live) {
 
 void dev_page_invalidate(const void* p, int64_t bytes) {
     if (!p || bytes <= 0) return;
-    const char* lo = static_cast<const char*>(p);
     std::vector<Gone> gone;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        auto it = g_pages.upper_bound(const_cast<char*>(lo));
-        if (it == g_pages.begin()) return;
-        --it;
-        char* base = it->first;
-        Page& pg = it->second;
-        if (lo >= base + pg.span) return;
-        const int64_t a = lo - base, b = std::min<int64_t>(a + bytes, pg.span);
+        int64_t a = 0;
+        Page* pgp = find_page(static_cast<const char*>(p), nullptr, &a);
+        if (!pgp) return;
+        Page& pg = *pgp;
+        const int64_t b = std::min<int64_t>(a + bytes, pg.span);
         for (size_t i = (size_t)(a / kChunk); i < pg.ch.size() && pg.off(i) < b; ++i) {
             Chunk& c = pg.ch[i];
             ++c.gen;
@@ -1515,41 +1513,33 @@ std::string dev_page_where(uintptr_t a) {
 int64_t dev_page_fillable(int owner) {
     int64_t n = 0;
     std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& [base, pg] : g_pages) {
-        if (pg.owner != owner || !pg.shadow) continue;
-        for (size_t i = 0; i < pg.ch.size(); ++i) {
-            const Chunk& c = pg.ch[i];
-            if (c.out && !c.hloc && !c.dropped && (c.on_disk || c.backed || c.refill)) n += pg.len(i);
-        }
-    }
+    for_owned_chunks(owner, [&](char*, Page& pg, size_t i) {
+        const Chunk& c = pg.ch[i];
+        if (pg.shadow && c.out && !c.hloc && !c.dropped && (c.on_disk || c.backed || c.refill))
+            n += pg.len(i);
+    });
     return n;
 }
 
 std::vector<PageSpan> dev_page_refill_chunks(int owner) {
     std::vector<PageSpan> out;
     std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& [base, pg] : g_pages) {
-        if (pg.owner != owner || !pg.shadow) continue;
-        for (size_t i = 0; i < pg.ch.size(); ++i) {
-            const Chunk& c = pg.ch[i];
-            if (c.out && c.refill && !c.hloc) out.push_back({ base + pg.off(i), pg.len(i), pg.device });
-        }
-    }
+    for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+        const Chunk& c = pg.ch[i];
+        if (pg.shadow && c.out && c.refill && !c.hloc)
+            out.push_back({ base + pg.off(i), pg.len(i), pg.device });
+    });
     return out;
 }
 
 namespace {
 /* The chunk whose first byte is `p`, under g_mu; null when `p` starts none. */
 Chunk* chunk_at(char* p, Page** pg_out, char** base_out) {
-    auto it = g_pages.upper_bound(p);
-    if (it == g_pages.begin()) return nullptr;
-    --it;
-    Page& pg = it->second;
-    const int64_t off = p - it->first;
-    if (off < 0 || off >= pg.span || off % kChunk) return nullptr;
-    *pg_out = &pg;
-    *base_out = it->first;
-    return &pg.ch[(size_t)(off / kChunk)];
+    int64_t off = 0;
+    Page* pg = find_page(p, base_out, &off);
+    if (!pg || off % kChunk) return nullptr;
+    *pg_out = pg;
+    return &pg->ch[(size_t)(off / kChunk)];
 }
 }  // namespace
 
@@ -1615,15 +1605,14 @@ int64_t dev_page_fill_host(int owner, int64_t max_bytes) {
     int64_t n = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner || !pg.shadow) continue;
-            for (size_t i = 0; i < pg.ch.size() && n < max_bytes; ++i) {
-                const Chunk& c = pg.ch[i];
-                if (!c.out || c.hloc || c.dropped || !(c.on_disk || c.backed)) continue;
+        for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+            const Chunk& c = pg.ch[i];
+            if (n < max_bytes && pg.shadow && c.out && !c.hloc && !c.dropped &&
+                (c.on_disk || c.backed)) {
                 picks.push_back({ base, &pg, i });
                 n += pg.len(i);
             }
-        }
+        });
     }
     if (picks.empty()) return 0;
     /* Host memory at each chunk's own address, as a park to host memory leaves it, then the

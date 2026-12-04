@@ -280,7 +280,7 @@ std::vector<std::string> Router::routes() const {
     return out;
 }
 
-bool anthropic_path(const std::string& path) {
+static bool anthropic_path(const std::string& path) {
     return path == "/v1/messages" || path.starts_with("/v1/messages/");
 }
 

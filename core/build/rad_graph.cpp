@@ -609,8 +609,14 @@ std::string dump_graph_json(const Program& p, Registry* r) {
         j["schemas"] = pl.n_schemas;
         if (!pl.description.empty())  j["description"]  = pl.description;
         if (!pl.build_target.empty()) j["build_target"] = pl.build_target;
-        if (!pl.arch_id.empty())      j["arch"] = pl.arch_id + (pl.arch_quant.empty()
-                                                    ? std::string() : " " + pl.arch_quant);
+        if (!pl.arch_claims.empty()) {
+            std::string s;
+            for (const Plugin::ArchClaim& c : pl.arch_claims) {
+                if (!s.empty()) s += ", ";
+                s += c.arch_id + (c.quant.empty() ? std::string() : " " + c.quant);
+            }
+            j["arch"] = std::move(s);
+        }
         plugs.push_back(std::move(j));
     }
     root["plugins"] = std::move(plugs);

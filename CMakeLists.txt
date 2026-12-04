@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 # VERSION is the server release that /version reports. The plugin ABI version is separate and is
 # read from abi/rad_abi.h below.
-project(radiance VERSION 2.4.1 LANGUAGES C CXX)
+project(radiance VERSION 2.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,7 +20,6 @@ set(RAD_WITH_FFMPEG "AUTO" CACHE STRING
     "ON | OFF | AUTO -- decode image, video and audio parts with libavformat/libavcodec/libswscale/libswresample")
 set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
 option(RAD_BUILD_TESTS "Build the test suite"                            ON)
-option(RAD_ENABLE_KV_ROLLBACK_TEST_HOOK "Compile the test-only device KV rollback observer" OFF)
 option(RAD_ASAN        "Build host code with AddressSanitizer and UBSan"  OFF)
 option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
 # LLVM 24's VOPD pairing is not repeatable unless patched (docker/llvm-vopd-pairing.patch); when
@@ -185,6 +184,19 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_moe.rkb)
   install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/data/kernels_moe.rkb
           DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance)
 endif()
+
+# Every served model's recording, one fixture per container and KV-cache width (data/fixtures/<model>_kv<dtype>.rkb; a
+# model whose two widths record the same cases keeps one file, <model>.rkb). Together with kernels.rkb and kernels_moe.rkb
+# they reach the rows every container selects; see data/fixtures/README.md for how each was recorded. Copied into the
+# build's $RADIANCE_HOME/fixtures and installed beside the others.
+file(GLOB RAD_MODEL_FIXTURES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/fixtures/*.rkb)
+foreach(fx IN LISTS RAD_MODEL_FIXTURES)
+  get_filename_component(leaf ${fx} NAME)
+  configure_file(${fx} ${RAD_PLUGIN_OUT}/fixtures/${leaf} COPYONLY)
+endforeach()
+if(RAD_MODEL_FIXTURES)
+  install(FILES ${RAD_MODEL_FIXTURES} DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/fixtures)
+endif()
 # The published refusal-direction vector for qwen4exp, copied into the built home's vectors/ so a
 # Flash-Next container offers the switch with nothing for an operator to install: core/cvec.cpp looks
 # for <home>/vectors/<arch>-control-vector.gguf after the sidecar paths. The file is Cudecnik's,
@@ -306,6 +318,9 @@ add_subdirectory(libref)
 # libquant: the built-in quantisers, the third plugin kind (spec §4.5). Host C++, built everywhere:
 # rad-convert drives it and the oracle decodes through it.
 add_subdirectory(libquant)
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libgeneric/CMakeLists.txt)
+  add_subdirectory(libgeneric)
+endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr4d/CMakeLists.txt)
   add_subdirectory(libr4d)
 endif()
@@ -338,17 +353,6 @@ add_subdirectory(arch)
 add_subdirectory(plugin/spechub)
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
-# EXL3-V3: exl3i, the gfx1201 kernel library for the trellis linears and token tables (left out
-# without a gfx1201 target; its host tests build either way), exl3quant, the `exl3i` quantiser that
-# imports EXL3-V3 levels, and the architectures qwen35_exl3 and gemma4_exl3. plugin/exl3import is
-# their shared decode and headers, not a plugin. Their tests compile against RADIANCE_INCLUDE_DIR,
-# the include root find_package(radiance) names; in the tree that root is abi/ and the rad_include/
-# that holds arch/common/ as arch/ (arch/CMakeLists.txt).
-set(RADIANCE_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/abi ${CMAKE_BINARY_DIR}/rad_include)
-add_subdirectory(plugin/exl3i)
-add_subdirectory(plugin/exl3quant)
-add_subdirectory(plugin/qwen35_exl3)
-add_subdirectory(plugin/gemma4_exl3)
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   enable_testing()

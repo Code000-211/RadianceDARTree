@@ -1,6 +1,7 @@
 /* checkpoint.cpp -- see checkpoint.h. */
 #include "checkpoint.h"
-#include "ggml_planes.h"
+#include "lq_ggml_dequant.h"
+#include "lq_ggml_planes.h"
 #include "rad_plugin.h"
 #include "../rad_internal.h"
 
@@ -180,7 +181,7 @@ int meta_merge_config_json(const std::string& dir, const std::string& prefix, Me
  * separate file. Optional. Without them a model tuned with a truncated tail occasionally samples
  * far down its distribution, including end-of-turn, so replies stop early. Flattened under
  * `generation.` to avoid colliding with architecture keys such as `temperature` or `top_k`. */
-int meta_merge_generation_config(const std::string& dir, MetaOwn* out) {
+static int meta_merge_generation_config(const std::string& dir, MetaOwn* out) {
     const std::string path = dir + "/generation_config.json";
     Json j;
     std::string why;
@@ -204,7 +205,7 @@ int meta_merge_generation_config(const std::string& dir, MetaOwn* out) {
  * core/mm reads pixel bands, normalisation and frame rate from these; the encoder's geometry is
  * in config.json's vision_config. Each file has its own prefix (`size.shortest_edge` differs
  * between them). Optional. */
-int meta_merge_preprocessor_configs(const std::string& dir, MetaOwn* out) {
+static int meta_merge_preprocessor_configs(const std::string& dir, MetaOwn* out) {
     /* processor_config.json is the newer single file, one object per sub-processor
      * (`image_processor`, `video_processor`, `feature_extractor`) beside its own keys
      * (EmbeddingGemma 2's image budget and audio token rate are only there). */
@@ -304,6 +305,10 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         if (out->arch == "inkling2loop") out->arch = "inkling2";
         /* ERNIE-5.5 MoE (`ernie5_5_moe`) strips underscores to `ernie55moe`, served by `ernie55`. */
         if (out->arch == "ernie55moe") out->arch = "ernie55";
+        /* Qwen4 MoE (`qwen4_moe`, Qwen4-35B-A3B) is Qwen4-Exp's architecture at other widths: the
+         * same tensor names, gated residual, n-gram layer, QSA indexer and MTP head; only the
+         * geometry, which the qwen4exp plugins read from the config, differs. */
+        if (out->arch == "qwen4moe") out->arch = "qwen4exp";
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
@@ -1245,6 +1250,14 @@ int Checkpoint::open_safetensors(const std::string& path) {
         }
     }
     if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
+    /* Qwen4-35B-A3B ships its tokenizer as tiktoken plus a Python encoder; the tokenizer.json,
+     * special tokens and Jinja template the engine reads are in tokenizer-compat/ (from zihaomu's
+     * import in Radiance PR #802). A tokenizer.json beside the weights still wins. */
+    if (const char* type = meta_.get("model_type"); type && std::strcmp(type, "qwen4_moe") == 0) {
+        const std::string compat = tok_dir() + "/tokenizer-compat";
+        if (!path_exists(tok_dir() + "/tokenizer.json") && path_exists(compat + "/tokenizer.json"))
+            tok_dir_ = compat;
+    }
     if (!is_file && !is_index) {
         RAD_TRY(add_companions());
         RAD_TRY(add_torch_files());
@@ -1764,11 +1777,111 @@ void Checkpoint::detect_import() {
             if (k.starts_with("quantization_config.")) k = "imported_" + k;
 }
 
+namespace {
+
+/* Descriptor for 2D MXFP4 imported schemes (QuarkMx, ParoMx, ParoM2, ErnieMx I8, Fp8Mx I8):
+ * codes [N, K/2] + e8m0 scale [N, K/32], optionally with u8 metadata [N, K/32]. */
+struct Mxfp4Desc {
+    uint32_t    code_dt;
+    uint32_t    scale_dt;
+    const char* scale_suffix;
+    bool        need_meta;
+};
+
+/* Descriptor for NVFP4 imported schemes (ModelOpt and compressed-tensors nvfp4-pack-quantized):
+ * U8 [N, K/2] codes + e4m3 [N, K/16] scale + single f32 global scale (multiply or divide). */
+struct Nvfp4Desc {
+    const char* codes_suffix;   /* nullptr => use tensor name directly */
+    const char* scale_suffix;
+    const char* global_suffix;
+    bool        divide_global;
+    bool        check_shape;
+    const char* label;
+};
+
+const Nvfp4Desc kModelOptNvfp4 = { nullptr, ".weight_scale", ".weight_scale_2",
+                                   false, false, "ModelOpt's NVFP4" };
+const Nvfp4Desc kCtNvfp4       = { ".weight_packed", ".weight_scale", ".weight_global_scale",
+                                   true, true, "NVFP4" };
+
+bool verify_weight_shape_2d(const SrcTensor* ws, int64_t N, int64_t K, std::string* why) {
+    if (!ws) return true;
+    int64_t dims[2] = { 0, 0 };
+    for (int i = 0; i < 2 && i < (int)ws->numel(); ++i)
+        dims[i] = (int64_t)rad_load_f32(ws->data, ws->rad_dtype, i);
+    if (ws->numel() != 2 || dims[0] != N || dims[1] != K) {
+        if (why)
+            *why = "'" + ws->name + "' does not state the [" + std::to_string(N) + ", " +
+                   std::to_string(K) + "] its codes hold";
+        return false;
+    }
+    return true;
+}
+
+}  /* namespace */
+
 int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
                              const SrcTensor** scale, std::string* why) {
     auto refuse = [&](int rc, std::string m) {
         if (why) *why = std::move(m);
         return rc;
+    };
+    auto push_view = [&](SrcTensor v) -> const SrcTensor* {
+        sliced_.push_back(std::move(v));
+        return &sliced_.back();
+    };
+    auto commit = [&](const SrcTensor* c, const SrcTensor* s, const SrcTensor* mt = nullptr) {
+        *codes = c;
+        *scale = s;
+        imported_[name] = { c, s };
+        if (mt) imported_meta_[name] = mt;
+        return RAD_OK;
+    };
+    auto is_float_dt = [](uint32_t dt) {
+        return dt == RAD_F16 || dt == RAD_BF16 || dt == RAD_F32;
+    };
+    auto check_in_order_gidx = [&](const SrcTensor* gi, int64_t K, int64_t group,
+                                   bool allow_i64) -> int {
+        if (!gi) return RAD_OK;
+        if ((gi->rad_dtype != RAD_I32 && (!allow_i64 || gi->rad_dtype != RAD_I64)) ||
+            gi->numel() != K)
+            return refuse(RAD_E_FORMAT, "'" + gi->name + "' is not an " +
+                                        (allow_i64 ? "integer" : "int32") + " [K] group index");
+        for (int64_t k = 0; k < K; ++k) {
+            int64_t v = 0;
+            if (gi->rad_dtype == RAD_I32) {
+                int32_t v32;
+                std::memcpy(&v32, (const uint8_t*)gi->data + k * 4, 4);
+                v = v32;
+            } else {
+                v = (int64_t)rad_load_f32(gi->data, gi->rad_dtype, k);
+            }
+            if (v != k / group)
+                return refuse(RAD_E_UNSUPPORTED, "'" + gi->name + "' reorders the columns' groups "
+                                                 "(act-order); only an in-order index is read");
+        }
+        return RAD_OK;
+    };
+    auto register_mxfp4 = [&](const SrcTensor* w, const SrcTensor* e, const SrcTensor* mt) {
+        SrcTensor c = *w;
+        c.rad_dtype = RAD_FP4E2M1;
+        c.shape = { w->shape[0], w->shape[1] * 2 };
+        const SrcTensor* sc = e;
+        if (e->rad_dtype != RAD_E8M0) {
+            SrcTensor x = *e;
+            x.rad_dtype = RAD_E8M0;
+            sc = push_view(std::move(x));
+        }
+        return commit(push_view(std::move(c)), sc, mt);
+    };
+    auto check_mxfp4_2d = [&](const SrcTensor* w, const SrcTensor* e, uint32_t e_dt,
+                              const char* what) -> int {
+        if (e->rad_dtype != e_dt || w->shape.size() != 2 || e->shape.size() != 2 ||
+            w->shape[0] <= 0 || w->shape[1] <= 0 ||
+            e->shape[0] != w->shape[0] || e->shape[1] * 32 != w->shape[1] * 2)
+            return refuse(RAD_E_SHAPE, "'" + e->name + "' is not the [N, K/32] " + what + " of '" +
+                                       w->name + "'");
+        return RAD_OK;
     };
     const Import im = imports_at(name);   /* a drafter's own form under its prefix */
     /* CtFp8 has no imported form: its FP8 weights read stock (ckpt_resolve). */
@@ -1788,20 +1901,27 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         const SrcTensor* p = find(name);
         if (!p) return RAD_E_NOTFOUND;
         const SrcTensor* sc = find(name + "_scale");
-        if (form->second == "nvfp4") {
-            if (p->rad_dtype != RAD_U8 || p->shape.size() != 3)
-                return refuse(RAD_E_FORMAT, "'" + name + "' is listed NVFP4 but is not the U8 [E, N, "
-                                            "K/2] codes of a stack of experts");
-            const int64_t E = p->shape[0], N = p->shape[1], K = p->shape[2] * 2;
-            if (E <= 0 || N <= 0 || p->shape[2] <= 0)
-                return refuse(RAD_E_SHAPE, "'" + name + "' holds no experts");
-            if (K % 16)
-                return refuse(RAD_E_SHAPE, "'" + name + "' packs " + std::to_string(K) + " columns "
-                                           "of K, which the 16-wide NVFP4 scale does not divide");
-            if (!sc || sc->rad_dtype != RAD_F8E4M3 || sc->shape != std::vector<int64_t>{ E, N, K / 16 })
-                return refuse(RAD_E_SHAPE, "'" + name + "' has no e4m3 [" + std::to_string(E) + ", " +
-                                           std::to_string(N) + ", " + std::to_string(K / 16) +
-                                           "] scale '" + name + "_scale' beside its codes");
+        const bool nv = form->second == "nvfp4";
+        const uint32_t code_dt = nv ? RAD_U8 : RAD_F8E4M3;
+        const uint32_t sc_dt   = nv ? RAD_F8E4M3 : RAD_U8;
+        const int64_t  k_mul   = nv ? 2 : 1;
+        const int64_t  grp     = nv ? 16 : 32;
+        if (p->rad_dtype != code_dt || p->shape.size() != 3)
+            return refuse(RAD_E_FORMAT, "'" + name + "' is listed " + (nv ? "NVFP4" : "MXFP8") +
+                                        " but is not the " + (nv ? "U8 [E, N, K/2]" : "e4m3 [E, N, K]") +
+                                        " codes of a stack of experts");
+        const int64_t E = p->shape[0], N = p->shape[1], K = p->shape[2] * k_mul;
+        if (E <= 0 || N <= 0 || p->shape[2] <= 0)
+            return refuse(RAD_E_SHAPE, "'" + name + "' holds no experts");
+        if (K % grp)
+            return refuse(RAD_E_SHAPE, "'" + name + "' has " + std::to_string(K) + " columns of K, "
+                                       "which the " + std::to_string(grp) + "-wide scale does not divide");
+        if (!sc || sc->rad_dtype != sc_dt || sc->shape != std::vector<int64_t>{ E, N, K / grp })
+            return refuse(RAD_E_SHAPE, "'" + name + "' has no " + (nv ? "e4m3" : "ue8m0") + " [" +
+                                       std::to_string(E) + ", " + std::to_string(N) + ", " +
+                                       std::to_string(K / grp) + "] scale '" + name +
+                                       "_scale' beside its codes");
+        if (nv) {
             if (!find(name + "_amax") || !find(name + "_outer_scale_denominator"))
                 return refuse(RAD_E_FORMAT, "'" + name + "' has no '_amax' and "
                                             "'_outer_scale_denominator' beside its codes, which is "
@@ -1809,40 +1929,14 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
             SrcTensor pv = *p;
             pv.rad_dtype = RAD_FP4E2M1;
             pv.shape     = { E, N, K };
-            sliced_.push_back(std::move(pv));
-            *codes = &sliced_.back();
-            *scale = sc;   /* as shipped: the scale is not folded with the level */
-        } else {
-            if (p->rad_dtype != RAD_F8E4M3 || p->shape.size() != 3)
-                return refuse(RAD_E_FORMAT, "'" + name + "' is listed MXFP8 but is not the e4m3 "
-                                            "[E, N, K] codes of a stack of experts");
-            const int64_t E = p->shape[0], N = p->shape[1], K = p->shape[2];
-            if (E <= 0 || N <= 0 || K <= 0)
-                return refuse(RAD_E_SHAPE, "'" + name + "' holds no experts");
-            if (K % 32)
-                return refuse(RAD_E_SHAPE, "'" + name + "' has " + std::to_string(K) + " columns of "
-                                           "K, which the 32-wide MXFP8 scale does not divide");
-            if (!sc || sc->rad_dtype != RAD_U8 || sc->shape != std::vector<int64_t>{ E, N, K / 32 })
-                return refuse(RAD_E_SHAPE, "'" + name + "' has no ue8m0 [" + std::to_string(E) + ", " +
-                                           std::to_string(N) + ", " + std::to_string(K / 32) +
-                                           "] scale '" + name + "_scale' beside its codes");
-            SrcTensor sv = *sc;
-            sv.rad_dtype = RAD_E8M0;   /* the byte is the exponent, 2^(s - 127) */
-            sliced_.push_back(std::move(sv));
-            *codes = p;
-            *scale = &sliced_.back();
+            return commit(push_view(std::move(pv)), sc);
         }
-        imported_[name] = { *codes, *scale };
-        return RAD_OK;
+        SrcTensor sv = *sc;
+        sv.rad_dtype = RAD_E8M0;
+        return commit(p, push_view(std::move(sv)));
     }
 
     if (im == Import::Fp8Mx) {
-        /* DeepSeek-V4 release form: every `X.weight` has its scale plane at `X.scale`.
-         * Block-FP8 codes (E4M3 [N, K]) read stock with that e8m0 block plane; routed
-         * experts are I8 [N, K/2], two e2m1 codes a byte (element 2j in the low nibble),
-         * and their `.scale` is e8m0 [N, K/32] -- the logical width is twice the packed
-         * one, `fp4_e2m1*e8m0[1x32]`. A tensor without a `.scale` (norms, biases, tables)
-         * is not this form. */
         std::string base;
         if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
         const SrcTensor* w = find(base + ".weight");
@@ -1852,46 +1946,24 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
             return refuse(RAD_E_FORMAT, "'" + e->name + "' is not the e8m0 scale plane of '" +
                                         w->name + "'");
         if (w->rad_dtype == RAD_F8E4M3) {
-            /* Block-FP8 linears state [N/32, K/32]; the Engram table states one scale a
-             * row ([N, K/32]), which is a [1, 32] block. */
             const bool blk = e->shape[0] == (w->shape[0] + 31) / 32 &&
                              e->shape[1] == (w->shape[1] + 31) / 32;
             const bool rowblk = e->shape[0] == w->shape[0] &&
                                 e->shape[1] == (w->shape[1] + 31) / 32;
             if (w->shape.size() != 2 || !(blk || rowblk))
-                return refuse(RAD_E_SHAPE, "'" + e->name + "' is not the e8m0 " 
+                return refuse(RAD_E_SHAPE, "'" + e->name + "' is not the e8m0 "
                                           "block plane or per-row 32-wide scale plane of '" +
                                           w->name + "'");
-            *codes = w;
-            *scale = e;
-            imported_[name] = { w, e };
-            return RAD_OK;
+            return commit(w, e);
         }
         if (w->rad_dtype != RAD_I8 || w->shape.size() != 2 || w->shape[1] <= 0)
             return RAD_E_NOTFOUND;  /* a bf16/f32 tensor beside the imported ones reads stock */
-        const int64_t N = w->shape[0], K = w->shape[1] * 2;
-        if (e->shape[0] != N || e->shape[1] * 32 != K)
-            return refuse(RAD_E_SHAPE, "'" + e->name + "' is not the [" + std::to_string(N) +
-                                       ", " + std::to_string(K / 32) + "] e8m0 exponent plane of '" +
-                                       w->name + "'");
-        SrcTensor c = *w;
-        c.rad_dtype = RAD_FP4E2M1;
-        c.shape = { N, K };
-        SrcTensor x = *e;
-        x.rad_dtype = RAD_E8M0;
-        sliced_.push_back(std::move(c));
-        *codes = &sliced_.back();
-        sliced_.push_back(std::move(x));
-        *scale = &sliced_.back();
-        imported_[name] = { *codes, *scale };
-        return RAD_OK;
+        RAD_TRY(check_mxfp4_2d(w, e, RAD_E8M0, "e8m0 exponent plane"));
+        return register_mxfp4(w, e, nullptr);
     }
 
     if (im == Import::ParoI5 || im == Import::ParoI4) {
         const bool i5 = im == Import::ParoI5;
-        /* Paro int5: `X.weight` is X.qweight/.qweight_hi (codes), X.scales (f16 [G, N]) and
-         * X.qzeros/.qzeros_hi (zero points). The view describes the logical [N, K] u5 matrix;
-         * ckpt_plane_rows re-lays the planes row by row. */
         std::string base;
         if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
         const SrcTensor* qw = find(base + ".qweight");
@@ -1921,44 +1993,21 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         c.shape = { N, K };
         c.pbits = i5 ? 5 : 4;
         c.aux[0] = hi; c.aux[1] = qz; c.aux[2] = qzh;
-        sliced_.push_back(std::move(c));
-        *codes = &sliced_.back();
-        *scale = sc;
-        imported_[name] = { *codes, *scale };
-        return RAD_OK;
+        return commit(push_view(std::move(c)), sc);
     }
 
     if (im == Import::QuarkMx || im == Import::ParoMx || im == Import::ParoM2) {
-        /* Quark's MXFP4 is `fp4_e2m1*e8m0[1x32]` as stored: two codes per byte (element 2j in the
-         * low nibble), one biased exponent per 32 of K. The view only renames dtypes and the
-         * logical width. Excluded layers are plain tensors. ParoQuant's M2XFP4 grid carries one
-         * more plane (`weight_meta`, [N, K/32] u8) that is handed to the weight through
-         * import_meta: its bytes are the encoding's third plane as they ship. */
-        const bool m2 = im == Import::ParoM2;
+        const Mxfp4Desc desc = { RAD_U8, RAD_U8, "_scale", im == Import::ParoM2 };
         const SrcTensor* w = find(name);
-        const SrcTensor* e = w ? find(name + "_scale") : nullptr;
-        if (!w || !e || w->rad_dtype != RAD_U8) return RAD_E_NOTFOUND;
-        if (e->rad_dtype != RAD_U8 || w->shape.size() != 2 || e->shape.size() != 2 ||
-            e->shape[0] != w->shape[0] || e->shape[1] * 32 != w->shape[1] * 2)
-            return refuse(RAD_E_SHAPE, "'" + e->name + "' is not the [N, K/32] exponent plane of '" +
-                                       w->name + "'");
-        const SrcTensor* mt = m2 ? find(name + "_meta") : nullptr;
-        if (m2 && (!mt || mt->rad_dtype != RAD_U8 || mt->shape != e->shape))
+        const SrcTensor* e = w ? find(name + desc.scale_suffix) : nullptr;
+        if (!w || !e || w->rad_dtype != desc.code_dt) return RAD_E_NOTFOUND;
+        RAD_TRY(check_mxfp4_2d(w, e, desc.scale_dt, "exponent plane"));
+        const SrcTensor* mt = desc.need_meta ? find(name + "_meta") : nullptr;
+        if (desc.need_meta && (!mt || mt->rad_dtype != RAD_U8 || mt->shape != e->shape))
             return refuse(RAD_E_FORMAT, "'" + w->name + "' has no [N, K/32] u8 '" + name +
                                         "_meta' beside its exponent plane, which the checkpoint's "
                                         "m2xfp4 grid stores the subgroup multipliers in");
-        SrcTensor c = *w;
-        c.rad_dtype = RAD_FP4E2M1;
-        c.shape = { w->shape[0], w->shape[1] * 2 };
-        SrcTensor x = *e;
-        x.rad_dtype = RAD_E8M0;
-        sliced_.push_back(std::move(c));
-        *codes = &sliced_.back();
-        sliced_.push_back(std::move(x));
-        *scale = &sliced_.back();
-        imported_[name] = { *codes, *scale };
-        if (mt) imported_meta_[name] = mt;
-        return RAD_OK;
+        return register_mxfp4(w, e, mt);
     }
 
     if (im == Import::ErnieMx) {
@@ -1967,19 +2016,8 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         if (w->rad_dtype == RAD_I8) {
             const SrcTensor* e = find(name + "_scale_inv");
             if (!e) return RAD_E_NOTFOUND;
-            if (e->rad_dtype != RAD_E8M0 || w->shape.size() != 2 || e->shape.size() != 2 ||
-                w->shape[0] <= 0 || w->shape[1] <= 0 ||
-                e->shape[0] != w->shape[0] || e->shape[1] * 32 != w->shape[1] * 2)
-                return refuse(RAD_E_SHAPE, "'" + e->name + "' is not the [N, K/32] e8m0 scale "
-                                           "plane of '" + w->name + "'");
-            SrcTensor c = *w;
-            c.rad_dtype = RAD_FP4E2M1;
-            c.shape = { w->shape[0], w->shape[1] * 2 };
-            sliced_.push_back(std::move(c));
-            *codes = &sliced_.back();
-            *scale = e;
-            imported_[name] = { *codes, *scale };
-            return RAD_OK;
+            RAD_TRY(check_mxfp4_2d(w, e, RAD_E8M0, "e8m0 scale plane"));
+            return register_mxfp4(w, e, nullptr);
         }
         if (w->rad_dtype == RAD_F8E4M3) {
             const SrcTensor* e = find(name + "_scale_inv");
@@ -2017,24 +2055,12 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
             sv.rad_dtype = RAD_BF16;
             sv.data      = owned_.back().get();
             sv.bytes     = nsc * 2;
-            *codes = w;
-            sliced_.push_back(std::move(sv));
-            *scale = &sliced_.back();
-            imported_[name] = { *codes, *scale };
-            return RAD_OK;
+            return commit(w, push_view(std::move(sv)));
         }
         return RAD_E_NOTFOUND;
     }
 
     if (im == Import::CtInt4) {
-        /* CT-INT4: `X.weight` ships as X.weight_packed (i32 [N, K/8], eight codes per word from the
-         * low bits, each the signed code plus 8) and X.weight_scale ([N, K/group]), and when
-         * asymmetric X.weight_zero_point (see SrcTensor::ct_zero). compressed-tensors dequantises
-         *     w = (q - zero_point) * scale
-         * with q and zero_point the signed values (zero_point 0 when symmetric). The words are
-         * already the [N, K] code matrix in row order: a symmetric code is the stored nibble less
-         * 8 (i4), an asymmetric one the stored nibble (u4) under the stored zero (zero_point + 8).
-         * An ignored layer is an ordinary X.weight. */
         std::string base;
         if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
         const SrcTensor* pk = find(name + "_packed");
@@ -2055,7 +2081,7 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
             return refuse(RAD_E_SHAPE, what + " has " + std::to_string(K) + " columns, not whole "
                                        "groups of " + std::to_string(ct_group_));
         if (!sc || sc->shape.size() != 2 || sc->shape[0] != N || sc->shape[1] != K / ct_group_ ||
-            (sc->rad_dtype != RAD_F16 && sc->rad_dtype != RAD_BF16 && sc->rad_dtype != RAD_F32))
+            !is_float_dt(sc->rad_dtype))
             return refuse(RAD_E_FORMAT, what + " has no float [" + std::to_string(N) + ", " +
                                         std::to_string(K / ct_group_) + "] '" + name +
                                         "_scale' beside it");
@@ -2065,147 +2091,66 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
             return refuse(RAD_E_FORMAT, "'" + zp->name + "' is not the int32 [" +
                                         std::to_string((N + 7) / 8) + ", " + std::to_string(G) +
                                         "] zero points of " + what + ", packed along its rows");
-        /* Act-order 'static' / 'weight' ships no group index; one that does must keep every
-         * column in its own group. */
-        if (const SrcTensor* gi = find(name + "_g_idx")) {
-            if ((gi->rad_dtype != RAD_I32 && gi->rad_dtype != RAD_I64) || gi->numel() != K)
-                return refuse(RAD_E_FORMAT, "'" + gi->name + "' is not an integer [K] group index");
-            for (int64_t k = 0; k < K; ++k)
-                if ((int64_t)rad_load_f32(gi->data, gi->rad_dtype, k) != k / ct_group_)
-                    return refuse(RAD_E_UNSUPPORTED, "'" + gi->name + "' reorders the columns' "
-                                                     "groups (act-order); only an in-order index "
-                                                     "is read");
-        }
-        if (const SrcTensor* ws = find(name + "_shape")) {
-            int64_t dims[2] = { 0, 0 };
-            for (int i = 0; i < 2 && i < (int)ws->numel(); ++i)
-                dims[i] = (int64_t)rad_load_f32(ws->data, ws->rad_dtype, i);
-            if (ws->numel() != 2 || dims[0] != N || dims[1] != K)
-                return refuse(RAD_E_SHAPE, "'" + ws->name + "' does not state the [" +
-                                           std::to_string(N) + ", " + std::to_string(K) +
-                                           "] its codes hold");
-        }
+        RAD_TRY(check_in_order_gidx(find(name + "_g_idx"), K, ct_group_, /*allow_i64=*/true));
+        if (!verify_weight_shape_2d(find(name + "_shape"), N, K, why)) return RAD_E_SHAPE;
         SrcTensor c = *pk;
         c.rad_dtype = zp ? RAD_U4 : RAD_I4;
         c.shape = { N, K };
         c.ct_group = ct_group_;
         c.ct_zero = zp;
-        sliced_.push_back(std::move(c));
-        *codes = &sliced_.back();
-        *scale = sc;
-        imported_[name] = { *codes, *scale };
-        return RAD_OK;
+        return commit(push_view(std::move(c)), sc);
     }
 
-    if (im == Import::ModelOpt) {
-        /* ModelOpt's NVFP4: `X.weight` U8 [N, K/2] (two e2m1 codes a byte, the even k in the low
-         * nibble), `X.weight_scale` e4m3 [N, K/16] and `X.weight_scale_2` f32, one per tensor.
-         * ModelOpt dequantises
-         *     w = e2m1(code) * (float(weight_scale) * weight_scale_2)
-         * so the second level multiplies (compressed-tensors' global scale divides). The f32 scale
-         * plane is that product, one per 16 of K, owned here; the code times it is ModelOpt's f32
-         * value. A weight whose `X.weight` is not U8 (an FP8 or bf16 linear) reads stock. */
-        const SrcTensor* p = find(name);
-        if (!p || p->rad_dtype != RAD_U8) return RAD_E_NOTFOUND;
+    if (im == Import::ModelOpt || im == Import::Nvfp4) {
+        const Nvfp4Desc& dsc = (im == Import::ModelOpt) ? kModelOptNvfp4 : kCtNvfp4;
         std::string base;
-        if (!weight_base(name, &base) || p->shape.size() != 2)
-            return refuse(RAD_E_FORMAT, "'" + name + "' is a U8 tensor and not the [N, K/2] codes "
-                                        "of a ModelOpt NVFP4 linear");
-        const SrcTensor* s = find(base + ".weight_scale");
-        const SrcTensor* s2 = find(base + ".weight_scale_2");
-        const int64_t N = p->shape[0], K = p->shape[1] * 2;
-        if (!s || s->rad_dtype != RAD_F8E4M3 || s->shape.size() != 2 || s->shape[0] != N ||
-            K % 16 || s->shape[1] != K / 16)
-            return refuse(RAD_E_FORMAT, "'" + name + "' has no e4m3 [" + std::to_string(N) + ", " +
-                                        std::to_string(K / 16) + "] weight_scale beside its "
-                                        "packed codes, which is ModelOpt's NVFP4");
-        if (!s2 || s2->rad_dtype != RAD_F32 || s2->bytes != 4)
-            return refuse(RAD_E_FORMAT, "'" + name + "' has no single f32 weight_scale_2 beside "
-                                        "its packed codes, which is ModelOpt's NVFP4");
-        float m;
-        std::memcpy(&m, s2->data, 4);
-        if (!(m > 0.0f) || !std::isfinite(m))
-            return refuse(RAD_E_FORMAT, "'" + s2->name + "' is not a usable f32 multiplier: " +
-                                        std::to_string(m));
-        const int64_t nsc = N * (K / 16);
-        auto raw = std::make_unique<uint8_t[]>((size_t)nsc * 4);
-        float* tab = reinterpret_cast<float*>(raw.get());
-        const uint8_t* sb = (const uint8_t*)s->data;
-        for (int64_t i = 0; i < nsc; ++i) {
-            tab[i] = rad_fp8e4m3_to_f32(sb[(size_t)i]) * m;
-            if (!std::isfinite(tab[i]))
-                return refuse(RAD_E_FORMAT, "'" + s->name + "' holds a scale that is not finite "
-                                            "at element " + std::to_string(i));
+        const SrcTensor* p = nullptr;
+        if (!dsc.codes_suffix) {
+            p = find(name);
+            if (!p || p->rad_dtype != RAD_U8) return RAD_E_NOTFOUND;
+            if (!weight_base(name, &base) || p->shape.size() != 2)
+                return refuse(RAD_E_FORMAT, "'" + name + "' is a U8 tensor and not the [N, K/2] "
+                                            "codes of a " + std::string(dsc.label) + " linear");
+        } else {
+            if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
+            p = find(base + dsc.codes_suffix);
+            if (!p) return RAD_E_NOTFOUND;
+            if (p->rad_dtype != RAD_U8 || p->shape.size() != 2)
+                return refuse(RAD_E_FORMAT, "'" + p->name + "' is not the U8 [N, K/2] packed "
+                                            "tensor the NVFP4 form ships beside its scales");
         }
-        owned_.push_back(std::move(raw));
-        SrcTensor sv = *s;
-        sv.rad_dtype = RAD_F32;
-        sv.data      = owned_.back().get();
-        sv.bytes     = nsc * 4;
-        SrcTensor pv = *p;
-        pv.rad_dtype = RAD_FP4E2M1;
-        pv.shape     = { N, K };
-        sliced_.push_back(std::move(pv));
-        *codes = &sliced_.back();
-        sliced_.push_back(std::move(sv));
-        *scale = &sliced_.back();
-        imported_[name] = { *codes, *scale };
-        return RAD_OK;
-    }
-
-    if (im == Import::Nvfp4) {
-        /* NVFP4 (compressed-tensors' nvfp4-pack-quantized): `X.weight_packed` U8 [N, K/2], two
-         * e2m1 codes per byte with the even k in the low nibble; `X.weight_scale` e4m3 [N, K/16];
-         * `X.weight_global_scale` f32, one per tensor. The global scale is a divisor: the value is
-         * code * (e4m3 / global), as compressed-tensors' dequantise and vLLM's loader (which
-         * stores 1 / global) compute it. The affine scheme multiplies, so the scale plane is that
-         * quotient in f32, one per 16 of K, owned here. A weight without `X.weight_packed` is not
-         * NVFP4 (a mixed release ships FP8 and bf16 linears beside it) and reads stock. */
-        std::string base;
-        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
-        const SrcTensor* p = find(base + ".weight_packed");
-        if (!p) return RAD_E_NOTFOUND;
-        if (p->rad_dtype != RAD_U8 || p->shape.size() != 2)
-            return refuse(RAD_E_FORMAT, "'" + p->name + "' is not the U8 [N, K/2] packed tensor the"
-                                        " NVFP4 form ships beside its scales");
-        const SrcTensor* s = find(base + ".weight_scale");
-        if (!s || s->rad_dtype != RAD_F8E4M3 || s->shape.size() != 2)
-            return refuse(RAD_E_FORMAT, "'" + name + "' has no e4m3 [N, K/16] weight_scale beside "
-                                        "its packed codes, which is the form this reads");
-        const SrcTensor* g = find(base + ".weight_global_scale");
-        if (!g || g->rad_dtype != RAD_F32 || g->bytes != 4)
-            return refuse(RAD_E_FORMAT, "'" + name + "' has no single f32 weight_global_scale "
-                                        "beside its packed codes, which is the form this reads");
+        const SrcTensor* s = find(base + dsc.scale_suffix);
+        const SrcTensor* g = find(base + dsc.global_suffix);
         const int64_t N = p->shape[0], K = p->shape[1] * 2;
         if (N <= 0 || p->shape[1] <= 0 || K % 16)
             return refuse(RAD_E_SHAPE, "'" + p->name + "' packs " + std::to_string(K) +
                                        " columns of K, which the 16-wide e4m3 scale does not "
                                        "divide");
-        if (s->shape[0] != N || s->shape[1] != K / 16)
-            return refuse(RAD_E_SHAPE, "'" + s->name + "' is not the [" + std::to_string(N) +
-                                       ", " + std::to_string(K / 16) + "] e4m3 scale of '" +
-                                       p->name + "'");
-        if (const SrcTensor* ws = find(base + ".weight_shape")) {
-            int64_t dims[2] = { 0, 0 };
-            for (int i = 0; i < 2 && i < (int)ws->numel(); ++i)
-                dims[i] = (int64_t)rad_load_f32(ws->data, ws->rad_dtype, i);
-            if (ws->numel() != 2 || dims[0] != N || dims[1] != K)
-                return refuse(RAD_E_SHAPE, "'" + ws->name + "' does not state the [" +
-                                           std::to_string(N) + ", " + std::to_string(K) +
-                                           "] its codes hold");
-        }
-        float d;
-        std::memcpy(&d, g->data, 4);
-        if (!(d > 0.0f) || !std::isfinite(d))
-            return refuse(RAD_E_FORMAT, "'" + g->name + "' is not a usable f32 divisor: " +
-                                        std::to_string(d));
-        /* e4m3 is exact in f32, so each entry is one f32 division, as in the reference dequant. */
+        if (!s || s->rad_dtype != RAD_F8E4M3 || s->shape.size() != 2 ||
+            s->shape[0] != N || s->shape[1] != K / 16)
+            return refuse(RAD_E_FORMAT, "'" + name + "' has no e4m3 [" + std::to_string(N) + ", " +
+                                        std::to_string(K / 16) + "] weight_scale beside its "
+                                        "packed codes, which is " + std::string(dsc.label));
+        if (!g || g->rad_dtype != RAD_F32 || g->bytes != 4)
+            return refuse(RAD_E_FORMAT, "'" + name + "' has no single f32 " +
+                                        std::string(dsc.global_suffix + 1) +
+                                        " beside its packed codes, which is " +
+                                        std::string(dsc.label));
+        if (dsc.check_shape && !verify_weight_shape_2d(find(base + ".weight_shape"), N, K, why))
+            return RAD_E_SHAPE;
+        float gs;
+        std::memcpy(&gs, g->data, 4);
+        if (!(gs > 0.0f) || !std::isfinite(gs))
+            return refuse(RAD_E_FORMAT, "'" + g->name + "' is not a usable f32 " +
+                                        std::string(dsc.divide_global ? "divisor: " : "multiplier: ") +
+                                        std::to_string(gs));
         const int64_t nsc = N * (K / 16);
         auto raw = std::make_unique<uint8_t[]>((size_t)nsc * 4);
         float* tab = reinterpret_cast<float*>(raw.get());
         const uint8_t* sb = (const uint8_t*)s->data;
         for (int64_t i = 0; i < nsc; ++i) {
-            tab[i] = rad_fp8e4m3_to_f32(sb[(size_t)i]) / d;
+            const float sv = rad_fp8e4m3_to_f32(sb[(size_t)i]);
+            tab[i] = dsc.divide_global ? (sv / gs) : (sv * gs);
             if (!std::isfinite(tab[i]))
                 return refuse(RAD_E_FORMAT, "'" + s->name + "' holds a scale that is not finite "
                                             "at element " + std::to_string(i));
@@ -2218,29 +2163,20 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         SrcTensor pv = *p;
         pv.rad_dtype = RAD_FP4E2M1;
         pv.shape     = { N, K };
-        sliced_.push_back(std::move(pv));
-        *codes = &sliced_.back();
-        sliced_.push_back(std::move(sv));
-        *scale = &sliced_.back();
-        imported_[name] = { *codes, *scale };
-        return RAD_OK;
+        return commit(push_view(std::move(pv)), push_view(std::move(sv)));
     }
 
-    /* GPTQ-packed: `X.weight` ships as X.qweight, X.scales, X.qzeros and optionally X.g_idx. The
-     * width is read from the tensors, not quantization_config, because a release may mix widths
-     * (int4 experts beside int8 projections) and state them only per layer. */
+    /* GPTQ-packed: `X.weight` ships as X.qweight, X.scales, X.qzeros and optionally X.g_idx. */
     std::string base;
     if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
     const SrcTensor* qw = find(base + ".qweight");
     if (!qw) return RAD_E_NOTFOUND;
     const SrcTensor* sc = find(base + ".scales");
     const SrcTensor* qz = find(base + ".qzeros");
-    const SrcTensor* gi = find(base + ".g_idx");
     const std::string what = "'" + qw->name + "'";
     if (qw->rad_dtype != RAD_I32 || qw->shape.size() != 2)
         return refuse(RAD_E_FORMAT, what + " is not an int32 [K*bits/32, N] matrix");
-    if (!sc || sc->shape.size() != 2 ||
-        (sc->rad_dtype != RAD_F16 && sc->rad_dtype != RAD_BF16 && sc->rad_dtype != RAD_F32))
+    if (!sc || sc->shape.size() != 2 || !is_float_dt(sc->rad_dtype))
         return refuse(RAD_E_FORMAT, what + " has no float [groups, N] '" + base + ".scales' beside it");
     if (!qz || qz->rad_dtype != RAD_I32 || qz->shape.size() != 2)
         return refuse(RAD_E_FORMAT, what + " has no int32 '" + base + ".qzeros' beside it");
@@ -2255,8 +2191,6 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         return refuse(RAD_E_SHAPE, "'" + sc->name + "' is not a [groups, " + std::to_string(N) +
                                    "] scale tensor for " + std::to_string(K) + " columns");
     const int64_t group = K / G;
-    /* The served scale covers 128 of K: wider groups (per-channel included) repeat it; narrower
-     * groups cannot be represented. */
     if (K % 128 || group % 128)
         return refuse(RAD_E_UNSUPPORTED, what + " has groups of " + std::to_string(group) +
                                          " columns; the imported form scales a 128 of K, so the "
@@ -2264,8 +2198,6 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
     if (qz->shape[0] != G)
         return refuse(RAD_E_SHAPE, "'" + qz->name + "' has " + std::to_string(qz->shape[0]) +
                                    " rows for " + std::to_string(G) + " groups");
-    /* Symmetric only: every zero point must be v1's 2^(bits-1) - 1, so a code offsets to its
-     * signed value. An asymmetric weight would need a zero plane. */
     const uint32_t zero = bits == 4 ? 0x77777777u : 0x7f7f7f7fu;
     for (int64_t i = 0; i < qz->numel(); ++i) {
         uint32_t v;
@@ -2274,29 +2206,13 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
             return refuse(RAD_E_UNSUPPORTED, "'" + qz->name + "' holds a zero point other than "
                                              "the symmetric one; an asymmetric weight is not read");
     }
-    /* In order only: act-order (desc_act) permutes column groups, which a [1x128] scale cannot
-     * follow, so g_idx must be absent or the identity. */
-    if (gi) {
-        if (gi->rad_dtype != RAD_I32 || gi->numel() != K)
-            return refuse(RAD_E_FORMAT, "'" + gi->name + "' is not an int32 [K] group index");
-        for (int64_t k = 0; k < K; ++k) {
-            int32_t v;
-            std::memcpy(&v, (const uint8_t*)gi->data + k * 4, 4);
-            if (v != k / group)
-                return refuse(RAD_E_UNSUPPORTED, "'" + gi->name + "' reorders the columns' groups "
-                                                 "(act-order); only an in-order index is read");
-        }
-    }
+    RAD_TRY(check_in_order_gidx(find(base + ".g_idx"), K, group, /*allow_i64=*/false));
     SrcTensor c = *qw;
     c.rad_dtype = bits == 4 ? RAD_I4 : RAD_I8;
     c.shape = { N, K };
     c.gptq_bits = (int32_t)bits;
     c.gptq_group = group;
-    sliced_.push_back(std::move(c));
-    *codes = &sliced_.back();
-    *scale = sc;
-    imported_[name] = { *codes, *scale };
-    return RAD_OK;
+    return commit(push_view(std::move(c)), sc);
 }
 
 const SrcTensor* Checkpoint::import_meta(const std::string& name) const {
@@ -3185,6 +3101,25 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
     return RAD_OK;
 }
 
+static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
+    if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q4_K &&
+        ggml_type != lq::ggml::GGML_TYPE_Q6_K && ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS)
+        return false;
+    const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
+    if (!pk) return false;
+    *e = lq::ggml::encoding_of(pk->type);
+    return true;
+}
+
+static void ggml_plane_row(uint32_t ggml_type, const RadEncoding& enc,
+                           const uint8_t* blocks, int64_t cols, uint8_t* const* row) {
+    const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
+    pk->unpack(blocks, cols / pk->block, row);
+    void* shared[RAD_ENC_MAX_PLANES] = {};
+    for (int i = 0; i < enc.n_planes; ++i) shared[i] = row[i];
+    lq::ggml::write_shared(pk->type, enc, shared);
+}
+
 int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, bool optional,
                  CkptWeight* out, std::string* why) {
     auto refuse = [&](int rc, std::string m) {
@@ -3397,6 +3332,15 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         if (out->pieces[k]->rad_dtype != dt) same = false;
         if (out->scales[k]) unscaled = false; else scaled = false;
     }
+    auto set_enc = [&](const char* scheme, uint32_t cdt, uint32_t sdt, int64_t sbr, int64_t sbc,
+                       const char* third_role = nullptr, uint32_t tdt = 0, int64_t tbr = 0,
+                       int64_t tbc = 0) {
+        rad_enc_clear(&out->enc);
+        rad_enc_copy_str(out->enc.scheme, scheme);
+        rad_enc_add_plane(&out->enc, "codes", cdt, 1, 1);
+        rad_enc_add_plane(&out->enc, "scale", sdt, sbr, sbc);
+        if (third_role) rad_enc_add_plane(&out->enc, third_role, tdt, tbr, tbc);
+    };
     if (dt == RAD_DT_INVALID) {
         out->why = std::string("'") + p0.name + "' is a GGUF " +
                    (gguf_dtype(p0.ggml) ? gguf_dtype(p0.ggml)->name : "block") + " tensor";
@@ -3430,11 +3374,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         if (!fits) {
             out->why = "its int5 pieces are joined along a column, across their groups";
         } else {
-            rad_enc_clear(&out->enc);
-            rad_enc_copy_str(out->enc.scheme, "affine");
-            rad_enc_add_plane(&out->enc, "codes", p0.pbits == 5 ? RAD_U5 : RAD_U4, 1, 1);
-            rad_enc_add_plane(&out->enc, "scale", RAD_F16, 1, 128);
-            rad_enc_add_plane(&out->enc, "zero", RAD_U8, 1, 128);
+            set_enc("affine", p0.pbits == 5 ? RAD_U5 : RAD_U4, RAD_F16, 1, 128, "zero", RAD_U8, 1, 128);
             const int rc = paro_attach(ck, out, why);
             if (rc != RAD_OK) return rc;
             out->why = std::string("it is ParoQuant int") + (p0.pbits == 5 ? "5" : "4") +
@@ -3456,10 +3396,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             out->why = "its GPTQ-packed pieces are joined along a column, across their groups";
         }
         if (out->imported) {
-            rad_enc_clear(&out->enc);
-            rad_enc_copy_str(out->enc.scheme, "affine");
-            rad_enc_add_plane(&out->enc, "codes", dt, 1, 1);
-            rad_enc_add_plane(&out->enc, "scale", RAD_BF16, 1, 128);
+            set_enc("affine", dt, RAD_BF16, 1, 128);
             out->why = "it is GPTQ-packed int" + std::to_string(p0.gptq_bits) + ", which "
                        "rad-convert imports with its scales rounded to bf16 -- serve the "
                        "container it writes";
@@ -3476,20 +3413,13 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                 out->why = "its NVFP4 expert has no level beside its scales";
             } else {
                 out->imported = true;
-                rad_enc_clear(&out->enc);
-                rad_enc_copy_str(out->enc.scheme, "affine");
-                rad_enc_add_plane(&out->enc, "codes", RAD_FP4E2M1, 1, 1);
-                rad_enc_add_plane(&out->enc, "scale", RAD_F8E4M3, 1, 16);
-                rad_enc_add_plane(&out->enc, "scale.1", RAD_F32, 0, 0);
+                set_enc("affine", RAD_FP4E2M1, RAD_F8E4M3, 1, 16, "scale.1", RAD_F32, 0, 0);
                 out->why = "it is NVFP4 (e2m1 codes, an e4m3 scale per 16 of K and an f32 level per "
                            "expert), kept as the checkpoint ships it";
             }
         } else if (dt == RAD_F8E4M3 && out->scales[0]->rad_dtype == RAD_E8M0) {
             out->imported = true;
-            rad_enc_clear(&out->enc);
-            rad_enc_copy_str(out->enc.scheme, "affine");
-            rad_enc_add_plane(&out->enc, "codes", RAD_F8E4M3, 1, 1);
-            rad_enc_add_plane(&out->enc, "scale", RAD_E8M0, 1, 32);
+            set_enc("affine", RAD_F8E4M3, RAD_E8M0, 1, 32);
             out->why = "it is MXFP8 (e4m3 codes and an e8m0 exponent per 32 of K), kept as the "
                        "checkpoint ships it";
         } else {
@@ -3514,10 +3444,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             out->why = "it is NVFP4 (e2m1 codes, an e4m3 scale per 16 of K and an f32 global "
                        "scale per tensor), which no kernel serves; rad-convert decodes it for a "
                        "recipe rule";
-            rad_enc_clear(&out->enc);
-            rad_enc_copy_str(out->enc.scheme, "affine");
-            rad_enc_add_plane(&out->enc, "codes", RAD_FP4E2M1, 1, 1);
-            rad_enc_add_plane(&out->enc, "scale", RAD_F32, 1, 16);
+            set_enc("affine", RAD_FP4E2M1, RAD_F32, 1, 16);
         }
     } else if (dt == RAD_FP4E2M1 && scaled && ck.imports() == Checkpoint::Import::ParoM2) {
         /* ParoQuant's M2XFP4: the MXFP4 planes byte for byte -- e2m1 codes, an e8m0 exponent per
@@ -3537,11 +3464,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         } else {
             out->imported = true;
             out->trivial = false;
-            rad_enc_clear(&out->enc);
-            rad_enc_copy_str(out->enc.scheme, "m2xfp4");
-            rad_enc_add_plane(&out->enc, "codes", RAD_FP4E2M1, 1, 1);
-            rad_enc_add_plane(&out->enc, "scale", RAD_E8M0, 1, 32);
-            rad_enc_add_plane(&out->enc, "meta", RAD_U8, 1, 32);
+            set_enc("m2xfp4", RAD_FP4E2M1, RAD_E8M0, 1, 32, "meta", RAD_U8, 1, 32);
             const int rc = paro_attach(ck, out, why);
             if (rc != RAD_OK) return rc;
             out->why = "it is ParoQuant M2XFP4, which rad-convert imports with its rotation tables "
@@ -3553,10 +3476,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         out->trivial = d == 0 || out->pieces.size() == 1;
         if (!out->trivial) out->why = "its MXFP4 pieces are joined along a column";
         if (out->trivial) {
-            rad_enc_clear(&out->enc);
-            rad_enc_copy_str(out->enc.scheme, "affine");
-            rad_enc_add_plane(&out->enc, "codes", RAD_FP4E2M1, 1, 1);
-            rad_enc_add_plane(&out->enc, "scale", RAD_E8M0, 1, 32);
+            set_enc("affine", RAD_FP4E2M1, RAD_E8M0, 1, 32);
             if (ck.imports() == Checkpoint::Import::ParoMx) {
                 const int rc = paro_attach(ck, out, why);
                 if (rc != RAD_OK) return rc;
@@ -3636,10 +3556,7 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             one_scale = out->scales[k] == out->scales[0];
         if (one_scale) {
             out->trivial = out->why.empty();
-            rad_enc_clear(&out->enc);
-            rad_enc_copy_str(out->enc.scheme, "affine");
-            rad_enc_add_plane(&out->enc, "codes", dt, 1, 1);
-            rad_enc_add_plane(&out->enc, "scale", sdt, 0, 0);
+            set_enc("affine", dt, sdt, 0, 0);
         } else if (!bad) {
             out->trivial = out->why.empty() && n_one == 0;
             /* A per-tensor scale is written once a row (ckpt_plane_rows). */
@@ -3650,12 +3567,8 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                                "is; a recipe's import rule (block=128x128 scale=bf16) or a "
                                "quantiser stores it";
             }
-            rad_enc_clear(&out->enc);
-            rad_enc_copy_str(out->enc.scheme, "affine");
-            rad_enc_add_plane(&out->enc, "codes", dt, 1, 1);
-            if (n_row) rad_enc_add_plane(&out->enc, "scale", sdt, 1, 0);
-            else if (n_rowblk) rad_enc_add_plane(&out->enc, "scale", sdt, 1, bc);
-            else rad_enc_add_plane(&out->enc, "scale", sdt, br, bc);
+            set_enc("affine", dt, sdt, n_row || n_rowblk ? 1 : br,
+                    n_row ? 0 : bc);
         }
     } else if (p0.ct_group) {
         /* CT-INT4: one group throughout, joined only along rows, as GPTQ. A symmetric weight's
@@ -3674,11 +3587,8 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             out->why = "its CT-INT4 pieces are joined along a column, across their groups";
         }
         if (out->imported) {
-            rad_enc_clear(&out->enc);
-            rad_enc_copy_str(out->enc.scheme, "affine");
-            rad_enc_add_plane(&out->enc, "codes", p0.ct_zero ? RAD_U4 : RAD_I4, 1, 1);
-            rad_enc_add_plane(&out->enc, "scale", out->scales[0]->rad_dtype, 1, p0.ct_group);
-            if (p0.ct_zero) rad_enc_add_plane(&out->enc, "zero", RAD_U4, 1, p0.ct_group);
+            set_enc("affine", p0.ct_zero ? RAD_U4 : RAD_I4, out->scales[0]->rad_dtype, 1,
+                    p0.ct_group, p0.ct_zero ? "zero" : nullptr, RAD_U4, 1, p0.ct_group);
             out->why = "it is CT-INT4, which rad-convert imports -- serve the container it writes";
         }
     } else if (!unscaled) {
@@ -3700,161 +3610,11 @@ namespace {
  * ggml block types decodable to f32. Their geometry lives in core/text; decoding lives here, where
  * weights are read. Q4_K, Q5_K and Q6_K are the K-quants the GGUF releases ship, IQ4_NL the
  * non-linear 4-bit, IQ2_XXS the 2-bit grid of NVIDIA's Nemotron-3.5-Bolt release. */
-enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q4_1 = 3, GGML_Q5_0 = 6, GGML_Q5_1 = 7,
-       GGML_Q8_0 = 8, GGML_Q4_K = 12, GGML_Q5_K = 13, GGML_Q6_K = 14, GGML_IQ2_XXS = 16,
-       GGML_BF16 = 30, GGML_IQ4_NL = 20 };
-
-/* IQ4_NL's non-linear levels (llama.cpp's kvalues_iq4nl), one per 4-bit code. */
-static const int8_t kIq4NlLevels[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-};
-
-
 int ggml_rows_f32(uint32_t type, const uint8_t* p, int64_t n, float* dst) {
-    auto half = [&](const uint8_t* q) { uint16_t h; std::memcpy(&h, q, 2); return rad_f16_to_f32(h); };
-    switch (type) {
-        case GGML_Q8_0:
-            for (int64_t b = 0; b < n / 32; ++b, p += 34) {
-                const float d = half(p);
-                for (int j = 0; j < 32; ++j) dst[b * 32 + j] = d * (float)(int8_t)p[2 + j];
-            }
-            return RAD_OK;
-        case GGML_Q4_0:
-            for (int64_t b = 0; b < n / 32; ++b, p += 18) {
-                const float d = half(p);
-                for (int j = 0; j < 16; ++j) {
-                    dst[b * 32 + j]      = d * (float)((p[2 + j] & 0x0F) - 8);
-                    dst[b * 32 + j + 16] = d * (float)((p[2 + j] >> 4)   - 8);
-                }
-            }
-            return RAD_OK;
-        case GGML_Q4_1:
-            for (int64_t b = 0; b < n / 32; ++b, p += 20) {
-                const float d = half(p), m = half(p + 2);
-                for (int j = 0; j < 16; ++j) {
-                    dst[b * 32 + j]      = d * (float)(p[4 + j] & 0x0F) + m;
-                    dst[b * 32 + j + 16] = d * (float)(p[4 + j] >> 4)   + m;
-                }
-            }
-            return RAD_OK;
-        case GGML_Q5_0:
-            for (int64_t b = 0; b < n / 32; ++b, p += 22) {
-                const float d = half(p);
-                uint32_t qh; std::memcpy(&qh, p + 2, 4);
-                for (int j = 0; j < 16; ++j) {
-                    const int lo = (int)((p[6 + j] & 0x0F) | (((qh >> j) & 1u) << 4)) - 16;
-                    const int hi = (int)((p[6 + j] >> 4)   | (((qh >> (j + 16)) & 1u) << 4)) - 16;
-                    dst[b * 32 + j]      = d * (float)lo;
-                    dst[b * 32 + j + 16] = d * (float)hi;
-                }
-            }
-            return RAD_OK;
-        case GGML_Q5_1:
-            for (int64_t b = 0; b < n / 32; ++b, p += 24) {
-                const float d = half(p), m = half(p + 2);
-                uint32_t qh; std::memcpy(&qh, p + 4, 4);
-                for (int j = 0; j < 16; ++j) {
-                    const int lo = (int)((p[8 + j] & 0x0F) | (((qh >> j) & 1u) << 4));
-                    const int hi = (int)((p[8 + j] >> 4)   | (((qh >> (j + 16)) & 1u) << 4));
-                    dst[b * 32 + j]      = d * (float)lo + m;
-                    dst[b * 32 + j + 16] = d * (float)hi + m;
-                }
-            }
-            return RAD_OK;
-        case GGML_Q4_K:
-            for (int64_t b = 0; b < n / 256; ++b, p += 144) {
-                const float d = half(p), dmin = half(p + 2);
-                const uint8_t* scales = p + 4;
-                const uint8_t* qs = p + 16;
-                for (int j = 0; j < 8; ++j) {
-                    uint32_t sc, mn;
-                    ggml_planes::k4_scale_min(j, scales, &sc, &mn);
-                    const float ds = d * (float)sc, ms = dmin * (float)mn;
-                    for (int l = 0; l < 32; ++l) {
-                        const int v = j * 32 + l;
-                        const uint8_t q = qs[32 * (v / 64) + v % 32];
-                        const int code = (v % 64) < 32 ? q & 15 : q >> 4;
-                        dst[b * 256 + v] = ds * (float)code - ms;
-                    }
-                }
-            }
-            return RAD_OK;
-        case GGML_Q5_K:
-            /* block: d, dmin, scales[12], qh[32], qs[128]. The fifth bit of value v is bit
-             * (v/64)*2 + (v%64)/32 of qh's byte (v/64)*32 + v%32. */
-            for (int64_t b = 0; b < n / 256; ++b, p += 176) {
-                const float d = half(p), dmin = half(p + 2);
-                const uint8_t* scales = p + 4;
-                const uint8_t* qh = p + 16;
-                const uint8_t* qs = p + 48;
-                for (int j = 0; j < 256; j += 64) {
-                    const int hb = j / 64;
-                    const uint32_t u1 = 1u << (2 * hb), u2 = 1u << (2 * hb + 1);
-                    uint32_t sc1, m1, sc2, m2;
-                    ggml_planes::k4_scale_min(j / 32, scales, &sc1, &m1);
-                    ggml_planes::k4_scale_min(j / 32 + 1, scales, &sc2, &m2);
-                    const float d1 = d * (float)sc1, m1f = dmin * (float)m1;
-                    const float d2 = d * (float)sc2, m2f = dmin * (float)m2;
-                    const uint8_t* ql = qs + (j / 2);
-                    /* The 32 qh bytes are shared across all four 64-blocks; only the mask moves. */
-                    for (int l = 0; l < 32; ++l)
-                        dst[b * 256 + j + l] = d1 * (float)((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m1f;
-                    for (int l = 0; l < 32; ++l)
-                        dst[b * 256 + j + 32 + l] = d2 * (float)((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2f;
-                }
-            }
-            return RAD_OK;
-        case GGML_Q6_K:
-            /* block: ql[128], qh[64], scales[16], d. */
-            for (int64_t b = 0; b < n / 256; ++b, p += 210) {
-                const uint8_t* ql = p;
-                const uint8_t* qh = p + 128;
-                const int8_t* scales = (const int8_t*)(p + 192);
-                const float d = half(p + 208);
-                for (int k = 0; k < 256; ++k) {
-                    const int n128 = k / 128, t = (k % 128) / 32, l = k % 32;
-                    const uint8_t lo = ql[64 * n128 + l + 32 * (t & 1)];
-                    const int code = (int)((t < 2 ? lo & 15 : lo >> 4) |
-                                           (((qh[32 * n128 + l] >> (2 * t)) & 3) << 4));
-                    dst[b * 256 + k] = d * (float)scales[k / 16] * (float)(code - 32);
-                }
-            }
-            return RAD_OK;
-        case GGML_IQ4_NL:
-            for (int64_t b = 0; b < n / 32; ++b, p += 18) {
-                const float d = half(p);
-                const uint8_t* qs = p + 2;
-                for (int j = 0; j < 16; ++j) {
-                    dst[b * 32 + j]      = d * (float)kIq4NlLevels[qs[j] & 0x0F];
-                    dst[b * 32 + j + 16] = d * (float)kIq4NlLevels[qs[j] >> 4];
-                }
-            }
-            return RAD_OK;
-        case GGML_IQ2_XXS: {
-            static const uint8_t kmask[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
-            for (int64_t b = 0; b < n / 256; ++b, p += 66) {
-                const float d = half(p);
-                const uint8_t* qs = p + 2;
-                for (int ib = 0; ib < 8; ++ib) {
-                    uint32_t a0, a1;
-                    std::memcpy(&a0, qs + 8 * ib, 4);
-                    std::memcpy(&a1, qs + 8 * ib + 4, 4);
-                    const float db = d * (0.5f + (a1 >> 28)) * 0.25f;
-                    for (int l = 0; l < 4; ++l) {
-                        const uint8_t* g =
-                            (const uint8_t*)(ggml_planes::kIq2xxsGrid + ((a0 >> (8 * l)) & 0xFFu));
-                        const uint8_t s = ggml_planes::kSignsIq2xs[(a1 >> (7 * l)) & 127];
-                        for (int j = 0; j < 8; ++j)
-                            dst[b * 256 + ib * 32 + l * 8 + j] =
-                                db * g[j] * (s & kmask[j] ? -1.f : 1.f);
-                    }
-                }
-            }
-            return RAD_OK;
-        }
-        default:
-            return RAD_E_UNSUPPORTED;
-    }
+    lq::ggml::DequantFn dq = lq::ggml::dequant_of(type);
+    if (!dq) return RAD_E_UNSUPPORTED;
+    dq(p, dst, n);
+    return RAD_OK;
 }
 
 /* Where flat element `i` of the joined tensor lives: which piece, and the element in it. A join
@@ -4619,7 +4379,7 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         const RadEncPlane& pk = w.enc.plane[k];
         if (pk.kind == RAD_PLANE_TABLE) {
             const SrcTensor& p0 = *w.pieces[0];
-            ggml_plane_row(p0.ggml, (const uint8_t*)p0.data, w.cols, row);
+            ggml_plane_row(p0.ggml, w.enc, (const uint8_t*)p0.data, w.cols, row);
             const int64_t trow = rad_enc_row_bytes(pk.dtype, pk.extent[1]);
             for (int64_t r = 0; r < nr; ++r)
                 std::memcpy(o + r * trow, row[k] + (r0 + r) * trow, (size_t)trow);
@@ -4629,8 +4389,8 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         for (const SrcTensor* piece : w.pieces) {
             const int64_t prows = piece->numel() / w.cols, rb = piece->bytes / prows;
             for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + prows); ++r) {
-                ggml_plane_row(piece->ggml, (const uint8_t*)piece->data + (r - base) * rb, w.cols,
-                               row);
+                ggml_plane_row(piece->ggml, w.enc, (const uint8_t*)piece->data + (r - base) * rb,
+                               w.cols, row);
                 std::memcpy(o, row[k], (size_t)(at[k + 1] - at[k]));
                 o += at[k + 1] - at[k];
             }

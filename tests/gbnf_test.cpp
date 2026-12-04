@@ -1871,8 +1871,7 @@ TEST(json_schema_walks_write_only_valid_instances) {
                 id = pick_admitted(m, *bv, rng);
                 if (id < 0 || bv->v.is_eog(id)) break;
                 bool lenient = bv->nul[(size_t)id] != 0;
-                for (unsigned char ch : bv->v.token_piece(id))
-                    lenient = lenient || ch == 0 || ch == 0xC0 || ch == 0xC1 || ch >= 0xF5;
+                for (unsigned char ch : bv->v.token_piece(id)) lenient = lenient || ch == 0;
                 if (!lenient) break;
                 id = -1;
             }
@@ -2013,6 +2012,163 @@ TEST(gbnf_refuses_malformed_syntax_and_left_recursion) {
         CHECK(rc < 0);
         CHECK(!err.empty());
         if (c.want == RAD_E_UNSUPPORTED || c.want == RAD_E_NOTFOUND) CHECK_EQ(rc, c.want);
+    }
+}
+
+/* Overlong UTF-8 sequences (C0/C1, E0 80..9F, F0 80..8F), UTF-16 surrogates (ED A0..BF), and
+ * code points above U+10FFFF (F4 90..BF, F5..FF) must be refused both in whole tokens and when
+ * split across byte-fallback pieces, while valid boundary sequences stay admitted (issue #790). */
+TEST(gbnf_rejects_overlong_surrogate_and_out_of_range_utf8) {
+    SimpleVocab v;
+    v.add("", true); /* eog */
+    int32_t byte_tok[256];
+    for (int b = 0; b < 256; ++b) {
+        std::string s(1, (char)b);
+        byte_tok[b] = v.add(s);
+    }
+    /* Multi-byte pieces covering single-token and multi-byte-resume edge cases. */
+    const int32_t t_over2     = v.add("\xc0\xaf");             /* overlong '/' */
+    const int32_t t_over3     = v.add("\xe0\x80\x80");         /* overlong NUL */
+    const int32_t t_over3_hi  = v.add("\xe0\x9f\xbf");         /* overlong U+07FF */
+    const int32_t t_surr      = v.add("\xed\xa0\x80");         /* surrogate U+D800 */
+    const int32_t t_over4     = v.add("\xf0\x85\xaa\x8d");     /* overlong U+5A8D (repro) */
+    const int32_t t_over4_hi  = v.add("\xf0\x8f\xbf\xbf");     /* overlong U+FFFF */
+    const int32_t t_above     = v.add("\xf4\x90\x80\x80");     /* U+110000 */
+    const int32_t t_bad_cont  = v.add("\x85\xaa\x8d");         /* valid after F1, overlong after F0 */
+    const int32_t t_ok_cont3  = v.add("\x90\x80\x80");         /* valid after F0 (U+10000), >10FFFF after F4 */
+    const int32_t t_cont2_lo  = v.add("\x80\x80");             /* overlong after E0, valid after E1/ED/F4 */
+    const int32_t t_cont2_sur = v.add("\xa0\x80");             /* valid after E0 (U+0800), surrogate after ED */
+    const int32_t t_short2_lo = v.add("\x85\xaa");             /* 2-byte short: overlong after F0, valid after F1 */
+    const int32_t t_valid2    = v.add("\xc2\x80");             /* U+0080 */
+    const int32_t t_valid3    = v.add("\xe0\xa0\x80");         /* U+0800 */
+    const int32_t t_valid_ed  = v.add("\xed\x9f\xbf");         /* U+D7FF */
+    const int32_t t_valid4    = v.add("\xf0\x90\x80\x80");     /* U+10000 */
+    const int32_t t_valid_max = v.add("\xf4\x8f\xbf\xbf");     /* U+10FFFF */
+
+    const std::string gbnf = "root ::= [^\"]+\n";
+    const int64_t n_words = bitmask_words(v.n_tokens());
+
+    auto check_against_oracle = [&](const GbnfGrammar& g, std::vector<uint32_t>* out) {
+        out->assign((size_t)n_words, 0u);
+        std::vector<uint32_t> om((size_t)n_words, 0u);
+        REQUIRE_EQ(g.fill_mask(out->data(), n_words), RAD_OK);
+        REQUIRE_EQ(gbnf_oracle_mask(g, om.data(), n_words, kOracleWork), RAD_OK);
+        CHECK(*out == om);
+    };
+
+    /* Fresh state: invalid leads and invalid whole-token sequences are refused. */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &v, false, {}, {}, &g, &err), RAD_OK);
+        std::vector<uint32_t> m;
+        check_against_oracle(*g, &m);
+        CHECK(!has(m, byte_tok[0xC0]));
+        CHECK(!has(m, byte_tok[0xC1]));
+        CHECK(!has(m, byte_tok[0xF5]));
+        CHECK(!has(m, byte_tok[0xFF]));
+        CHECK(!has(m, t_over2));
+        CHECK(!has(m, t_over3));
+        CHECK(!has(m, t_over3_hi));
+        CHECK(!has(m, t_surr));
+        CHECK(!has(m, t_over4));
+        CHECK(!has(m, t_over4_hi));
+        CHECK(!has(m, t_above));
+        CHECK(has(m, byte_tok[0xC2]));
+        CHECK(has(m, byte_tok[0xE0]));
+        CHECK(has(m, byte_tok[0xED]));
+        CHECK(has(m, byte_tok[0xF0]));
+        CHECK(has(m, byte_tok[0xF4]));
+        CHECK(has(m, t_valid2));
+        CHECK(has(m, t_valid3));
+        CHECK(has(m, t_valid_ed));
+        CHECK(has(m, t_valid4));
+        CHECK(has(m, t_valid_max));
+    }
+
+    /* After F0: second byte must be 90..BF; 80..8F and 3-byte overlong \x85\xaa\x8d refused. */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &v, false, {}, {}, &g, &err), RAD_OK);
+        REQUIRE_EQ(g->accept_token(byte_tok[0xF0]), RAD_OK);
+        std::vector<uint32_t> m;
+        check_against_oracle(*g, &m);
+        CHECK(!has(m, byte_tok[0x80]));
+        CHECK(!has(m, byte_tok[0x85]));
+        CHECK(!has(m, byte_tok[0x8F]));
+        CHECK(!has(m, t_bad_cont));
+        CHECK(!has(m, t_short2_lo));
+        CHECK(has(m, byte_tok[0x90]));
+        CHECK(has(m, byte_tok[0xBF]));
+        CHECK(has(m, t_ok_cont3));
+    }
+
+    /* After F1: \x85\xaa\x8d and \x85\xaa ARE valid (U+45A8D). */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &v, false, {}, {}, &g, &err), RAD_OK);
+        REQUIRE_EQ(g->accept_token(byte_tok[0xF1]), RAD_OK);
+        std::vector<uint32_t> m;
+        check_against_oracle(*g, &m);
+        CHECK(has(m, byte_tok[0x85]));
+        CHECK(has(m, t_bad_cont));
+        CHECK(has(m, t_short2_lo));
+    }
+
+    /* After F4: second byte must be 80..8F; 90..BF refused. */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &v, false, {}, {}, &g, &err), RAD_OK);
+        REQUIRE_EQ(g->accept_token(byte_tok[0xF4]), RAD_OK);
+        std::vector<uint32_t> m;
+        check_against_oracle(*g, &m);
+        CHECK(has(m, byte_tok[0x80]));
+        CHECK(has(m, byte_tok[0x8F]));
+        CHECK(!has(m, byte_tok[0x90]));
+        CHECK(!has(m, t_ok_cont3));
+    }
+
+    /* After E0: second byte must be A0..BF; 80..9F refused. */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &v, false, {}, {}, &g, &err), RAD_OK);
+        REQUIRE_EQ(g->accept_token(byte_tok[0xE0]), RAD_OK);
+        std::vector<uint32_t> m;
+        check_against_oracle(*g, &m);
+        CHECK(!has(m, byte_tok[0x80]));
+        CHECK(!has(m, byte_tok[0x9F]));
+        CHECK(!has(m, t_cont2_lo));
+        CHECK(has(m, byte_tok[0xA0]));
+        CHECK(has(m, t_cont2_sur));
+    }
+
+    /* After ED: second byte must be 80..9F; A0..BF (surrogates) refused. */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &v, false, {}, {}, &g, &err), RAD_OK);
+        REQUIRE_EQ(g->accept_token(byte_tok[0xED]), RAD_OK);
+        std::vector<uint32_t> m;
+        check_against_oracle(*g, &m);
+        CHECK(has(m, byte_tok[0x80]));
+        CHECK(has(m, byte_tok[0x9F]));
+        CHECK(has(m, t_cont2_lo));
+        CHECK(!has(m, byte_tok[0xA0]));
+        CHECK(!has(m, t_cont2_sur));
+    }
+
+    /* The grammar parser itself rejects overlong/surrogate/out-of-range UTF-8 literals. */
+    for (const char* bad : { "root ::= \"\xf0\x85\xaa\x8d\"\n",
+                             "root ::= \"\xed\xa0\x80\"\n",
+                             "root ::= \"\xf4\x90\x80\x80\"\n",
+                             "root ::= \"\xc0\xaf\"\n" }) {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        CHECK(GbnfGrammar::create(bad, "root", &v, false, {}, {}, &g, &err) < 0);
     }
 }
 

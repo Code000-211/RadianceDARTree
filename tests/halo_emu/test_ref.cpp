@@ -16,8 +16,9 @@
  * hold the rows to). */
 #include "hip/hip_runtime.h"   // tests/r4d_emu/emu: the emulator
 #include "rad_abi.h"
+#include "gen_plugin.h"
 #include "rad_plugin.h"
-#include <dlfcn.h>
+#include "../plugin_loader.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -28,23 +29,23 @@
 #include <vector>
 
 extern "C" {
-int halo_rad_gelu_tanh(const RadArgs*, RadStream);
-int halo_rad_cast_bf16(const RadArgs*, RadStream);
-int halo_rad_cast_widen(const RadArgs*, RadStream);
-int halo_rad_scatter_rows_bf16(const RadArgs*, RadStream);
-int halo_rad_cu_repeat(const RadArgs*, RadStream);
-int halo_rad_randn_lanes(const RadArgs*, RadStream);
-int halo_rad_to_rgba8(const RadArgs*, RadStream);
-int halo_rad_d2s_add(const RadArgs*, RadStream);
-int halo_rad_s2d_avg_add(const RadArgs*, RadStream);
-int halo_rad_ln_mod(const RadArgs*, RadStream);
-int halo_rad_l2norm_chan(const RadArgs*, RadStream);
-int halo_rad_gather_rows2(const RadArgs*, RadStream);
-int halo_rad_scatter_add_rows(const RadArgs*, RadStream);
-int halo_rad_chan_split(const RadArgs*, RadStream);
-int halo_rad_resample_nearest(const RadArgs*, RadStream);
-int halo_rad_fourier_embed(const RadArgs*, RadStream);
-int halo_rad_end_status(const RadArgs*, RadStream);
+int gen_rad_gelu_tanh(const RadArgs*, RadStream);
+int gen_rad_cast_bf16(const RadArgs*, RadStream);
+int gen_rad_cast_widen(const RadArgs*, RadStream);
+int gen_rad_scatter_rows_bf16(const RadArgs*, RadStream);
+int gen_rad_cu_repeat(const RadArgs*, RadStream);
+int gen_rad_randn_lanes(const RadArgs*, RadStream);
+int gen_rad_to_rgba8(const RadArgs*, RadStream);
+int gen_rad_d2s_add(const RadArgs*, RadStream);
+int gen_rad_s2d_avg_add(const RadArgs*, RadStream);
+int gen_rad_ln_mod(const RadArgs*, RadStream);
+int gen_rad_l2norm_chan(const RadArgs*, RadStream);
+int gen_rad_gather_rows2(const RadArgs*, RadStream);
+int gen_rad_scatter_add_rows(const RadArgs*, RadStream);
+int gen_rad_chan_split(const RadArgs*, RadStream);
+int gen_rad_resample_nearest(const RadArgs*, RadStream);
+int gen_rad_fourier_embed(const RadArgs*, RadStream);
+int gen_rad_end_status(const RadArgs*, RadStream);
 int halo_rad_hc_enter(const RadArgs*, RadStream);
 int halo_rad_hc_write(const RadArgs*, RadStream);
 }
@@ -52,15 +53,13 @@ int halo_rad_hc_write(const RadArgs*, RadStream);
 namespace {
 
 struct Ref {
-    void* h = nullptr;
-    int (*kc)(void) = nullptr;
-    const RadKernelInfo* (*ka)(int) = nullptr;
+    KernelPlugin plug;
     int (*sc)(void) = nullptr;
     const RadOpSchema* (*sa)(int) = nullptr;
     const RadKernelInfo* row(const char* op) const {
-        for (int i = 0; i < kc(); ++i)
-            if (!std::strcmp(ka(i)->op, op)) return ka(i);
-        return nullptr;
+        return plug.find_if([op](const RadKernelInfo* k) {
+            return k->op && !std::strcmp(k->op, op);
+        });
     }
     const RadOpSchema* schema(const char* op) const {
         for (int i = 0; i < sc(); ++i)
@@ -297,42 +296,43 @@ int main() {
     const char* home = std::getenv("RADIANCE_HOME");
     const std::string path = std::string(home ? home : ".") + "/kernels/libref.so";
     Ref ref;
-    ref.h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!ref.h) { std::printf("FAIL cannot open %s: %s\n", path.c_str(), dlerror()); return 1; }
-    ref.kc = (int (*)(void))dlsym(ref.h, "rad_kernel_count");
-    ref.ka = (const RadKernelInfo* (*)(int))dlsym(ref.h, "rad_kernel_at");
-    ref.sc = (int (*)(void))dlsym(ref.h, "rad_kernel_schema_count");
-    ref.sa = (const RadOpSchema* (*)(int))dlsym(ref.h, "rad_kernel_schema_at");
-    if (!ref.kc || !ref.ka || !ref.sc || !ref.sa) { std::printf("FAIL libref has no tables\n"); return 1; }
+    if (!ref.plug.open(path.c_str(), false)) {
+        const char* err = dlerror();
+        std::printf("FAIL cannot open %s: %s\n", path.c_str(), err ? err : "missing tables");
+        return 1;
+    }
+    ref.sc = ref.plug.sym<int (*)(void)>("rad_kernel_schema_count");
+    ref.sa = ref.plug.sym<const RadOpSchema* (*)(int)>("rad_kernel_schema_at");
+    if (!ref.sc || !ref.sa) { std::printf("FAIL libref has no schema tables\n"); return 1; }
 
     const std::vector<Case> cases = {
-        { "gelu_tanh bf16 M 7 n 1032", "gelu_tanh", halo_rad_gelu_tanh, { I("M", 7), I("n", 1032), S("dtype", "bf16") } },
-        { "cast f32->bf16 M 5 n 777", "cast", halo_rad_cast_bf16, { I("M", 5), I("n", 777), S("from", "f32"), S("to", "bf16") } },
-        { "cast bf16->f32 M 5 n 777", "cast", halo_rad_cast_widen, { I("M", 5), I("n", 777), S("from", "bf16"), S("to", "f32") } },
-        { "scatter_rows bf16 M 9 n 258", "scatter_rows", halo_rad_scatter_rows_bf16, { I("M", 9), I("n", 258), S("dtype", "bf16") } },
-        { "cu_repeat M 6 mult 3", "cu_repeat", halo_rad_cu_repeat, { I("M", 6), I("mult", 3) } },
-        { "randn_lanes bf16 M 12 n 64", "randn_lanes", halo_rad_randn_lanes, { I("M", 12), I("n", 64), I("stride", 64), S("dtype", "bf16") } },
-        { "randn_lanes f32 M 12 n 96 stride 100", "randn_lanes", halo_rad_randn_lanes, { I("M", 12), I("n", 96), I("stride", 100), S("dtype", "f32") } },
-        { "to_rgba8 bf16 M 33 n 3", "to_rgba8", halo_rad_to_rgba8, { I("M", 33), I("n", 3), S("dtype", "bf16") } },
-        { "d2s_add bf16 M 4 cin 64 cout 32 ft 2", "d2s_add", halo_rad_d2s_add, { I("M", 4), I("cin", 64), I("cout", 32), I("ft", 2), S("dtype", "bf16") } },
-        { "s2d_avg_add bf16 M 4 cin 32 cout 64 ft 2", "s2d_avg_add", halo_rad_s2d_avg_add, { I("M", 4), I("cin", 32), I("cout", 64), I("ft", 2), S("dtype", "bf16") } },
-        { "ln_mod bf16 M 10 n 1032", "ln_mod", halo_rad_ln_mod, { I("M", 10), I("n", 1032), F("eps", 1e-6), S("dtype", "bf16") } },
-        { "l2norm_chan bf16 M 9 n 520", "l2norm_chan", halo_rad_l2norm_chan, { I("M", 9), I("n", 520), S("act", "none"), S("dtype", "bf16") } },
-        { "l2norm_chan bf16 silu M 9 n 520", "l2norm_chan", halo_rad_l2norm_chan, { I("M", 9), I("n", 520), S("act", "silu"), S("dtype", "bf16") }, {}, nullptr, 1e-2 },
+        { "gelu_tanh bf16 M 7 n 1032", "gelu_tanh", gen_rad_gelu_tanh, { I("M", 7), I("n", 1032), S("dtype", "bf16") } },
+        { "cast f32->bf16 M 5 n 777", "cast", gen_rad_cast_bf16, { I("M", 5), I("n", 777), S("from", "f32"), S("to", "bf16") } },
+        { "cast bf16->f32 M 5 n 777", "cast", gen_rad_cast_widen, { I("M", 5), I("n", 777), S("from", "bf16"), S("to", "f32") } },
+        { "scatter_rows bf16 M 9 n 258", "scatter_rows", gen_rad_scatter_rows_bf16, { I("M", 9), I("n", 258), S("dtype", "bf16") } },
+        { "cu_repeat M 6 mult 3", "cu_repeat", gen_rad_cu_repeat, { I("M", 6), I("mult", 3) } },
+        { "randn_lanes bf16 M 12 n 64", "randn_lanes", gen_rad_randn_lanes, { I("M", 12), I("n", 64), I("stride", 64), S("dtype", "bf16") } },
+        { "randn_lanes f32 M 12 n 96 stride 100", "randn_lanes", gen_rad_randn_lanes, { I("M", 12), I("n", 96), I("stride", 100), S("dtype", "f32") } },
+        { "to_rgba8 bf16 M 33 n 3", "to_rgba8", gen_rad_to_rgba8, { I("M", 33), I("n", 3), S("dtype", "bf16") } },
+        { "d2s_add bf16 M 4 cin 64 cout 32 ft 2", "d2s_add", gen_rad_d2s_add, { I("M", 4), I("cin", 64), I("cout", 32), I("ft", 2), S("dtype", "bf16") } },
+        { "s2d_avg_add bf16 M 4 cin 32 cout 64 ft 2", "s2d_avg_add", gen_rad_s2d_avg_add, { I("M", 4), I("cin", 32), I("cout", 64), I("ft", 2), S("dtype", "bf16") } },
+        { "ln_mod bf16 M 10 n 1032", "ln_mod", gen_rad_ln_mod, { I("M", 10), I("n", 1032), F("eps", 1e-6), S("dtype", "bf16") } },
+        { "l2norm_chan bf16 M 9 n 520", "l2norm_chan", gen_rad_l2norm_chan, { I("M", 9), I("n", 520), S("act", "none"), S("dtype", "bf16") } },
+        { "l2norm_chan bf16 silu M 9 n 520", "l2norm_chan", gen_rad_l2norm_chan, { I("M", 9), I("n", 520), S("act", "silu"), S("dtype", "bf16") }, {}, nullptr, 1e-2 },
         /* y[i] = idx >= 0 ? a[idx] : b[-1 - idx]: a 7-row and a 5-row source, the index drawn over
          * [0, 12) and moved to [-5, 7) so both sources are read. */
-        { "gather_rows2 bf16 M 11 n 264", "gather_rows2", halo_rad_gather_rows2, { I("M", 11), I("n", 264), S("dtype", "bf16") },
+        { "gather_rows2 bf16 M 11 n 264", "gather_rows2", gen_rad_gather_rows2, { I("M", 11), I("n", 264), S("dtype", "bf16") },
           { desc(RAD_BF16, { 7, 264 }), desc(RAD_BF16, { 5, 264 }), desc(RAD_I32, { 11 }, RAD_FILL_INDEX, 12),
             desc(RAD_BF16, { 11, 264 }) },
           [](std::vector<std::vector<char>>& b) {
               for (int i = 0; i < 11; ++i) { int32_t v; std::memcpy(&v, b[2].data() + 4 * i, 4); v -= 5; std::memcpy(b[2].data() + 4 * i, &v, 4); }
           } },
-        { "scatter_add_rows bf16 M 9 n 264", "scatter_add_rows", halo_rad_scatter_add_rows, { I("M", 9), I("n", 264), S("dtype", "bf16") } },
-        { "chan_split bf16 M 6 n 96 parts 3", "chan_split", halo_rad_chan_split, { I("M", 6), I("n", 96), I("parts", 3), S("dtype", "bf16") } },
-        { "resample_nearest bf16 M 7 n 48", "resample_nearest", halo_rad_resample_nearest, { I("M", 7), I("n", 48), S("dtype", "bf16") } },
-        { "fourier_embed bf16 M 5 n 64", "fourier_embed", halo_rad_fourier_embed, { I("M", 5), I("n", 64), I("round", 0), S("dtype", "bf16") } },
-        { "end_status M 4 end 3 rep 2", "end_status", halo_rad_end_status, { I("M", 4), I("end", 3), I("rep", 2) } },
-        { "end_status M 3 end 5 rep 1", "end_status", halo_rad_end_status, { I("M", 3), I("end", 5), I("rep", 1) } },
+        { "scatter_add_rows bf16 M 9 n 264", "scatter_add_rows", gen_rad_scatter_add_rows, { I("M", 9), I("n", 264), S("dtype", "bf16") } },
+        { "chan_split bf16 M 6 n 96 parts 3", "chan_split", gen_rad_chan_split, { I("M", 6), I("n", 96), I("parts", 3), S("dtype", "bf16") } },
+        { "resample_nearest bf16 M 7 n 48", "resample_nearest", gen_rad_resample_nearest, { I("M", 7), I("n", 48), S("dtype", "bf16") } },
+        { "fourier_embed bf16 M 5 n 64", "fourier_embed", gen_rad_fourier_embed, { I("M", 5), I("n", 64), I("round", 0), S("dtype", "bf16") } },
+        { "end_status M 4 end 3 rep 2", "end_status", gen_rad_end_status, { I("M", 4), I("end", 3), I("rep", 2) } },
+        { "end_status M 3 end 5 rep 1", "end_status", gen_rad_end_status, { I("M", 3), I("end", 5), I("rep", 1) } },
         { "hc_enter bf16 M 5 n 520 hc 4", "hc_enter", halo_rad_hc_enter, { I("M", 5), I("n", 520), I("hc", 4), S("dtype", "bf16") } },
         { "hc_write bf16 M 5 n 520 hc 4", "hc_write", halo_rad_hc_write, { I("M", 5), I("n", 520), I("hc", 4), S("dtype", "bf16") }, {}, nullptr, 1e-2 },
     };

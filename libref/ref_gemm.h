@@ -13,28 +13,6 @@
 
 namespace ref {
 
-/* Row stride of a tensor read as [rows, cols], which is not the same as dim 0 by dim 1.
- *
- * `stride[rank - 2]` is the row stride only when the last dimension is already `cols`. A rank-3
- * activation [tokens, heads, width] (the gated delta net's out-projection input, rank 3 because the
- * scan kernels need it) is read as [tokens, heads * width], whose row stride spans the trailing
- * dimensions. Using the head stride gets row 0 right and every later row wrong.
- *
- * Outputs follow the same rule. A gated attention q|gate projection is [tokens, heads,
- * 2 * head_dim]; writing it at the head stride leaves most of the buffer unwritten, so later rows
- * end in exact zeros. */
-static inline int64_t row_stride(const RadTensor* t, int64_t cols) {
-    if (!t || t->rank < 2) return cols;
-    /* Fold trailing dimensions until they span `cols`; the next one out carries the row. */
-    int64_t span = 1;
-    for (int i = (int)t->rank - 1; i >= 0; --i) {
-        span *= t->shape[i];
-        if (span == cols) return (i > 0) ? t->stride[i - 1] : cols;
-        if (span > cols) break;
-    }
-    return t->stride[t->rank - 2];      /* the shapes disagree; fall back to the row axis */
-}
-
 /* Row and column strides of a [rows, cols] operand. Weights arrive contiguous; activations may be
  * a slice of a wider arena buffer, so both are read through their strides. */
 struct Mat {
@@ -79,61 +57,8 @@ struct Scales {
     inline float at(int64_t row, int64_t k) const { return grp(row, group > 0 ? k / group : 0); }
 };
 
-/* The block size a grid of `blocks` pieces implies over `ext` elements; not ext / blocks, since
- * the last block may be partial (300 over 128 is 3 scales covering 128, 128 and 44, but 300 / 3 =
- * 100 would misassign 100..127). It is the power of two whose ceiling division gives `blocks`,
- * unique for more than one block; every scale grid here is one (32, 64, 128). Otherwise the
- * smallest block giving `blocks` pieces. Either way ceil(ext / block) <= `blocks`, so derived
- * indices stay in the grid. */
-static inline int64_t grid_block(int64_t ext, int64_t blocks) {
-    if (ext <= 0) return 1;
-    if (blocks <= 1) return ext;
-    const int64_t lo = (ext + blocks - 1) / blocks;
-    int64_t b = 1;
-    while (b < lo) b <<= 1;
-    return (ext + b - 1) / b == blocks ? b : lo;
-}
-
 static inline Scales make_scales(const RadTensor* s, int64_t rows, int64_t K, bool mxfp4_weight) {
-    Scales q{};
-    q.rblk = 1;
-    if (!s || !s->data || rows <= 0 || numel(s) <= 0) {
-        q.p = nullptr; q.group = K; q.dt = RAD_F32; return q;
-    }
-    q.p     = s->data;
-    q.dt    = s->dtype;
-    /* A rank-2 stream states its own grid, the only way to tell per-row groups from per-row-block
-     * scales. Fewer scale rows than operand rows is a block grid whatever the remainder
-     * ([ceil(N/128)] rows against N = 129 is two blocks, the second one row); otherwise one scale
-     * row per operand row, through the stream's row stride.
-     *
-     * A rank-1 or flattened stream states no grid. With a scale per row it is nel / rows groups per
-     * row; with fewer it is one scale per block of rows (reading it per row would run off the
-     * end). */
-    int64_t groups = 0;
-    if (s->rank >= 2) {
-        const int64_t srows = s->shape[s->rank - 2];
-        q.rblk = srows >= rows ? 1 : grid_block(rows, srows);
-        groups = s->shape[s->rank - 1];
-        q.rs   = s->stride[s->rank - 2];
-        q.cs   = s->stride[s->rank - 1];
-    } else {
-        const int64_t nel = numel(s);
-        if (nel >= rows) {
-            groups = nel / rows;
-            q.rs   = groups;
-        } else {
-            groups = 1;
-            q.rblk = grid_block(rows, nel);
-            q.rs   = 1;
-        }
-        q.cs = 1;
-    }
-    q.group = grid_block(K, groups);
-    /* mxfp4's block scale is an e8m0 exponent byte: a u8 stream beside an mxfp4 weight is read as
-     * e8m0, while a float stream is read as floats, so plainly stored scales still work. */
-    q.e8m0  = mxfp4_weight && (s->dtype == RAD_U8);
-    return q;
+    return rad_host::make_scales<Scales>(s, rows, K, mxfp4_weight);
 }
 
 /* ------------------------------------------------------------------ one quantised product
@@ -306,38 +231,6 @@ static inline TileGrid tile_grid(int64_t R, int64_t N) {
     }
     t.rg  = rg > 0 ? rg : 1;
     t.rgc = R > 0 ? (R + t.rg - 1) / t.rg : 0;
-    return t;
-}
-
-/* ------------------------------------------------------------------ weight tables
- *
- * A RAD_OPD_WTAB operand: `data` is an array of `shape[0]` pointers, one per expert, marked by
- * `stride[0]` == 0 (RAD_WTAB in abi/rad_runtime.h). The stacked form, a plain rank-3
- * [n_expert, N, K] tensor, is also accepted; callers outside the engine such as rad-kbench pass
- * that, having nowhere to put a pointer array.
- *
- * Returns entry `e` as a rank-(rank-1) tensor of the same dtype, or a null-data tensor when the
- * operand cannot be read that way. */
-static inline RadTensor expert_entry(const RadTensor* w, int64_t e) {
-    RadTensor t{};
-    if (!w || !w->data || w->rank < 2 || e < 0 || e >= w->shape[0]) return t;
-    t.dtype = w->dtype;
-    t.rank  = w->rank - 1;
-    for (uint32_t d = 0; d + 1 < w->rank; ++d) {
-        t.shape[d]  = w->shape[d + 1];
-        t.stride[d] = w->stride[d + 1];
-    }
-    if (w->stride[0] == 0) {
-        void* const* tab = (void* const*)w->data;
-        t.data = tab[e];
-    } else {
-        /* A packed-dtype element offset can be mid-byte; stacked planes are whole bytes, so
-         * compute in bits off the leading stride and refuse a fractional byte. */
-        const int64_t bits = rad_dtype_bits(w->dtype);
-        const int64_t nbits = (int64_t)bits * w->stride[0] * e;
-        if (bits <= 0 || (nbits & 7)) return t;          /* data stays null: unreadable */
-        t.data = (void*)((const char*)w->data + (nbits >> 3));
-    }
     return t;
 }
 

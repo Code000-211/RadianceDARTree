@@ -8,13 +8,7 @@
 
 namespace qwen3_embed {
 using namespace rad::arch;
-#ifdef RAD_QWEN3_EMBED_FFN_IQ8R
-constexpr bool ffn_iq8r = true;
-constexpr char quant[] = "w8a8_ffn_fwht128";
-#else
-constexpr bool ffn_iq8r = false;
-constexpr char quant[] = "";
-#endif
+constexpr char kQuantIq8r[] = "w8a8_ffn_fwht128";
 
 struct Layer {
     rad_weight norm = 0, ff_norm = 0, qkv = 0, qnorm = 0, knorm = 0, out = 0;
@@ -39,8 +33,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ctx->max_seqs <= 0 || ctx->max_ctx <= 0) return RAD_E_INVAL;
     // rad-convert declares with a nonzero speculative capacity to include optional heads.
     // A pooled graph has no sampler or draft head; that capacity does not alter its weights.
+    const char* mq = meta->quant ? meta->quant : "";
+    const bool ffn_iq8r = !std::strcmp(mq, kQuantIq8r);
     if (ctx->world_size > 1 || ctx->rank || ctx->is_draft ||
-        ctx->max_audio_frames > 0 || std::strcmp(meta->quant ? meta->quant : "", quant)) return RAD_E_UNSUPPORTED;
+        ctx->max_audio_frames > 0 || (!ffn_iq8r && mq[0] != '\0')) return RAD_E_UNSUPPORTED;
     if (std::strcmp(rad_meta_gets(meta, "model_type", ""), "qwen3") ||
         std::strcmp(rad_meta_gets(meta, "hidden_act", "silu"), "silu") ||
         rad_meta_geti(meta, "attention_bias", 0) || rad_meta_geti(meta, "use_sliding_window", 0))
@@ -84,7 +80,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.ff = decl_b(b, nm.f("ff"), RAD_BF16, {T, F});
     m.ff_input.x = m.h;
     m.ff_product.x = m.ff;
-    if constexpr (ffn_iq8r) {
+    if (ffn_iq8r) {
         RAD_ARCH_TRY(m.ff_input.declare_qs(b, nm, g, "ff_input", E, T, true, false));
         RAD_ARCH_TRY(m.ff_product.declare_qs(b, nm, g, "ff_product", F, T, true, false));
     }
@@ -110,7 +106,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     auto ffn_linear = [&](LinearQ& linear, const char* base, int64_t n, int64_t k,
                           RadWeightGroup group, std::initializer_list<const char*> sources,
                           const ActQ& input, rad_buf output) -> int {
-        if constexpr (ffn_iq8r) {
+        if (ffn_iq8r) {
             RAD_ARCH_TRY(linear.probe(b, nm, g, base, sources));
             RadEncoding enc{};
             if (k % RAD_SCALE_GROUP || !weight_enc(b, nm.f("%s.weight", base), &enc) ||
@@ -216,7 +212,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int i = 0; i < g.n_layer; ++i) {
         for (const char* s : {"qkv", "attn_o"})
             RAD_ARCH_TRY(plain(nm.f("blk.%d.%s.weight", i, s), RAD_BF16));
-        if constexpr (!ffn_iq8r) {
+        if (!ffn_iq8r) {
             RAD_ARCH_TRY(plain(nm.f("blk.%d.gate_up.weight", i), RAD_BF16));
             RAD_ARCH_TRY(plain(nm.f("blk.%d.ffn_down.weight", i), RAD_BF16));
         }
@@ -268,11 +264,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_MULTI_INSTANCE()
-#ifdef RAD_QWEN3_EMBED_FFN_IQ8R
-namespace qwen3_embed_ffn_iq8r = qwen3_embed;
-RAD_ARCH_PLUGIN(qwen3_embed_ffn_iq8r, "qwen3", qwen3_embed::quant, "0.1.0",
-                "Qwen3 FFN IQ8R text embeddings and reranking, TP1")
-#else
-RAD_ARCH_PLUGIN(qwen3_embed, "qwen3", "", "0.1.0", "Qwen3 BF16 text embeddings and reranking, TP1")
-#endif
+RAD_ARCH_PLUGIN_CLAIMS(qwen3_embed, "0.1.0",
+                       "Qwen3 BF16 and FFN IQ8R text embeddings and reranking, TP1",
+                       { "qwen3", "",                       0, 0 },
+                       { "qwen3", qwen3_embed::kQuantIq8r,  0, 0 })
 #endif

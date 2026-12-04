@@ -24,6 +24,7 @@
  * the engine both compile.
  */
 #include "rad_test.h"
+#include "spechub_couple_util.h"
 
 #include "rad_sample.h"
 #include "rad_spechub.h"
@@ -58,15 +59,7 @@ RadMtpCoupleState make_state(const std::vector<int32_t>& ids, const std::vector<
     return s;
 }
 
-/* The target's candidate plane: ids in [0, n), softmax scores. */
-void target_plane(int n, std::vector<int32_t>* ids, std::vector<float>* val) {
-    ids->clear();
-    val->clear();
-    for (int i = 0; i < n; ++i) {
-        ids->push_back(i);
-        val->push_back(-0.15f * (float)i);      /* a decaying, non-uniform target */
-    }
-}
+using rad_couple::target_plane;
 
 }  /* namespace */
 

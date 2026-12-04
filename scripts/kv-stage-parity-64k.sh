@@ -43,117 +43,20 @@ ROUNDS="${ROUNDS:-1}"                  # prompts a server, one after another, ea
 ON_EXTRA="${ON_EXTRA:-}"               # flags for the on arm only, e.g. --kv-host-tokens 67584
 KV_DTYPE="${KV_DTYPE:-i8}"
 
-BIN="$BUILD/bin/radiance"
-export RADIANCE_HOME="$BUILD/radiance_home"
-[ -x "$BIN" ] || { echo "no engine at $BIN (build it first; this script builds nothing)" >&2; exit 2; }
-[ -f "$MODEL" ] || { echo "no model at $MODEL" >&2; exit 2; }
-command -v curl >/dev/null || { echo "curl is needed" >&2; exit 2; }
+# shellcheck source=scripts/kv-common.sh
+source "$ROOT/scripts/kv-common.sh"
 
-mkdir -p "$OUT"
-SERVER_PID=""
-cleanup() {
-  if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-    kill -TERM "$SERVER_PID" 2>/dev/null || true
-    for _ in $(seq 1 240); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
-    kill -KILL "$SERVER_PID" 2>/dev/null || true
-  fi
-  SERVER_PID=""
-}
-trap cleanup EXIT INT TERM
-
-gen_prompt() {
-  local n="$1" r="${2:-1}" i first=$(( $1 + 1 )) last=$(( $1 + 10 ))
-  [ "$r" -gt 1 ] && printf 'Register %d of the east wing, a separate volume. ' "$r"
-  for ((i = 1; i <= n; i++)); do
-    printf 'Record %d: the archivist checked the shelf, noted the catalogue number, and returned the volume to the east wing of the reading room. ' "$i"
-  done
-  printf 'Continue the register: write records %d through %d in the same form, one per line.' "$first" "$last"
-}
 gen_prompt "$LINES" > "$OUT/prompt.txt"
 for ((r = 2; r <= ROUNDS; r++)); do gen_prompt "$LINES" "$r" > "$OUT/prompt.r$r.txt"; done
 
-content_of() {
-  awk '
-    { s = $0
-      i = index(s, "\"message\":"); if (i == 0) exit 1
-      s = substr(s, i)
-      i = index(s, "\"content\":\""); if (i == 0) exit 1
-      s = substr(s, i + 11)
-      out = ""
-      for (j = 1; j <= length(s); j++) {
-        c = substr(s, j, 1)
-        if (c == "\\") { out = out substr(s, j, 2); j++; continue }
-        if (c == "\"") break
-        out = out c
-      }
-      printf "%s", out
-    }' "$1"
-}
-
 # $1 arm name, $2 the streaming flags, $3.. extra environment VAR=value.
 run_arm() {
-  # The off arm passes no flags: with `set -u` a bare $2 made the whole script die on its first
-  # arm, so the flags and the trailing VAR=value list are both optional.
   local arm="$1" flags="${2:-}"
   shift; [ "$#" -gt 0 ] && shift
-  local log="$OUT/$arm.log" req="$OUT/$arm.req.json" resp="$OUT/$arm.json"
-  local envs=("$@")
-  echo "== $arm: $flags ${envs[*]:-} =="
-  ( exec env "${envs[@]}" "$ROOT/scripts/radiance-flags" "$BIN" --model "$MODEL" \
-      --tp 2 --tp-wire exact \
-      --max-num-seqs 1 --max-model-len "$MAXLEN" --placement expert_tiered --host-pool-mib 47304 \
-      --kv-cache-dtype "$KV_DTYPE" --prefix-cache-mib 4096 --vision-tower-placement ram \
-      --num-speculative-tokens 0 --deterministic \
-      $flags --host 127.0.0.1 --port "$PORT" --api-key test ) > "$log" 2>&1 &
-  SERVER_PID=$!
-
-  local i code
-  for i in $(seq 1 240); do
-    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-      echo "FAIL $arm: the engine exited before serving; last errors:" >&2
-      grep -E "^(E |radiance: fatal)" "$log" | tail -12 >&2 || tail -12 "$log" >&2
-      cleanup; return 1
-    fi
-    code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" 2>/dev/null || true)
-    [ "$code" = 200 ] && break
-    sleep 5
-  done
-  if [ "${code:-}" != 200 ]; then
-    echo "FAIL $arm: /health did not answer" >&2
-    grep -E "^(E |radiance: fatal)" "$log" | tail -12 >&2 || true
-    cleanup; return 1
-  fi
-
-  # Round 1 is the prompt and the files the checks below read; rounds 2.. go to $arm.rN.*.
-  local r pfx
-  for ((r = 1; r <= ROUNDS; r++)); do
-  pfx=""; [ "$r" -gt 1 ] && pfx=".r$r"
-  req="$OUT/$arm$pfx.req.json"; resp="$OUT/$arm$pfx.json"
-  local prompt_text
-  prompt_text=$(cat "$OUT/prompt$pfx.txt")
-  printf '{"model":"%s","temperature":0,"seed":%s,"max_tokens":%s,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"%s"}]}' \
-    "qwen4exp" "$SEED" "$MAXTOK" "$prompt_text" > "$req"
-  code=$(curl -s -m 1800 -o "$resp" -w '%{http_code}' \
-    -H "Authorization: Bearer test" -H "Content-Type: application/json" \
-    --data-binary "@$req" "http://127.0.0.1:$PORT/v1/chat/completions" 2>/dev/null || true)
-  if [ "${code:-}" != 200 ]; then
-    echo "FAIL $arm: /v1/chat/completions answered $code; last errors:" >&2
-    grep -E "^(E |radiance: fatal)" "$log" | tail -12 >&2 || tail -12 "$log" >&2
-    cleanup; return 1
-  fi
-  content_of "$resp" > "$OUT/$arm$pfx.txt"
-  if [ ! -s "$OUT/$arm$pfx.txt" ]; then echo "FAIL $arm: empty completion text" >&2; cleanup; return 1; fi
-
-  local ptok ctok cache
-  ptok=$(grep -o '"prompt_tokens":[0-9]*' "$resp" | head -1 | cut -d: -f2)
-  ctok=$(grep -o '"completion_tokens":[0-9]*' "$resp" | head -1 | cut -d: -f2)
-  cache=$(grep -o '"cached_tokens":[0-9]*' "$resp" | head -1 | cut -d: -f2)
-  echo "   round $r: prompt_tokens=$ptok completion_tokens=$ctok cached_tokens=$cache"
-  echo "   sha256 $(sha256sum "$OUT/$arm$pfx.txt" | cut -d' ' -f1)  ($(wc -c < "$OUT/$arm$pfx.txt") bytes)"
-  echo "$ptok $ctok $cache" > "$OUT/$arm$pfx.counts"
-  done
-  cleanup
-  return 0
+  local -a KV_ENVS=("$@")
+  # shellcheck disable=SC2086
+  KV_CTX="$MAXLEN" KV_MAXTOK="$MAXTOK" KV_DTYPE="$KV_DTYPE" KV_POLLS=240 KV_TIMEOUT=1800 \
+    KV_ROUNDS="$ROUNDS" KV_ALLOW_FAIL=0 kv_run_arm "$arm" "$OUT/prompt.txt" $flags
 }
 
 # The layer sequence the prefill stages. Each staged pass visits the group's layers in order, so

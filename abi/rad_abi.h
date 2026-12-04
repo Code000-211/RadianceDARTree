@@ -19,7 +19,7 @@ extern "C" {
  * version is refused at load with both versions printed. Each also exports the layout's fingerprint
  * (rad_abi_layout.h), so two layouts given one number are refused as well. A new optional export
  * (e.g. rad_plugin_reference) is not a change of shape: a plugin without it gets the default. */
-#define RAD_ABI_VERSION 46u
+#define RAD_ABI_VERSION 47u
 /* Extra encoder feature planes carried with each request. */
 #define RAD_ENCODER_MAX_AUX 4
 
@@ -557,7 +557,9 @@ typedef int  (*RadKernelConcurrentFn)(int i);
  * do, adds exactly once. The record is RAD_CHAIN_REC_BYTES at byte RAD_CHAIN_KARG_OFF of the
  * kernel's argument segment: { magic, target, ctr, check }, with check = magic ^ target ^ ctr ^
  * RAD_CHAIN_CHECK. A record whose magic or check does not match means: run without waiting and do
- * not add. Without the symbol, or with 0, the engine never asks.
+ * not add. Without the symbol, or with 0, the engine never asks. The answer is read once at plugin
+ * load; it may depend on the environment (an opt-in switch), and changing the environment later
+ * does not re-answer.
  *
  * 2 instead of 1 adds a second promise: the chained form's own acquire covers everything it reads
  * behind the wait, scalar loads included. A compiler's agent-scope fence invalidates the vector
@@ -625,6 +627,17 @@ typedef int  (*RadPluginReferenceFn)(void);
  * exports neither leaves every row classified by `rad_plugin_reference`. Symbol name:
  * `rad_kernel_reference`. */
 typedef int  (*RadKernelReferenceFn)(int i);
+
+/* Optional: nonzero says this kernel library is the hardware-neutral GPU library (`libgeneric`),
+ * ranked after chip-specific GPU libraries and before reference libraries when unnamed. Symbol
+ * name: `rad_plugin_generic`. */
+typedef int  (*RadPluginGenericFn)(void);
+
+/* Optional: nonzero says this chip-specific GPU kernel library imports hardware-neutral kernels
+ * from `libgeneric`. When --kernels names such a library without naming `libgeneric`, the loader
+ * keeps `libgeneric` loaded and ranks it right after the last importing library. Symbol name:
+ * `rad_plugin_uses_generic`. */
+typedef int  (*RadPluginUsesGenericFn)(void);
 
 #ifdef __cplusplus
 }   /* extern "C" */

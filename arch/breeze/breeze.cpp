@@ -47,6 +47,7 @@
  * which tensor parallelism would only lengthen.
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_block_audio_codec.h>
 
 #include <algorithm>
 #include <cmath>
@@ -59,6 +60,7 @@
 namespace breeze {
 
 using namespace rad::arch;
+using namespace rad::arch::audio_codec;
 
 /* ================================================================== the model's constants */
 constexpr int64_t kMaxLanes = 4;
@@ -124,39 +126,6 @@ struct LmLayer {
     rad_op     op_n1 = 0, op_q = 0, op_k = 0, op_v = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op     op_kv = 0, op_attn = 0, op_attn_p = 0, op_o = 0, op_add1 = 0;
     rad_op     op_n2 = 0, op_gu = 0, op_act = 0, op_down = 0, op_add2 = 0;
-};
-
-/* The codec transformer's layer: fused q|k|v with rotary at the frames' positions, causal
- * attention over a 72-frame window, layer scales on both residual branches. */
-struct CodecLayer {
-    rad_weight w_n1 = 0, w_n2 = 0, w_qkv = 0, w_o = 0, w_gu = 0, w_down = 0, w_ls1 = 0, w_ls2 = 0;
-    rad_op     op_n1 = 0, op_qkv = 0, op_rope = 0, op_attn = 0, op_o = 0, op_ls1 = 0, op_add1 = 0;
-    rad_op     op_n2 = 0, op_gu = 0, op_act = 0, op_down = 0, op_ls2 = 0, op_add2 = 0;
-};
-
-/* A ConvNeXt block after a 2x upsampling. */
-struct Upsample {
-    rad_weight w_t = 0, b_t = 0, w_dw = 0, b_dw = 0, w_ln = 0, b_ln = 0, w_p1 = 0, b_p1 = 0;
-    rad_weight w_p2 = 0, b_p2 = 0, w_g = 0;
-    rad_op     op_t = 0, op_dw = 0, op_ln = 0, op_p1 = 0, op_gelu = 0, op_p2 = 0, op_g = 0;
-    rad_op     op_add = 0;
-};
-
-/* A causal conv with its bias. */
-struct VConv {
-    rad_weight w = 0, b = 0;
-    rad_op     op = 0;
-};
-struct VRes {
-    rad_weight a1 = 0, b1 = 0, a2 = 0, b2 = 0;
-    rad_op     op_s1 = 0, op_s2 = 0;
-    VConv      c1{}, c2{};
-};
-struct VBlock {
-    rad_weight a = 0, b = 0, wt = 0, bt = 0;
-    rad_op     op_s = 0, op_t = 0;
-    int64_t    cin = 0, cout = 0, stride = 1;
-    VRes       res[3];
 };
 
 /* The depth decoder's rotary scaling (rope_scaling, rope_type "llama3"). */
@@ -913,39 +882,6 @@ static int declare_frame(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 }
 
 /* ================================================================== the codec */
-static int vconv(RadBuilder* b, Names& nm, VConv& v, const char* dn, const char* src, int64_t cin,
-                 int64_t cout, int64_t k, int64_t dil, int64_t rows, rad_buf x, rad_buf res,
-                 rad_buf y, rad_buf cu) {
-    v.w = wcopy(b, nm, nm.f("%s.weight", dn), nm.ckpt("%s.weight", src), RAD_BF16, { cout, cin, k },
-                kGrpCodec);
-    v.b = wcopy(b, nm, nm.f("%s.bias", dn), nm.ckpt("%s.bias", src), RAD_BF16, { cout }, kGrpCodec);
-    if (!v.w || !v.b) return RAD_E_INVAL;
-    const RadParam ps[] = { RAD_RANGE("M", 1, rows), RAD_INT("cin", cin), RAD_INT("cout", cout),
-                            RAD_INT("k", k), RAD_INT("dil", dil), RAD_STR("act", "none"),
-                            RAD_STR("dtype", "bf16"), RAD_INT("causal", 1) };
-    const rad_weight ws[] = { v.w, v.b };
-    v.op = res ? rw(b, rad_decl_op(b, "conv1d", ps, 8, ws, 2), { x, cu, res }, { y })
-               : rw(b, rad_decl_op(b, "conv1d", ps, 8, ws, 2), { x, cu }, { y });
-    return v.op ? RAD_OK : RAD_E_INVAL;
-}
-
-/* A snake-beta activation's two log-scale vectors. */
-static int snake_beta(RadBuilder* b, Names& nm, const char* dn, const char* src, int64_t n,
-                      rad_weight* a, rad_weight* be) {
-    *a = wcopy(b, nm, nm.f("%s.alpha", dn), nm.ckpt("%s.alpha", src), RAD_F32, { n }, kGrpCodec);
-    *be = wcopy(b, nm, nm.f("%s.beta", dn), nm.ckpt("%s.beta", src), RAD_F32, { n }, kGrpCodec);
-    return *a && *be ? RAD_OK : RAD_E_INVAL;
-}
-
-static rad_op snake_op(RadBuilder* b, int64_t rows, int64_t n, rad_weight a, rad_weight be,
-                       rad_buf x, rad_buf y) {
-    return rw(b, RAD_OP(b, "snake",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
-                                   RAD_STR("dtype", "bf16"), RAD_INT("log", 1)),
-                        RAD_WEIGHTS(a, be)),
-              { x }, { y });
-}
-
 static int declare_codec(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     Names& nm = m.nm;
     const char* pc = "audio_tokenizer.decoder_config";
@@ -1020,8 +956,8 @@ static int declare_codec(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 
     /* ---- the causal 3-tap conv and the transformer */
     m.b_pre = decl_b(b, nm.f("codec.pre"), RAD_BF16, { NL, Lat });
-    RAD_ARCH_TRY(vconv(b, nm, m.pre, "codec.pre", "audio_tokenizer.decoder.pre_conv.conv", Cd, Lat,
-                       3, 1, NL, m.b_qz, 0, m.b_pre, m.b_ccu[0]));
+    RAD_ARCH_TRY(declare_vconv(b, nm, m.pre, "codec.pre", "audio_tokenizer.decoder.pre_conv.conv",
+                               Cd, Lat, 3, 1, NL, m.b_qz, 0, m.b_pre, m.b_ccu[0], kGrpCodec));
     const char* pt = "audio_tokenizer.decoder.pre_transformer";
     m.w_ip = wcopy(b, nm, nm.f("codec.in.weight"), nm.ckpt("%s.input_proj.weight", pt), RAD_BF16,
                    { Hc, Lat }, kGrpCodec);
@@ -1035,61 +971,15 @@ static int declare_codec(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_cgu  = decl_b(b, nm.f("codec.gu"), RAD_BF16, { NL, 2 * ffc });
     m.b_cff  = decl_b(b, nm.f("codec.ff"), RAD_BF16, { NL, ffc });
     m.op_ip = gemm_bias_op(b, NL, Hc, Lat, m.w_ip, m.b_ip, m.b_pre, m.b_cx);
-    m.ct.resize((size_t)nl_c);
-    for (int64_t l = 0; l < nl_c; ++l) {
-        CodecLayer& L = m.ct[(size_t)l];
-        const int li = (int)l;
-        auto src = [&](const char* s) { return nm.ckpt("%s.layers.%d.%s", pt, li, s); };
-        L.w_n1 = wcopy(b, nm, nm.f("codec.%d.n1.weight", li), src("input_layernorm.weight"),
-                       RAD_F32, { Hc }, kGrpCodec);
-        L.w_n2 = wcopy(b, nm, nm.f("codec.%d.n2.weight", li),
-                       src("post_attention_layernorm.weight"), RAD_F32, { Hc }, kGrpCodec);
-        L.w_ls1 = wcopy(b, nm, nm.f("codec.%d.ls1.weight", li), src("self_attn_layer_scale.scale"),
-                        RAD_F32, { Hc }, kGrpCodec);
-        L.w_ls2 = wcopy(b, nm, nm.f("codec.%d.ls2.weight", li), src("mlp_layer_scale.scale"),
-                        RAD_F32, { Hc }, kGrpCodec);
-        L.w_qkv = wcat(b, nm.f("codec.%d.qkv.weight", li),
-                       { src("self_attn.q_proj.weight"), src("self_attn.k_proj.weight"),
-                         src("self_attn.v_proj.weight") }, { 3 * qd, Hc }, kGrpCodec);
-        L.w_o = wcopy(b, nm, nm.f("codec.%d.o.weight", li), src("self_attn.o_proj.weight"),
-                      RAD_BF16, { Hc, qd }, kGrpCodec);
-        L.w_gu = wcat(b, nm.f("codec.%d.gate_up.weight", li),
-                      { src("mlp.gate_proj.weight"), src("mlp.up_proj.weight") }, { 2 * ffc, Hc },
-                      kGrpCodec);
-        L.w_down = wcopy(b, nm, nm.f("codec.%d.down.weight", li), src("mlp.down_proj.weight"),
-                         RAD_BF16, { Hc, ffc }, kGrpCodec);
-        L.op_n1 = norm_op(b, NL, Hc, 1e-5, L.w_n1, m.b_cx, m.b_ch);
-        L.op_qkv = gemm_op(b, NL, 3 * qd, Hc, L.w_qkv, m.b_ch, m.b_cqkv);
-        L.op_rope = rw(b, RAD_OP(b, "rope",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, NL), RAD_INT("head_dim", hd),
-                                            RAD_INT("n_head", heads), RAD_INT("n_head_kv", heads),
-                                            RAD_F64("theta",
-                                                    rad_meta_getf(meta, nm.f("%s.rope_theta", pc),
-                                                                  10000.0)),
-                                            RAD_F64("scale", 1.0), RAD_STR("mode", "neox")),
-                                 RAD_NOWEIGHTS),
-                       { m.b_cqkv }, { m.b_cqkv });
-        L.op_attn = rw(b, RAD_OP(b, "attn_dense",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, NL), RAD_INT("head_dim", hd),
-                                            RAD_INT("gqa", 1), RAD_INT("causal", 1),
-                                            RAD_STR("dtype", "bf16"),
-                                            RAD_F64("scale", 1.0 / std::sqrt((double)hd)),
-                                            RAD_INT("max_seqlen", NL), RAD_INT("window", kAttnWin)),
-                                 RAD_NOWEIGHTS),
-                       { m.b_cqkv }, { m.b_cattn });
-        L.op_o = gemm_op(b, NL, Hc, qd, L.w_o, m.b_cattn, m.b_co);
-        L.op_ls1 = mulw_op(b, NL, Hc, L.w_ls1, m.b_co, m.b_co);
-        L.op_add1 = add_op(b, NL, Hc, m.b_cx, m.b_co, m.b_cx);
-        L.op_n2 = norm_op(b, NL, Hc, 1e-5, L.w_n2, m.b_cx, m.b_ch);
-        L.op_gu = gemm_op(b, NL, 2 * ffc, Hc, L.w_gu, m.b_ch, m.b_cgu);
-        L.op_act = rows_op(b, "silu_mul", NL, ffc, { m.b_cgu }, { m.b_cff });
-        L.op_down = gemm_op(b, NL, Hc, ffc, L.w_down, m.b_cff, m.b_co);
-        L.op_ls2 = mulw_op(b, NL, Hc, L.w_ls2, m.b_co, m.b_co);
-        L.op_add2 = add_op(b, NL, Hc, m.b_cx, m.b_co, m.b_cx);
-        if (!L.w_n1 || !L.w_n2 || !L.w_ls1 || !L.w_ls2 || !L.w_qkv || !L.w_o || !L.w_gu ||
-            !L.w_down || !L.op_rope || !L.op_attn || !L.op_ls1 || !L.op_ls2)
-            return RAD_E_INVAL;
-        RAD_ARCH_TRY(rad_op_reads(b, L.op_attn, &m.b_ccu[0], 1));
+    {
+        CodecTransformerCfg tcfg{};
+        tcfg.hidden = Hc; tcfg.heads = heads; tcfg.head_dim = hd; tcfg.ff = ffc;
+        tcfg.rows = NL; tcfg.win = kAttnWin; tcfg.eps = 1e-5;
+        tcfg.theta = rad_meta_getf(meta, nm.f("%s.rope_theta", pc), 10000.0);
+        tcfg.rope_mode = "neox"; tcfg.grp = kGrpCodec; tcfg.dac_names = false;
+        const CtSet B{ m.b_cx, m.b_ch, m.b_cqkv, m.b_cattn, m.b_co, m.b_cgu, m.b_cff };
+        RAD_ARCH_TRY(declare_codec_transformer(b, nm, m.ct, "codec", pt, (int)nl_c, tcfg, B,
+                                               m.b_ccu[0]));
     }
     m.w_cn = wcopy(b, nm, nm.f("codec.norm.weight"), nm.ckpt("%s.norm.weight", pt), RAD_F32, { Hc },
                    kGrpCodec);
@@ -1108,51 +998,13 @@ static int declare_codec(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_ug = decl_b(b, nm.f("codec.ug"), RAD_BF16, { 4 * NC, 4 * Lat });
     m.b_ux[0] = m.b_cy;
     for (int i = 0; i < 2; ++i) {
-        Upsample& U = m.up[i];
         const int64_t rin = NC << i, rout = NC << (i + 1);
-        const char* us = nm.ckpt("audio_tokenizer.decoder.upsample.%d", i);
-        auto w = [&](const char* dn, const char* s, uint32_t dt,
-                     std::initializer_list<int64_t> sh) {
-            return wcopy(b, nm, nm.f("codec.up%d.%s", i, dn), nm.ckpt("%s.%s", us, s), dt, sh,
-                         kGrpCodec);
-        };
-        U.w_t = w("t.weight", "0.conv.weight", RAD_BF16, { Lat, Lat, 2 });
-        U.b_t = w("t.bias", "0.conv.bias", RAD_BF16, { Lat });
-        U.w_dw = w("dw.weight", "1.dwconv.conv.weight", RAD_BF16, { Lat, 1, 7 });
-        U.b_dw = w("dw.bias", "1.dwconv.conv.bias", RAD_BF16, { Lat });
-        U.w_ln = w("ln.weight", "1.norm.weight", RAD_F32, { Lat });
-        U.b_ln = w("ln.bias", "1.norm.bias", RAD_F32, { Lat });
-        U.w_p1 = w("p1.weight", "1.pwconv1.weight", RAD_BF16, { 4 * Lat, Lat });
-        U.b_p1 = w("p1.bias", "1.pwconv1.bias", RAD_BF16, { 4 * Lat });
-        U.w_p2 = w("p2.weight", "1.pwconv2.weight", RAD_BF16, { Lat, 4 * Lat });
-        U.b_p2 = w("p2.bias", "1.pwconv2.bias", RAD_BF16, { Lat });
-        U.w_g = w("gamma", "1.gamma", RAD_F32, { Lat });
         m.b_ux[i + 1] = decl_b(b, nm.f("codec.ux%d", i + 1), RAD_BF16, { rout, Lat });
-        U.op_t = rw(b, RAD_OP(b, "conv_t1d",
-                              RAD_PARAMS(RAD_RANGE("M", 1, rin), RAD_INT("cin", Lat),
-                                         RAD_INT("cout", Lat), RAD_INT("stride", 2),
-                                         RAD_STR("dtype", "bf16"), RAD_INT("pad", 0),
-                                         RAD_INT("k", 2)),
-                              RAD_WEIGHTS(U.w_t, U.b_t)),
-                    { m.b_ux[i], m.b_ccu[1 + i] }, { m.b_ux[i + 1] });
-        U.op_dw = rw(b, RAD_OP(b, "conv1d_dw",
-                               RAD_PARAMS(RAD_RANGE("M", 1, rout), RAD_INT("n", Lat),
-                                          RAD_INT("k", 7), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(U.w_dw, U.b_dw)),
-                     { m.b_ux[i + 1], m.b_ccu[2 + i] }, { m.b_ua });
-        U.op_ln = rw(b, RAD_OP(b, "layernorm",
-                               RAD_PARAMS(RAD_RANGE("M", 1, rout), RAD_INT("n", Lat),
-                                          RAD_F64("eps", 1e-6), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(U.w_ln, U.b_ln)),
-                     { m.b_ua }, { m.b_ub });
-        U.op_p1 = gemm_bias_op(b, rout, 4 * Lat, Lat, U.w_p1, U.b_p1, m.b_ub, m.b_uh);
-        U.op_gelu = rows_op(b, "gelu", rout, 4 * Lat, { m.b_uh }, { m.b_ug });
-        U.op_p2 = gemm_bias_op(b, rout, Lat, 4 * Lat, U.w_p2, U.b_p2, m.b_ug, m.b_ua);
-        U.op_g = mulw_op(b, rout, Lat, U.w_g, m.b_ua, m.b_ua);
-        U.op_add = add_op(b, rout, Lat, m.b_ux[i + 1], m.b_ua, m.b_ux[i + 1]);
-        if (!U.w_t || !U.b_t || !U.w_dw || !U.b_dw || !U.w_ln || !U.b_ln || !U.w_p1 || !U.b_p1 ||
-            !U.w_p2 || !U.b_p2 || !U.w_g || !U.op_t || !U.op_dw || !U.op_ln || !U.op_gelu)
-            return RAD_E_INVAL;
+        const UpsampleBufs ub{ m.b_ux[i], m.b_ux[i + 1], m.b_ua, m.b_ub, m.b_uh, m.b_ug,
+                               m.b_ccu[1 + i], m.b_ccu[2 + i] };
+        RAD_ARCH_TRY(declare_upsample(b, nm, m.up[i], nm.f("codec.up%d", i),
+                                      nm.ckpt("audio_tokenizer.decoder.upsample.%d", i),
+                                      Lat, rin, rout, kGrpCodec, ub));
     }
 
     /* ---- the decoder: a conv into 1536 channels, four upsampling blocks, the output conv */
@@ -1173,54 +1025,25 @@ static int declare_codec(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         }
     }
     const char* dd = "audio_tokenizer.decoder.decoder";
-    RAD_ARCH_TRY(vconv(b, nm, m.dec0, "codec.dec0", nm.ckpt("%s.0.conv", dd), Lat, Dec, 7, 1, R0,
-                       m.b_ux[2], 0, m.b_vs[0], m.b_ccu[3]));
-    static const int64_t kDil[3] = { 1, 3, 9 };
+    RAD_ARCH_TRY(declare_vconv(b, nm, m.dec0, "codec.dec0", nm.ckpt("%s.0.conv", dd), Lat, Dec,
+                               7, 1, R0, m.b_ux[2], 0, m.b_vs[0], m.b_ccu[3], kGrpCodec));
+    VBlockLayout vlay{};
+    vlay.wnorm = WNorm::None;
+    vlay.snake_beta = true;
     for (int i = 0; i < 4; ++i) {
-        VBlock& B = m.vb[i];
-        const int64_t ci = ch[i], co = ch[i + 1], s = m.v_ups[i];
-        B.cin = ci; B.cout = co; B.stride = s;
-        const char* bn = nm.f("codec.b%d", i);
-        const char* bs = nm.ckpt("%s.%d.block", dd, i + 1);
-        RAD_ARCH_TRY(snake_beta(b, nm, nm.f("%s.snake", bn), nm.ckpt("%s.0", bs), ci, &B.a, &B.b));
-        B.op_s = snake_op(b, rows[i], ci, B.a, B.b, m.b_vs[i], m.b_vt[i]);
-        B.wt = wcopy(b, nm, nm.f("%s.t.weight", bn), nm.ckpt("%s.1.conv.weight", bs), RAD_BF16,
-                     { ci, co, 2 * s }, kGrpCodec);
-        B.bt = wcopy(b, nm, nm.f("%s.t.bias", bn), nm.ckpt("%s.1.conv.bias", bs), RAD_BF16, { co },
-                     kGrpCodec);
-        B.op_t = rw(b, RAD_OP(b, "conv_t1d",
-                              RAD_PARAMS(RAD_RANGE("M", 1, rows[i]), RAD_INT("cin", ci),
-                                         RAD_INT("cout", co), RAD_INT("stride", s),
-                                         RAD_STR("dtype", "bf16"), RAD_INT("pad", 0),
-                                         RAD_INT("k", 2 * s)),
-                              RAD_WEIGHTS(B.wt, B.bt)),
-                    { m.b_vt[i], m.b_ccu[3 + i] }, { m.b_vs[i + 1] });
-        if (!B.wt || !B.bt || !B.op_t || !B.op_s) return RAD_E_INVAL;
-        for (int r = 0; r < 3; ++r) {
-            VRes& U = B.res[r];
-            const char* un = nm.f("%s.res%d", bn, r);
-            const char* us = nm.ckpt("%s.%d", bs, r + 2);
-            const int64_t R = rows[i + 1];
-            RAD_ARCH_TRY(snake_beta(b, nm, nm.f("%s.act1", un), nm.ckpt("%s.act1", us), co, &U.a1,
-                                    &U.b1));
-            RAD_ARCH_TRY(snake_beta(b, nm, nm.f("%s.act2", un), nm.ckpt("%s.act2", us), co, &U.a2,
-                                    &U.b2));
-            U.op_s1 = snake_op(b, R, co, U.a1, U.b1, m.b_vs[i + 1], m.b_vt[i + 1]);
-            RAD_ARCH_TRY(vconv(b, nm, U.c1, nm.f("%s.conv1", un), nm.ckpt("%s.conv1.conv", us), co,
-                               co, 7, kDil[r], R, m.b_vt[i + 1], 0, m.b_va[i + 1], m.b_ccu[4 + i]));
-            U.op_s2 = snake_op(b, R, co, U.a2, U.b2, m.b_va[i + 1], m.b_vb[i + 1]);
-            RAD_ARCH_TRY(vconv(b, nm, U.c2, nm.f("%s.conv2", un), nm.ckpt("%s.conv2.conv", us), co,
-                               co, 1, 1, R, m.b_vb[i + 1], m.b_vs[i + 1], m.b_vs[i + 1],
-                               m.b_ccu[4 + i]));
-            if (!U.op_s1 || !U.op_s2) return RAD_E_INVAL;
-        }
+        RAD_ARCH_TRY(declare_vblock(b, nm, m.vb[i], nm.f("codec.b%d", i),
+                                    nm.ckpt("%s.%d.block", dd, i + 1), ch[i], ch[i + 1],
+                                    m.v_ups[i], rows[i], rows[i + 1], kGrpCodec, vlay,
+                                    m.b_vs[i], m.b_vt[i], m.b_vs[i + 1], m.b_vt[i + 1],
+                                    m.b_va[i + 1], m.b_vb[i + 1], m.b_ccu[3 + i],
+                                    m.b_ccu[4 + i]));
     }
-    RAD_ARCH_TRY(snake_beta(b, nm, "codec.snake_out", nm.ckpt("%s.5", dd), ch[4], &m.w_fa,
-                            &m.w_fb));
-    m.op_fs = snake_op(b, rows[4], ch[4], m.w_fa, m.w_fb, m.b_vs[4], m.b_vt[4]);
+    RAD_ARCH_TRY(declare_snake(b, nm, "codec.snake_out", nm.ckpt("%s.5", dd), ch[4], kGrpCodec,
+                               true, &m.w_fa, &m.w_fb));
+    m.op_fs = decl_snake_op(b, rows[4], ch[4], m.w_fa, m.w_fb, m.b_vs[4], m.b_vt[4]);
     m.b_vout = decl_b(b, nm.f("codec.out"), RAD_BF16, { rows[4], 1 });
-    RAD_ARCH_TRY(vconv(b, nm, m.fin, "codec.conv_out", nm.ckpt("%s.6.conv", dd), ch[4], 1, 7, 1,
-                       rows[4], m.b_vt[4], 0, m.b_vout, m.b_ccu[7]));
+    RAD_ARCH_TRY(declare_vconv(b, nm, m.fin, "codec.conv_out", nm.ckpt("%s.6.conv", dd), ch[4], 1,
+                               7, 1, rows[4], m.b_vt[4], 0, m.b_vout, m.b_ccu[7], kGrpCodec));
     m.b_audio = decl_b(b, nm.f("codec.audio"), RAD_F32, { kVocChunk * kSamplesPerFrame, 1 },
                        RAD_BUF_PERSIST);
     m.op_fcast = cast_op(b, (int64_t)kVocChunk * kSamplesPerFrame, 1, "bf16", "f32", m.b_vout,
@@ -1605,22 +1428,8 @@ static void step_vocode(RadCtx* c, const RadBatch* batch, const Model& m) {
                 brows(m.b_cx, nl));
     const RadOperand pos = praw(batch->positions, RAD_I32, nl);
     const RadOperand cu = brows(m.b_ccu[0], 2);
-    for (const CodecLayer& Ly : m.ct) {
-        RAD_ISSUE_N(c, Ly.op_n1, nl, brows(m.b_cx, nl), RAD_W(Ly.w_n1), brows(m.b_ch, nl));
-        RAD_ISSUE_N(c, Ly.op_qkv, nl, brows(m.b_ch, nl), RAD_W(Ly.w_qkv), brows(m.b_cqkv, nl));
-        RAD_ISSUE_N(c, Ly.op_rope, nl, brows(m.b_cqkv, nl), pos);
-        RAD_ISSUE_N(c, Ly.op_attn, nl, bcol(m.b_cqkv, 0, qd, nl), bcol(m.b_cqkv, qd, qd, nl),
-                    bcol(m.b_cqkv, 2 * qd, qd, nl), cu, brows(m.b_cattn, nl));
-        RAD_ISSUE_N(c, Ly.op_o, nl, brows(m.b_cattn, nl), RAD_W(Ly.w_o), brows(m.b_co, nl));
-        RAD_ISSUE_N(c, Ly.op_ls1, nl, brows(m.b_co, nl), RAD_W(Ly.w_ls1), brows(m.b_co, nl));
-        RAD_ISSUE_N(c, Ly.op_add1, nl, brows(m.b_cx, nl), brows(m.b_co, nl), brows(m.b_cx, nl));
-        RAD_ISSUE_N(c, Ly.op_n2, nl, brows(m.b_cx, nl), RAD_W(Ly.w_n2), brows(m.b_ch, nl));
-        RAD_ISSUE_N(c, Ly.op_gu, nl, brows(m.b_ch, nl), RAD_W(Ly.w_gu), brows(m.b_cgu, nl));
-        RAD_ISSUE_N(c, Ly.op_act, nl, brows(m.b_cgu, nl), brows(m.b_cff, nl));
-        RAD_ISSUE_N(c, Ly.op_down, nl, brows(m.b_cff, nl), RAD_W(Ly.w_down), brows(m.b_co, nl));
-        RAD_ISSUE_N(c, Ly.op_ls2, nl, brows(m.b_co, nl), RAD_W(Ly.w_ls2), brows(m.b_co, nl));
-        RAD_ISSUE_N(c, Ly.op_add2, nl, brows(m.b_cx, nl), brows(m.b_co, nl), brows(m.b_cx, nl));
-    }
+    const CtSet ct_bufs{ m.b_cx, m.b_ch, m.b_cqkv, m.b_cattn, m.b_co, m.b_cgu, m.b_cff };
+    step_codec_transformer(c, m.ct, nl, qd, ct_bufs, pos, cu);
     RAD_ISSUE_N(c, m.op_cn, nl, brows(m.b_cx, nl), RAD_W(m.w_cn), brows(m.b_ch, nl));
     /* Only the frames the convolutions read: the last nc. */
     RAD_ISSUE_N(c, m.op_op, nc, brow_slice(m.b_ch, c0, nc, Hc), RAD_W(m.w_op), RAD_W(m.b_op),
@@ -1628,53 +1437,21 @@ static void step_vocode(RadCtx* c, const RadBatch* batch, const Model& m) {
 
     /* 3. the upsamplings, at 25 and 50 rows a second */
     for (int i = 0; i < 2; ++i) {
-        const Upsample& U = m.up[i];
-        const int64_t rin = nc << i, rout = nc << (i + 1);
-        RAD_ISSUE_N(c, U.op_t, rin, brows(m.b_ux[i], rin), RAD_W(U.w_t), RAD_W(U.b_t),
-                    brows(m.b_ccu[1 + i], 2), brows(m.b_ux[i + 1], rout));
-        RAD_ISSUE_N(c, U.op_dw, rout, brows(m.b_ux[i + 1], rout), RAD_W(U.w_dw),
-                    brows(m.b_ccu[2 + i], 2), brows(m.b_ua, rout), RAD_W(U.b_dw));
-        RAD_ISSUE_N(c, U.op_ln, rout, brows(m.b_ua, rout), RAD_W(U.w_ln), RAD_W(U.b_ln),
-                    brows(m.b_ub, rout));
-        RAD_ISSUE_N(c, U.op_p1, rout, brows(m.b_ub, rout), RAD_W(U.w_p1), RAD_W(U.b_p1), RAD_NONE,
-                    brows(m.b_uh, rout));
-        RAD_ISSUE_N(c, U.op_gelu, rout, brows(m.b_uh, rout), brows(m.b_ug, rout));
-        RAD_ISSUE_N(c, U.op_p2, rout, brows(m.b_ug, rout), RAD_W(U.w_p2), RAD_W(U.b_p2), RAD_NONE,
-                    brows(m.b_ua, rout));
-        RAD_ISSUE_N(c, U.op_g, rout, brows(m.b_ua, rout), RAD_W(U.w_g), brows(m.b_ua, rout));
-        RAD_ISSUE_N(c, U.op_add, rout, brows(m.b_ux[i + 1], rout), brows(m.b_ua, rout),
-                    brows(m.b_ux[i + 1], rout));
+        const UpsampleBufs ub{ m.b_ux[i], m.b_ux[i + 1], m.b_ua, m.b_ub, m.b_uh, m.b_ug,
+                               m.b_ccu[1 + i], m.b_ccu[2 + i] };
+        step_upsample(c, m.up[i], nc << i, nc << (i + 1), ub);
     }
 
     /* 4. the decoder */
     int64_t rows[5];
     rows[0] = 4 * nc;
     for (int i = 0; i < 4; ++i) rows[i + 1] = rows[i] * m.v_ups[i];
-    auto conv = [&](const VConv& v, rad_buf x, rad_buf res, rad_buf y, int64_t R, rad_buf cub) {
-        RAD_ISSUE_N(c, v.op, R, brows(x, R), RAD_W(v.w), brows(cub, 2),
-                    res ? brows(res, R) : RAD_NONE, brows(y, R), RAD_W(v.b));
-    };
-    conv(m.dec0, m.b_ux[2], 0, m.b_vs[0], rows[0], m.b_ccu[3]);
-    for (int i = 0; i < 4; ++i) {
-        const VBlock& B = m.vb[i];
-        const int64_t r0 = rows[i], r1 = rows[i + 1];
-        RAD_ISSUE_N(c, B.op_s, r0, brows(m.b_vs[i], r0), RAD_W(B.a), brows(m.b_vt[i], r0),
-                    RAD_W(B.b));
-        RAD_ISSUE_N(c, B.op_t, r0, brows(m.b_vt[i], r0), RAD_W(B.wt), RAD_W(B.bt),
-                    brows(m.b_ccu[3 + i], 2), brows(m.b_vs[i + 1], r1));
-        for (int r = 0; r < 3; ++r) {
-            const VRes& U = B.res[r];
-            RAD_ISSUE_N(c, U.op_s1, r1, brows(m.b_vs[i + 1], r1), RAD_W(U.a1),
-                        brows(m.b_vt[i + 1], r1), RAD_W(U.b1));
-            conv(U.c1, m.b_vt[i + 1], 0, m.b_va[i + 1], r1, m.b_ccu[4 + i]);
-            RAD_ISSUE_N(c, U.op_s2, r1, brows(m.b_va[i + 1], r1), RAD_W(U.a2),
-                        brows(m.b_vb[i + 1], r1), RAD_W(U.b2));
-            conv(U.c2, m.b_vb[i + 1], m.b_vs[i + 1], m.b_vs[i + 1], r1, m.b_ccu[4 + i]);
-        }
-    }
-    RAD_ISSUE_N(c, m.op_fs, rows[4], brows(m.b_vs[4], rows[4]), RAD_W(m.w_fa),
-                brows(m.b_vt[4], rows[4]), RAD_W(m.w_fb));
-    conv(m.fin, m.b_vt[4], 0, m.b_vout, rows[4], m.b_ccu[7]);
+    step_vconv(c, m.dec0, m.b_ux[2], 0, m.b_vs[0], rows[0], m.b_ccu[3]);
+    for (int i = 0; i < 4; ++i)
+        step_vblock(c, m.vb[i], rows[i], rows[i + 1], m.b_vs[i], m.b_vt[i], m.b_vs[i + 1],
+                    m.b_vt[i + 1], m.b_va[i + 1], m.b_vb[i + 1], m.b_ccu[3 + i], m.b_ccu[4 + i]);
+    step_snake(c, m.op_fs, rows[4], m.b_vs[4], m.w_fa, m.w_fb, m.b_vt[4]);
+    step_vconv(c, m.fin, m.b_vt[4], 0, m.b_vout, rows[4], m.b_ccu[7]);
     /* 5. the chunk's own samples: its last n frames */
     const int64_t ns = n * kSamplesPerFrame;
     RAD_ISSUE_N(c, m.op_fcast, ns, brow_slice(m.b_vout, rows[4] - ns, ns, 1), brows(m.b_audio, ns));

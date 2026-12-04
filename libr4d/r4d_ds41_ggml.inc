@@ -13,28 +13,6 @@
  * sources (R4D_HAVE_GGML), which the layout needs. */
 #if defined(R4D_DS41_SPECS)
 
-static const RadParamSpec pDs41GemmGgml[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("type"),
-    P_STR("dtype") };
-static const RadOperandSpec oDs41GemmGgml[] = {
-    { "a", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pDs41MoeGemmGgml[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
-    P_INT("top_k"), P_STR("a_order"), P_STR("type"), P_STR("dtype") };
-static const RadOperandSpec oDs41MoeGemmGgml[] = {
-    { "a", RAD_OPD_IN, 0 }, { "w", RAD_OPD_WTAB, 0 }, { "sorted_tok", RAD_OPD_IN, 0 },
-    { "expert_offset", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pDs41LogitsGgml[] = { P_INT("M"), P_INT("n_vocab"), P_INT("n_embd"),
-    P_STR("type"), P_STR("dtype") };
-static const RadOperandSpec oDs41LogitsGgml[] = {
-    { "x", RAD_OPD_IN, 0 }, { "lm_head", RAD_OPD_WEIGHT, 0 }, { "logits", RAD_OPD_OUT, 0 },
-};
-static const RadParamSpec pDs41EmbedGgml[] = { P_INT("M"), P_INT("n_embd"), P_INT("n_vocab"),
-    P_STR("type"), P_STR("dtype"), P_INTO("vocab_offset"), P_F64O("mult") };
-static const RadOperandSpec oDs41EmbedGgml[] = {
-    { "tokens", RAD_OPD_IN, 0 }, { "wte", RAD_OPD_WEIGHT, 0 }, { "x", RAD_OPD_OUT, 0 },
-};
-
 #define R4D_DS41_GG_T256 "q5_K q6_K iq2_xxs iq1_s iq3_xxs"
 #define R4D_DS41_GG_T32  "q8_0 iq4_nl"
 /* The decode band: up to 16 activation rows (two passes of eight over the streamed weight). */
@@ -101,26 +79,6 @@ static const RadConstraint cDs41GgEmbed32[] = {
 };
 #undef R4D_DS41_GG_T256
 #undef R4D_DS41_GG_T32
-
-#elif defined(R4D_DS41_SCHEMAS)
-
-SCHEMA("gemm_nt_ggml", pDs41GemmGgml, oDs41GemmGgml,
-       "y = a . w^T with w llama.cpp's own blocks of GGUF type `type` (\"iq1_s\", \"q6_K\", ...), "
-       "relayouted from the type's planes at load: each row dequantised as llama.cpp does, f32 dot in "
-       "index order, rounded once to dtype. A float [N, K] w is the logical form."),
-SCHEMA("moe_gemm_ggml", pDs41MoeGemmGgml, oDs41MoeGemmGgml,
-       "moe_gemm with each expert's weight in llama.cpp's blocks of GGUF type `type`: y[i] = a[row(i)] . "
-       "w[e]^T in sorted order, row(i) per `a_order` as moe_gemm, a dropped slot a row of zeros. `w` is a "
-       "WEIGHT TABLE of n_expert entries, each read as gemm_nt_ggml reads its weight (native blocks, or "
-       "the float [N, K] logical form), so each output row equals gemm_nt_ggml's for its row and "
-       "expert."),
-SCHEMA("logits_gemm_ggml", pDs41LogitsGgml, oDs41LogitsGgml,
-       "logits_gemm with lm_head in llama.cpp's blocks of GGUF type `type`, read as gemm_nt_ggml reads its "
-       "weight: logits[M, n_vocab] (f32) = x[M, n_embd] . lm_head^T."),
-SCHEMA("embed_lookup_ggml", pDs41EmbedGgml, oDs41EmbedGgml,
-       "embed_lookup from a table in llama.cpp's blocks of GGUF type `type`: the id's row dequantised as "
-       "llama.cpp does, times `mult` when given, rounded once. Padding, bounds and vocab_offset behave as "
-       "embed_lookup's. A float [n_vocab, n_embd] wte is the logical form."),
 
 #elif defined(R4D_DS41_ROWS)
 #if defined(R4D_HAVE_GGML)

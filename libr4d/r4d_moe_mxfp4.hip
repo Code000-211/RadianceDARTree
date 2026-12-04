@@ -543,148 +543,6 @@ __global__ __launch_bounds__(256)
  * A stage of StageK of K is loaded into registers while the previous one computes from LDS; at
  * gate_up's K of 4096 the 256 stage measured fastest. Block row `experts` zeroes the dropped rows
  * past offset[experts]. */
-template <int Waves, int StageK, bool AG32 = false>
-__global__ __launch_bounds__(32 * Waves) void moe_mxfp4_expert_kernel(
-    const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
-    const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
-    constexpr int BN = 16 * Waves, Threads = 32 * Waves, KB = StageK / 128, P = StageK + 8;
-    constexpr int KS = KB * (AG32 ? 4 : 1), SStep = AG32 ? 32 : 128;
-    constexpr int AChunks = StageK / Threads, WChunks = BN * StageK / 32 / Threads;
-    constexpr int SChunks = (BN * KB + Threads - 1) / Threads;
-    static_assert(StageK % Threads == 0 && (BN * StageK / 32) % Threads == 0 && 16 * KS <= Threads,
-                  "stage chunks must divide evenly over the block");
-    __shared__ __align__(16) uint8_t aa[16 * P], bb[BN * P];
-    __shared__ uint32_t ss[BN * KB];
-    __shared__ float sa[16 * KS];
-    __shared__ int src[16];
-    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, col0 = blockIdx.x * BN,
-              e = blockIdx.y;
-    if (e == m.experts) {
-        const int r0 = offset[m.experts];
-        for (long i = tid; i < (long)(m.T - r0) * BN; i += Threads) {
-            const int n = col0 + (int)(i % BN);
-            if (n < m.N) y[(long)(r0 + i / BN) * m.yr + n] = 0;
-        }
-        return;
-    }
-    const int lo = offset[e], hi = offset[e + 1];
-    if (lo >= hi) return;
-    const int cls = e & 1, kc = m.k[cls], pw = m.N / m.parts, cw = m.n[cls] / m.parts;
-    const auto* w = entry(cls ? w1 : w0, m.wstep[cls], e / 2);
-    const auto* ws = entry(cls ? s1 : s0, m.sstep[cls], e / 2);
-    const int rowbase = (lane >> 4) * 8, mycol = wave * 16 + (lane & 15);
-    auto wrow = [&](int c, bool& valid) {
-        const int n = col0 + c, within = n % pw;
-        valid = n < m.N && within < cw;
-        return (n / pw) * cw + within;
-    };
-    for (int r0 = lo; r0 < hi; r0 += 16) {
-        __syncthreads();
-        if (tid < 16) {
-            const int r = r0 + tid, flat = r < hi ? sorted[r] : -1;
-            const int ar = flat < 0 ? -1 : m.sorted_a ? r : flat / m.topk;
-            src[tid] = ar >= 0 && ar < m.Arows ? ar : -1;
-        }
-        __syncthreads();
-        bool rv[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) rv[j] = src[rowbase + j] >= 0;
-        uint4 ra[AChunks], rw[WChunks];
-        uint32_t rs[SChunks];
-        float rsa = 0;
-        auto load = [&](int k0) {
-#pragma unroll
-            for (int i = 0; i < AChunks; ++i) {
-                const int j = tid + i * Threads, r = j / (StageK / 16),
-                          d = (j % (StageK / 16)) * 16, ar = src[r];
-                ra[i] = uint4{ 0, 0, 0, 0 };
-                if (ar >= 0 && k0 + d < kc)
-                    __builtin_memcpy(&ra[i], a + (long)ar * m.ar + k0 + d, 16);
-            }
-#pragma unroll
-            for (int i = 0; i < WChunks; ++i) {
-                const int j = tid + i * Threads, c = j / (StageK / 32),
-                          d = (j % (StageK / 32)) * 16;
-                bool valid;
-                const int wn = wrow(c, valid);
-                rw[i] = uint4{ 0, 0, 0, 0 };
-                if (valid && k0 + 2 * d < kc)
-                    __builtin_memcpy(&rw[i], w + (long)wn * m.wrow[cls] + k0 / 2 + d, 16);
-            }
-#pragma unroll
-            for (int i = 0; i < SChunks; ++i) {
-                const int j = tid + i * Threads, c = j / KB, kb = k0 + (j % KB) * 128;
-                bool valid;
-                const int wn = wrow(c, valid);
-                rs[i] = 0x7f7f7f7fu;
-                if (j < BN * KB && valid && kb < kc)
-                    __builtin_memcpy(&rs[i], ws + (long)wn * m.srow[cls] + kb / 32, 4);
-            }
-            if (tid < 16 * KS) {
-                const int ar = src[tid / KS], k_off = k0 + (tid % KS) * SStep;
-                rsa = ar >= 0 && k_off < kc ? as[(long)ar * m.asr + k_off / SStep] : 0;
-            }
-        };
-        auto store = [&]() {
-#pragma unroll
-            for (int i = 0; i < AChunks; ++i) {
-                const int j = tid + i * Threads, r = j / (StageK / 16),
-                          d = (j % (StageK / 16)) * 16;
-                *reinterpret_cast<uint4*>(aa + r * P + d) = ra[i];
-            }
-#pragma unroll
-            for (int i = 0; i < WChunks; ++i) {
-                const int j = tid + i * Threads, c = j / (StageK / 32),
-                          d = (j % (StageK / 32)) * 16;
-                const uint32_t q[4] = { rw[i].x, rw[i].y, rw[i].z, rw[i].w };
-#pragma unroll
-                for (int t = 0; t < 4; ++t)
-                    *reinterpret_cast<uint2*>(bb + c * P + 2 * d + 8 * t) = mx_codes8(q[t]);
-            }
-#pragma unroll
-            for (int i = 0; i < SChunks; ++i) {
-                const int j = tid + i * Threads;
-                if (j < BN * KB) ss[j] = rs[i];
-            }
-            if (tid < 16 * KS) sa[tid] = rsa;
-        };
-        auto total = r4d_fp8::acc_zero();
-        load(0);
-        for (int k0 = 0; k0 < kc; k0 += StageK) {
-            store();
-            __syncthreads();
-            if (k0 + StageK < kc) load(k0 + StageK);
-#pragma unroll
-            for (int kb = 0; kb < KB; ++kb) {
-                if (k0 + kb * 128 >= kc) break;
-                const uint32_t exps = ss[mycol * KB + kb];
-#pragma unroll
-                for (int group = 0; group < 4; ++group) {
-                    auto raw = r4d_fp8::acc_zero();
-#pragma unroll
-                    for (int k = kb * 128 + group * 32; k < kb * 128 + (group + 1) * 32; k += 16)
-                        raw = r4d_fp8::mma(r4d_fp8::frag<StageK>(aa, 0, k, lane),
-                                           r4d_fp8::frag<StageK>(bb, wave * 16, k, lane), raw);
-                    const uint32_t exp = (exps >> (8 * group)) & 0xffu;
-                    const float scale = __uint_as_float(exp == 255 ? 0x7fc00000u
-                                                        : exp      ? (exp << 23)
-                                                                   : 0x00400000u);
-                    const int sidx = AG32 ? (kb * 4 + group) : kb;
-#pragma unroll
-                    for (int row = 0; row < 8; ++row)
-                        if (rv[row]) total[row] += raw[row] * sa[(rowbase + row) * KS + sidx] * scale;
-                }
-            }
-            __syncthreads();
-        }
-#pragma unroll
-        for (int row = 0; row < 8; ++row) {
-            const int r = r0 + rowbase + row, n = col0 + mycol;
-            if (r < hi && n < m.N) y[(long)r * m.yr + n] = f32_to_bf16(total[row]);
-        }
-    }
-}
-
 /* The expert-major form for a short K, same per-element sequence as the one above: a block walks
  * ColTiles column tiles of 64, each over K in stages of StageK, as one stage sequence with the
  * next stage loaded into registers while the current one computes. At down's K of 256 a single
@@ -703,7 +561,7 @@ struct MxStage {
     float sa;
 };
 template <int StageK, int ColTiles, bool AG32 = false>
-__global__ __launch_bounds__(128) void moe_mxfp4_expert_staged_kernel(
+__global__ __launch_bounds__(128) void moe_mxfp4_expert_kernel(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
     using St = MxStage<StageK>;
@@ -750,7 +608,8 @@ __global__ __launch_bounds__(128) void moe_mxfp4_expert_staged_kernel(
 #pragma unroll
         for (int j = 0; j < 8; ++j) rv[j] = src[rowbase + j] >= 0;
         auto load = [&](int s, St& R) {
-            const int col0 = colb + (s / ksn) * BN, k0 = (s % ksn) * StageK;
+            const int col0 = ColTiles == 1 ? colb : colb + (s / ksn) * BN;
+            const int k0 = ColTiles == 1 ? s * StageK : (s % ksn) * StageK;
 #pragma unroll
             for (int i = 0; i < St::AChunks; ++i) {
                 const int j = tid + i * Threads, r = j / (StageK / 16),
@@ -807,7 +666,7 @@ __global__ __launch_bounds__(128) void moe_mxfp4_expert_staged_kernel(
         };
         auto total = r4d_fp8::acc_zero();
         auto compute = [&](int s) {
-            const int k0 = (s % ksn) * StageK;
+            const int k0 = ColTiles == 1 ? s * StageK : (s % ksn) * StageK;
 #pragma unroll
             for (int kb = 0; kb < KB; ++kb) {
                 if (k0 + kb * 128 >= kc) break;
@@ -829,8 +688,8 @@ __global__ __launch_bounds__(128) void moe_mxfp4_expert_staged_kernel(
                         if (rv[row]) total[row] += raw[row] * sa[(rowbase + row) * KS + sidx] * scale;
                 }
             }
-            if (s % ksn == ksn - 1) {
-                const int n = colb + (s / ksn) * BN + mycol;
+            if (ColTiles == 1 ? (s == ksn - 1) : (s % ksn == ksn - 1)) {
+                const int n = (ColTiles == 1 ? colb : colb + (s / ksn) * BN) + mycol;
 #pragma unroll
                 for (int row = 0; row < 8; ++row) {
                     const int r = r0 + rowbase + row;
@@ -1229,10 +1088,10 @@ int body(const RadArgs* a, RadStream stream) {
              w[1]->data, s[1]->data, (const int*)sorted->data, (const int*)off->data,              \
              (uint16_t*)y->data, m)
         if (m.K <= 256)
-            return m.ag32 ? MX_EXPERTS((moe_mxfp4_expert_staged_kernel<128, 4, true>), 4)
-                          : MX_EXPERTS((moe_mxfp4_expert_staged_kernel<128, 4, false>), 4);
-        return m.ag32 ? MX_EXPERTS((moe_mxfp4_expert_kernel<4, 256, true>), 1)
-                      : MX_EXPERTS((moe_mxfp4_expert_kernel<4, 256, false>), 1);
+            return m.ag32 ? MX_EXPERTS((moe_mxfp4_expert_kernel<128, 4, true>), 4)
+                          : MX_EXPERTS((moe_mxfp4_expert_kernel<128, 4, false>), 4);
+        return m.ag32 ? MX_EXPERTS((moe_mxfp4_expert_kernel<256, 1, true>), 1)
+                      : MX_EXPERTS((moe_mxfp4_expert_kernel<256, 1, false>), 1);
 #undef MX_EXPERTS
     }
     /* From 512 routed rows (past the expert-major band) the pipelined 32x64 prefill form at GLM's

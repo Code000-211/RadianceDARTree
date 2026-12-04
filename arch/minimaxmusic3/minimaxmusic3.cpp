@@ -50,6 +50,7 @@
  * rank draws the same codes from the same logits and seeds, and plays the same samples.
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_block_audio_codec.h>
 #include <arch/rad_linear.h>
 
 #include <algorithm>
@@ -63,6 +64,7 @@
 namespace minimaxmusic3 {
 
 using namespace rad::arch;
+using namespace rad::arch::audio_codec;
 
 /* ================================================================== the model's constants */
 /* Songs at once: lanes. */
@@ -123,27 +125,6 @@ struct DitLayer {
     QuantAct   q_h{}, q_attn{};
     rad_op     op_ln1 = 0, op_rope = 0, op_attn = 0, op_ar1 = 0, op_add1 = 0;
     rad_op     op_ln2 = 0, op_fi = 0, op_act = 0, op_fo = 0, op_ar2 = 0, op_add2 = 0;
-};
-
-/* One vocoder convolution: its weight, bias and the op. */
-struct VConv {
-    rad_weight w = 0, b = 0;
-    rad_op     op = 0;
-    int64_t    cin = 0, cout = 0, k = 1, dil = 1;
-};
-struct VRes {
-    rad_weight a1 = 0, a2 = 0;
-    rad_op     op_s1 = 0, op_s2 = 0;
-    VConv      c1{}, c2{};
-};
-struct VBlock {
-    rad_weight a = 0;
-    rad_op     op_s = 0;
-    rad_weight wt = 0, bt = 0;
-    rad_op     op_t = 0;
-    int64_t    cin = 0, cout = 0, stride = 1;
-    VRes       res[3];
-    rad_op     op_cu = 0;   /* the stage's cu_seqlens: the window's two streams at this rate */
 };
 
 struct Model {
@@ -870,43 +851,6 @@ static int declare_window(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 
 /* ================================================================== the vocoder */
 /* A weight-normalised conv's weight (folded at convert) and bias. */
-static int vconv(RadBuilder* b, Names& nm, VConv& v, const char* dn, const char* src, int64_t cin,
-                 int64_t cout, int64_t k, int64_t dil, bool wnorm, int64_t rows, rad_buf x,
-                 rad_buf res, rad_buf y, const char* act, rad_buf cu) {
-    v.cin = cin; v.cout = cout; v.k = k; v.dil = dil;
-    const char* wn = nm.f("%s.weight", dn);
-    if (wnorm) RAD_ARCH_TRY(map_wnorm(b, wn, nm.ckpt("%s.weight_g", src), nm.ckpt("%s.weight_v", src)));
-    else RAD_ARCH_TRY(map_copy(b, wn, nm.ckpt("%s.weight", src)));
-    v.w = decl_w(b, wn, RAD_BF16, { cout, cin, k }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
-                 grp_layer(kGrpVoc));
-    v.b = wcopy(b, nm, nm.f("%s.bias", dn), nm.ckpt("%s.bias", src), RAD_BF16, { cout }, kGrpVoc);
-    if (!v.w || !v.b) return RAD_E_INVAL;
-    v.op = res ? rw(b, RAD_OP(b, "conv1d",
-                              RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("cin", cin),
-                                         RAD_INT("cout", cout), RAD_INT("k", k), RAD_INT("dil", dil),
-                                         RAD_STR("act", act), RAD_STR("dtype", "bf16")),
-                              RAD_WEIGHTS(v.w, v.b)),
-                    { x, cu, res }, { y })
-               : rw(b, RAD_OP(b, "conv1d",
-                              RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("cin", cin),
-                                         RAD_INT("cout", cout), RAD_INT("k", k), RAD_INT("dil", dil),
-                                         RAD_STR("act", act), RAD_STR("dtype", "bf16")),
-                              RAD_WEIGHTS(v.w, v.b)),
-                    { x, cu }, { y });
-    return v.op ? RAD_OK : RAD_E_INVAL;
-}
-
-static rad_weight valpha(RadBuilder* b, Names& nm, const char* dn, const char* src, int64_t n) {
-    return wcopy(b, nm, nm.f("%s.alpha", dn), nm.ckpt("%s.alpha", src), RAD_F32, { 1, n, 1 }, kGrpVoc);
-}
-
-static rad_op snake_op(RadBuilder* b, int64_t rows, int64_t n, rad_weight a, rad_buf x, rad_buf y) {
-    return rw(b, RAD_OP(b, "snake",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("dtype", "bf16")),
-                        RAD_WEIGHTS(a)),
-              { x }, { y });
-}
-
 static rad_op cu_op(RadBuilder* b, int64_t mult, rad_buf y) {
     return rw(b, RAD_OP(b, "cu_repeat",
                         RAD_PARAMS(RAD_RANGE("M", 1, 3), RAD_INT("mult", mult)),
@@ -954,57 +898,44 @@ static int declare_vocoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     }
     /* dec_in_proj (1x1, plain weight) into the input width, conv_in to the hidden width. */
     m.b_vin = decl_b(b, nm.f("voc.in"), RAD_BF16, { rows[0], din });
-    RAD_ARCH_TRY(vconv(b, nm, m.v_in, "voc.in_proj", "vocoder.dec_in_proj", half, din, 1, 1, false,
-                       rows[0], m.b_vx, 0, m.b_vin, "none", m.b_vcu[0]));
-    RAD_ARCH_TRY(vconv(b, nm, m.v_conv, "voc.conv_in", "vocoder.conv_in", din, dh, 7, 1, true, rows[0],
-                       m.b_vin, 0, m.b_vstage[0], "none", m.b_vcu[0]));
+    RAD_ARCH_TRY(declare_vconv(b, nm, m.v_in, "voc.in_proj", "vocoder.dec_in_proj", half, din,
+                               1, 1, rows[0], m.b_vx, 0, m.b_vin, m.b_vcu[0], kGrpVoc,
+                               WNorm::None, false));
+    RAD_ARCH_TRY(declare_vconv(b, nm, m.v_conv, "voc.conv_in", "vocoder.conv_in", din, dh, 7, 1,
+                               rows[0], m.b_vin, 0, m.b_vstage[0], m.b_vcu[0], kGrpVoc,
+                               WNorm::Old, false));
+    VBlockLayout vlay{};
+    vlay.wnorm        = WNorm::Old;
+    vlay.snake_beta   = false;
+    vlay.causal       = false;
+    vlay.tconv_pad_k  = false;
+    vlay.snake_src    = "snake1";
+    vlay.t_dn         = "conv_t";
+    vlay.t_src        = "conv_t1";
+    vlay.res_src_fmt  = "%s.res_unit%d";
+    vlay.res_src_base = 1;
+    vlay.res_a1_dn    = "snake1";
+    vlay.res_a1_src   = "snake1";
+    vlay.res_a2_dn    = "snake2";
+    vlay.res_a2_src   = "snake2";
+    vlay.res_c1_src   = "conv1";
+    vlay.res_c2_src   = "conv2";
     for (int i = 0; i < 4; ++i) {
-        VBlock& B = m.vb[i];
-        const int64_t ci = ch[i], co = ch[i + 1], s = m.v_ups[i];
-        B.cin = ci; B.cout = co; B.stride = s;
-        const char* bn = nm.f("voc.b%d", i);
-        const char* bs = nm.ckpt("vocoder.blocks.%d", i);
-        B.a = valpha(b, nm, nm.f("%s.snake", bn), nm.ckpt("%s.snake1", bs), ci);
-        B.op_s = snake_op(b, rows[i], ci, B.a, m.b_vstage[i], m.b_vt[i]);
-        const char* wn = nm.f("%s.conv_t.weight", bn);
-        RAD_ARCH_TRY(map_wnorm(b, wn, nm.ckpt("%s.conv_t1.weight_g", bs), nm.ckpt("%s.conv_t1.weight_v", bs)));
-        B.wt = decl_w(b, wn, RAD_BF16, { ci, co, 2 * s }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
-                      grp_layer(kGrpVoc));
-        B.bt = wcopy(b, nm, nm.f("%s.conv_t.bias", bn), nm.ckpt("%s.conv_t1.bias", bs), RAD_BF16,
-                     { co }, kGrpVoc);
-        B.op_t = rw(b, RAD_OP(b, "conv_t1d",
-                              RAD_PARAMS(RAD_RANGE("M", 1, rows[i]), RAD_INT("cin", ci), RAD_INT("cout", co),
-                                         RAD_INT("stride", s), RAD_STR("dtype", "bf16")),
-                              RAD_WEIGHTS(B.wt, B.bt)),
-                    { m.b_vt[i], m.b_vcu[i] }, { m.b_vstage[i + 1] });
-        if (!B.wt || !B.bt || !B.op_t || !B.op_s) return RAD_E_INVAL;
-        /* Three residual units (dilations 1, 3, 9): x + conv2(snake2(conv1(snake1(x)))), x the
-         * stage buffer, written back in place by conv2's residual. */
-        static const int64_t kDil[3] = { 1, 3, 9 };
-        for (int r = 0; r < 3; ++r) {
-            VRes& U = B.res[r];
-            const char* un = nm.f("%s.res%d", bn, r);
-            const char* us = nm.ckpt("%s.res_unit%d", bs, r + 1);
-            U.a1 = valpha(b, nm, nm.f("%s.snake1", un), nm.ckpt("%s.snake1", us), co);
-            U.a2 = valpha(b, nm, nm.f("%s.snake2", un), nm.ckpt("%s.snake2", us), co);
-            const int64_t R = rows[i + 1];
-            U.op_s1 = snake_op(b, R, co, U.a1, m.b_vstage[i + 1], m.b_vt[i + 1]);
-            RAD_ARCH_TRY(vconv(b, nm, U.c1, nm.f("%s.conv1", un), nm.ckpt("%s.conv1", us), co, co, 7,
-                               kDil[r], true, R, m.b_vt[i + 1], 0, m.b_va[i + 1], "none",
-                               m.b_vcu[i + 1]));
-            U.op_s2 = snake_op(b, R, co, U.a2, m.b_va[i + 1], m.b_vb[i + 1]);
-            RAD_ARCH_TRY(vconv(b, nm, U.c2, nm.f("%s.conv2", un), nm.ckpt("%s.conv2", us), co, co, 1, 1,
-                               true, R, m.b_vb[i + 1], m.b_vstage[i + 1], m.b_vstage[i + 1], "none",
-                               m.b_vcu[i + 1]));
-            if (!U.a1 || !U.a2 || !U.op_s1 || !U.op_s2) return RAD_E_INVAL;
-        }
+        RAD_ARCH_TRY(declare_vblock(b, nm, m.vb[i], nm.f("voc.b%d", i),
+                                    nm.ckpt("vocoder.blocks.%d", i), ch[i], ch[i + 1], m.v_ups[i],
+                                    rows[i], rows[i + 1], kGrpVoc, vlay, m.b_vstage[i], m.b_vt[i],
+                                    m.b_vstage[i + 1], m.b_vt[i + 1], m.b_va[i + 1], m.b_vb[i + 1],
+                                    m.b_vcu[i], m.b_vcu[i + 1]));
     }
     /* snake_out, conv_out to one channel with tanh, and the two streams interleaved. */
-    m.v_aout = valpha(b, nm, nm.f("voc.snake_out"), nm.ckpt("vocoder.snake_out"), ch[4]);
-    m.op_vsout = snake_op(b, rows[4], ch[4], m.v_aout, m.b_vstage[4], m.b_vt[4]);
+    rad_weight no_beta = 0;
+    RAD_ARCH_TRY(declare_snake(b, nm, "voc.snake_out", "vocoder.snake_out", ch[4], kGrpVoc, false,
+                               &m.v_aout, &no_beta));
+    m.op_vsout = decl_snake_op(b, rows[4], ch[4], m.v_aout, 0, m.b_vstage[4], m.b_vt[4]);
     m.b_vout = decl_b(b, nm.f("voc.out"), RAD_BF16, { rows[4], 1 });
-    RAD_ARCH_TRY(vconv(b, nm, m.v_out, "voc.conv_out", "vocoder.conv_out", ch[4], 1, 7, 1, true,
-                       rows[4], m.b_vt[4], 0, m.b_vout, "tanh", m.b_vcu[4]));
+    RAD_ARCH_TRY(declare_vconv(b, nm, m.v_out, "voc.conv_out", "vocoder.conv_out", ch[4], 1, 7, 1,
+                               rows[4], m.b_vt[4], 0, m.b_vout, m.b_vcu[4], kGrpVoc, WNorm::Old,
+                               false, "tanh"));
     m.b_audio = decl_b(b, nm.f("voc.audio"), RAD_F32, { rows[4] / 2, 2 }, RAD_BUF_PERSIST);
     m.op_vmix = rw(b, RAD_OP(b, "interleave2",
                              RAD_PARAMS(RAD_RANGE("M", 1, rows[4] / 2), RAD_STR("dtype", "bf16")),
@@ -1291,33 +1222,15 @@ static void step_vocode(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_vsplit, nl, brow_slice(m.b_lat, (int64_t)A->voc_lane * kWinLat, nl, m.C),
                 brows(m.b_vx, 2 * nl));
     RAD_ISSUE_N(c, m.op_vcu0, 3, nlen, brows(m.b_vcu[0], 3));
-    auto conv = [&](const VConv& v, rad_buf x, rad_buf res, rad_buf y, int64_t R, rad_buf cu) {
-        RAD_ISSUE_N(c, v.op, R, brows(x, R), RAD_W(v.w), brows(cu, 3),
-                    res ? brows(res, R) : RAD_NONE, brows(y, R), RAD_W(v.b));
-    };
-    conv(m.v_in, m.b_vx, 0, m.b_vin, rows[0], m.b_vcu[0]);
-    conv(m.v_conv, m.b_vin, 0, m.b_vstage[0], rows[0], m.b_vcu[0]);
+    step_vconv(c, m.v_in, m.b_vx, 0, m.b_vin, rows[0], m.b_vcu[0], 3);
+    step_vconv(c, m.v_conv, m.b_vin, 0, m.b_vstage[0], rows[0], m.b_vcu[0], 3);
     for (int i = 0; i < 4; ++i) {
-        const VBlock& B = m.vb[i];
-        const int64_t r0 = rows[i], r1 = rows[i + 1];
-        RAD_ISSUE_N(c, B.op_cu, 3, nlen, brows(m.b_vcu[i + 1], 3));
-        RAD_ISSUE_N(c, B.op_s, r0, brows(m.b_vstage[i], r0), RAD_W(B.a), brows(m.b_vt[i], r0),
-                    RAD_NONE);
-        RAD_ISSUE_N(c, B.op_t, r0, brows(m.b_vt[i], r0), RAD_W(B.wt), RAD_W(B.bt),
-                    brows(m.b_vcu[i], 3), brows(m.b_vstage[i + 1], r1));
-        for (int r = 0; r < 3; ++r) {
-            const VRes& U = B.res[r];
-            RAD_ISSUE_N(c, U.op_s1, r1, brows(m.b_vstage[i + 1], r1), RAD_W(U.a1),
-                        brows(m.b_vt[i + 1], r1), RAD_NONE);
-            conv(U.c1, m.b_vt[i + 1], 0, m.b_va[i + 1], r1, m.b_vcu[i + 1]);
-            RAD_ISSUE_N(c, U.op_s2, r1, brows(m.b_va[i + 1], r1), RAD_W(U.a2),
-                        brows(m.b_vb[i + 1], r1), RAD_NONE);
-            conv(U.c2, m.b_vb[i + 1], m.b_vstage[i + 1], m.b_vstage[i + 1], r1, m.b_vcu[i + 1]);
-        }
+        RAD_ISSUE_N(c, m.vb[i].op_cu, 3, nlen, brows(m.b_vcu[i + 1], 3));
+        step_vblock(c, m.vb[i], rows[i], rows[i + 1], m.b_vstage[i], m.b_vt[i], m.b_vstage[i + 1],
+                    m.b_vt[i + 1], m.b_va[i + 1], m.b_vb[i + 1], m.b_vcu[i], m.b_vcu[i + 1], 3);
     }
-    RAD_ISSUE_N(c, m.op_vsout, rows[4], brows(m.b_vstage[4], rows[4]), RAD_W(m.v_aout),
-                brows(m.b_vt[4], rows[4]), RAD_NONE);
-    conv(m.v_out, m.b_vt[4], 0, m.b_vout, rows[4], m.b_vcu[4]);
+    step_snake(c, m.op_vsout, rows[4], m.b_vstage[4], m.v_aout, 0, m.b_vt[4]);
+    step_vconv(c, m.v_out, m.b_vt[4], 0, m.b_vout, rows[4], m.b_vcu[4], 3);
     /* The two streams, cropped, interleaved into what the core reads back. */
     const int64_t L5 = rows[4] / 2;
     const int64_t off = (int64_t)A->voc_left * kSamplesPerLatent;

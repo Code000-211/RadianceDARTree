@@ -3,34 +3,33 @@
  * See docs/DSPARK-VALIDATION-WIP.md for a scoped invocation and its limitations. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include <hip/hip_runtime.h>
+#include "device_test_util.h"
+#include "plugin_loader.h"
 #include <algorithm>
 #include <cmath>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <fstream>
 #include <vector>
 
+using rad_devtest::Device;
+using rad_devtest::hipcheck;
 using Fn = int (*)(const RadArgs*, RadStream);
 static void check(bool b, const char* s) { if (!b) { std::fprintf(stderr, "FAIL %s\n", s); std::exit(1); } }
-static void hipcheck(hipError_t e) { if (e != hipSuccess) { std::fprintf(stderr, "HIP: %s\n", hipGetErrorString(e)); std::exit(1); } }
 static uint16_t bf(float f) { uint32_t x; std::memcpy(&x, &f, 4); x += 0x7fff + ((x >> 16) & 1); return x >> 16; }
 static float fb(uint16_t b) { uint32_t x = (uint32_t)b << 16; float f; std::memcpy(&f, &x, 4); return f; }
-template<class T> struct Device {
-    T* p = nullptr; size_t n;
-    explicit Device(const std::vector<T>& v): n(v.size()) { hipcheck(hipMalloc(&p, n*sizeof(T))); hipcheck(hipMemcpy(p, v.data(), n*sizeof(T), hipMemcpyHostToDevice)); }
-    ~Device() { (void)hipFree(p); }
-    std::vector<T> get() { std::vector<T> v(n); hipcheck(hipMemcpy(v.data(), p, n*sizeof(T), hipMemcpyDeviceToHost)); return v; }
-};
-static RadTensor t(void* p, int dt, std::initializer_list<int64_t> sh) {
-    RadTensor x{}; x.data=p; x.dtype=dt; x.rank=sh.size(); int i=0; for (auto d:sh) x.shape[i++]=d; rad_tensor_pack(&x); return x;
+static RadTensor t(void* p, uint32_t dt, std::initializer_list<int64_t> sh) {
+    return rad_devtest::tens(p, dt, sh);
 }
-static RadParam pi(const char* k, long long v) { RadParam p{}; p.key=k; p.kind=RAD_P_INT; p.ival=v; return p; }
-static RadParam ps(const char* k, const char* v) { RadParam p{}; p.key=k; p.kind=RAD_P_STR; p.sval=v; return p; }
-static Fn symbol(void* h, const char* name) { auto f = reinterpret_cast<Fn>(dlsym(h,name)); check(f != nullptr, name); return f; }
+static RadParam pi(const char* k, long long v) { return rad_devtest::pint(k, v); }
+static RadParam ps(const char* k, const char* v) { return rad_devtest::pstr(k, v); }
+static Fn symbol(const KernelPlugin& plug, const char* name) {
+    auto f = plug.sym<Fn>(name);
+    check(f != nullptr, name);
+    return f;
+}
 
 static void markov(Fn fn, int R, bool f32) {
     constexpr int M=2, S=2, V=130, T=3, LP=137, SP=5, TP=7, OP=4;
@@ -219,21 +218,21 @@ int main(int argc,char** argv) {
     check(argc==2 || (argc==4 && !std::strcmp(argv[2],"--head-weights")),"usage: dspark_device_test libr4d.so [--head-weights file]");
     int n_devices = 0;
     if (hipGetDeviceCount(&n_devices) != hipSuccess || n_devices == 0) return 77;
-    void* h=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);
-    if(!h) { std::fprintf(stderr,"dlopen: %s\n",dlerror()); return 1; }
-    Fn fn=symbol(h,"r4d_rad_dflash_markov_greedy");
-    Fn fn_f32=symbol(h,"r4d_rad_dflash_markov_greedy_f32");
-    if(argc==4) { checkpoint_head(symbol(h,"r4d_rad_logits_gemm"),fn_f32,argv[3]); dlclose(h); return 0; }
+    KernelPlugin plug;
+    if (!plug.open_raw(argv[1])) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    Fn fn=symbol(plug,"r4d_rad_dflash_markov_greedy");
+    Fn fn_f32=symbol(plug,"r4d_rad_dflash_markov_greedy_f32");
+    if(argc==4) { checkpoint_head(symbol(plug,"r4d_rad_logits_gemm"),fn_f32,argv[3]); return 0; }
     for(int r:{32,64,128,512}) { markov(fn,r,false); markov(fn_f32,r,true); }
     near_tie(fn,fn_f32);
-    head_chain(symbol(h,"r4d_rad_logits_gemm"),fn_f32);
+    head_chain(symbol(plug,"r4d_rad_logits_gemm"),fn_f32);
     for(int g:{1,2}) {
         const char* shared=g==1?"r4d_rad_attn_anchor_window_h256_gqa1_bf16kv":"r4d_rad_attn_anchor_window_h256_gqa2_bf16kv";
         const char* ordinary=g==1?"r4d_rad_attn_window_h256_gqa1_bf16":"r4d_rad_attn_window_h256_gqa2_bf16";
         for(int causal:{0,1}) {
-            attention(symbol(h,shared),symbol(h,ordinary),g,520,1049,causal);
-            attention(symbol(h,shared),symbol(h,ordinary),g,521,1050,causal);
+            attention(symbol(plug,shared),symbol(plug,ordinary),g,520,1049,causal);
+            attention(symbol(plug,shared),symbol(plug,ordinary),g,521,1050,causal);
         }
     }
-    dlclose(h); std::puts("DSpark device differential: PASS");
+    std::puts("DSpark device differential: PASS");
 }

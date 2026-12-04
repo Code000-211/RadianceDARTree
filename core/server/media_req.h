@@ -1,0 +1,118 @@
+/* media_req.h -- shared multipart/JSON body normalization, base64 output encoding, and SSE
+ * preview/progress/error helpers for the media generation handlers (images.cpp, videos.cpp,
+ * audio_gen.cpp). */
+#pragma once
+
+#include "http.h"
+#include "oai.h"
+
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace rad {
+namespace server {
+
+/* True when object `o` has a non-null field `k`. */
+inline bool has_nonnull(const json& o, const char* k) {
+    return o.contains(k) && !o[k].is_null();
+}
+
+/* Optional string field: 0 absent/null, 1 string stored in `*out`, -1 wrong type. */
+inline int opt_media_str(const json& body, const char* k, std::string* out) {
+    if (!has_nonnull(body, k)) return 0;
+    if (!body[k].is_string()) return -1;
+    *out = body[k].get<std::string>();
+    return 1;
+}
+
+/* A JSON number, or a string holding one (multipart form fields arrive as text). */
+inline bool json_or_str_num(const json& v, double* out) {
+    if (v.is_number()) { *out = v.get<double>(); return true; }
+    if (!v.is_string()) return false;
+    const std::string& s = v.get_ref<const std::string&>();
+    char* e = nullptr;
+    *out = std::strtod(s.c_str(), &e);
+    return !s.empty() && e && *e == '\0';
+}
+
+/* Bounded JSON parse for a multipart form field holding JSON text. */
+inline bool parse_form_json(const std::string& data, json* out) {
+    bool over = false, deep = false;
+    json v = parse_json_bounded(data, 0, &over, &deep);
+    if (v.is_discarded() || over || deep) return false;
+    *out = std::move(v);
+    return true;
+}
+
+/* Convert a multipart text field to int64, double, or bool when valid; otherwise keep as string. */
+inline json form_to_int(const std::string& v) {
+    char* e = nullptr;
+    const long long x = std::strtoll(v.c_str(), &e, 10);
+    return (!v.empty() && e && *e == '\0') ? json(x) : json(v);
+}
+
+inline json form_to_double(const std::string& v) {
+    char* e = nullptr;
+    const double x = std::strtod(v.c_str(), &e);
+    return (!v.empty() && e && *e == '\0') ? json(x) : json(v);
+}
+
+inline json form_to_bool(const std::string& v) {
+    if (v == "true" || v == "1") return json(true);
+    if (v == "false" || v == "0") return json(false);
+    return json(v);
+}
+
+/* Extract an image URL from a JSON string, `{image_url: "..."}`, or `{image_url: {url: "..."}}`. */
+inline bool extract_image_url(const json& v, std::string* u) {
+    if (v.is_string()) { *u = v.get<std::string>(); return true; }
+    if (v.is_object() && v.contains("image_url")) {
+        const json& iu = v["image_url"];
+        if (iu.is_string()) { *u = iu.get<std::string>(); return true; }
+        if (iu.is_object() && iu.contains("url") && iu["url"].is_string()) {
+            *u = iu["url"].get<std::string>();
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Base64 output encoders for generated media buffers. */
+inline std::string encode_b64_output(const void* data, size_t n) {
+    return base64_encode(data, n);
+}
+inline std::string encode_b64_output(const std::vector<uint8_t>& bytes) {
+    return base64_encode(bytes.data(), bytes.size());
+}
+inline std::string encode_b64_output(const std::string& bytes) {
+    return base64_encode(bytes.data(), bytes.size());
+}
+
+/* SSE response setup and named event formatting for streaming previews, audio deltas and errors. */
+inline void init_sse_response(HttpResponse* res) {
+    res->status = 200;
+    res->content_type = "text/event-stream";
+    res->set_header("Cache-Control", "no-cache");
+}
+
+inline std::string sse_named_event(const std::string& type, const json& ev) {
+    return "event: " + type + "\ndata: " + json_dump(ev) + "\n\n";
+}
+
+inline std::string sse_typed_event(const json& ev) {
+    return sse_named_event(ev["type"].get<std::string>(), ev);
+}
+
+inline std::string sse_error_event(const char* event_type, int status, const std::string& msg,
+                                   const char* fallback_msg = nullptr) {
+    json ev;
+    ev["type"] = event_type;
+    ev["error"] = json{
+        { "message", (!msg.empty() || !fallback_msg) ? msg : std::string(fallback_msg) },
+        { "type", status == RAD_E_INVAL ? "invalid_request_error" : "server_error" } };
+    return sse_named_event(event_type, ev);
+}
+
+}  /* namespace server */
+}  /* namespace rad */

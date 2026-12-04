@@ -123,31 +123,7 @@ struct Scales {
 };
 
 static inline Scales make_scales(const RadTensor* s, int64_t rows, int64_t K, bool mxfp4_weight) {
-    Scales q{};
-    q.rblk = 1;
-    if (!s || !s->data || rows <= 0 || numel(s) <= 0) {
-        q.p = nullptr; q.group = K; q.dt = RAD_F32; return q;
-    }
-    q.p = s->data;
-    q.dt = s->dtype;
-    /* As libref: a rank-2 stream with fewer rows than the operand is a block grid, and a flat
-     * stream shorter than the row count is one scale per block of rows. */
-    int64_t groups = 0;
-    if (s->rank >= 2) {
-        const int64_t srows = s->shape[s->rank - 2];
-        q.rblk = srows >= rows ? 1 : grid_block(rows, srows);
-        groups = s->shape[s->rank - 1];
-        q.rs = s->stride[s->rank - 2];
-        q.cs = s->stride[s->rank - 1];
-    } else {
-        const int64_t nel = numel(s);
-        if (nel >= rows) { groups = nel / rows; q.rs = groups; }
-        else             { groups = 1; q.rblk = grid_block(rows, nel); q.rs = 1; }
-        q.cs = 1;
-    }
-    q.group = grid_block(K, groups);
-    q.e8m0 = mxfp4_weight && (s->dtype == RAD_U8);
-    return q;
+    return rad_host::make_scales<Scales>(s, rows, K, mxfp4_weight);
 }
 
 /* Columns [k0, k0 + n) of row r of a plain operand as raw f32 codes: the row converter where the

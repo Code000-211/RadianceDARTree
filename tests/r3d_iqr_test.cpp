@@ -9,9 +9,18 @@ extern "C" int r3d_rad_relayout_iqr(const RadParam*, int, int, const RadEncoding
                                    const int*, const RadTensor*, int, void*, int64_t);
 extern "C" int r3d_rad_unrelayout_iqr(const RadParam*, int, int, const RadEncoding*,
                                      const int*, const void*, int64_t, const RadTensor*, int);
+extern "C" int r3dh_rad_layout_iqr(const RadParam*, int, int, const RadEncoding*,
+                                  const int*, const RadTensor*, int, RadLayout*);
+extern "C" int r3dh_rad_relayout_iqr(const RadParam*, int, int, const RadEncoding*,
+                                    const int*, const RadTensor*, int, void*, int64_t);
+extern "C" int r3dh_rad_unrelayout_iqr(const RadParam*, int, int, const RadEncoding*,
+                                      const int*, const void*, int64_t, const RadTensor*, int);
 
 #include <array>
 #include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <vector>
 
 TEST(r3d_iqr_bf16_group_scale_contract) {
     RadEncoding encoding{};
@@ -38,6 +47,23 @@ TEST(r3d_iqr_bf16_group_scale_contract) {
 
 namespace {
 
+struct IqrLayoutOps {
+    int (*layout)(const RadParam*, int, int, const RadEncoding*,
+                  const int*, const RadTensor*, int, RadLayout*);
+    int (*relayout)(const RadParam*, int, int, const RadEncoding*,
+                    const int*, const RadTensor*, int, void*, int64_t);
+    int (*unrelayout)(const RadParam*, int, int, const RadEncoding*,
+                      const int*, const void*, int64_t, const RadTensor*, int);
+    bool check_r3d_layout;
+};
+
+constexpr IqrLayoutOps kR3dOps{
+    r3d_rad_layout_iqr, r3d_rad_relayout_iqr, r3d_rad_unrelayout_iqr, true
+};
+constexpr IqrLayoutOps kR3dhOps{
+    r3dh_rad_layout_iqr, r3dh_rad_relayout_iqr, r3dh_rad_unrelayout_iqr, false
+};
+
 int reference_mad(uint32_t state, uint32_t multiplier, uint32_t increment) {
     const uint64_t product = static_cast<uint64_t>(state % 16777216u)
                            * (multiplier % 16777216u) + increment;
@@ -48,16 +74,17 @@ int reference_mad(uint32_t state, uint32_t multiplier, uint32_t increment) {
     return total;
 }
 
+RadTensor make_2d_tensor(void* data, uint32_t dtype, int64_t rows, int64_t columns) {
+    RadTensor tensor{};
+    tensor.data = data; tensor.dtype = dtype; tensor.rank = 2;
+    tensor.shape[0] = rows; tensor.shape[1] = columns;
+    rad_tensor_pack(&tensor);
+    return tensor;
 }
 
-TEST(r3d_iqr_bf16_group_roundtrip_and_rejects) {
+void run_bf16_group_roundtrip(const IqrLayoutOps& ops, std::initializer_list<unsigned> bits_list) {
     constexpr int rows = 256, reduction = 32768, groups = reduction / 128;
-    auto tensor = [](void* data, uint32_t dtype, int height, int width) {
-        RadTensor result{}; result.data = data; result.dtype = dtype; result.rank = 2;
-        result.shape[0] = height; result.shape[1] = width; rad_tensor_pack(&result);
-        return result;
-    };
-    for (unsigned bits : {3u, 4u, 5u}) for (unsigned run : {128u, 256u}) {
+    for (unsigned bits : bits_list) for (unsigned run : {128u, 256u}) {
         const uint32_t code_dtype = bits == 3 ? RAD_U3 : bits == 4 ? RAD_U4 : RAD_U5;
         RadEncoding encoding{};
         rad_enc_copy_str(encoding.scheme, "trellis"); rad_enc_copy_str(encoding.transform, "fwht128");
@@ -76,28 +103,31 @@ TEST(r3d_iqr_bf16_group_roundtrip_and_rejects) {
             table[state] = int8_t(reference_mad(state, coefficients[0], coefficients[1]));
         const auto original_codes = codes, original_table = std::vector<uint8_t>(table.begin(), table.end());
         const auto original_scales = scales;
-        RadTensor weight_planes[]{tensor(codes.data(), code_dtype, rows, reduction),
-            tensor(table.data(), RAD_I8, 65536, 1), tensor(coefficients, RAD_U32, 2, 1)};
-        RadTensor scale_plane = tensor(scales.data(), RAD_BF16, rows, groups);
+        RadTensor weight_planes[]{make_2d_tensor(codes.data(), code_dtype, rows, reduction),
+            make_2d_tensor(table.data(), RAD_I8, 65536, 1), make_2d_tensor(coefficients, RAD_U32, 2, 1)};
+        RadTensor scale_plane = make_2d_tensor(scales.data(), RAD_BF16, rows, groups);
         const int selected[]{0, 2, 3}, scale_selected[]{1};
         const RadParam params[]{RAD_INT("N", rows), RAD_INT("K", reduction), RAD_INT("group", 128), RAD_STR("dtype", "i8a8h")};
         RadLayout weight_layout{}, scale_layout{};
-        REQUIRE_EQ(r3d_rad_layout_iqr(params, 4, 2, &encoding, selected, weight_planes, 3, &weight_layout), RAD_OK);
-        REQUIRE_EQ(r3d_rad_layout_iqr(params, 4, 3, &encoding, scale_selected, &scale_plane, 1, &scale_layout), RAD_OK);
-        CHECK_EQ(weight_layout.dtype, r3d_iqr::weight_dtype);
-        CHECK_EQ(scale_layout.dtype, r3d_iqr::group_scale_dtype);
-        CHECK_EQ(scale_layout.bytes, int64_t(scales.size() * 2));
+        REQUIRE_EQ(ops.layout(params, 4, 2, &encoding, selected, weight_planes, 3, &weight_layout), RAD_OK);
+        REQUIRE_EQ(ops.layout(params, 4, 3, &encoding, scale_selected, &scale_plane, 1, &scale_layout), RAD_OK);
+        if (ops.check_r3d_layout) {
+            CHECK_EQ(weight_layout.dtype, r3d_iqr::weight_dtype);
+            CHECK_EQ(scale_layout.dtype, r3d_iqr::group_scale_dtype);
+            CHECK_EQ(scale_layout.bytes, int64_t(scales.size() * 2));
+        }
         std::vector<uint8_t> packed_weight(weight_layout.bytes + 128, 0x5a), packed_scale(scale_layout.bytes + 128, 0x5a);
-        REQUIRE_EQ(r3d_rad_relayout_iqr(params, 4, 2, &encoding, selected, weight_planes, 3,
+        REQUIRE_EQ(ops.relayout(params, 4, 2, &encoding, selected, weight_planes, 3,
             packed_weight.data() + 64, weight_layout.bytes), RAD_OK);
-        REQUIRE_EQ(r3d_rad_relayout_iqr(params, 4, 3, &encoding, scale_selected, &scale_plane, 1,
+        REQUIRE_EQ(ops.relayout(params, 4, 3, &encoding, scale_selected, &scale_plane, 1,
             packed_scale.data() + 64, scale_layout.bytes), RAD_OK);
-        CHECK_EQ(std::memcmp(packed_scale.data() + 64, scales.data(), scale_layout.bytes), 0);
+        if (ops.check_r3d_layout)
+            CHECK_EQ(std::memcmp(packed_scale.data() + 64, scales.data(), scale_layout.bytes), 0);
         std::fill(codes.begin(), codes.end(), 0); std::fill(table.begin(), table.end(), 0);
         std::fill(scales.begin(), scales.end(), 0); coefficients[0] = coefficients[1] = 0;
-        REQUIRE_EQ(r3d_rad_unrelayout_iqr(params, 4, 2, &encoding, selected, packed_weight.data() + 64,
+        REQUIRE_EQ(ops.unrelayout(params, 4, 2, &encoding, selected, packed_weight.data() + 64,
             weight_layout.bytes, weight_planes, 3), RAD_OK);
-        REQUIRE_EQ(r3d_rad_unrelayout_iqr(params, 4, 3, &encoding, scale_selected, packed_scale.data() + 64,
+        REQUIRE_EQ(ops.unrelayout(params, 4, 3, &encoding, scale_selected, packed_scale.data() + 64,
             scale_layout.bytes, &scale_plane, 1), RAD_OK);
         CHECK(codes == original_codes); CHECK(scales == original_scales);
         CHECK_EQ(coefficients[0], 0xffffffffu); CHECK_EQ(coefficients[1], 0xfffffffdu);
@@ -106,33 +136,126 @@ TEST(r3d_iqr_bf16_group_roundtrip_and_rejects) {
             CHECK_EQ(packed_weight[index], 0x5a); CHECK_EQ(packed_weight[packed_weight.size() - 1 - index], 0x5a);
             CHECK_EQ(packed_scale[index], 0x5a); CHECK_EQ(packed_scale[packed_scale.size() - 1 - index], 0x5a);
         }
-        auto reject = [&](auto mutate) {
-            auto bad = encoding; mutate(bad);
-            CHECK(r3d_rad_layout_iqr(params, 4, 2, &bad, selected, weight_planes, 3, &weight_layout) != RAD_OK);
-            CHECK(r3d_rad_layout_iqr(params, 4, 3, &bad, scale_selected, &scale_plane, 1, &scale_layout) != RAD_OK);
-        };
-        reject([](auto& bad) { bad.n_planes = 3; });
-        reject([](auto& bad) { bad.n_planes = 5; });
-        reject([](auto& bad) { bad.n_planes = RAD_ENC_MAX_PLANES + 1; });
-        reject([](auto& bad) { rad_enc_copy_str(bad.scheme, "affine"); });
-        reject([](auto& bad) { rad_enc_copy_str(bad.plane[2].role, "codes"); });
-        reject([](auto& bad) { rad_enc_copy_str(bad.plane[3].role, "scale"); });
-        reject([](auto& bad) { bad.plane[0].dtype = RAD_U2; });
-        reject([](auto& bad) { bad.plane[1].dtype = RAD_F32; });
-        reject([](auto& bad) { bad.plane[1].block[1] = 64; });
-        reject([](auto& bad) { bad.plane[1].block[0] = 128; });
-        reject([](auto& bad) { bad.plane[2].extent[0] = 65535; });
-        reject([](auto& bad) { rad_enc_copy_str(bad.transform, "fwht64"); });
-        const int duplicate[]{0, 0, 3}, wrong_scale[]{0};
-        CHECK_EQ(r3d_rad_layout_iqr(params, 4, 6, &encoding, selected, weight_planes, 3, &weight_layout), RAD_E_DTYPE);
-        CHECK_EQ(r3d_rad_layout_iqr(params, 4, 2, &encoding, duplicate, weight_planes, 3, &weight_layout), RAD_E_SHAPE);
-        CHECK_EQ(r3d_rad_layout_iqr(params, 4, 3, &encoding, wrong_scale, &scale_plane, 1, &scale_layout), RAD_E_SHAPE);
-        CHECK_EQ(r3d_rad_relayout_iqr(params, 4, 3, &encoding, scale_selected, &scale_plane, 1,
-            packed_scale.data() + 64, int64_t(original_scales.size() * 2 - 1)), RAD_E_SHAPE);
-        table[65535] ^= 1;
-        CHECK_EQ(r3d_rad_relayout_iqr(params, 4, 2, &encoding, selected, weight_planes, 3,
-            packed_weight.data() + 64, int64_t(packed_weight.size() - 128)), RAD_E_FORMAT);
+        if (ops.check_r3d_layout) {
+            auto reject = [&](auto mutate) {
+                auto bad = encoding; mutate(bad);
+                CHECK(ops.layout(params, 4, 2, &bad, selected, weight_planes, 3, &weight_layout) != RAD_OK);
+                CHECK(ops.layout(params, 4, 3, &bad, scale_selected, &scale_plane, 1, &scale_layout) != RAD_OK);
+            };
+            reject([](auto& bad) { bad.n_planes = 3; });
+            reject([](auto& bad) { bad.n_planes = 5; });
+            reject([](auto& bad) { bad.n_planes = RAD_ENC_MAX_PLANES + 1; });
+            reject([](auto& bad) { rad_enc_copy_str(bad.scheme, "affine"); });
+            reject([](auto& bad) { rad_enc_copy_str(bad.plane[2].role, "codes"); });
+            reject([](auto& bad) { rad_enc_copy_str(bad.plane[3].role, "scale"); });
+            reject([](auto& bad) { bad.plane[0].dtype = RAD_U2; });
+            reject([](auto& bad) { bad.plane[1].dtype = RAD_F32; });
+            reject([](auto& bad) { bad.plane[1].block[1] = 64; });
+            reject([](auto& bad) { bad.plane[1].block[0] = 128; });
+            reject([](auto& bad) { bad.plane[2].extent[0] = 65535; });
+            reject([](auto& bad) { rad_enc_copy_str(bad.transform, "fwht64"); });
+            const int duplicate[]{0, 0, 3}, wrong_scale[]{0};
+            CHECK_EQ(ops.layout(params, 4, 6, &encoding, selected, weight_planes, 3, &weight_layout), RAD_E_DTYPE);
+            CHECK_EQ(ops.layout(params, 4, 2, &encoding, duplicate, weight_planes, 3, &weight_layout), RAD_E_SHAPE);
+            CHECK_EQ(ops.layout(params, 4, 3, &encoding, wrong_scale, &scale_plane, 1, &scale_layout), RAD_E_SHAPE);
+            CHECK_EQ(ops.relayout(params, 4, 3, &encoding, scale_selected, &scale_plane, 1,
+                packed_scale.data() + 64, int64_t(original_scales.size() * 2 - 1)), RAD_E_SHAPE);
+            table[65535] ^= 1;
+            CHECK_EQ(ops.relayout(params, 4, 2, &encoding, selected, weight_planes, 3,
+                packed_weight.data() + 64, int64_t(packed_weight.size() - 128)), RAD_E_FORMAT);
+        }
     }
+}
+
+void run_row_scale_roundtrip(const IqrLayoutOps& ops) {
+    for (unsigned bits : {3u, 4u, 5u}) {
+        const uint32_t codes_type = bits == 3 ? RAD_U3 : bits == 4 ? RAD_U4 : RAD_U5;
+        RadEncoding encoding{};
+        rad_enc_copy_str(encoding.scheme, "trellis");
+        rad_enc_copy_str(encoding.transform, "fwht128");
+        rad_enc_add_plane(&encoding, "codes", codes_type, 1, 1);
+        rad_enc_add_plane(&encoding, "scale", RAD_F32, 1, 0);
+        const int trellis = rad_enc_add_table(&encoding, "trellis", RAD_I8, 65536, 1);
+        encoding.plane[trellis].block[0] = 256;
+        encoding.plane[trellis].block[1] = 1;
+        rad_enc_add_table(&encoding, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&encoding, "scale.col", RAD_F32, 0, 128);
+        std::vector<uint8_t> codes(256 * 256 * bits / 8);
+        std::vector<int8_t> table(65536);
+        std::vector<float> scales(256), column_scales(2);
+        uint32_t coefficients[2]{0xcd123457u, 0xfedcba98u};
+        for (size_t index = 0; index < codes.size(); ++index) codes[index] = (index * 71 + 23) % 256;
+        for (uint32_t state = 0; state < 65536; ++state)
+            table[state] = static_cast<int8_t>(reference_mad(state, coefficients[0], coefficients[1]));
+        for (size_t index = 0; index < scales.size(); ++index) scales[index] = (index + 1) / 8192.0f;
+        column_scales[0] = 0.5f; column_scales[1] = 1.25f;
+        const int weight_selected[3]{0, 2, 3}, scale_selected[2]{1, 4};
+        RadTensor weight_planes[3]{make_2d_tensor(codes.data(), codes_type, 256, 256),
+            make_2d_tensor(table.data(), RAD_I8, 65536, 1), make_2d_tensor(coefficients, RAD_U32, 2, 1)};
+        RadTensor scale_planes[2]{make_2d_tensor(scales.data(), RAD_F32, 256, 1),
+            make_2d_tensor(column_scales.data(), RAD_F32, 1, 2)};
+        const RadParam parameters[]{RAD_INT("N", 256), RAD_INT("K", 256), RAD_INT("group", 128),
+                                     RAD_STR("dtype", "i8a8h")};
+        const int count = sizeof(parameters) / sizeof(parameters[0]);
+        RadLayout weight_layout{}, scale_layout{};
+        CHECK_EQ(ops.layout(parameters, count, 2, &encoding, weight_selected,
+                            weight_planes, 3, &weight_layout), RAD_OK);
+        CHECK_EQ(ops.layout(parameters, count, 3, &encoding, scale_selected,
+                            scale_planes, 2, &scale_layout), RAD_OK);
+        if (ops.check_r3d_layout) {
+            CHECK_EQ(weight_layout.bytes, static_cast<int64_t>(codes.size() + sizeof(r3d_iqr::Header)));
+            CHECK_EQ(scale_layout.bytes, static_cast<int64_t>(258 * sizeof(float)));
+        }
+        std::vector<uint8_t> packed_weight(weight_layout.bytes), packed_scale(scale_layout.bytes);
+        CHECK_EQ(ops.relayout(parameters, count, 2, &encoding, weight_selected, weight_planes,
+                              3, packed_weight.data(), packed_weight.size()), RAD_OK);
+        CHECK_EQ(ops.relayout(parameters, count, 3, &encoding, scale_selected, scale_planes,
+                              2, packed_scale.data(), packed_scale.size()), RAD_OK);
+        const auto expected_codes = codes;
+        const auto expected_table = table;
+        const auto expected_scales = scales;
+        const auto expected_column_scales = column_scales;
+        std::fill(codes.begin(), codes.end(), 0);
+        std::fill(table.begin(), table.end(), 0);
+        std::fill(scales.begin(), scales.end(), 0);
+        std::fill(column_scales.begin(), column_scales.end(), 0);
+        coefficients[0] = 0; coefficients[1] = 0;
+        CHECK_EQ(ops.unrelayout(parameters, count, 2, &encoding, weight_selected,
+            packed_weight.data(), packed_weight.size(), weight_planes, 3), RAD_OK);
+        CHECK_EQ(ops.unrelayout(parameters, count, 3, &encoding, scale_selected,
+            packed_scale.data(), packed_scale.size(), scale_planes, 2), RAD_OK);
+        CHECK(codes == expected_codes); CHECK(table == expected_table);
+        CHECK(scales == expected_scales); CHECK(column_scales == expected_column_scales);
+        table[12345] ^= 1;
+        CHECK_EQ(ops.relayout(parameters, count, 2, &encoding, weight_selected, weight_planes,
+            3, packed_weight.data(), packed_weight.size()), RAD_E_FORMAT);
+        table[12345] ^= 1;
+        if (ops.check_r3d_layout) {
+            CHECK_EQ(ops.relayout(parameters, count, 2, &encoding, weight_selected, weight_planes,
+                3, packed_weight.data(), packed_weight.size() - 1), RAD_E_SHAPE);
+            encoding.plane[trellis].block[1] = 8;
+            CHECK_EQ(ops.layout(parameters, count, 2, &encoding, weight_selected,
+                weight_planes, 3, &weight_layout), RAD_E_DTYPE);
+            encoding.plane[trellis].block[1] = 1;
+            encoding.plane[0].dtype = RAD_U2;
+            CHECK_EQ(ops.layout(parameters, count, 2, &encoding, weight_selected,
+                weight_planes, 3, &weight_layout), RAD_E_DTYPE);
+            encoding.plane[0].dtype = codes_type;
+            weight_planes[0].shape[0] = 255;
+            CHECK_EQ(ops.layout(parameters, count, 2, &encoding, weight_selected,
+                weight_planes, 3, &weight_layout), RAD_E_SHAPE);
+        }
+    }
+}
+
+}
+
+TEST(r3d_iqr_bf16_group_roundtrip_and_rejects) {
+    run_bf16_group_roundtrip(kR3dOps, {3u, 4u, 5u});
+}
+
+TEST(r3dh_iqr_bf16_group_roundtrip_and_rejects) {
+    run_bf16_group_roundtrip(kR3dhOps, {4u, 5u});
 }
 
 TEST(r3d_iqr_mad_exhaustive_states) {
@@ -204,86 +327,12 @@ TEST(r3d_iqr_packed_codes_and_tail_biting) {
     }
 }
 
-RAD_TEST_MAIN()
 TEST(r3d_iqr_layout_roundtrip_and_strict_rejection) {
-    for (unsigned bits : {3u, 4u, 5u}) {
-        const uint32_t codes_type = bits == 3 ? RAD_U3 : bits == 4 ? RAD_U4 : RAD_U5;
-        RadEncoding encoding{};
-        rad_enc_copy_str(encoding.scheme, "trellis");
-        rad_enc_copy_str(encoding.transform, "fwht128");
-        rad_enc_add_plane(&encoding, "codes", codes_type, 1, 1);
-        rad_enc_add_plane(&encoding, "scale", RAD_F32, 1, 0);
-        const int trellis = rad_enc_add_table(&encoding, "trellis", RAD_I8, 65536, 1);
-        encoding.plane[trellis].block[0] = 256;
-        encoding.plane[trellis].block[1] = 1;
-        rad_enc_add_table(&encoding, "trellis.mad", RAD_U32, 2, 1);
-        rad_enc_add_plane(&encoding, "scale.col", RAD_F32, 0, 128);
-        std::vector<uint8_t> codes(256 * 256 * bits / 8);
-        std::vector<int8_t> table(65536);
-        std::vector<float> scales(256), column_scales(2);
-        uint32_t coefficients[2]{0xcd123457u, 0xfedcba98u};
-        for (size_t index = 0; index < codes.size(); ++index) codes[index] = (index * 71 + 23) % 256;
-        for (uint32_t state = 0; state < 65536; ++state)
-            table[state] = static_cast<int8_t>(reference_mad(state, coefficients[0], coefficients[1]));
-        for (size_t index = 0; index < scales.size(); ++index) scales[index] = (index + 1) / 8192.0f;
-        column_scales[0] = 0.5f; column_scales[1] = 1.25f;
-        auto make_tensor = [](void* data, uint32_t dtype, int64_t rows, int64_t columns) {
-            RadTensor tensor{};
-            tensor.data = data; tensor.dtype = dtype; tensor.rank = 2;
-            tensor.shape[0] = rows; tensor.shape[1] = columns;
-            rad_tensor_pack(&tensor); return tensor;
-        };
-        const int weight_selected[3]{0, 2, 3}, scale_selected[2]{1, 4};
-        RadTensor weight_planes[3]{make_tensor(codes.data(), codes_type, 256, 256),
-            make_tensor(table.data(), RAD_I8, 65536, 1), make_tensor(coefficients, RAD_U32, 2, 1)};
-        RadTensor scale_planes[2]{make_tensor(scales.data(), RAD_F32, 256, 1),
-            make_tensor(column_scales.data(), RAD_F32, 1, 2)};
-        const RadParam parameters[]{RAD_INT("N", 256), RAD_INT("K", 256), RAD_INT("group", 128),
-                                     RAD_STR("dtype", "i8a8h")};
-        const int count = sizeof(parameters) / sizeof(parameters[0]);
-        RadLayout weight_layout{}, scale_layout{};
-        CHECK_EQ(r3d_rad_layout_iqr(parameters, count, 2, &encoding, weight_selected,
-                                    weight_planes, 3, &weight_layout), RAD_OK);
-        CHECK_EQ(r3d_rad_layout_iqr(parameters, count, 3, &encoding, scale_selected,
-                                    scale_planes, 2, &scale_layout), RAD_OK);
-        CHECK_EQ(weight_layout.bytes, static_cast<int64_t>(codes.size() + sizeof(r3d_iqr::Header)));
-        CHECK_EQ(scale_layout.bytes, static_cast<int64_t>(258 * sizeof(float)));
-        std::vector<uint8_t> packed_weight(weight_layout.bytes), packed_scale(scale_layout.bytes);
-        CHECK_EQ(r3d_rad_relayout_iqr(parameters, count, 2, &encoding, weight_selected, weight_planes,
-                                      3, packed_weight.data(), packed_weight.size()), RAD_OK);
-        CHECK_EQ(r3d_rad_relayout_iqr(parameters, count, 3, &encoding, scale_selected, scale_planes,
-                                      2, packed_scale.data(), packed_scale.size()), RAD_OK);
-        const auto expected_codes = codes;
-        const auto expected_table = table;
-        const auto expected_scales = scales;
-        const auto expected_column_scales = column_scales;
-        std::fill(codes.begin(), codes.end(), 0);
-        std::fill(table.begin(), table.end(), 0);
-        std::fill(scales.begin(), scales.end(), 0);
-        std::fill(column_scales.begin(), column_scales.end(), 0);
-        coefficients[0] = 0; coefficients[1] = 0;
-        CHECK_EQ(r3d_rad_unrelayout_iqr(parameters, count, 2, &encoding, weight_selected,
-            packed_weight.data(), packed_weight.size(), weight_planes, 3), RAD_OK);
-        CHECK_EQ(r3d_rad_unrelayout_iqr(parameters, count, 3, &encoding, scale_selected,
-            packed_scale.data(), packed_scale.size(), scale_planes, 2), RAD_OK);
-        CHECK(codes == expected_codes); CHECK(table == expected_table);
-        CHECK(scales == expected_scales); CHECK(column_scales == expected_column_scales);
-        table[12345] ^= 1;
-        CHECK_EQ(r3d_rad_relayout_iqr(parameters, count, 2, &encoding, weight_selected, weight_planes,
-            3, packed_weight.data(), packed_weight.size()), RAD_E_FORMAT);
-        table[12345] ^= 1;
-        CHECK_EQ(r3d_rad_relayout_iqr(parameters, count, 2, &encoding, weight_selected, weight_planes,
-            3, packed_weight.data(), packed_weight.size() - 1), RAD_E_SHAPE);
-        encoding.plane[trellis].block[1] = 8;
-        CHECK_EQ(r3d_rad_layout_iqr(parameters, count, 2, &encoding, weight_selected,
-            weight_planes, 3, &weight_layout), RAD_E_DTYPE);
-        encoding.plane[trellis].block[1] = 1;
-        encoding.plane[0].dtype = RAD_U2;
-        CHECK_EQ(r3d_rad_layout_iqr(parameters, count, 2, &encoding, weight_selected,
-            weight_planes, 3, &weight_layout), RAD_E_DTYPE);
-        encoding.plane[0].dtype = codes_type;
-        weight_planes[0].shape[0] = 255;
-        CHECK_EQ(r3d_rad_layout_iqr(parameters, count, 2, &encoding, weight_selected,
-            weight_planes, 3, &weight_layout), RAD_E_SHAPE);
-    }
+    run_row_scale_roundtrip(kR3dOps);
 }
+
+TEST(r3dh_iqr_layout_roundtrip_and_strict_rejection) {
+    run_row_scale_roundtrip(kR3dhOps);
+}
+
+RAD_TEST_MAIN()

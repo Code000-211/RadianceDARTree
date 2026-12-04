@@ -612,13 +612,22 @@ std::vector<int32_t> admitted(const GbnfGrammar& g, int64_t n_tok) {
     return set_ids(mask, n_tok);
 }
 
+std::unique_ptr<GbnfGrammar> make_grammar(const std::string& src, const SimpleVocab& v,
+                                          bool lazy = false,
+                                          const std::vector<std::string>& triggers = {},
+                                          const std::vector<int32_t>& trigger_toks = {},
+                                          const char* root = "root") {
+    std::unique_ptr<GbnfGrammar> g;
+    std::string err;
+    CHECK_OK(GbnfGrammar::create(src, root, &v, lazy, triggers, trigger_toks, &g, &err));
+    return g;
+}
+
 }  /* namespace */
 
 TEST(gbnf_admits_exactly_the_right_tokens_at_each_position) {
     SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
-    std::string err;
-    CHECK_OK(GbnfGrammar::create("root ::= \"ab\" | \"c\"\n", "root", &v, false, {}, {}, &g, &err));
+    auto g = make_grammar("root ::= \"ab\" | \"c\"\n", v);
 
     /* Position 0: "a" (a prefix of ab), "ab" (the whole alternative) and "c". Not "b", not "d",
      * and not end-of-generation, since no parse has completed. */
@@ -645,9 +654,7 @@ TEST(gbnf_admits_exactly_the_right_tokens_at_each_position) {
 
 TEST(gbnf_multi_character_token_is_admitted_whole) {
     SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
-    std::string err;
-    CHECK_OK(GbnfGrammar::create("root ::= \"ab\" | \"c\"\n", "root", &v, false, {}, {}, &g, &err));
+    auto g = make_grammar("root ::= \"ab\" | \"c\"\n", v);
 
     CHECK_OK(g->accept_token(3));       /* "ab" in one token */
     CHECK(g->complete());
@@ -659,9 +666,7 @@ TEST(gbnf_multi_character_token_is_admitted_whole) {
 TEST(gbnf_char_class_and_repetition) {
     SimpleVocab v;
     v.add("0"); v.add("1"); v.add("x"); v.add("01"); v.add("", true);
-    std::unique_ptr<GbnfGrammar> g;
-    std::string err;
-    CHECK_OK(GbnfGrammar::create("root ::= [01]+\n", "root", &v, false, {}, {}, &g, &err));
+    auto g = make_grammar("root ::= [01]+\n", v);
 
     auto p0 = admitted(*g, v.n_tokens());
     REQUIRE_EQ(p0.size(), (size_t)3);      /* "0", "1", "01" -- not "x", not eog */
@@ -732,8 +737,7 @@ TEST(gbnf_mask_agrees_with_the_oracle_on_a_json_tool_call) {
      * states visited are reachable ones. */
     int64_t masks = 0, states_deep = 0;
     for (uint64_t seed = 1; seed <= 24; ++seed) {
-        std::unique_ptr<GbnfGrammar> g;
-        CHECK_OK(GbnfGrammar::create(gbnf, "root", &v, false, {}, {}, &g, &err));
+        auto g = make_grammar(gbnf, v);
 
         uint64_t rng = seed * 0x9e3779b97f4a7c15ull;
         for (int step = 0; step < 120; ++step) {
@@ -759,49 +763,43 @@ TEST(gbnf_mask_agrees_with_the_oracle_on_a_json_tool_call) {
     CHECK(states_deep > 400);
 }
 
-TEST(gbnf_rejects_a_malformed_grammar) {
-    SimpleVocab v = tiny_vocab();
-    std::string err;
+namespace {
 
+int gbnf_create(const std::string& text, const VocabView& v, std::unique_ptr<GbnfGrammar>* g,
+                std::string* err) {
+    return GbnfGrammar::create(text, "root", &v, false, {}, {}, g, err);
+}
+
+int gbnf_check(const std::string& text, std::string* err = nullptr) {
+    const SimpleVocab v = tiny_vocab();
+    std::unique_ptr<GbnfGrammar> g;
+    std::string local;
+    return gbnf_create(text, v, &g, err ? err : &local);
+}
+
+}  /* namespace */
+
+TEST(gbnf_rejects_a_malformed_grammar) {
+    std::string err;
     /* An unterminated string literal. The parser throws internally, as upstream's does, and the
      * failure arrives as a status and a message; nothing escapes across the boundary. */
-    {
-        std::unique_ptr<GbnfGrammar> g;
-        CHECK_EQ(GbnfGrammar::create("root ::= \"abc\n", "root", &v, false, {}, {}, &g, &err),
-                 RAD_E_FORMAT);
-        CHECK(!err.empty());
-    }
+    CHECK_EQ(gbnf_check("root ::= \"abc\n", &err), RAD_E_FORMAT);
+    CHECK(!err.empty());
     /* A reference to an undefined rule, reported by name rather than by index. */
-    {
-        std::unique_ptr<GbnfGrammar> g;
-        err.clear();
-        CHECK_EQ(GbnfGrammar::create("root ::= missing\n", "root", &v, false, {}, {}, &g, &err),
-                 RAD_E_FORMAT);
-        CHECK(err.find("missing") != std::string::npos);
-    }
+    err.clear();
+    CHECK_EQ(gbnf_check("root ::= missing\n", &err), RAD_E_FORMAT);
+    CHECK(err.find("missing") != std::string::npos);
     /* An unclosed group. */
-    {
-        std::unique_ptr<GbnfGrammar> g;
-        CHECK(GbnfGrammar::create("root ::= (\"a\"\n", "root", &v, false, {}, {}, &g, &err) < 0);
-    }
+    CHECK(gbnf_check("root ::= (\"a\"\n") < 0);
 }
 
 TEST(gbnf_rejects_left_recursion_by_name) {
-    SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
-    std::string err;
     /* A pushdown automaton cannot run this, and refusing is better than hanging. */
-    const int st = GbnfGrammar::create("root ::= root \"a\" | \"a\"\n", "root", &v,
-                                       false, {}, {}, &g, &err);
-    CHECK_EQ(st, RAD_E_UNSUPPORTED);
+    CHECK_EQ(gbnf_check("root ::= root \"a\" | \"a\"\n"), RAD_E_UNSUPPORTED);
 }
 
 TEST(gbnf_missing_root_is_named) {
-    SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
-    std::string err;
-    CHECK_EQ(GbnfGrammar::create("other ::= \"a\"\n", "root", &v, false, {}, {}, &g, &err),
-             RAD_E_NOTFOUND);
+    CHECK_EQ(gbnf_check("other ::= \"a\"\n"), RAD_E_NOTFOUND);
 }
 
 /* ================================================================== GBNF: what a grammar may cost
@@ -810,54 +808,40 @@ TEST(gbnf_missing_root_is_named) {
  * scheduler thread. Each case is a small grammar that, unbounded, would exhaust memory, time or
  * stack. A regression shows as a killed or hung test rather than a failed CHECK. */
 
-namespace {
-
-int gbnf_create(const std::string& text, const VocabView& v, std::unique_ptr<GbnfGrammar>* g,
-                std::string* err) {
-    return GbnfGrammar::create(text, "root", &v, false, {}, {}, g, err);
-}
-
-}  /* namespace */
-
 TEST(gbnf_refuses_a_repetition_whose_minimum_is_above_its_maximum) {
     /* max - min would wrap to about 1.8e19 optional rules for the parser to build. */
-    SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
     std::string err;
-    CHECK_EQ(gbnf_create("root ::= \"a\"{5,3}\n", v, &g, &err), RAD_E_FORMAT);
+    CHECK_EQ(gbnf_check("root ::= \"a\"{5,3}\n", &err), RAD_E_FORMAT);
     CHECK(err.find("minimum") != std::string::npos);
     /* The ordinary ranges around it still compile. */
-    CHECK_OK(gbnf_create("root ::= \"a\"{3,5}\n", v, &g, &err));
-    CHECK_OK(gbnf_create("root ::= \"a\"{3,3}\n", v, &g, &err));
+    CHECK_OK(gbnf_check("root ::= \"a\"{3,5}\n"));
+    CHECK_OK(gbnf_check("root ::= \"a\"{3,3}\n"));
 }
 
 TEST(gbnf_refuses_a_repetition_that_expands_past_its_budget) {
     /* 100 KB of literal repeated 1999 times is 1.6 GB of rule, under the per-repetition count
      * limit. It is refused on its cost, before any of it is allocated. */
-    SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
     std::string err;
     const std::string big = "root ::= \"" + std::string(100000, 'a') + "\"{1999}\n";
-    CHECK_EQ(gbnf_create(big, v, &g, &err), RAD_E_FORMAT);
+    CHECK_EQ(gbnf_check(big, &err), RAD_E_FORMAT);
     CHECK(err.find("MiB") != std::string::npos);
     /* The same literal once is fine: the text size itself is not bounded. */
-    CHECK_OK(gbnf_create("root ::= \"" + std::string(100000, 'a') + "\"\n", v, &g, &err));
+    CHECK_OK(gbnf_check("root ::= \"" + std::string(100000, 'a') + "\"\n"));
 }
 
 TEST(gbnf_refuses_parentheses_nested_past_the_limit) {
     /* 20,000 levels is a stack overflow in a recursive-descent parser. */
-    SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
     std::string err;
     const std::string deep = "root ::= " + std::string(20000, '(') + "\"a\"" +
                              std::string(20000, ')') + "\n";
-    CHECK_EQ(gbnf_create(deep, v, &g, &err), RAD_E_FORMAT);
+    CHECK_EQ(gbnf_check(deep, &err), RAD_E_FORMAT);
     CHECK(err.find("nest") != std::string::npos);
 
     /* A depth a hand-written grammar could plausibly use still compiles and still runs. */
+    SimpleVocab v = tiny_vocab();
     const std::string ok = "root ::= " + std::string(200, '(') + "\"a\"" +
                            std::string(200, ')') + "\n";
-    CHECK_OK(gbnf_create(ok, v, &g, &err));
+    auto g = make_grammar(ok, v);
     const auto ids = admitted(*g, v.n_tokens());
     REQUIRE_EQ(ids.size(), (size_t)1);
     CHECK_EQ(ids[0], 0);
@@ -867,13 +851,11 @@ TEST(gbnf_left_recursion_check_does_not_recurse_per_rule) {
     /* A 100,000-rule chain has no left recursion, but a recursive check would need a stack frame
      * per rule to find that out. */
     SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
-    std::string err;
     std::string chain = "root ::= r0\n";
     for (int i = 0; i < 100000; ++i)
         chain += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + "\n";
     chain += "r100000 ::= \"a\"\n";
-    CHECK_OK(gbnf_create(chain, v, &g, &err));
+    auto g = make_grammar(chain, v);
     const auto ids = admitted(*g, v.n_tokens());
     REQUIRE_EQ(ids.size(), (size_t)1);
     CHECK_EQ(ids[0], 0);
@@ -885,7 +867,7 @@ TEST(gbnf_left_recursion_check_does_not_recurse_per_rule) {
         diamond += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + " | r" +
                    std::to_string(i + 1) + "\n";
     diamond += "r60 ::= \"a\"\n";
-    CHECK_OK(gbnf_create(diamond, v, &g, &err));
+    g = make_grammar(diamond, v);
     CHECK_EQ(admitted(*g, v.n_tokens()).size(), (size_t)1);
 }
 
@@ -893,15 +875,12 @@ TEST(gbnf_refuses_left_recursion_through_an_indirectly_nullable_rule) {
     /* `("b"?)` can match nothing, so `root` can start with `root`, but only through a rule that
      * is nullable because another rule is. A check that sees only empty alternatives misses this,
      * and the closure then grows a stack of "c"s until the process dies. */
-    SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
     std::string err;
-    CHECK_EQ(gbnf_create("root ::= (\"b\"?) root \"c\" | \"a\"\n", v, &g, &err),
-             RAD_E_UNSUPPORTED);
+    CHECK_EQ(gbnf_check("root ::= (\"b\"?) root \"c\" | \"a\"\n", &err), RAD_E_UNSUPPORTED);
     CHECK(err.find("'root'") != std::string::npos);
 
     err.clear();
-    CHECK_EQ(gbnf_create("root ::= e root \"c\" | \"a\"\ne ::= f\nf ::= \"b\" |\n", v, &g, &err),
+    CHECK_EQ(gbnf_check("root ::= e root \"c\" | \"a\"\ne ::= f\nf ::= \"b\" |\n", &err),
              RAD_E_UNSUPPORTED);
     CHECK(err.find("left recursion") != std::string::npos);
 }
@@ -911,9 +890,7 @@ TEST(gbnf_a_cycle_in_tail_position_is_not_left_recursion) {
      * last thing in its alternative, so the stack never grows: the closure meets a stack it has
      * seen and stops. It must compile and run. */
     SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
-    std::string err;
-    CHECK_OK(gbnf_create("root ::= (\"a\"?)*\n", v, &g, &err));
+    auto g = make_grammar("root ::= (\"a\"?)*\n", v);
     for (int i = 0; i < 4; ++i) {
         const auto ids = admitted(*g, v.n_tokens());
         REQUIRE_EQ(ids.size(), (size_t)2);     /* "a", and the end: the star is always complete */
@@ -926,15 +903,13 @@ TEST(gbnf_a_cycle_in_tail_position_is_not_left_recursion) {
 TEST(gbnf_a_closure_whose_paths_multiply_is_refused) {
     /* No left recursion anywhere, but each level offers two continuations, so the start state
      * alone is 2^40 distinct stacks. */
-    SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
     std::string err;
     std::string text = "root ::= r0\n";
     for (int i = 0; i < 40; ++i)
         text += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + " \"b\" | r" +
                 std::to_string(i + 1) + " \"c\"\n";
     text += "r40 ::= \"a\"\n";
-    CHECK_EQ(gbnf_create(text, v, &g, &err), RAD_E_UNSUPPORTED);
+    CHECK_EQ(gbnf_check(text, &err), RAD_E_UNSUPPORTED);
     CHECK(err.find("bounds") != std::string::npos);
 }
 
@@ -943,9 +918,7 @@ TEST(gbnf_a_parse_that_doubles_per_token_fails_its_request) {
      * grammar is legal but the request cannot continue past a point; it must end as a status on
      * the request, with the grammar left dead, not by exhausting the scheduler thread's memory. */
     SimpleVocab v = tiny_vocab();
-    std::unique_ptr<GbnfGrammar> g;
-    std::string err;
-    CHECK_OK(gbnf_create("root ::= \"a\" root \"b\" | \"a\" root \"c\" | \"d\"\n", v, &g, &err));
+    auto g = make_grammar("root ::= \"a\" root \"b\" | \"a\" root \"c\" | \"d\"\n", v);
     const int64_t n_words = bitmask_words(v.n_tokens());
     std::vector<uint32_t> mask((size_t)n_words);
     int failed_at = -1, status = RAD_OK;
@@ -1119,49 +1092,24 @@ TEST(json_schema_rejects_malformed_input) {
  * and `$ref` are client data on both completion endpoints, so each is a request shape. */
 TEST(json_schema_refuses_what_it_cannot_actually_enforce) {
     std::string gbnf, err;
-
-    /* "not" has no case in the converter, so falling through would accept any value: a
-     * constraint the caller asked for and silently did not get. */
-    CHECK(grammar_from_json_schema("{\"not\":{\"type\":\"string\"}}", "root", &gbnf, &err) < 0);
-    CHECK(!err.empty());
-
-    /* A sampler that reaches the network to decide what tokens are legal is not one we ship. */
+    /* "not" (no case), external $ref (network), \b (invalid GBNF), stray ']' (hang), leading '*'. */
+    for (const char* bad : {
+             "{\"not\":{\"type\":\"string\"}}",
+             "{\"$ref\":\"https://example.com/s.json#/x\"}",
+             "{\"type\":\"string\",\"pattern\":\"^a\\\\bb$\"}",
+             "{\"type\":\"string\",\"pattern\":\"^a]$\"}",
+             "{\"type\":\"string\",\"pattern\":\"^*$\"}",
+         }) {
+        err.clear();
+        CHECK(grammar_from_json_schema(bad, "root", &gbnf, &err) < 0);
+        CHECK(!err.empty());
+    }
+    /* An empty pattern matches every string (vendor patch 0017); ordinary pattern compiles. */
     err.clear();
-    CHECK(grammar_from_json_schema(
-              "{\"$ref\":\"https://example.com/s.json#/x\"}", "root", &gbnf, &err) < 0);
-    CHECK(!err.empty());
-
-    /* GBNF cannot spell \b. Copying it through would succeed here and produce a grammar that
-     * fails to load, an internal error on a schema we accepted. (\d and its kin are written out
-     * as classes since vendor patch 0018.) */
-    err.clear();
-    CHECK(grammar_from_json_schema(
-              "{\"type\":\"string\",\"pattern\":\"^a\\\\bb$\"}", "root", &gbnf, &err) < 0);
-    CHECK(!err.empty());
-
-    /* A stray ']' is in NON_LITERAL_SET but claimed by no arm of the pattern scanner, so the
-     * literal arm breaks without consuming it and the loop reconsiders the same byte forever. A
-     * regression shows as a hung test, the same hang a server thread would take on the request. */
-    err.clear();
-    CHECK(grammar_from_json_schema(
-              "{\"type\":\"string\",\"pattern\":\"^a]$\"}", "root", &gbnf, &err) < 0);
-    CHECK(!err.empty());
-
-    /* An empty pattern would run front()/back() on an empty string. Unanchored, as JSON Schema
-     * reads it, it matches every string and never reaches them (vendor patch 0017). */
+    CHECK_OK(grammar_from_json_schema("{\"type\":\"string\",\"pattern\":\"\"}", "root", &gbnf, &err));
     err.clear();
     CHECK_OK(grammar_from_json_schema(
-                 "{\"type\":\"string\",\"pattern\":\"\"}", "root", &gbnf, &err));
-
-    /* A leading quantifier would run back() on an empty vector. */
-    err.clear();
-    CHECK(grammar_from_json_schema(
-              "{\"type\":\"string\",\"pattern\":\"^*$\"}", "root", &gbnf, &err) < 0);
-
-    /* The ordinary case still compiles, so the above is not refusing everything. */
-    err.clear();
-    CHECK_OK(grammar_from_json_schema(
-                 "{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}", "root", &gbnf, &err));
+        "{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}", "root", &gbnf, &err));
     CHECK(gbnf.find("root ::=") != std::string::npos);
 }
 
@@ -1220,35 +1168,22 @@ SamplingParams plain_params() {
     return sp;
 }
 
+void check_admit_inval(Sampler& s, const SamplingParams& sp, const char* field = nullptr) {
+    std::string why;
+    CHECK_EQ(s.check_request(sp, &why), RAD_E_INVAL);
+    if (field) CHECK(why.find(field) != std::string::npos);
+}
+
 }  /* namespace */
 
 TEST(admission_refuses_a_sampling_parameter_outside_its_range) {
     Sampler s;
-    std::string why;
-
-    SamplingParams sp = plain_params();
-    sp.top_k = -1;
-    CHECK_EQ(s.check_request(sp, &why), RAD_E_INVAL);
-    CHECK(why.find("top_k") != std::string::npos);
-
-    sp = plain_params(); sp.top_p = 1.5f;
-    CHECK_EQ(s.check_request(sp, &why), RAD_E_INVAL);
-    CHECK(why.find("top_p") != std::string::npos);
-
-    sp = plain_params(); sp.top_p = -0.1f;
-    CHECK_EQ(s.check_request(sp, &why), RAD_E_INVAL);
-
-    sp = plain_params(); sp.min_p = 2.0f;
-    CHECK_EQ(s.check_request(sp, &why), RAD_E_INVAL);
-    CHECK(why.find("min_p") != std::string::npos);
-
-    sp = plain_params(); sp.typical_p = -1.0f;
-    CHECK_EQ(s.check_request(sp, &why), RAD_E_INVAL);
-    CHECK(why.find("typical_p") != std::string::npos);
-
-    sp = plain_params(); sp.temp = -0.5f;
-    CHECK_EQ(s.check_request(sp, &why), RAD_E_INVAL);
-    CHECK(why.find("temperature") != std::string::npos);
+    SamplingParams sp = plain_params(); sp.top_k = -1;       check_admit_inval(s, sp, "top_k");
+    sp = plain_params(); sp.top_p = 1.5f;                    check_admit_inval(s, sp, "top_p");
+    sp = plain_params(); sp.top_p = -0.1f;                   check_admit_inval(s, sp);
+    sp = plain_params(); sp.min_p = 2.0f;                    check_admit_inval(s, sp, "min_p");
+    sp = plain_params(); sp.typical_p = -1.0f;               check_admit_inval(s, sp, "typical_p");
+    sp = plain_params(); sp.temp = -0.5f;                    check_admit_inval(s, sp, "temperature");
 }
 
 /* The candidate width bounds every stage after top-k, so a request asking for more candidates
@@ -1273,34 +1208,21 @@ TEST(admission_refuses_a_top_k_wider_than_the_candidate_buffers) {
  * "outside the range" comparison lets through. */
 TEST(admission_refuses_values_the_chain_would_reinterpret) {
     Sampler s;
-    std::string why;
-    auto refused = [&](const SamplingParams& sp, const char* field) {
-        why.clear();
-        return s.check_request(sp, &why) == RAD_E_INVAL && why.find(field) != std::string::npos;
-    };
-    SamplingParams sp = plain_params(); sp.top_p = 0.0f;
-    CHECK(refused(sp, "top_p"));
-    sp = plain_params(); sp.typical_p = 0.0f;
-    CHECK(refused(sp, "typical_p"));
-    sp = plain_params(); sp.top_p = NAN;
-    CHECK(refused(sp, "top_p"));
-    sp = plain_params(); sp.temp = NAN;
-    CHECK(refused(sp, "temperature"));
-    sp = plain_params(); sp.min_p = NAN;
-    CHECK(refused(sp, "min_p"));
-    sp = plain_params(); sp.xtc_threshold = 1.5f;
-    CHECK(refused(sp, "xtc_threshold"));
-    sp = plain_params(); sp.xtc_probability = -0.5f;
-    CHECK(refused(sp, "xtc_probability"));
-    sp = plain_params(); sp.rep_penalty = 0.0f;
-    CHECK(refused(sp, "rep_penalty"));
+    SamplingParams sp = plain_params(); sp.top_p = 0.0f;       check_admit_inval(s, sp, "top_p");
+    sp = plain_params(); sp.typical_p = 0.0f;                  check_admit_inval(s, sp, "typical_p");
+    sp = plain_params(); sp.top_p = NAN;                       check_admit_inval(s, sp, "top_p");
+    sp = plain_params(); sp.temp = NAN;                        check_admit_inval(s, sp, "temperature");
+    sp = plain_params(); sp.min_p = NAN;                       check_admit_inval(s, sp, "min_p");
+    sp = plain_params(); sp.xtc_threshold = 1.5f;              check_admit_inval(s, sp, "xtc_threshold");
+    sp = plain_params(); sp.xtc_probability = -0.5f;           check_admit_inval(s, sp, "xtc_probability");
+    sp = plain_params(); sp.rep_penalty = 0.0f;                check_admit_inval(s, sp, "rep_penalty");
     sp = plain_params(); sp.dry_multiplier = 0.8f; sp.dry_allowed_length = 0;
-    CHECK(refused(sp, "dry_allowed_length"));
+    check_admit_inval(s, sp, "dry_allowed_length");
 
     /* A stage that is off never reads its value, so the value is no reason to refuse. (This
      * undeclared sampler still refuses, for having no kernels.) */
+    std::string why;
     sp = plain_params(); sp.dry_multiplier = 0.0f; sp.dry_allowed_length = 0;
-    why.clear();
     CHECK(s.check_request(sp, &why) != RAD_E_INVAL);
     sp = plain_params(); sp.penalty_last_n = 0; sp.rep_penalty = 0.0f;
     why.clear();
@@ -1626,6 +1548,12 @@ struct HostChain {
         out->assign(t, t + n);
         return RAD_OK;
     }
+
+    int32_t step1(Request& r, const std::vector<float>& lg) {
+        std::vector<int32_t> tok;
+        CHECK_OK(step({ &r }, lg, &tok));
+        return tok.empty() ? -1 : tok[0];
+    }
 };
 
 /* A chain whose libraries are not in the build leaves the case as a missing artifact; one that
@@ -1676,6 +1604,40 @@ double log_sum_exp(const std::vector<float>& lg) {
     double z = 0.0;
     for (float v : lg) z += std::exp((double)v);
     return std::log(z);
+}
+
+int declare_sampler_only(Registry& reg, Sampler& s, const SamplerConfig& cfg,
+                         const char* tag = "sampler_split", int64_t max_tok = 2,
+                         int max_spec = 0) {
+    RadModelMeta meta{};
+    meta.arch_id = tag;
+    meta.name = tag;
+    RadBuildCtx bc{};
+    bc.world_size = cfg.world_size;
+    bc.max_seqs = cfg.max_seqs;
+    bc.max_tok = max_tok;
+    bc.max_ctx = 64;
+    bc.max_spec = max_spec;
+    bc.scope = "";
+    Builder b(reg, meta, bc);
+    return s.declare(&b, cfg);
+}
+
+Request bind_couple_req(HostChain& ch, uint64_t id, std::vector<int32_t> prompt,
+                        const int32_t* draft, int n_draft, RadMtpCoupleState* out_bound = nullptr) {
+    SamplingParams sp;
+    sp.temp = 1.0f;
+    Request r = make_req(id, std::move(prompt), sp);
+    r.draft = draft;
+    r.n_draft = n_draft;
+    std::string err;
+    CHECK_OK(ch.s.begin_request(r.id, r.sp, &err));
+    RadMtpCoupleState local[8];
+    RadMtpCoupleState* dst = out_bound ? out_bound : local;
+    couple_states(r.id, r.sp.seed, draft, n_draft, rad_mtp_couple_verify_pos(r.output.size(), 1),
+                  dst);
+    CHECK_OK(ch.s.set_mtp_couple(r.id, dst, n_draft));
+    return r;
 }
 
 }  /* namespace */
@@ -1781,9 +1743,7 @@ TEST(the_temperature_stage_runs_only_where_a_row_is_scaled) {
         sp.temp_last = cs.temp_last;
         if (cs.logprobs) sp.n_probs = 2;
         Request a = make_req(1, { 0 }, sp);
-        std::vector<int32_t> tok;
-        CHECK_OK(ch.step({ &a }, lg, &tok));
-        CHECK_EQ(tok[0], 1);
+        CHECK_EQ(ch.step1(a, lg), 1);
         CHECK_EQ(vocab_temp_issued(ch), cs.issued);
     }
 }
@@ -1817,9 +1777,8 @@ TEST(logprobs_are_the_raw_distributions) {
     Request a = make_req(1, { 30 }, sp);
     std::vector<float> lg(32, 0.0f);
     lg[7] = 4.0f; lg[3] = 4.0f; lg[9] = 2.0f;
-    std::vector<int32_t> tok;
-    CHECK_OK(ch.step({ &a }, lg, &tok));
-    CHECK_EQ(tok[0], 3);                           /* the tie goes to the lower id */
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 3);                           /* the tie goes to the lower id */
 
     int64_t n = 0;
     const DeviceSampleParams* p = ch.s.staged_params(&n);
@@ -1829,7 +1788,7 @@ TEST(logprobs_are_the_raw_distributions) {
 
     const double lz = log_sum_exp(lg);
     TokenLogprobs lp;
-    CHECK_OK(ch.s.logprobs_for(0, tok[0], &lp));
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
     CHECK_NEAR(lp.logprob, 4.0 - lz, 1e-5);
     CHECK_EQ(lp.n_top, 3);
     CHECK_EQ(lp.top_id[0], 3);
@@ -1877,12 +1836,11 @@ TEST(a_chosen_token_outside_the_summary_has_its_raw_logprob) {
     sp.n_probs = 0;
     Request a = make_req(1, outside_prompt({}, { 21 }), sp);
     const std::vector<float> lg = outside_logits(5.0f, 5.0f, 0.0f);
-    std::vector<int32_t> tok;
-    CHECK_OK(ch.step({ &a }, lg, &tok));
-    CHECK_EQ(tok[0], 21);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
 
     TokenLogprobs lp;
-    CHECK_OK(ch.s.logprobs_for(0, tok[0], &lp));
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
     CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
     CHECK_EQ(lp.n_top, 0);
 }
@@ -1903,13 +1861,12 @@ TEST(a_negative_penalised_logit_has_its_raw_logprob) {
     sp.n_probs = 2;
     Request a = make_req(1, outside_prompt({}, { 21 }), sp);
     const std::vector<float> lg = outside_logits(5.0f, -1.0f, -30.0f);
-    std::vector<int32_t> tok;
-    CHECK_OK(ch.step({ &a }, lg, &tok));
-    CHECK_EQ(tok[0], 21);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
 
     const double lz = log_sum_exp(lg);
     TokenLogprobs lp;
-    CHECK_OK(ch.s.logprobs_for(0, tok[0], &lp));
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
     CHECK_NEAR(lp.logprob, -1.0 - lz, 1e-5);
     CHECK_EQ(lp.n_top, 2);
     CHECK_EQ(lp.top_id[0], 0);
@@ -1931,14 +1888,13 @@ TEST(a_logprob_counts_only_the_penalty_window_back) {
     sp.n_probs = 0;
     Request a = make_req(1, outside_prompt({ 21, 21, 21 }, {}), sp);
     const std::vector<float> lg = outside_logits(5.0f, 5.0f, 0.0f);
-    std::vector<int32_t> tok;
-    CHECK_OK(ch.step({ &a }, lg, &tok));
-    CHECK_EQ(tok[0], 21);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
     int64_t n = 0;
     CHECK_EQ(ch.s.staged_params(&n)[0].hist_len, 45);
 
     TokenLogprobs lp;
-    CHECK_OK(ch.s.logprobs_for(0, tok[0], &lp));
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
     CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
 }
 
@@ -1959,14 +1915,13 @@ TEST(a_temperature_last_row_has_its_raw_logprob) {
     sp.n_probs = 0;
     Request a = make_req(1, outside_prompt({}, { 21 }), sp);
     const std::vector<float> lg = outside_logits(5.0f, 5.0f, -100.0f);
-    std::vector<int32_t> tok;
-    CHECK_OK(ch.step({ &a }, lg, &tok));
-    CHECK_EQ(tok[0], 21);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
     int64_t n = 0;
     CHECK_EQ(ch.s.staged_params(&n)[0].temp, 1.0f);
 
     TokenLogprobs lp;
-    CHECK_OK(ch.s.logprobs_for(0, tok[0], &lp));
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
     CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
 }
 
@@ -2033,14 +1988,13 @@ TEST(a_dry_penalised_token_has_its_raw_logprob) {
     sp.n_probs = 0;
     Request a = make_req(1, outside_prompt({ 22, 23, 21 }, { 22, 23 }), sp);
     const std::vector<float> lg = outside_logits(5.0f, 5.0f, 0.0f);
-    std::vector<int32_t> tok;
-    CHECK_OK(ch.step({ &a }, lg, &tok));
-    CHECK_EQ(tok[0], 21);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
     int64_t n = 0;
     CHECK((ch.s.staged_params(&n)[0].flags & RAD_SP_DRY) != 0);
 
     TokenLogprobs lp;
-    CHECK_OK(ch.s.logprobs_for(0, tok[0], &lp));
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
     CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
 }
 
@@ -2158,27 +2112,11 @@ TEST(a_greedy_row_over_a_split_vocabulary_is_staged_as_a_chain_row) {
      * declare has nothing to report. */
     Registry reg;
     (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
-    RadModelMeta meta{};
-    meta.arch_id = "sampler_split";
-    meta.name = "sampler_split";
-    RadBuildCtx bc{};
-    bc.world_size = 2;
-    bc.max_seqs = 2;
-    bc.max_tok = 2;
-    bc.max_ctx = 64;
-    bc.scope = "";
-    Builder b(reg, meta, bc);
     Sampler s;
     SamplerConfig cfg;
-    cfg.n_vocab = 64;
-    cfg.n_vocab_local = 32;
-    cfg.max_seqs = 2;
-    cfg.world_size = 2;
-    cfg.rank = 1;
-    cfg.vocab_off = 32;
-    cfg.max_hist = 16;
-    cfg.max_candidates = 8;
-    CHECK_OK(s.declare(&b, cfg));
+    cfg.n_vocab = 64; cfg.n_vocab_local = 32; cfg.max_seqs = 2; cfg.world_size = 2;
+    cfg.rank = 1; cfg.vocab_off = 32; cfg.max_hist = 16; cfg.max_candidates = 8;
+    CHECK_OK(declare_sampler_only(reg, s, cfg));
 
     Request a = make_req(1, { 3 }, greedy_params());
     CHECK_OK(s.build_step({ &a }));
@@ -2202,26 +2140,12 @@ TEST(the_candidate_width_over_a_split_vocabulary_is_what_the_merge_holds) {
     Registry reg;
     (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
     for (int world : { 2, 4, 8 }) {
-        RadModelMeta meta{};
-        meta.arch_id = "sampler_split";
-        meta.name = "sampler_split";
-        RadBuildCtx bc{};
-        bc.world_size = world;
-        bc.max_seqs = 2;
-        bc.max_tok = 2;
-        bc.max_ctx = 64;
-        bc.scope = "";
-        Builder b(reg, meta, bc);
         Sampler s;
         SamplerConfig cfg;
-        cfg.n_vocab = 2048 * (int64_t)world;
-        cfg.n_vocab_local = 2048;
-        cfg.max_seqs = 2;
-        cfg.world_size = world;
-        cfg.rank = world - 1;
-        cfg.vocab_off = 2048 * (int64_t)(world - 1);
-        cfg.max_hist = 16;
-        CHECK_OK(s.declare(&b, cfg));
+        cfg.n_vocab = 2048 * (int64_t)world; cfg.n_vocab_local = 2048; cfg.max_seqs = 2;
+        cfg.world_size = world; cfg.rank = world - 1;
+        cfg.vocab_off = 2048 * (int64_t)(world - 1); cfg.max_hist = 16;
+        CHECK_OK(declare_sampler_only(reg, s, cfg));
 
         const int64_t width = world == 8 ? 512 : kSampleCandidates;
         SamplingParams sp = greedy_params();
@@ -2456,10 +2380,8 @@ TEST(two_live_vocabularies_each_get_their_own_mask) {
     a.add("a"); a.add("b"); a.add("c"); a.add("", true);
     b.add("0"); b.add("1"); b.add("x"); b.add("", true);
 
-    std::unique_ptr<GbnfGrammar> ga, gb;
-    std::string err;
-    CHECK_OK(GbnfGrammar::create("root ::= [ab]+\n", "root", &a, false, {}, {}, &ga, &err));
-    CHECK_OK(GbnfGrammar::create("root ::= [01]+\n", "root", &b, false, {}, {}, &gb, &err));
+    auto ga = make_grammar("root ::= [ab]+\n", a);
+    auto gb = make_grammar("root ::= [01]+\n", b);
 
     CHECK(admitted(*gb, b.n_tokens()) == (std::vector<int32_t>{ 0, 1 }));
     CHECK(admitted(*ga, a.n_tokens()) == (std::vector<int32_t>{ 0, 1 }));
@@ -2475,11 +2397,9 @@ TEST(one_grammar_text_compiles_to_a_program_per_vocabulary) {
     SimpleVocab a, b;
     a.add("a"); a.add("b"); a.add("", true);
     b.add("b"); b.add("a"); b.add("", true);
-    std::unique_ptr<GbnfGrammar> ga, gb, ga2;
-    std::string err;
-    CHECK_OK(GbnfGrammar::create("root ::= \"a\"\n", "root", &a, false, {}, {}, &ga, &err));
-    CHECK_OK(GbnfGrammar::create("root ::= \"a\"\n", "root", &b, false, {}, {}, &gb, &err));
-    CHECK_OK(GbnfGrammar::create("root ::= \"a\"\n", "root", &a, false, {}, {}, &ga2, &err));
+    auto ga  = make_grammar("root ::= \"a\"\n", a);
+    auto gb  = make_grammar("root ::= \"a\"\n", b);
+    auto ga2 = make_grammar("root ::= \"a\"\n", a);
     CHECK(&ga->program() != &gb->program());
     CHECK(&ga->program() == &ga2->program());
     CHECK(admitted(*ga, a.n_tokens()) == (std::vector<int32_t>{ 0 }));
@@ -3223,19 +3143,24 @@ TEST(each_rank_stages_its_window_of_the_grammar_mask) {
         const int64_t off = sp2[0];
         SplitRank r0(0, 0, off), r1(1, off, sp2[1]);
         REQUIRE(r0.st >= 0 && r1.st >= 0);
+        auto stage = [&](uint64_t id, const SamplingParams& sp, bool check_mask) {
+            Request q = make_req(id, { 70 }, sp);
+            for (SplitRank* r : { &r0, &r1 }) {
+                std::string err;
+                REQUIRE(r->s.begin_request(id, sp, &err) >= 0);
+                REQUIRE(r->s.build_step({ &q }) >= 0);
+                if (check_mask) {
+                    int64_t n = 0;
+                    CHECK((r->s.staged_params(&n)[0].flags & RAD_SP_MASK) != 0);
+                }
+            }
+        };
 
         SamplingParams sp = greedy_params();
         sp.grammar = "root ::= \"t3\" [0-9]";               /* t30..t39, across both splits */
-        Request q = make_req(1, { 70 }, sp);
         std::vector<int32_t> want0, want1;
         for (int32_t id = 30; id <= 39; ++id) (id < off ? want0 : want1).push_back(id);
-        for (SplitRank* r : { &r0, &r1 }) {
-            std::string err;
-            REQUIRE(r->s.begin_request(1, sp, &err) >= 0);
-            REQUIRE(r->s.build_step({ &q }) >= 0);
-            int64_t n = 0;
-            CHECK((r->s.staged_params(&n)[0].flags & RAD_SP_MASK) != 0);
-        }
+        stage(1, sp, true);
         CHECK(r0.staged(0, off) == want0);
         CHECK(r1.staged(off, sp2[1]) == want1);
 
@@ -3243,12 +3168,7 @@ TEST(each_rank_stages_its_window_of_the_grammar_mask) {
          * the one the window starts in) and its second word. */
         SamplingParams hi = greedy_params();
         hi.grammar = "root ::= \"t6\" [0-9]";
-        Request h = make_req(9, { 70 }, hi);
-        for (SplitRank* r : { &r0, &r1 }) {
-            std::string err;
-            REQUIRE(r->s.begin_request(9, hi, &err) >= 0);
-            REQUIRE(r->s.build_step({ &h }) >= 0);
-        }
+        stage(9, hi, false);
         std::vector<int32_t> want_hi;
         for (int32_t id = 60; id <= 69; ++id) want_hi.push_back(id);
         CHECK(r0.staged(0, off).empty());
@@ -3261,25 +3181,13 @@ TEST(each_rank_stages_its_window_of_the_grammar_mask) {
         th.reasoning.close = 50;
         th.reasoning.starts_open = true;
         th.thinking_budget = 0;
-        Request c = make_req(2, { 70 }, th);
-        for (SplitRank* r : { &r0, &r1 }) {
-            std::string err;
-            REQUIRE(r->s.begin_request(2, th, &err) >= 0);
-            REQUIRE(r->s.build_step({ &c }) >= 0);
-            int64_t n = 0;
-            CHECK((r->s.staged_params(&n)[0].flags & RAD_SP_MASK) != 0);
-        }
+        stage(2, th, true);
         CHECK(r0.staged(0, off).empty());
         CHECK(r1.staged(off, sp2[1]) == (std::vector<int32_t>{ 50 }));
 
         /* The grammar does not admit the close: the grammar's own masks stand. */
         th.grammar = "root ::= \"t3\" [0-9]";
-        Request d = make_req(3, { 70 }, th);
-        for (SplitRank* r : { &r0, &r1 }) {
-            std::string err;
-            REQUIRE(r->s.begin_request(3, th, &err) >= 0);
-            REQUIRE(r->s.build_step({ &d }) >= 0);
-        }
+        stage(3, th, false);
         CHECK(r0.staged(0, off) == want0);
         CHECK(r1.staged(off, sp2[1]) == want1);
     }
@@ -3448,14 +3356,13 @@ TEST(a_dry_row_with_breakers_has_its_raw_logprob) {
     sp.n_probs = 0;
     Request a = make_req(1, outside_prompt({ 24, 22, 23, 21 }, { 24, 22, 23 }), sp);
     const std::vector<float> lg = outside_logits(5.0f, 5.0f, 0.0f);
-    std::vector<int32_t> tok;
-    CHECK_OK(ch.step({ &a }, lg, &tok));
-    CHECK_EQ(tok[0], 21);
+    const int32_t t = ch.step1(a, lg);
+    CHECK_EQ(t, 21);
     int64_t n = 0;
     CHECK_EQ(ch.s.staged_params(&n)[0].dry_rep_limit, 2);
 
     TokenLogprobs lp;
-    CHECK_OK(ch.s.logprobs_for(0, tok[0], &lp));
+    CHECK_OK(ch.s.logprobs_for(0, t, &lp));
     CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg), 1e-5);
 }
 
@@ -3477,23 +3384,10 @@ TEST(the_coupled_state_is_staged_only_at_the_row_it_was_bound_for) {
     HostChain ch(64, 2, 3, nullptr, 8, "spechub.so", true);
     NEED_CHAIN(ch)
 
-    SamplingParams sp;
-    sp.temp = 1.0f;
     const int32_t draft[3] = { 21, 22, 23 };
-    Request r = make_req(7, { 1, 2, 3 }, sp);
-    r.draft = draft;
-    r.n_draft = 3;
-    std::string err;
-    CHECK_OK(ch.s.begin_request(r.id, r.sp, &err));
-
-    /* The states the engine binds after a live commit, at the positions it writes them. */
-    const uint64_t n_out = r.output.size();
-    auto states_at = [&](uint64_t first_pos, RadMtpCoupleState* out) {
-        couple_states(r.id, r.sp.seed, draft, 3, first_pos, out);
-    };
     RadMtpCoupleState bound[3];
-    states_at(rad_mtp_couple_verify_pos(n_out, 1), bound);
-    CHECK_OK(ch.s.set_mtp_couple(r.id, bound, 3));
+    Request r = bind_couple_req(ch, 7, { 1, 2, 3 }, draft, 3, bound);
+    const uint64_t n_out = r.output.size();
 
     std::vector<Request*> reqs = { &r };
     CHECK_OK(ch.s.build_step(reqs));
@@ -3514,7 +3408,7 @@ TEST(the_coupled_state_is_staged_only_at_the_row_it_was_bound_for) {
 
     /* A position one ahead of the row: every row is refused, so the batch issues no verify. */
     RadMtpCoupleState ahead[3];
-    states_at(rad_mtp_couple_verify_pos(n_out, 1) + 1, ahead);
+    couple_states(r.id, r.sp.seed, draft, 3, rad_mtp_couple_verify_pos(n_out, 1) + 1, ahead);
     CHECK_OK(ch.s.set_mtp_couple(r.id, ahead, 3));
     CHECK_OK(ch.s.build_step(reqs));
     CHECK(!ch.s.staged_any_couple());
@@ -3523,9 +3417,10 @@ TEST(the_coupled_state_is_staged_only_at_the_row_it_was_bound_for) {
     /* REUSE: an ended request's binding is gone, and a new one starts unbound. */
     ch.s.end_request(r.id);
     CHECK_EQ(ch.s.set_mtp_couple(r.id, bound, 3), RAD_E_NOTFOUND);
-    Request r2 = make_req(8, { 1, 2, 3 }, sp);
+    Request r2 = make_req(8, { 1, 2, 3 }, r.sp);
     r2.draft = draft;
     r2.n_draft = 3;
+    std::string err;
     CHECK_OK(ch.s.begin_request(r2.id, r2.sp, &err));
     CHECK_OK(ch.s.build_step({ &r2 }));
     CHECK(!ch.s.staged_any_couple());
@@ -3544,21 +3439,9 @@ TEST(the_coupled_evidence_survives_the_drafters_greedy_build) {
     HostChain ch(64, 2, 3, nullptr, 8, "spechub.so", true);
     NEED_CHAIN(ch)
 
-    SamplingParams sp;
-    sp.temp = 1.0f;
     const int32_t draft[3] = { 21, 22, 23 };
-    Request a = make_req(7, { 1, 2, 3 }, sp);
-    Request b = make_req(8, { 4, 5, 6 }, sp);
-    a.draft = b.draft = draft;
-    a.n_draft = b.n_draft = 3;
-    std::string err;
-    for (Request* r : { &a, &b }) {
-        CHECK_OK(ch.s.begin_request(r->id, r->sp, &err));
-        RadMtpCoupleState bound[3];
-        couple_states(r->id, r->sp.seed, draft, 3, rad_mtp_couple_verify_pos(r->output.size(), 1),
-                      bound);
-        CHECK_OK(ch.s.set_mtp_couple(r->id, bound, 3));
-    }
+    Request a = bind_couple_req(ch, 7, { 1, 2, 3 }, draft, 3);
+    Request b = bind_couple_req(ch, 8, { 4, 5, 6 }, draft, 3);
 
     std::vector<float> lg(8 * 64, 0.0f);   /* two requests, 3 draft rows + bonus each */
     for (int row = 0; row < 8; ++row) lg[(size_t)row * 64 + 5] = 5.0f;
@@ -3612,18 +3495,9 @@ TEST(the_coupled_evidence_survives_the_drafters_greedy_build) {
 TEST(block_verification_marks_the_consecutive_bound_rows_of_a_chain) {
     HostChain ch(64, 2, 3, nullptr, 8, "spechub.so", true, true);
     NEED_CHAIN(ch)
-    SamplingParams sp;
-    sp.temp = 1.0f;
     const int32_t draft[3] = { 21, 22, 23 };
-    Request r = make_req(7, { 1, 2, 3 }, sp);
-    r.draft = draft;
-    r.n_draft = 3;
-    std::string err;
-    CHECK_OK(ch.s.begin_request(r.id, r.sp, &err));
-    const uint64_t n_out = r.output.size();
     RadMtpCoupleState bound[3];
-    couple_states(r.id, r.sp.seed, draft, 3, rad_mtp_couple_verify_pos(n_out, 1), bound);
-    CHECK_OK(ch.s.set_mtp_couple(r.id, bound, 3));
+    Request r = bind_couple_req(ch, 7, { 1, 2, 3 }, draft, 3, bound);
     std::vector<Request*> reqs = { &r };
     CHECK_OK(ch.s.build_step(reqs));
     for (int k = 0; k < 3; ++k) CHECK_EQ(ch.s.staged_couple(k).blk, 3);
@@ -3641,10 +3515,8 @@ TEST(block_verification_marks_the_consecutive_bound_rows_of_a_chain) {
     /* the same chain without the flag is not marked */
     HostChain plain(64, 2, 3, nullptr, 8, "spechub.so", true, false);
     REQUIRE(plain.ok);
-    CHECK_OK(plain.s.begin_request(r.id, r.sp, &err));
-    couple_states(r.id, r.sp.seed, draft, 3, rad_mtp_couple_verify_pos(n_out, 1), bound);
-    CHECK_OK(plain.s.set_mtp_couple(r.id, bound, 3));
-    CHECK_OK(plain.s.build_step(reqs));
+    Request rp = bind_couple_req(plain, 7, { 1, 2, 3 }, draft, 3);
+    CHECK_OK(plain.s.build_step({ &rp }));
     for (int k = 0; k < 3; ++k) CHECK_EQ(plain.s.staged_couple(k).blk, 0);
 }
 
@@ -3660,18 +3532,9 @@ TEST(traversal_verification_walks_the_staged_chain_through_the_sampler) {
     HostChain ch(64, 2, 3, nullptr, 8, "spechub.so", true, false, true);
     NEED_CHAIN(ch)
     CHECK(ch.s.staged_couple_op() != RAD_NULL_HANDLE);
-    SamplingParams sp;
-    sp.temp = 1.0f;
     const int32_t draft[3] = { 21, 22, 23 };
-    Request r = make_req(7, { 1, 2, 3 }, sp);
-    r.draft = draft;
-    r.n_draft = 3;
-    std::string err;
-    CHECK_OK(ch.s.begin_request(r.id, r.sp, &err));
-    const uint64_t n_out = r.output.size();
     RadMtpCoupleState bound[3];
-    couple_states(r.id, r.sp.seed, draft, 3, rad_mtp_couple_verify_pos(n_out, 1), bound);
-    CHECK_OK(ch.s.set_mtp_couple(r.id, bound, 3));
+    Request r = bind_couple_req(ch, 7, { 1, 2, 3 }, draft, 3, bound);
 
     std::vector<float> lg(4 * 64, 0.0f);
     for (int row = 0; row < 4; ++row) lg[(size_t)row * 64 + 31] = 20.0f;
@@ -3698,26 +3561,11 @@ TEST(traversal_verification_walks_the_staged_chain_through_the_sampler) {
 TEST(the_sampler_rows_are_bounded_by_the_steps_tokens) {
     Registry reg;
     (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
-    RadModelMeta meta{};
-    meta.arch_id = "sampler_rows";
-    meta.name = "sampler_rows";
-    RadBuildCtx bc{};
-    bc.max_seqs = 4;
-    bc.max_tok = 8;
-    bc.max_ctx = 64;
-    bc.max_spec = 7;
-    bc.scope = "";
-    Builder b(reg, meta, bc);
     Sampler s;
     SamplerConfig cfg;
-    cfg.n_vocab = 16;
-    cfg.n_vocab_local = 16;
-    cfg.max_seqs = 4;
-    cfg.max_spec = 7;
-    cfg.max_tok = 8;
-    cfg.max_hist = 16;
-    cfg.max_candidates = 8;
-    CHECK_OK(s.declare(&b, cfg));
+    cfg.n_vocab = 16; cfg.n_vocab_local = 16; cfg.max_seqs = 4; cfg.max_spec = 7;
+    cfg.max_tok = 8; cfg.max_hist = 16; cfg.max_candidates = 8;
+    CHECK_OK(declare_sampler_only(reg, s, cfg, "sampler_rows", 8, 7));
     const int32_t d[7] = { 1, 2, 3, 4, 5, 6, 7 };
     Request r = make_req(1, { 1 }, greedy_params());
     r.n_draft = 7;
@@ -3728,10 +3576,9 @@ TEST(the_sampler_rows_are_bounded_by_the_steps_tokens) {
     CHECK_OK(s.build_greedy(4));
 
     /* A token bound below the sequences: a greedy pass still fits every sequence. */
-    Builder b2(reg, meta, bc);
     Sampler t;
     cfg.max_tok = 2;
-    CHECK_OK(t.declare(&b2, cfg));
+    CHECK_OK(declare_sampler_only(reg, t, cfg, "sampler_rows", 8, 7));
     CHECK_OK(t.build_greedy(4));
     CHECK_EQ(t.build_greedy(5), RAD_E_FULL);
 }

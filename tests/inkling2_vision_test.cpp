@@ -13,6 +13,7 @@
 #include "../arch/common/rad_block_inkling2_vision.h"
 #include "../core/format/safetensors.h"
 #include "inkling2_vision_golden.h"
+#include "plugin_loader.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,7 +22,6 @@
 #include <cstring>
 #include <string>
 #include <vector>
-#include <dlfcn.h>
 
 using namespace rad::arch::inkling2v;
 
@@ -29,41 +29,26 @@ namespace {
 
 /* ================================================================== the op table */
 
-struct RefTable {
-    void*                handle = nullptr;
-    int                  (*count)(void) = nullptr;
-    const RadKernelInfo* (*at)(int) = nullptr;
-};
-
-const RefTable& ref_table() {
-    static RefTable t = [] {
-        RefTable r;
+const KernelPlugin& ref_table() {
+    static KernelPlugin plug;
+    if (!plug.handle) {
         const std::string file = "libref.so";
         std::vector<std::string> paths;
         if (const char* home = std::getenv("RADIANCE_HOME")) paths.push_back(std::string(home) + "/kernels/" + file);
         paths.push_back("build/radiance_home/kernels/" + file);
         paths.push_back("radiance_home/kernels/" + file);
-        for (auto& p : paths) {
-            void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (!h) continue;
-            r.handle = h;
-            r.count = (int (*)(void))dlsym(h, "rad_kernel_count");
-            r.at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
-            if (r.count && r.at) return r;
-        }
+        for (auto& p : paths)
+            if (plug.open(p.c_str(), false)) return plug;
         std::fprintf(stderr, "inkling2_vision_test: %s not found; set RADIANCE_HOME\n", file.c_str());
         std::exit(2);
-    }();
-    return t;
+    }
+    return plug;
 }
 
 const RadKernelInfo* kern(const char* op) {
-    const RefTable& t = ref_table();
-    for (int i = 0; i < t.count(); ++i) {
-        const RadKernelInfo* k = t.at(i);
-        if (k && std::strcmp(k->op, op) == 0) return k;
-    }
-    return nullptr;
+    return ref_table().find_if([op](const RadKernelInfo* k) {
+        return k->op && std::strcmp(k->op, op) == 0;
+    });
 }
 
 /* The engine's issue, for the host: one launch of the named kernel on the given operands. */

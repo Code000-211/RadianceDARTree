@@ -1,6 +1,7 @@
 /* Wan's padded prompt projection into the denoiser's cross-attention width. */
 #pragma once
 
+#include "wan_linear.h"
 #include "wan_umt5.h"
 
 namespace wan {
@@ -29,8 +30,16 @@ struct TextConditioning {
                              RAD_PARAMS(RAD_RANGE("M", 1, prompt_rows), RAD_INT("n", Umt5Encoder::width),
                                         RAD_STR("from", "bf16"), RAD_STR("to", "bf16")),
                              RAD_NOWEIGHTS), {encoder.encoded}, {padded});
-        RAD_ARCH_TRY(declare_linear(b, names, 1, Umt5Encoder::width, padded, hidden, "gelu_tanh", first));
-        RAD_ARCH_TRY(declare_linear(b, names, 2, width, hidden, projected, "none", second));
+        RAD_ARCH_TRY(wan::declare_linear(b, names, names.f("text.proj1"),
+                                         {"transformer.condition_embedder.text_embedder.linear_1"},
+                                         grp_model(), RAD_ACCESS_PER_REQUEST, "bf16",
+                                         Umt5Encoder::width, width, prompt_rows, 2 * prompt_rows,
+                                         padded, hidden, first, "gelu_tanh"));
+        RAD_ARCH_TRY(wan::declare_linear(b, names, names.f("text.proj2"),
+                                         {"transformer.condition_embedder.text_embedder.linear_2"},
+                                         grp_model(), RAD_ACCESS_PER_REQUEST, "bf16",
+                                         width, width, prompt_rows, 2 * prompt_rows,
+                                         hidden, projected, second, "none"));
         return zero && copy ? RAD_OK : RAD_E_NOKERNEL;
     }
 
@@ -59,10 +68,9 @@ struct TextConditioning {
             RAD_ISSUE_N(c, copy, negative,
                         brow_slice(encoder.encoded, positive, negative, Umt5Encoder::width),
                         brow_slice(padded, prompt_rows, negative, Umt5Encoder::width));
-        RAD_ISSUE_N(c, first.op, rows, brows(padded, rows), RAD_W(first.weight), RAD_W(first.bias),
-                    RAD_NONE, brows(hidden, rows));
-        RAD_ISSUE_N(c, second.op, rows, brows(hidden, rows), RAD_W(second.weight), RAD_W(second.bias),
-                    RAD_NONE, brow_slice(projected, lane * 2 * prompt_rows, rows, width));
+        wan::issue_linear(c, first, rows, brows(padded, rows), brows(hidden, rows));
+        wan::issue_linear(c, second, rows, brows(hidden, rows),
+                          brow_slice(projected, lane * 2 * prompt_rows, rows, width));
     }
 
     rad_buf buffer() const { return projected; }
@@ -74,37 +82,11 @@ struct TextConditioning {
     }
 
 private:
-    struct Linear {
-        rad_weight weight = 0, bias = 0;
-        rad_op op = 0;
-    };
-
     Umt5Encoder encoder;
     Linear first, second;
     int lane_count = 0;
     rad_buf padded = 0, hidden = 0, projected = 0;
     rad_op zero = 0, copy = 0;
-
-    static int declare_linear(RadBuilder* b, rad::arch::Names& names, int index, int64_t input_width,
-                              rad_buf input, rad_buf output, const char* activation, Linear& linear) {
-        using namespace rad::arch;
-        const char* weight = names.f("text.proj%d.weight", index);
-        const char* bias = names.f("text.proj%d.bias", index);
-        const char* source = names.ckpt("transformer.condition_embedder.text_embedder.linear_%d", index);
-        RAD_ARCH_TRY(map_copy(b, weight, names.ckpt("%s.weight", source)));
-        RAD_ARCH_TRY(map_copy(b, bias, names.ckpt("%s.bias", source)));
-        linear.weight = decl_w(b, weight, RAD_BF16, {width, input_width}, RAD_ACCESS_PER_REQUEST,
-                               RAD_SHARD_NONE, grp_model());
-        linear.bias = decl_w(b, bias, RAD_BF16, {width}, RAD_ACCESS_PER_REQUEST,
-                             RAD_SHARD_NONE, grp_model());
-        if (!linear.weight || !linear.bias) return RAD_E_INVAL;
-        linear.op = rw(b, RAD_OP(b, "gemm_nt_bias",
-                                 RAD_PARAMS(RAD_RANGE("M", prompt_rows, 2 * prompt_rows),
-                                            RAD_INT("N", width), RAD_INT("K", input_width),
-                                            RAD_STR("dtype", "bf16"), RAD_STR("act", activation)),
-                                 RAD_WEIGHTS(linear.weight, linear.bias)), {input}, {output});
-        return linear.op ? RAD_OK : RAD_E_NOKERNEL;
-    }
 };
 
 }  // namespace wan

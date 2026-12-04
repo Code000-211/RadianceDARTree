@@ -37,54 +37,8 @@ OUT="${OUT:-/tmp/radiance-kv-union}"
 STALE_RING="${STALE_RING:-32768}"
 SEED="${SEED:-12345}"
 
-BIN="$BUILD/bin/radiance"
-export RADIANCE_HOME="$BUILD/radiance_home"   # absolute: the engine will not find the kernels without it
-[ -x "$BIN" ] || { echo "no engine at $BIN (build it first; this script builds nothing)" >&2; exit 2; }
-[ -f "$MODEL" ] || { echo "no model at $MODEL" >&2; exit 2; }
-command -v curl >/dev/null || { echo "curl is needed" >&2; exit 2; }
-
-mkdir -p "$OUT"
-SERVER_PID=""
-cleanup() {
-  # Only our own process, by the pid this script recorded: the engine is one process (its TP ranks
-  # are threads), so there is no group to sweep and nothing else can be hit by mistake. No pkill.
-  if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-    kill -TERM "$SERVER_PID" 2>/dev/null || true
-    for _ in $(seq 1 240); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
-    kill -KILL "$SERVER_PID" 2>/dev/null || true
-  fi
-  SERVER_PID=""
-}
-trap cleanup EXIT INT TERM
-
-# One line of text is ~30 tokens at this tokeniser, so a context of N tokens is about N / 30 lines.
-# The records are distinct numbers, which keeps the prompt away from repetitive-text pathologies.
-gen_prompt() {  local lines="$1" i first=$(( $1 + 1 )) last=$(( $1 + 10 ))
-  for ((i = 1; i <= lines; i++)); do
-    printf 'Record %d: the archivist checked the shelf, noted the catalogue number, and returned the volume to the east wing of the reading room. ' "$i"
-  done
-  printf 'Continue the register: write records %d through %d in the same form, one per line.' "$first" "$last"
-}
-
-# The raw JSON-escaped completion text: equal escaped bytes mean equal text, and comparing the
-# escaped form is safer than any unescaper this script could carry.
-content_of() {
-  awk '
-    { s = $0
-      i = index(s, "\"message\":"); if (i == 0) exit 1
-      s = substr(s, i)
-      i = index(s, "\"content\":\""); if (i == 0) exit 1
-      s = substr(s, i + 11)
-      out = ""
-      for (j = 1; j <= length(s); j++) {
-        c = substr(s, j, 1)
-        if (c == "\\") { out = out substr(s, j, 2); j++; continue }
-        if (c == "\"") break
-        out = out c
-      }
-      printf "%s", out
-    }' "$1"
-}
+# shellcheck source=scripts/kv-common.sh
+source "$ROOT/scripts/kv-common.sh"
 
 # The engine's own report of one streamed group, from the prefill-complete / request-end line.
 # Prints: resolves lookups misses union maxmisses overflow
@@ -97,55 +51,13 @@ stream_line() {
 # One arm: a server, one request, a stop. $1 name, $2 prompt file, $3 max_model_len, $4 max_tokens,
 # the rest are the streaming flags. Writes $OUT/$1.{log,json,txt,counts,wall}.
 run_arm() {  local arm="$1" prompt="$2" ctx="$3" maxtok="$4"; shift 4
-  local log="$OUT/$arm.log" req="$OUT/$arm.req.json" resp="$OUT/$arm.json"
-  echo "== $arm: max-model-len $ctx, max_tokens $maxtok, $* =="
-  ( exec "$ROOT/scripts/radiance-flags" "$BIN" --model "$MODEL" \
-      --tp 2 --tp-wire exact \
-      --max-num-seqs 1 --max-model-len "$ctx" --placement expert_tiered --host-pool-mib 47304 \
-      --kv-cache-dtype i8 --prefix-cache-mib 4096 --vision-tower-placement ram \
-      --num-speculative-tokens 0 --deterministic \
-      "$@" --host 127.0.0.1 --port "$PORT" --api-key test ) > "$log" 2>&1 &
-  SERVER_PID=$!
-
-  local i code
-  for i in $(seq 1 240); do   # 20 min at 5 s; a cold load of this container is under a minute
-    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-      echo "FAIL $arm: the engine exited before serving; last errors:" >&2
-      grep -E "^(E |radiance: fatal)" "$log" | tail -12 >&2 || tail -12 "$log" >&2
-      cleanup
-      return 1
-    fi
-    code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" 2>/dev/null || true)
-    [ "$code" = 200 ] && break
-    sleep 5
-  done
-  if [ "${code:-}" != 200 ]; then
-    echo "FAIL $arm: /health did not answer" >&2
-    cleanup
-    return 1
-  fi
-
-  local prompt_text
-  prompt_text=$(cat "$prompt")
-  printf '{"model":"qwen4exp","temperature":0,"seed":%s,"max_tokens":%s,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"%s"}]}' \
-    "$SEED" "$maxtok" "$prompt_text" > "$req"
-  # The wall time of the answer: time_starttransfer is the first token, i.e. the prefill's cost, on
-  # an arm that succeeds; a failed arm reports the time to the refusal, which is the whole prefill.
-  local t
-  t=$(curl -s -m 3600 -o "$resp" -w '%{http_code} %{time_starttransfer} %{time_total}' \
-      -H "Authorization: Bearer test" -H "Content-Type: application/json" \
-      --data-binary "@$req" "http://127.0.0.1:$PORT/v1/chat/completions" 2>/dev/null || echo "000 0 0")
-  code=${t%% *}
-  echo "$t" > "$OUT/$arm.wall"
-  local ptok
-  ptok=$(grep -o '"prompt_tokens":[0-9]*' "$resp" | head -1 | cut -d: -f2 || true)
-  # A failed overflow request has no usage block; the stream line still carries the measurement.
-  [ -n "$ptok" ] && echo "$ptok" > "$OUT/$arm.ptok"
-  content_of "$resp" > "$OUT/$arm.txt" 2>/dev/null || true
-  stream_line "$log" > "$OUT/$arm.stream"
+  KV_CTX="$ctx" KV_MAXTOK="$maxtok" KV_DTYPE=i8 KV_POLLS=240 KV_TIMEOUT=3600 KV_ROUNDS=1 \
+    KV_ALLOW_FAIL=1 kv_run_arm "$arm" "$prompt" "$@" || return 1
+  local code ptok
+  code=$(cut -d' ' -f1 "$OUT/$arm.wall")
+  ptok=$(cat "$OUT/$arm.ptok" 2>/dev/null || true)
+  stream_line "$OUT/$arm.log" > "$OUT/$arm.stream"
   echo "   http=$code prompt_tokens=${ptok:-?} stream=[$(cat "$OUT/$arm.stream")]"
-  cleanup
-  return 0
 }
 
 FAILED=0

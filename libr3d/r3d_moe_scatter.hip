@@ -309,12 +309,6 @@ int r3d_rad_moe_scatter(const RadArgs* a, RadStream s)
     return scatter_body(a, s, false);
 }
 
-/* moe_scatter_inv: the same sort, plus the inverse permutation (each slot's row in sorted_tok). */
-int r3d_rad_moe_scatter_inv(const RadArgs* a, RadStream s)
-{
-    return scatter_body(a, s, true);
-}
-
 /* The three-pass form's per-tile counts, [n_tile, n_expert] i32; the small form needs none. */
 int64_t r3d_rad_moe_scatter_scratch(const RadArgs* a)
 {

@@ -67,16 +67,47 @@ void SetBuild::insert(GbnfStacks& out, GbnfStack s) {
 
 /* ================================================================== UTF-8 */
 
+/* Called after consuming one continuation byte into `value`, leaving `n_remain_after` bytes
+ * still needed. A valid lead (C2..DF, E0..EF, F0..F4) has already been checked, so:
+ *   n_remain_after == 2: byte 2 of a 4-byte sequence (F0..F4); must yield 0x10..0x10F.
+ *   n_remain_after == 1: byte 2 of a 3-byte sequence (E0..EF) or byte 3 of a 4-byte sequence;
+ *                        must be >= 0x20 (not E0 80..9F) and not 0x360..0x37F (not ED A0..BF).
+ *   n_remain_after == 0: final continuation byte of an already-validated prefix. */
+static inline bool utf8_step_ok(uint32_t value, int n_remain_after) {
+    if (n_remain_after == 2) return value >= 0x10u && value <= 0x10Fu;
+    if (n_remain_after == 1) return value >= 0x20u && (value < 0x360u || value > 0x37Fu);
+    return true;
+}
+
 std::pair<uint32_t, const char*> decode_utf8(const char* src) {
-    static const int lookup[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 4 };
     const uint8_t first_byte = (uint8_t)*src;
-    const uint8_t highbits   = first_byte >> 4;
-    const int     len        = lookup[highbits];
-    const uint8_t mask       = (uint8_t)((1 << (8 - len)) - 1);
-    uint32_t      value      = first_byte & mask;
-    const char*   end        = src + len;   /* may overrun */
-    const char*   pos        = src + 1;
-    for (; pos < end && *pos; pos++) value = (value << 6) + ((uint8_t)*pos & 0x3F);
+    int           n_remain   = 0;
+    uint32_t      value      = 0;
+    if (first_byte < 0x80) {
+        return { first_byte, src + 1 };
+    } else if (first_byte >= 0xC2 && first_byte <= 0xDF) {
+        n_remain = 1;
+        value    = first_byte & 0x1Fu;
+    } else if (first_byte >= 0xE0 && first_byte <= 0xEF) {
+        n_remain = 2;
+        value    = first_byte & 0x0Fu;
+    } else if (first_byte >= 0xF0 && first_byte <= 0xF4) {
+        n_remain = 3;
+        value    = first_byte & 0x07u;
+    } else {
+        throw std::runtime_error("invalid UTF-8 lead byte in grammar");
+    }
+    const char* pos = src + 1;
+    while (n_remain > 0) {
+        const uint8_t next_byte = (uint8_t)*pos;
+        if ((next_byte >> 6) != 2)
+            throw std::runtime_error("invalid UTF-8 continuation byte in grammar");
+        value = (value << 6) + (next_byte & 0x3Fu);
+        ++pos;
+        --n_remain;
+        if (!utf8_step_ok(value, n_remain))
+            throw std::runtime_error("invalid UTF-8 code point in grammar");
+    }
     return { value, pos };
 }
 
@@ -89,7 +120,6 @@ std::pair<std::vector<uint32_t>, PartialUtf8> decode_utf8(const std::string& src
 
 PartialUtf8 decode_utf8(const std::string& src, PartialUtf8 partial_start,
                         std::vector<uint32_t>* out) {
-    static const int lookup[] = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 3, 4 };
     const char* pos = src.c_str();
     std::vector<uint32_t>& cps = *out;
     cps.clear();
@@ -97,6 +127,11 @@ PartialUtf8 decode_utf8(const std::string& src, PartialUtf8 partial_start,
 
     uint32_t value    = partial_start.value;
     int      n_remain = partial_start.n_remain;
+
+    if (n_remain < 0) {
+        cps.push_back(0);
+        return PartialUtf8{ 0, -1 };
+    }
 
     while (*pos != 0 && n_remain > 0) {
         const uint8_t next_byte = (uint8_t)*pos;
@@ -107,25 +142,48 @@ PartialUtf8 decode_utf8(const std::string& src, PartialUtf8 partial_start,
         value = (value << 6) + (next_byte & 0x3F);
         ++pos;
         --n_remain;
+        if (!utf8_step_ok(value, n_remain)) {
+            cps.push_back(0);
+            return PartialUtf8{ 0, -1 };
+        }
     }
     if (partial_start.n_remain > 0 && n_remain == 0) cps.push_back(value);
 
     while (*pos != 0) {
         const uint8_t first_byte = (uint8_t)*pos;
-        const uint8_t highbits   = first_byte >> 4;
-        n_remain = lookup[highbits] - 1;
-        if (n_remain < 0) {
+        if (first_byte < 0x80) {
+            n_remain = 0;
+            value    = first_byte;
+        } else if (first_byte >= 0xC2 && first_byte <= 0xDF) {
+            n_remain = 1;
+            value    = first_byte & 0x1Fu;
+        } else if (first_byte >= 0xE0 && first_byte <= 0xEF) {
+            n_remain = 2;
+            value    = first_byte & 0x0Fu;
+        } else if (first_byte >= 0xF0 && first_byte <= 0xF4) {
+            n_remain = 3;
+            value    = first_byte & 0x07u;
+        } else {
             cps.clear();
             cps.push_back(0);
-            return PartialUtf8{ 0, n_remain };
+            return PartialUtf8{ 0, -1 };
         }
-        const uint8_t mask = (uint8_t)((1 << (7 - n_remain)) - 1);
-        value = first_byte & mask;
         ++pos;
         while (*pos != 0 && n_remain > 0) {
-            value = (value << 6) + ((uint8_t)*pos & 0x3F);
+            const uint8_t next_byte = (uint8_t)*pos;
+            if ((next_byte >> 6) != 2) {
+                cps.clear();
+                cps.push_back(0);
+                return PartialUtf8{ 0, -1 };
+            }
+            value = (value << 6) + (next_byte & 0x3F);
             ++pos;
             --n_remain;
+            if (!utf8_step_ok(value, n_remain)) {
+                cps.clear();
+                cps.push_back(0);
+                return PartialUtf8{ 0, -1 };
+            }
         }
         if (n_remain == 0) cps.push_back(value);
     }
@@ -1260,7 +1318,10 @@ int GbnfGrammar::accept_token_piece_impl(int32_t token, const std::string& piece
         }
     }
     GbnfStacks& out = spare_;
-    if (n_cps > 0 && !current_.empty()) {
+    if (partial.n_remain < 0) {
+        out.clear();
+        at_ = At{};
+    } else if (n_cps > 0 && !current_.empty()) {
         /* `at_` names a state only when every stack steps over code points, so when it is known no
          * stack matched a token terminal above and the set is the stepped stacks alone. */
         gbnf::PlanState at{ at_.gen, at_.id };
@@ -1363,6 +1424,10 @@ int GbnfGrammar::accept_token(int32_t token) {
 
 int GbnfGrammar::accept_str(const std::string& piece) {
     const auto decoded = decode_utf8(piece, partial_utf8_);
+    if (decoded.second.n_remain < 0) {
+        stacks_.clear();
+        return RAD_E_STATE;
+    }
     const auto& cps = decoded.first;
     at_ = At{};
 

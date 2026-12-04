@@ -8,6 +8,7 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
+#include "emu_test_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,24 +19,15 @@
 #include <string>
 #include <vector>
 
+using emu_test::close;
+using emu_test::tens;
+using emu_test::view;
+
 extern "C" int r4d_attn_rel_last_splits(void);
 extern "C" int r4d_attn_rel_last_variant(void);
 
 static std::mt19937 rng(91);
 static float nrm() { static std::normal_distribution<float> d(0.f, 1.f); return d(rng); }
-
-static RadTensor tens(void* p, uint32_t dt, std::vector<int64_t> shape) {
-    RadTensor t{}; t.data = p; t.dtype = dt; t.rank = (uint32_t)shape.size();
-    int64_t st = 1;
-    for (int i = (int)shape.size() - 1; i >= 0; --i) { t.shape[i] = shape[i]; t.stride[i] = st; st *= shape[i]; }
-    return t;
-}
-/* A tensor with explicit strides: a view of a wider buffer. */
-static RadTensor view(void* p, uint32_t dt, std::vector<int64_t> shape, std::vector<int64_t> strides) {
-    RadTensor t = tens(p, dt, shape);
-    for (size_t i = 0; i < shape.size(); ++i) t.stride[i] = strides[i];
-    return t;
-}
 
 struct Case {
     const char* name;
@@ -52,22 +44,6 @@ struct Case {
     int q_bound = 0;              /* frozen band ceiling for ragged Q, if different from live */
     bool direct = false;          /* a compact-band case: RADIANCE_REL_VARIANT >= 1 must take rel_dir_kernel */
 };
-
-static bool close(const char* what, const std::vector<double>& ref, const std::vector<float>& got, double tol) {
-    double se = 0, sr = 0, worst = 0, scale = 1e-30;
-    long nan = 0;
-    for (double r : ref) scale = std::max(scale, std::fabs(r));
-    for (size_t i = 0; i < ref.size(); ++i) {
-        if (std::isnan(got[i])) { ++nan; continue; }
-        const double e = std::fabs(got[i] - ref[i]);
-        se += e * e; sr += ref[i] * ref[i];
-        worst = std::max(worst, e / scale);
-    }
-    const double rel = std::sqrt(se / std::max(sr, 1e-30));
-    const bool ok = nan == 0 && rel < tol && worst < 8 * tol;
-    std::printf("  %-44s rel_l2 %.2e  worst %.2e  nan %ld  %s\n", what, rel, worst, nan, ok ? "PASS" : "FAIL");
-    return ok;
-}
 
 static constexpr int HD = 128, BS = 16, DR = 16;
 

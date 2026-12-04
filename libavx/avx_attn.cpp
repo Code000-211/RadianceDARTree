@@ -123,12 +123,91 @@ static inline bool kv_i4r_shape(const RadTensor* kv, int64_t head_dim, int bits)
            kv->stride[3] == 1 && rad_kv_i4r_hd_ok(head_dim);
 }
 
+struct HeadStrides { int64_t rs, hs, ds; };
+static inline HeadStrides head_strides(const RadTensor* t, int64_t heads, int64_t dim) {
+    const int64_t ds = t->rank >= 2 ? t->stride[t->rank - 1] : 1;
+    const int64_t hs = t->rank >= 3 ? t->stride[t->rank - 2] : dim * ds;
+    return { row_stride(t, heads * dim), hs, ds };
+}
+
+struct BtStrides { int64_t max_blocks, rs, cs; };
+static inline BtStrides bt_strides(const RadTensor* bt, int64_t n_seq) {
+    const int64_t mb = bt->rank >= 2 ? bt->shape[bt->rank - 1] : numel(bt) / n_seq;
+    return { mb, bt->rank >= 2 ? bt->stride[bt->rank - 2] : mb,
+             bt->rank >= 2 ? bt->stride[bt->rank - 1] : 1 };
+}
+
+static inline void seq_pos(const RadTensor* cus, int64_t n_seq, int64_t q_len, int64_t tok,
+                           int64_t* s_out, int64_t* qlen_out, int64_t* i_out) {
+    if (cus) {
+        int64_t s = 0;
+        while (s + 1 < n_seq && ldi(cus, offlin(cus, s + 1)) <= tok) ++s;
+        const int64_t beg = ldi(cus, offlin(cus, s));
+        *s_out = s;
+        *qlen_out = ldi(cus, offlin(cus, s + 1)) - beg;
+        *i_out = tok - beg;
+    } else {
+        const int64_t s = tok / q_len;
+        *s_out = s;
+        *qlen_out = q_len;
+        *i_out = tok - s * q_len;
+    }
+}
+
+static inline void scale_vec(float* v, int64_t n, float s) {
+    const vf vs = vf_set1(s);
+    int64_t d = 0;
+    for (; d + VF_N <= n; d += VF_N) vf_storeu(v + d, vf_mul(vf_loadu(v + d), vs));
+    for (; d < n; ++d) v[d] *= s;
+}
+
 static inline void axpy(float* acc, const float* v, float w, int64_t n) {
     const vf vw = vf_set1(w);
     int64_t i = 0;
     for (; i + VF_N <= n; i += VF_N)
         vf_storeu(acc + i, vf_fma(vw, vf_loadu(v + i), vf_loadu(acc + i)));
     for (; i < n; ++i) acc[i] += w * v[i];
+}
+
+/* Update running max `m` from sbuf[0..ntile), rescaling `acc[0..head_dim)` and `l` when
+ * `tmax > m`. */
+static inline void tile_rescale(const float* sbuf, int ntile, float* acc, int64_t head_dim,
+                                float* m, float* l) {
+    float tmax = sbuf[0];
+    for (int t = 1; t < ntile; ++t) if (sbuf[t] > tmax) tmax = sbuf[t];
+    if (tmax > *m) {
+        const float r = (*m == -INFINITY) ? 0.0f : sc_exp(*m - tmax);
+        if (r != 1.0f) {
+            scale_vec(acc, head_dim, r);
+            *l *= r;
+        }
+        *m = tmax;
+    }
+}
+
+/* Exponentiate sbuf[0..ntile) in place: sbuf[t] = exp(sbuf[t] - m), vectorised. */
+static inline void tile_exp_vec(float* sbuf, int ntile, float m) {
+    const vf vm = vf_set1(m);
+    int t = 0;
+    for (; t + VF_N <= ntile; t += VF_N)
+        vf_storeu(sbuf + t, vf_exp(vf_sub(vf_loadu(sbuf + t), vm)));
+    for (; t < ntile; ++t) sbuf[t] = sc_exp(sbuf[t] - m);
+}
+
+/* Normalise and store one attention output row, or zero-fill when no key was visible. */
+static inline void attn_store_row(const RadTensor* o, int64_t ob, int64_t o_ds,
+                                  float* acc, int64_t head_dim, float m, float l) {
+    if (m == -INFINITY) {
+        for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, 0.0f);
+        return;
+    }
+    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+    if (o_ds == 1) {
+        scale_vec(acc, head_dim, inv);
+        out_row(o, ob, head_dim, acc);
+    } else {
+        for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, acc[d] * inv);
+    }
 }
 
 /* ------------------------------------------------------------------ attn_paged */
@@ -151,42 +230,28 @@ static inline void sink_fold(float sk, float* acc, int64_t head_dim, float* m, f
     }
 }
 
-static int attn_paged_prefill(const RadArgs* a, [[maybe_unused]] RadStream stream,
-                              const RadTensor* sinks, int oi) {
-    const RadTensor *q = &a->t[0], *kv = &a->t[1], *bt = &a->t[2], *su = &a->t[3], *o = &a->t[oi];
-    const RadTensor* kdes = rad_arg_in(a, 4);
-    const RadTensor* vdes = rad_arg_in(a, 5);
-    const int64_t head_dim = p_int(a, "head_dim", q->rank >= 3 ? q->shape[q->rank - 1] : 0);
-    const int64_t gqa = p_int(a, "gqa", 1);
-    const int64_t block_size = p_int(a, "block_size", kv->rank == 4 ? kv->shape[2] : 0);
-    const int causal = (int)p_int(a, "causal", 1);
-    const int64_t window = p_int(a, "window", 0);
-    if (head_dim <= 0 || gqa <= 0 || block_size <= 0) return RAD_E_SHAPE;
-    if (head_dim > AVX_HD_MAX) return RAD_E_UNSUPPORTED;
-    const int64_t kv_heads = kv->rank == 4 ? kv->shape[1] : 0;
-    if (kv_heads <= 0) return RAD_E_SHAPE;
-    const int64_t q_heads = gqa * kv_heads;
-    const int64_t n_seq = numel(su);
-    /* q_len is per sequence: the operand holds every sequence's rows back to back
-     * (n_seq * q_len rows). */
-    const int64_t rows = numel(q) / (q_heads * head_dim);
-    if (n_seq <= 0 || rows <= 0 || rows % n_seq != 0) return RAD_E_SHAPE;
-    const int64_t q_len = rows / n_seq;
-    const int64_t max_blocks = bt->rank >= 2 ? bt->shape[bt->rank - 1] : numel(bt) / n_seq;
-    const int64_t bt_rs = bt->rank >= 2 ? bt->stride[bt->rank - 2] : max_blocks;
-    const int64_t bt_cs = bt->rank >= 2 ? bt->stride[bt->rank - 1] : 1;
-    const KVView kvv = kv_view(kv, head_dim, block_size, kv_heads);
-    /* q and out read as [rows, q_heads, head_dim] at any rank, as libref does; a rank-2 operand
-     * is a column slice with its own row stride (avx_common.h: row_stride). */
-    const int64_t q_ds = q->rank >= 2 ? q->stride[q->rank - 1] : 1;
-    const int64_t q_hs = q->rank >= 3 ? q->stride[q->rank - 2] : head_dim * q_ds;
-    const int64_t q_rs = row_stride(q, q_heads * head_dim);
-    const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1;
-    const int64_t o_hs = o->rank >= 3 ? o->stride[o->rank - 2] : head_dim * o_ds;
-    const int64_t o_rs = row_stride(o, q_heads * head_dim);
-    const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
-    /* The int8 cache: a key's own K and V scales stand where the descales do. */
-    const bool i8 = kv->dtype == RAD_I8;
+struct PagedCtx {
+    const RadTensor *q, *kv, *bt, *su, *o, *kdes, *vdes, *sinks;
+    int64_t head_dim, gqa, block_size, window, kv_heads, n_seq, q_len;
+    int causal;
+    BtStrides bts;
+    KVView kvv;
+    HeadStrides qs, os;
+    float scale;
+    bool i8;
+};
+
+static int attn_paged_prefill(const PagedCtx& p) {
+    const RadTensor *q = p.q, *kv = p.kv, *bt = p.bt, *su = p.su, *o = p.o;
+    const RadTensor *kdes = p.kdes, *vdes = p.vdes, *sinks = p.sinks;
+    const int64_t head_dim = p.head_dim, gqa = p.gqa, block_size = p.block_size;
+    const int64_t window = p.window, kv_heads = p.kv_heads, n_seq = p.n_seq, q_len = p.q_len;
+    const int causal = p.causal;
+    const BtStrides bts = p.bts;
+    const KVView kvv = p.kvv;
+    const HeadStrides qs = p.qs, os = p.os;
+    const float scale = p.scale;
+    const bool i8 = p.i8;
 
     enum { QB = 64 };
     const int64_t nqb = (q_len + QB - 1) / QB;
@@ -212,8 +277,8 @@ static int attn_paged_prefill(const RadArgs* a, [[maybe_unused]] RadStream strea
          * break does. */
         int64_t nkeys = 0;
         for (int64_t j = 0; j < ctx; ++j) {
-            if (j / block_size >= max_blocks) break;
-            const int64_t blk = ldi(bt, s * bt_rs + (j / block_size) * bt_cs);
+            if (j / block_size >= bts.max_blocks) break;
+            const int64_t blk = ldi(bt, s * bts.rs + (j / block_size) * bts.cs);
             if (blk < 0) {
                 kbv[j] = -1;
                 continue;
@@ -236,29 +301,16 @@ static int attn_paged_prefill(const RadArgs* a, [[maybe_unused]] RadStream strea
             for (int64_t i = i0; i < i1; ++i) {
                 const int64_t tok = s * q_len + i;
                 const int64_t pos = ctx - q_len + i;
-                const int64_t qb2 = tok * q_rs + h * q_hs;
-                const int64_t ob = tok * o_rs + h * o_hs;
-                const float* qv = head_f32(q, qb2, q_ds, head_dim, 1.0f, qbuf);
+                const int64_t qb2 = tok * qs.rs + h * qs.hs;
+                const int64_t ob = tok * os.rs + h * os.hs;
+                const float* qv = head_f32(q, qb2, qs.ds, head_dim, 1.0f, qbuf);
                 for (int64_t d = 0; d < head_dim; ++d) acc[d] = 0.0f;
                 float m = -INFINITY, l = 0.0f;
                 int ntile = 0;
                 int64_t kbase[AVX_KV_TILE];
                 auto flush = [&]() {
                     if (ntile == 0) return;
-                    float tmax = sbuf[0];
-                    for (int t = 1; t < ntile; ++t) if (sbuf[t] > tmax) tmax = sbuf[t];
-                    if (tmax > m) {
-                        const float r = (m == -INFINITY) ? 0.0f : sc_exp(m - tmax);
-                        if (r != 1.0f) {
-                            const vf vr = vf_set1(r);
-                            int64_t d = 0;
-                            for (; d + VF_N <= head_dim; d += VF_N)
-                                vf_storeu(acc + d, vf_mul(vf_loadu(acc + d), vr));
-                            for (; d < head_dim; ++d) acc[d] *= r;
-                            l *= r;
-                        }
-                        m = tmax;
-                    }
+                    tile_rescale(sbuf, ntile, acc, head_dim, &m, &l);
                     /* Scalar exps: vf_exp (as in the decode flush) measured neutral to slower
                      * here. */
                     for (int t = 0; t < ntile; ++t) {
@@ -281,21 +333,7 @@ static int attn_paged_prefill(const RadArgs* a, [[maybe_unused]] RadStream strea
                 }
                 flush();
                 if (sinks) sink_fold(ldt(sinks, h), acc, head_dim, &m, &l);
-                if (m == -INFINITY) {
-                    for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, 0.0f);
-                    continue;
-                }
-                const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-                if (o_ds == 1) {
-                    const vf vi = vf_set1(inv);
-                    int64_t d = 0;
-                    for (; d + VF_N <= head_dim; d += VF_N)
-                        vf_storeu(acc + d, vf_mul(vf_loadu(acc + d), vi));
-                    for (; d < head_dim; ++d) acc[d] *= inv;
-                    out_row(o, ob, head_dim, acc);
-                } else {
-                    for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, acc[d] * inv);
-                }
+                attn_store_row(o, ob, os.ds, acc, head_dim, m, l);
             }
         }
     }
@@ -355,24 +393,20 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
     if (i8 && !kv_i8_shape(kv, head_dim)) return RAD_E_SHAPE;
     const uint8_t* const kvb = (const uint8_t*)kv->data;
 
-    const int64_t max_blocks = bt->rank >= 2 ? bt->shape[bt->rank - 1] : numel(bt) / n_seq;
-    const int64_t bt_rs = bt->rank >= 2 ? bt->stride[bt->rank - 2] : max_blocks;
-    const int64_t bt_cs = bt->rank >= 2 ? bt->stride[bt->rank - 1] : 1;
+    const BtStrides bts = bt_strides(bt, n_seq);
     const KVView kvv = kv_view(kv, head_dim, block_size, kv_heads);
 
     /* q and out read as [rows, q_heads, head_dim] at any rank, as libref does; a rank-2 operand
      * is a column slice with its own row stride. */
-    const int64_t q_ds = q->rank >= 2 ? q->stride[q->rank - 1] : 1;
-    const int64_t q_hs = q->rank >= 3 ? q->stride[q->rank - 2] : head_dim * q_ds;
-    const int64_t q_rs = row_stride(q, q_heads * head_dim);
-    const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1;
-    const int64_t o_hs = o->rank >= 3 ? o->stride[o->rank - 2] : head_dim * o_ds;
-    const int64_t o_rs = row_stride(o, q_heads * head_dim);
+    const HeadStrides qs = head_strides(q, q_heads, head_dim);
+    const HeadStrides os = head_strides(o, q_heads, head_dim);
 
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
     /* Uniform long queries take the panel form; ragged (cus) inputs stay here. */
     if (!cus && q_len >= 32 && !tpar && !shared_anchor_window && !i4r)
-        return attn_paged_prefill(a, stream, sinks, oi);
+        return attn_paged_prefill({ q, kv, bt, su, o, kdes, vdes, sinks, head_dim, gqa, block_size,
+                                    window, kv_heads, n_seq, q_len, causal, bts, kvv, qs, os, scale,
+                                    i8 });
     /* Work units are (token, kv-head) groups: the gqa query rows of a group share every key and
      * value row, so each is widened once for gqa dots/axpys. Per-row arithmetic is unchanged. */
     const int64_t total = rows * kv_heads;
@@ -381,17 +415,8 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
     for (int64_t tidx = 0; tidx < total; ++tidx) {
         const int64_t kh = tidx % kv_heads;
         const int64_t tok = tidx / kv_heads;
-        /* Owning sequence and position within its query; linear search, n_seq is small. */
-        int64_t s = 0, qlen = q_len, i = 0;
-        if (cus) {
-            while (s + 1 < n_seq && ldi(cus, offlin(cus, s + 1)) <= tok) ++s;
-            const int64_t beg = ldi(cus, offlin(cus, s));
-            qlen = ldi(cus, offlin(cus, s + 1)) - beg;
-            i = tok - beg;
-        } else {
-            s = tok / q_len;
-            i = tok - s * q_len;
-        }
+        int64_t s, qlen, i;
+        seq_pos(cus, n_seq, q_len, tok, &s, &qlen, &i);
         if (qlen <= 0) continue;
         const int64_t ctx = ldi(su, offlin(su, s));
         const int64_t pos = ctx - qlen + i;
@@ -432,7 +457,7 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
         for (int64_t g = 0; g < gqa; ++g) {
             const int64_t h = kh * gqa + g;
             float* qd = qpan + g * head_dim;
-            const float* qr = head_f32(q, tok * q_rs + h * q_hs, q_ds, head_dim, 1.0f, qd);
+            const float* qr = head_f32(q, tok * qs.rs + h * qs.hs, qs.ds, head_dim, 1.0f, qd);
             if (qr != qd) std::memcpy(qd, qr, (size_t)head_dim * sizeof(float));
             if (i4r && (rad_kv_i4r_rot_mask() & RAD_KV_I4R_ROT_K)) rad_kv_i4r_fwd(qd, (int)head_dim);
             float* ac = accs + g * head_dim;
@@ -449,32 +474,8 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
             if (ntile == 0) return;
             for (int64_t g = 0; g < gqa; ++g) {
                 float* sb = sbufs + g * AVX_KV_TILE;
-                float* ac = accs + g * head_dim;
-                float m = mm[g], l = ll[g];
-                float tmax = sb[0];
-                for (int t = 1; t < ntile; ++t) if (sb[t] > tmax) tmax = sb[t];
-                if (tmax > m) {
-                    const float r = (m == -INFINITY) ? 0.0f : sc_exp(m - tmax);
-                    if (r != 1.0f) {
-                        const vf vr = vf_set1(r);
-                        int64_t d = 0;
-                        for (; d + VF_N <= head_dim; d += VF_N)
-                            vf_storeu(ac + d, vf_mul(vf_loadu(ac + d), vr));
-                        for (; d < head_dim; ++d) ac[d] *= r;
-                        l *= r;
-                    }
-                    m = tmax;
-                }
-                /* Vectorised exps; the accumulation order is unchanged. */
-                {
-                    const vf vm = vf_set1(m);
-                    int t = 0;
-                    for (; t + VF_N <= ntile; t += VF_N)
-                        vf_storeu(sb + t, vf_exp(vf_sub(vf_loadu(sb + t), vm)));
-                    for (; t < ntile; ++t) sb[t] = sc_exp(sb[t] - m);
-                }
-                mm[g] = m;
-                ll[g] = l;
+                tile_rescale(sb, ntile, accs + g * head_dim, head_dim, &mm[g], &ll[g]);
+                tile_exp_vec(sb, ntile, mm[g]);
             }
             for (int t = 0; t < ntile; ++t) {
                 /* One widening per key, then gqa axpys. */
@@ -503,8 +504,8 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
                 if (shared_anchor_window ? (d >= window)
                     : causal ? (d >= window) : (d >= window || d <= -window)) continue;
             }
-            if (j / block_size >= max_blocks) break;   /* past the block table's width */
-            const int64_t blk = ldi(bt, s * bt_rs + (j / block_size) * bt_cs);
+            if (j / block_size >= bts.max_blocks) break;   /* past the block table's width */
+            const int64_t blk = ldi(bt, s * bts.rs + (j / block_size) * bts.cs);
             if (blk < 0) continue;
             const int64_t kb = blk * kvv.sb + kh * kvv.sh + (j % block_size) * kvv.so;
             /* One widening per key, then gqa dots. */
@@ -525,28 +526,17 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
 
         for (int64_t g = 0; g < gqa; ++g) {
             const int64_t h = kh * gqa + g;
-            const int64_t ob = tok * o_rs + h * o_hs;
+            const int64_t ob = tok * os.rs + h * os.hs;
             float* ac = accs + g * head_dim;
             if (sinks) sink_fold(ldt(sinks, h), ac, head_dim, &mm[g], &ll[g]);
-            if (mm[g] == -INFINITY) {
-                for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, 0.0f);
-                continue;
-            }
-            const float inv = ll[g] > 0.0f ? 1.0f / ll[g] : 0.0f;
-            if (i4r) {
+            if (i4r && mm[g] != -INFINITY) {
                 /* The rotated basis's row, normalised as libref normalises it, then un-rotated. */
+                const float inv = ll[g] > 0.0f ? 1.0f / ll[g] : 0.0f;
                 for (int64_t d = 0; d < head_dim; ++d) ac[d] = ac[d] * inv;
                 if (rad_kv_i4r_rot_mask() & RAD_KV_I4R_ROT_V) rad_kv_i4r_inv(ac, (int)head_dim);
-                for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, ac[d]);
-            } else if (o_ds == 1) {
-                const vf vi = vf_set1(inv);
-                int64_t d = 0;
-                for (; d + VF_N <= head_dim; d += VF_N)
-                    vf_storeu(ac + d, vf_mul(vf_loadu(ac + d), vi));
-                for (; d < head_dim; ++d) ac[d] *= inv;
-                out_row(o, ob, head_dim, ac);
+                for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * os.ds, ac[d]);
             } else {
-                for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, ac[d] * inv);
+                attn_store_row(o, ob, os.ds, ac, head_dim, mm[g], ll[g]);
             }
         }
     }
@@ -605,49 +595,33 @@ AVX_KERNEL(attn_paged_rel) {
     const bool i8 = kv->dtype == RAD_I8;
     if (i8 && !kv_i8_shape(kv, head_dim)) return RAD_E_SHAPE;
 
-    const int64_t max_blocks = bt->rank >= 2 ? bt->shape[bt->rank - 1] : numel(bt) / n_seq;
-    const int64_t bt_rs = bt->rank >= 2 ? bt->stride[bt->rank - 2] : max_blocks;
-    const int64_t bt_cs = bt->rank >= 2 ? bt->stride[bt->rank - 1] : 1;
+    const BtStrides bts = bt_strides(bt, n_seq);
     const KVView kvv = kv_view(kv, head_dim, block_size, kv_heads);
 
-    const int64_t q_ds = q->rank >= 2 ? q->stride[q->rank - 1] : 1;
-    const int64_t q_hs = q->rank >= 3 ? q->stride[q->rank - 2] : head_dim * q_ds;
-    const int64_t q_rs = row_stride(q, q_heads * head_dim);
-    const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1;
-    const int64_t o_hs = o->rank >= 3 ? o->stride[o->rank - 2] : head_dim * o_ds;
-    const int64_t o_rs = row_stride(o, q_heads * head_dim);
-    const int64_t r_ds = rr->stride[rr->rank - 1];
-    const int64_t r_hs = rr->rank >= 3 ? rr->stride[rr->rank - 2] : d_rel * r_ds;
-    const int64_t r_rs = row_stride(rr, q_heads * d_rel);
+    const HeadStrides qs = head_strides(q, q_heads, head_dim);
+    const HeadStrides os = head_strides(o, q_heads, head_dim);
+    const HeadStrides rs = head_strides(rr, q_heads, d_rel);
     const int64_t s_hs = sk->stride[sk->rank - 1];
     const int64_t s_rs = row_stride(sk, q_heads);
     const int64_t rp_c = rp->stride[0], rp_d = rp->stride[1];
 
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
     const int64_t total = rows * q_heads;
-    const int64_t jcap  = max_blocks * block_size;
+    const int64_t jcap  = bts.max_blocks * block_size;
 
     AVX_PARALLEL_FOR_IF(total >= 2)
     for (int64_t idx = 0; idx < total; ++idx) {
         const int64_t h   = idx % q_heads;
         const int64_t tok = idx / q_heads;
-        int64_t s = 0, qlen = q_len, i = 0;
-        if (cus) {
-            while (s + 1 < n_seq && ldi(cus, offlin(cus, s + 1)) <= tok) ++s;
-            const int64_t beg = ldi(cus, offlin(cus, s));
-            qlen = ldi(cus, offlin(cus, s + 1)) - beg;
-            i = tok - beg;
-        } else {
-            s = tok / q_len;
-            i = tok - s * q_len;
-        }
+        int64_t s, qlen, i;
+        seq_pos(cus, n_seq, q_len, tok, &s, &qlen, &i);
         if (qlen <= 0) continue;
         const int64_t kh  = h / gqa;
         const int64_t ctx = ldi(su, offlin(su, s));
         const int64_t pos = ctx - qlen + i;
-        const int64_t qb  = tok * q_rs + h * q_hs;
-        const int64_t ob  = tok * o_rs + h * o_hs;
-        const int64_t rb  = tok * r_rs + h * r_hs;
+        const int64_t qb  = tok * qs.rs + h * qs.hs;
+        const int64_t ob  = tok * os.rs + h * os.hs;
+        const int64_t rb  = tok * rs.rs + h * rs.hs;
         const float kds = i8 ? 1.0f : kdes ? ldt(kdes, s * kv_heads + kh) : 1.0f;
         const float vds = i8 ? 1.0f : vdes ? ldt(vdes, s * kv_heads + kh) : 1.0f;
 
@@ -656,8 +630,8 @@ AVX_KERNEL(attn_paged_rel) {
         float* qf  = frame;
         float* acc = qf + head_dim;
         float* rv  = acc + head_dim;
-        for (int64_t d = 0; d < head_dim; ++d) { qf[d] = ldt(q, qb + d * q_ds); acc[d] = 0.0f; }
-        for (int64_t c = 0; c < d_rel; ++c) rv[c] = ldt(rr, rb + c * r_ds);
+        for (int64_t d = 0; d < head_dim; ++d) { qf[d] = ldt(q, qb + d * qs.ds); acc[d] = 0.0f; }
+        for (int64_t c = 0; c < d_rel; ++c) rv[c] = ldt(rr, rb + c * rs.ds);
 
         float m = -INFINITY, l = 0.0f;
         for (int64_t j = 0; j < jcap && j < ctx; ++j) {
@@ -667,7 +641,7 @@ AVX_KERNEL(attn_paged_rel) {
                 const int64_t dd = pos - j;
                 if (causal ? dd >= window : (dd >= window || dd <= -window)) continue;
             }
-            const int64_t blk = ldi(bt, s * bt_rs + (j / block_size) * bt_cs);
+            const int64_t blk = ldi(bt, s * bts.rs + (j / block_size) * bts.cs);
             if (blk < 0) continue;
             const int64_t kb = blk * kvv.sb + kh * kvv.sh + (j % block_size) * kvv.so;
 
@@ -697,13 +671,8 @@ AVX_KERNEL(attn_paged_rel) {
                 acc[d] += w * (ldt(kv, vb + d * kvv.sd) * vm);
         }
         /* No visible key: a zero row, the sink or not. */
-        if (m == -INFINITY) {
-            for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, 0.0f);
-            continue;
-        }
-        sink_fold(ldt(sk, tok * s_rs + h * s_hs), acc, head_dim, &m, &l);
-        const float inv = 1.0f / l;
-        for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, acc[d] * inv);
+        if (m != -INFINITY) sink_fold(ldt(sk, tok * s_rs + h * s_hs), acc, head_dim, &m, &l);
+        attn_store_row(o, ob, os.ds, acc, head_dim, m, l);
     }
     return RAD_OK;
 }
@@ -1080,26 +1049,18 @@ static int attn_dense_body(const RadArgs* a, bool reference) {
 
     /* All four read as libref does at any rank; a rank-2 operand is a column slice with its own
      * row stride (avx_common.h: row_stride). */
-    const int64_t q_ds = q->rank >= 2 ? q->stride[q->rank - 1] : 1;
-    const int64_t q_hs = q->rank >= 3 ? q->stride[q->rank - 2] : head_dim * q_ds;
-    const int64_t q_rs = row_stride(q, q_heads * head_dim);
-    const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1;
-    const int64_t k_hs = k->rank >= 3 ? k->stride[k->rank - 2] : head_dim * k_ds;
-    const int64_t k_rs = row_stride(k, kv_heads * head_dim);
-    const int64_t v_ds = v->rank >= 2 ? v->stride[v->rank - 1] : 1;
-    const int64_t v_hs = v->rank >= 3 ? v->stride[v->rank - 2] : head_dim * v_ds;
-    const int64_t v_rs = row_stride(v, kv_heads * head_dim);
-    const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1;
-    const int64_t o_hs = o->rank >= 3 ? o->stride[o->rank - 2] : head_dim * o_ds;
-    const int64_t o_rs = row_stride(o, q_heads * head_dim);
+    const HeadStrides qs = head_strides(q, q_heads, head_dim);
+    const HeadStrides ks = head_strides(k, kv_heads, head_dim);
+    const HeadStrides vs = head_strides(v, kv_heads, head_dim);
+    const HeadStrides os = head_strides(o, q_heads, head_dim);
 
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
 #if AVX_LEVEL == 3
     /* The bf16 tile path has no score bias; the reference form takes the portable loop below. */
     if (!reference &&
         attn_dense_bf16(q, k, v, cu, o, head_dim, gqa, kv_heads, causal, window, wright, block,
-                        cdiv, scale, q_rs,
-                        q_hs, q_ds, k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, o_rs, o_hs, o_ds))
+                        cdiv, scale, qs.rs, qs.hs, qs.ds, ks.rs, ks.hs, ks.ds, vs.rs, vs.hs, vs.ds,
+                        os.rs, os.hs, os.ds))
         return RAD_OK;
 #endif
 
@@ -1122,7 +1083,7 @@ static int attn_dense_body(const RadArgs* a, bool reference) {
         const int64_t ref_end = reference ? ldi(modes, offlin(modes, 3 * s + 2)) : b1;
 
         for (int64_t i = b0; i < b1; ++i) {
-            const int64_t qb = i * q_rs + h * q_hs, ob = i * o_rs + h * o_hs;
+            const int64_t qb = i * qs.rs + h * qs.hs, ob = i * os.rs + h * os.hs;
             int64_t jbeg = b0, jend = causal ? (i + 1) : b1;
             if (window > 0) {
                 jbeg = std::max<int64_t>(b0, i - window + 1);
@@ -1140,67 +1101,32 @@ static int attn_dense_body(const RadArgs* a, bool reference) {
                 jend = ref_end;
             }
             const bool biased = !isolate && bias != 0.0f && i >= ref_end;
-            const float* qv = head_f32(q, qb, q_ds, head_dim, 1.0f, qbuf);
+            const float* qv = head_f32(q, qb, qs.ds, head_dim, 1.0f, qbuf);
             for (int64_t d = 0; d < head_dim; ++d) acc[d] = 0.0f;
             float m = -INFINITY, l = 0.0f;
             int ntile = 0;
 
             auto flush = [&]() {
                 if (ntile == 0) return;
-                float tmax = sbuf[0];
-                for (int t = 1; t < ntile; ++t) if (sbuf[t] > tmax) tmax = sbuf[t];
-                if (tmax > m) {
-                    const float r = (m == -INFINITY) ? 0.0f : sc_exp(m - tmax);
-                    if (r != 1.0f) {
-                        const vf vr = vf_set1(r);
-                        int64_t d = 0;
-                        for (; d + VF_N <= head_dim; d += VF_N)
-                            vf_storeu(acc + d, vf_mul(vf_loadu(acc + d), vr));
-                        for (; d < head_dim; ++d) acc[d] *= r;
-                        l *= r;
-                    }
-                    m = tmax;
-                }
-                /* Vectorised exps; the accumulation order is unchanged. */
-                {
-                    const vf vm = vf_set1(m);
-                    int t = 0;
-                    for (; t + VF_N <= ntile; t += VF_N)
-                        vf_storeu(sbuf + t, vf_exp(vf_sub(vf_loadu(sbuf + t), vm)));
-                    for (; t < ntile; ++t) sbuf[t] = sc_exp(sbuf[t] - m);
-                }
+                tile_rescale(sbuf, ntile, acc, head_dim, &m, &l);
+                tile_exp_vec(sbuf, ntile, m);
                 for (int t = 0; t < ntile; ++t) {
                     const float w = sbuf[t];
                     l += w;
-                    axpy(acc, head_f32(v, vbase[t], v_ds, head_dim, 1.0f, vbuf), w, head_dim);
+                    axpy(acc, head_f32(v, vbase[t], vs.ds, head_dim, 1.0f, vbuf), w, head_dim);
                 }
                 ntile = 0;
             };
 
             for (int64_t j = jbeg; j < jend; ++j) {
-                const float* kvr = head_f32(k, j * k_rs + kh * k_hs, k_ds, head_dim, 1.0f, kbuf);
+                const float* kvr = head_f32(k, j * ks.rs + kh * ks.hs, ks.ds, head_dim, 1.0f, kbuf);
                 sbuf[ntile] = dotf(qv, kvr, head_dim) * scale +
                               (biased && j >= ref_begin && j < ref_end ? bias : 0.0f);
-                vbase[ntile] = j * v_rs + kh * v_hs;
+                vbase[ntile] = j * vs.rs + kh * vs.hs;
                 if (++ntile == AVX_KV_TILE) flush();
             }
             flush();
-
-            if (m == -INFINITY) {
-                for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, 0.0f);
-                continue;
-            }
-            const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-            if (o_ds == 1) {
-                const vf vi = vf_set1(inv);
-                int64_t d = 0;
-                for (; d + VF_N <= head_dim; d += VF_N)
-                    vf_storeu(acc + d, vf_mul(vf_loadu(acc + d), vi));
-                for (; d < head_dim; ++d) acc[d] *= inv;
-                out_row(o, ob, head_dim, acc);
-            } else {
-                for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, acc[d] * inv);
-            }
+            attn_store_row(o, ob, os.ds, acc, head_dim, m, l);
         }
     }
     return RAD_OK;
@@ -1345,30 +1271,22 @@ static void kv_scatter(const RadTensor* k, const RadTensor* v, const RadTensor* 
             }
             /* A whole head at a time through the row converter; strided operands go per
              * element. */
-            if (k_ds == 1 && kvv.sd == 1) {
-                row_to_f32(k->dtype, byte_at(k->data, k->dtype, t * k_rs + h * k_hs), buf,
-                           head_dim);
-                if constexpr (SCALED)
-                    for (int64_t d = 0; d < head_dim; ++d) buf[d] *= ks;
-                out_row(kv, cb, head_dim, buf);
-            } else {
-                for (int64_t d = 0; d < head_dim; ++d) {
-                    const float x = ldt(k, t * k_rs + h * k_hs + d * k_ds);
-                    stt(kv, cb + d * kvv.sd, SCALED ? x * ks : x);
+            auto put_half = [&](const RadTensor* src, int64_t sb, int64_t sds, int64_t dst_off,
+                                float sc) {
+                if (sds == 1 && kvv.sd == 1) {
+                    row_to_f32(src->dtype, byte_at(src->data, src->dtype, sb), buf, head_dim);
+                    if constexpr (SCALED)
+                        for (int64_t d = 0; d < head_dim; ++d) buf[d] *= sc;
+                    out_row(kv, dst_off, head_dim, buf);
+                } else {
+                    for (int64_t d = 0; d < head_dim; ++d) {
+                        const float x = ldt(src, sb + d * sds);
+                        stt(kv, dst_off + d * kvv.sd, SCALED ? x * sc : x);
+                    }
                 }
-            }
-            if (v_ds == 1 && kvv.sd == 1) {
-                row_to_f32(v->dtype, byte_at(v->data, v->dtype, t * v_rs + h * v_hs), buf,
-                           head_dim);
-                if constexpr (SCALED)
-                    for (int64_t d = 0; d < head_dim; ++d) buf[d] *= vs;
-                out_row(kv, cb + head_dim, head_dim, buf);
-            } else {
-                for (int64_t d = 0; d < head_dim; ++d) {
-                    const float x = ldt(v, t * v_rs + h * v_hs + d * v_ds);
-                    stt(kv, cb + (head_dim + d) * kvv.sd, SCALED ? x * vs : x);
-                }
-            }
+            };
+            put_half(k, t * k_rs + h * k_hs, k_ds, cb, ks);
+            put_half(v, t * v_rs + h * v_hs, v_ds, cb + head_dim * kvv.sd, vs);
         }
     }
 }
@@ -1395,12 +1313,8 @@ AVX_KERNEL(kv_store) {
     /* `k` and `v` may arrive rank 2 as column slices of the fused QKV plane, whose row stride is
      * the whole projection's width, so the stride comes from row_stride, not the shape (as in
      * libref). */
-    const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1;
-    const int64_t k_hs = k->rank >= 3 ? k->stride[k->rank - 2] : head_dim * k_ds;
-    const int64_t k_rs = row_stride(k, kv_heads * head_dim);
-    const int64_t v_ds = v->rank >= 2 ? v->stride[v->rank - 1] : 1;
-    const int64_t v_hs = v->rank >= 3 ? v->stride[v->rank - 2] : head_dim * v_ds;
-    const int64_t v_rs = row_stride(v, kv_heads * head_dim);
+    const HeadStrides ks_ = head_strides(k, kv_heads, head_dim);
+    const HeadStrides vs_ = head_strides(v, kv_heads, head_dim);
     const KVView kvv = kv_view(kv, head_dim, block_size, kv_heads);
     const bool i8 = kv->dtype == RAD_I8;
     if (i8 && !kv_i8_shape(kv, head_dim)) return RAD_E_SHAPE;
@@ -1417,17 +1331,17 @@ AVX_KERNEL(kv_store) {
     }
 
     if (i4r)
-        kv_scatter<3>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, k_rs, k_hs, k_ds,
-                      v_rs, v_hs, v_ds, ks, vs, rbits);
+        kv_scatter<3>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, ks_.rs, ks_.hs, ks_.ds,
+                      vs_.rs, vs_.hs, vs_.ds, ks, vs, rbits);
     else if (i8)
-        kv_scatter<2>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, k_rs, k_hs, k_ds,
-                      v_rs, v_hs, v_ds, ks, vs);
+        kv_scatter<2>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, ks_.rs, ks_.hs, ks_.ds,
+                      vs_.rs, vs_.hs, vs_.ds, ks, vs);
     else if (ks != 1.0f || vs != 1.0f)
-        kv_scatter<1>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, k_rs, k_hs, k_ds,
-                      v_rs, v_hs, v_ds, ks, vs);
+        kv_scatter<1>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, ks_.rs, ks_.hs, ks_.ds,
+                      vs_.rs, vs_.hs, vs_.ds, ks, vs);
     else
-        kv_scatter<0>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, k_rs, k_hs, k_ds,
-                      v_rs, v_hs, v_ds, ks, vs);
+        kv_scatter<0>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, ks_.rs, ks_.hs, ks_.ds,
+                      vs_.rs, vs_.hs, vs_.ds, ks, vs);
     return RAD_OK;
 }
 
@@ -1474,12 +1388,8 @@ AVX_KERNEL(kv_store_streamed) {
     if (M <= 0 || numel(k) < M * kv_heads * head_dim ||
         numel(v) < M * kv_heads * head_dim) return RAD_E_SHAPE;
 
-    const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1;
-    const int64_t k_hs = k->rank >= 3 ? k->stride[k->rank - 2] : head_dim * k_ds;
-    const int64_t k_rs = row_stride(k, kv_heads * head_dim);
-    const int64_t v_ds = v->rank >= 2 ? v->stride[v->rank - 1] : 1;
-    const int64_t v_hs = v->rank >= 3 ? v->stride[v->rank - 2] : head_dim * v_ds;
-    const int64_t v_rs = row_stride(v, kv_heads * head_dim);
+    const HeadStrides ks_ = head_strides(k, kv_heads, head_dim);
+    const HeadStrides vs_ = head_strides(v, kv_heads, head_dim);
     /* Refused before the first write, as libref refuses it (the device row, which cannot return a
      * status from its kernel, guards these instead). */
     const int32_t* const R = (const int32_t*)res->data;
@@ -1507,30 +1417,30 @@ AVX_KERNEL(kv_store_streamed) {
         const int64_t cb = R[blk] >= 0 ? R[blk] * kvv.sb + off * kvv.so : -1;
         float* buf = (i8 || i4r) ? scratch_f32((size_t)head_dim) : nullptr;
         for (int64_t h = 0; h < kv_heads; ++h) {
-            const int64_t kx = t * k_rs + h * k_hs, vx = t * v_rs + h * v_hs;
+            const int64_t kx = t * ks_.rs + h * ks_.hs, vx = t * vs_.rs + h * vs_.hs;
             if (i4r) {
                 uint8_t* const hp = (uint8_t*)hkv.data + hb + h * hv.sh;
                 uint8_t* const cp = cb >= 0 ? (uint8_t*)kv->data + cb + h * kvv.sh : nullptr;
-                for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(k, kx + d * k_ds);
+                for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(k, kx + d * ks_.ds);
                 rad_kvr_put(hp, (int)head_dim, rbits, 0, buf);
-                for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(v, vx + d * v_ds);
+                for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(v, vx + d * vs_.ds);
                 rad_kvr_put(hp, (int)head_dim, rbits, 1, buf);
                 /* The token's whole row, both halves and both scales: the same bytes in the ring. */
                 if (cp) std::memcpy(cp, hp, (size_t)rowe);
                 continue;
             }
             if (i8) {
-                for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(k, kx + d * k_ds);
+                for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(k, kx + d * ks_.ds);
                 kv_i8_put(hkv.data, hb + h * hv.sh, head_dim, 0, buf);
                 if (cb >= 0) kv_i8_put(kv->data, cb + h * kvv.sh, head_dim, 0, buf);
-                for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(v, vx + d * v_ds);
+                for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(v, vx + d * vs_.ds);
                 kv_i8_put(hkv.data, hb + h * hv.sh, head_dim, 1, buf);
                 if (cb >= 0) kv_i8_put(kv->data, cb + h * kvv.sh, head_dim, 1, buf);
                 continue;
             }
             for (int64_t d = 0; d < head_dim; ++d) {
-                const float xk = ldt(k, kx + d * k_ds) * ks;
-                const float xv = ldt(v, vx + d * v_ds) * vs;
+                const float xk = ldt(k, kx + d * ks_.ds) * ks;
+                const float xv = ldt(v, vx + d * vs_.ds) * vs;
                 stt(&hkv, hb + h * hv.sh + d * hv.sd, xk);
                 stt(&hkv, hb + h * hv.sh + (head_dim + d) * hv.sd, xv);
                 if (cb >= 0) {
@@ -1646,6 +1556,21 @@ static int rope_ladder(const RadArgs* a, int64_t rot, int64_t head_dim, int64_t*
     return RAD_E_UNSUPPORTED;
 }
 
+/* Parses up to `cap` space-separated integers from `s` (rejecting <= 0 when `pos_only`). */
+static int parse_i64_list(const char* s, int64_t* dst, int cap, bool pos_only, int* n_out) {
+    int n = 0;
+    for (const char* v = s; v && *v && n < cap;) {
+        char* e = nullptr;
+        const long long x = std::strtoll(v, &e, 10);
+        if (e == v) break;
+        if (pos_only && x <= 0) return RAD_E_SHAPE;
+        dst[n++] = x;
+        v = e;
+    }
+    *n_out = n;
+    return RAD_OK;
+}
+
 AVX_KERNEL(rope) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *qkv = &a->t[0], *pos = &a->t[1];
@@ -1667,14 +1592,7 @@ AVX_KERNEL(rope) {
     /* Positions: [M], one component per token, or [C, M] component-major with `sections`. */
     int64_t sec[8] = {};
     int n_sec = 0;
-    for (const char* v = p_str(a, "sections", nullptr); v && *v && n_sec < 8;) {
-        char* e = nullptr;
-        const long long x = std::strtoll(v, &e, 10);
-        if (e == v) break;
-        if (x <= 0) return RAD_E_SHAPE;
-        sec[n_sec++] = x;
-        v = e;
-    }
+    if (int rc = parse_i64_list(p_str(a, "sections", nullptr), sec, 8, true, &n_sec)) return rc;
     const bool multi = pos->rank >= 2;
     const int64_t n_comp = multi ? pos->shape[0] : 1;
     if (multi && (mode <= ROPE_GPTJ || n_sec <= 0 || n_comp > 8 ||
@@ -1803,39 +1721,17 @@ AVX_KERNEL(qk_norm_rope) {
      * (start + j, start + sec[c] + j), rotated by position component comps[c]. */
     int64_t sec[8] = {}, comp[8] = {};
     int n_sec = 0;
-    if (turn && (im || axial)) {
-        for (const char* v = p_str(a, "sections", nullptr); v && *v && n_sec < 8; ) {
-            char* end = nullptr;
-            const long long x = std::strtoll(v, &end, 10);
-            if (end == v) break;
-            if (x <= 0) return RAD_E_SHAPE;
-            sec[n_sec++] = x;
-            v = end;
-        }
-        if (n_sec < (im ? 3 : 1)) return RAD_E_SHAPE;
+    if (turn && (im || axial || blocks)) {
+        if (int rc = parse_i64_list(p_str(a, "sections", nullptr), sec, 8, true, &n_sec)) return rc;
+        if ((im || axial) && n_sec < (im ? 3 : 1)) return RAD_E_SHAPE;
     }
     if (turn && blocks) {
-        for (const char* v = p_str(a, "sections", nullptr); v && *v && n_sec < 8; ) {
-            char* end = nullptr;
-            const long long x = std::strtoll(v, &end, 10);
-            if (end == v) break;
-            if (x <= 0) return RAD_E_SHAPE;
-            comp[n_sec] = n_sec;
-            sec[n_sec++] = x;
-            v = end;
-        }
         int64_t total = 0;
-        for (int c = 0; c < n_sec; ++c) total += sec[c];
+        for (int c = 0; c < n_sec; ++c) { comp[c] = c; total += sec[c]; }
         if (n_sec <= 0 || 2 * total != rot) return RAD_E_SHAPE;
         if (const char* cs = p_str(a, "comps", nullptr)) {
             int k = 0;
-            for (const char* v = cs; *v && k < 8; ) {
-                char* end = nullptr;
-                const long long x = std::strtoll(v, &end, 10);
-                if (end == v) break;
-                comp[k++] = x;
-                v = end;
-            }
+            parse_i64_list(cs, comp, 8, false, &k);
             if (k != n_sec) return RAD_E_SHAPE;
         }
     }
@@ -2222,18 +2118,10 @@ AVX_KERNEL(attn_cross) {
             ldi(cu, offlin(cu, s + 1)) > total_q || ldi(cuk, offlin(cuk, s + 1)) > total_k)
             return RAD_E_SHAPE;
 
-    const int64_t q_ds = q->rank >= 2 ? q->stride[q->rank - 1] : 1;
-    const int64_t q_hs = q->rank >= 3 ? q->stride[q->rank - 2] : head_dim * q_ds;
-    const int64_t q_rs = row_stride(q, q_heads * head_dim);
-    const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1;
-    const int64_t k_hs = k->rank >= 3 ? k->stride[k->rank - 2] : head_dim * k_ds;
-    const int64_t k_rs = row_stride(k, kv_heads * head_dim);
-    const int64_t v_ds = v->rank >= 2 ? v->stride[v->rank - 1] : 1;
-    const int64_t v_hs = v->rank >= 3 ? v->stride[v->rank - 2] : head_dim * v_ds;
-    const int64_t v_rs = row_stride(v, kv_heads * head_dim);
-    const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1;
-    const int64_t o_hs = o->rank >= 3 ? o->stride[o->rank - 2] : head_dim * o_ds;
-    const int64_t o_rs = row_stride(o, q_heads * head_dim);
+    const HeadStrides qs = head_strides(q, q_heads, head_dim);
+    const HeadStrides ks = head_strides(k, kv_heads, head_dim);
+    const HeadStrides vs = head_strides(v, kv_heads, head_dim);
+    const HeadStrides os = head_strides(o, q_heads, head_dim);
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
 
     AVX_PARALLEL_FOR_IF(n_seq * q_heads >= 2)
@@ -2249,45 +2137,30 @@ AVX_KERNEL(attn_cross) {
         float* sbuf = frame + 4 * head_dim;
         int64_t vbase[AVX_KV_TILE];
         for (int64_t i = b0; i < b1; ++i) {
-            const int64_t qb = i * q_rs + h * q_hs, ob = i * o_rs + h * o_hs;
+            const int64_t qb = i * qs.rs + h * qs.hs, ob = i * os.rs + h * os.hs;
             const int64_t jend = causal ? std::min<int64_t>(k1, k0 + (i - b0) + 1) : k1;
-            const float* qv = head_f32(q, qb, q_ds, head_dim, 1.0f, qbuf);
+            const float* qv = head_f32(q, qb, qs.ds, head_dim, 1.0f, qbuf);
             for (int64_t d = 0; d < head_dim; ++d) acc[d] = 0.0f;
             float m = -INFINITY, l = 0.0f;
             int ntile = 0;
             auto flush = [&]() {
                 if (ntile == 0) return;
-                float tmax = sbuf[0];
-                for (int t = 1; t < ntile; ++t) if (sbuf[t] > tmax) tmax = sbuf[t];
-                if (tmax > m) {
-                    const float r = (m == -INFINITY) ? 0.0f : sc_exp(m - tmax);
-                    if (r != 1.0f) {
-                        for (int64_t d = 0; d < head_dim; ++d) acc[d] *= r;
-                        l *= r;
-                    }
-                    m = tmax;
-                }
-                for (int t = 0; t < ntile; ++t) sbuf[t] = sc_exp(sbuf[t] - m);
+                tile_rescale(sbuf, ntile, acc, head_dim, &m, &l);
                 for (int t = 0; t < ntile; ++t) {
-                    const float w = sbuf[t];
+                    const float w = sc_exp(sbuf[t] - m);
                     l += w;
-                    axpy(acc, head_f32(v, vbase[t], v_ds, head_dim, 1.0f, vbuf), w, head_dim);
+                    axpy(acc, head_f32(v, vbase[t], vs.ds, head_dim, 1.0f, vbuf), w, head_dim);
                 }
                 ntile = 0;
             };
             for (int64_t j = k0; j < jend; ++j) {
-                const float* kvr = head_f32(k, j * k_rs + kh * k_hs, k_ds, head_dim, 1.0f, kbuf);
+                const float* kvr = head_f32(k, j * ks.rs + kh * ks.hs, ks.ds, head_dim, 1.0f, kbuf);
                 sbuf[ntile] = dotf(qv, kvr, head_dim) * scale;
-                vbase[ntile] = j * v_rs + kh * v_hs;
+                vbase[ntile] = j * vs.rs + kh * vs.hs;
                 if (++ntile == AVX_KV_TILE) flush();
             }
             flush();
-            if (m == -INFINITY) {
-                for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, 0.0f);
-                continue;
-            }
-            const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-            for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, acc[d] * inv);
+            attn_store_row(o, ob, os.ds, acc, head_dim, m, l);
         }
     }
     return RAD_OK;
@@ -2311,13 +2184,10 @@ AVX_KERNEL(attn_na3d) {
         numel(o) < N * heads * head_dim)
         return RAD_E_SHAPE;
     const int64_t nt = std::min(kt, T), nh = std::min(kh, H), nw = std::min(kw, W);
-    const int64_t q_ds = q->stride[1], q_rs = row_stride(q, heads * head_dim);
-    const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1,
-        k_rs = row_stride(k, heads * head_dim);
-    const int64_t v_ds = v->rank >= 2 ? v->stride[v->rank - 1] : 1,
-        v_rs = row_stride(v, heads * head_dim);
-    const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1,
-        o_rs = row_stride(o, heads * head_dim);
+    const HeadStrides qs = head_strides(q, heads, head_dim);
+    const HeadStrides ks = head_strides(k, heads, head_dim);
+    const HeadStrides vs = head_strides(v, heads, head_dim);
+    const HeadStrides os = head_strides(o, heads, head_dim);
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
     auto start = [](int64_t c, int64_t n, int64_t L) {
         return std::min(std::max<int64_t>(c - n / 2, 0), L - n);
@@ -2334,27 +2204,18 @@ AVX_KERNEL(attn_na3d) {
         float* acc  = frame + 3 * head_dim;
         float* sbuf = frame + 4 * head_dim;
         int64_t vbase[AVX_KV_TILE];
-        const int64_t ob = r * o_rs + h * head_dim * o_ds;
-        const float* qv = head_f32(q, r * q_rs + h * head_dim * q_ds, q_ds, head_dim, 1.0f, qbuf);
+        const int64_t ob = r * os.rs + h * head_dim * os.ds;
+        const float* qv = head_f32(q, r * qs.rs + h * head_dim * qs.ds, qs.ds, head_dim, 1.0f, qbuf);
         for (int64_t d = 0; d < head_dim; ++d) acc[d] = 0.0f;
         float m = -INFINITY, l = 0.0f;
         int ntile = 0;
         auto flush = [&]() {
             if (ntile == 0) return;
-            float tmax = sbuf[0];
-            for (int u = 1; u < ntile; ++u) if (sbuf[u] > tmax) tmax = sbuf[u];
-            if (tmax > m) {
-                const float rr = (m == -INFINITY) ? 0.0f : sc_exp(m - tmax);
-                if (rr != 1.0f) {
-                    for (int64_t d = 0; d < head_dim; ++d) acc[d] *= rr;
-                    l *= rr;
-                }
-                m = tmax;
-            }
-            for (int u = 0; u < ntile; ++u) sbuf[u] = sc_exp(sbuf[u] - m);
+            tile_rescale(sbuf, ntile, acc, head_dim, &m, &l);
             for (int u = 0; u < ntile; ++u) {
-                l += sbuf[u];
-                axpy(acc, head_f32(v, vbase[u], v_ds, head_dim, 1.0f, vbuf), sbuf[u], head_dim);
+                const float w = sc_exp(sbuf[u] - m);
+                l += w;
+                axpy(acc, head_f32(v, vbase[u], vs.ds, head_dim, 1.0f, vbuf), w, head_dim);
             }
             ntile = 0;
         };
@@ -2362,15 +2223,14 @@ AVX_KERNEL(attn_na3d) {
             for (int64_t b1 = i0; b1 < i0 + nh; ++b1)
                 for (int64_t c1 = j0; c1 < j0 + nw; ++c1) {
                     const int64_t key = (a1 * H + b1) * W + c1;
-                    const float* kr = head_f32(k, key * k_rs + h * head_dim * k_ds, k_ds, head_dim,
-                                               1.0f, kbuf);
+                    const float* kr = head_f32(k, key * ks.rs + h * head_dim * ks.ds, ks.ds,
+                                               head_dim, 1.0f, kbuf);
                     sbuf[ntile] = dotf(qv, kr, head_dim) * scale;
-                    vbase[ntile] = key * v_rs + h * head_dim * v_ds;
+                    vbase[ntile] = key * vs.rs + h * head_dim * vs.ds;
                     if (++ntile == AVX_KV_TILE) flush();
                 }
         flush();
-        const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-        for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, acc[d] * inv);
+        attn_store_row(o, ob, os.ds, acc, head_dim, m, l);
     }
     return RAD_OK;
 }

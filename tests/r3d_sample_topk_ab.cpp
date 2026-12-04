@@ -32,8 +32,8 @@
  *   clang++ -O2 -std=c++17 tests/r3d_sample_topk_ab.cpp -I <prefix>/include/radiance \
  *       --offload-arch=gfx1100 -lamdhip64 -ldl -o r3d_sample_topk_ab
  */
-#include <hip/hip_runtime.h>
-
+#include "device_test_util.h"
+#include "plugin_loader.h"
 #include "rad_sample.h"
 
 #include <algorithm>
@@ -41,7 +41,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <dlfcn.h>
 #include <string>
 #include <vector>
 
@@ -52,12 +51,7 @@ namespace {
     std::exit(2);
 }
 
-void hip_check(hipError_t s, const char* what) {
-    if (s != hipSuccess) {
-        std::fprintf(stderr, "r3d_sample_topk_ab: %s: %s\n", what, hipGetErrorString(s));
-        std::exit(2);
-    }
-}
+void hip_check(hipError_t s, const char* what) { rad_devtest::hipcheck(s, what); }
 
 struct TopkFnSig {
     using Fn = int (*)(long lg, long params, long ci, long cv, long pairs, int M, int n_vocab,
@@ -66,18 +60,16 @@ struct TopkFnSig {
 };
 
 struct Lib {
-    void* h = nullptr;
+    KernelPlugin plug;
     TopkFnSig::Fn topk = nullptr;
-};
 
-Lib load(const char* path) {
-    Lib l;
-    l.h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!l.h) die(dlerror());
-    l.topk = reinterpret_cast<TopkFnSig::Fn>(dlsym(l.h, "r3d_sample_topk"));
-    if (!l.topk) die("the plugin does not export r3d_sample_topk");
-    return l;
-}
+    void load(const char* path) {
+        if (!plug.open_raw(path)) die(dlerror());
+        topk = plug.sym<TopkFnSig::Fn>("gen_sample_topk");
+        if (!topk) topk = plug.sym<TopkFnSig::Fn>("r3d_sample_topk");
+        if (!topk) die("the plugin does not export gen_sample_topk or r3d_sample_topk");
+    }
+};
 
 /* xorshift64, so a case is the same on every run and on every library. */
 struct Rng {
@@ -454,9 +446,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "r3d_sample_topk_ab: not a gfx1100 card; skipping\n");
         return 77;
     }
-    const Lib newlib = load(argv[1]);
-    Lib oldlib;
-    if (argc > 2) oldlib = load(argv[2]);
+    Lib newlib, oldlib;
+    newlib.load(argv[1]);
+    if (argc > 2) oldlib.load(argv[2]);
     hip_check(hipSetDevice(0), "set device");
 
     const int32_t NV = 157184, NC = 1024;

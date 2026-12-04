@@ -102,6 +102,11 @@ struct Fixture {
     PrefixCache pc;
     Config cfg = small_config();
 
+    Fixture() = default;
+    explicit Fixture(bool with_linear, int64_t ckpt_slots = 4) {
+        CHECK_OK(build(with_linear, ckpt_slots));
+    }
+
     int build(bool with_linear = true, int64_t ckpt_slots = 4) {
         cfg.checkpoint_slots = with_linear ? ckpt_slots : 0;   /* --checkpoint-slots */
         return build_groups(hybrid_groups(with_linear));
@@ -117,6 +122,16 @@ struct Fixture {
             kv.set_checkpoint_store(&ck, 0);
         }
         return pc.configure(cfg, &kv, cfg.checkpoint_interval);
+    }
+    void add_ensure(uint64_t id, int64_t n_tok) {
+        CHECK_OK(kv.add_sequence(id));
+        CHECK_OK(kv.ensure(id, n_tok));
+    }
+    void open_stream(int64_t vram_kv_mib = -1) {
+        if (vram_kv_mib >= 0) cfg.vram_kv_mib = vram_kv_mib;
+        CHECK_OK(configure_pools(pools, cfg));
+        CHECK_OK(kv.alloc_stream(rad_malloc_allocator(), pools.kv()));
+        CHECK_OK(kv.carve(pools.kv()));
     }
 };
 
@@ -268,24 +283,40 @@ TEST(a_refused_backing_allocation_says_it_was_refused_and_why) {
 
 /* ================================================================== the derived budget */
 
+static VramBudget resolve_budget(Config& c, const std::vector<VramFacts>& fs) {
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, fs, &b));
+    return b;
+}
+
+static Config derive_config(int64_t headroom_mib = 96) {
+    Config c = small_config();
+    c.vram_weights_mib = 0; c.vram_kv_mib = 0; c.gpu_headroom_mib = headroom_mib;
+    return c;
+}
+
+static VramFacts card_facts(int64_t cap_gib = 32, int64_t held_mib = 512,
+                            int64_t arena_mib = 144) {
+    VramFacts f{};
+    f.capacity = cap_gib << 30;
+    f.free     = f.capacity - (held_mib << 20);
+    f.arena    = arena_mib << 20;
+    return f;
+}
+
 TEST(a_device_with_no_capacity_sizes_its_pools_from_the_program) {
     /* A device reporting no capacity: pools are derived from what the program needs, not from a
      * share. */
-    Config c = small_config();
-    c.vram_weights_mib = 0;
-    c.vram_kv_mib      = 0;
+    Config c = derive_config(1);
     VramFacts f{};
     f.statics    = 0;                 /* every op on the host: its weights stay in the mapping */
     f.kv_ceiling = 300LL << 20;
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    VramBudget b = resolve_budget(c, { f });
     CHECK_EQ(c.vram_weights_mib, (int64_t)1);           /* a pool nothing is placed in */
     CHECK_EQ(c.vram_kv_mib, (int64_t)300);              /* every sequence at the full context */
 
     f.statics = 5LL << 20;                              /* a device-domain op's weights */
-    Config c2 = small_config();
-    c2.vram_weights_mib = 0;
-    c2.vram_kv_mib      = 0;
+    Config c2 = derive_config(1);
     CHECK_OK(vram_budget_resolve(c2, { f }, &b));
     CHECK_EQ(c2.vram_weights_mib, (int64_t)5);
 }
@@ -302,8 +333,7 @@ TEST(a_unified_device_charges_its_host_pool_to_the_same_ledger) {
         return f;
     };
     Config c1 = small_config();
-    VramBudget b1;
-    CHECK_OK(vram_budget_resolve(c1, { facts() }, &b1));
+    VramBudget b1 = resolve_budget(c1, { facts() });
     CHECK(!b1.unified);
     CHECK_EQ(b1.host_pinned, (int64_t)0);
 
@@ -311,8 +341,7 @@ TEST(a_unified_device_charges_its_host_pool_to_the_same_ledger) {
     f.unified     = true;
     f.host_pinned = 2LL << 30;
     Config c2 = small_config();
-    VramBudget b2;
-    CHECK_OK(vram_budget_resolve(c2, { f }, &b2));
+    VramBudget b2 = resolve_budget(c2, { f });
     CHECK(b2.unified);
     CHECK_EQ(b2.host_pinned, 2LL << 30);
     CHECK_EQ(b1.claimable - b2.claimable, 2LL << 30);
@@ -329,8 +358,7 @@ TEST(a_program_that_copies_no_weight_still_gets_a_weights_pool) {
     f.free       = f.capacity;
     f.arena      = 64LL << 20;
     f.kv_ceiling = 300LL << 20;
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    VramBudget b = resolve_budget(c, { f });
     CHECK_EQ(c.vram_weights_mib, (int64_t)1);
     CHECK(c.vram_kv_mib >= 299);
 }
@@ -344,17 +372,13 @@ TEST(derived_budget_takes_the_statics_off_the_top_then_divides_the_rest) {
     c.max_seqs = 8;
     c.max_ctx  = 2048;
 
-    VramFacts f{};
-    f.capacity   = 32LL << 30;
-    f.free       = f.capacity - (512LL << 20);   /* driver + code objects already resident */
-    f.arena      = 144LL << 20;
+    VramFacts f = card_facts();
     f.statics    = 2LL << 30;                    /* this rank's shard of the non-expert weights */
     f.experts    = 200LL << 30;                  /* far more than fits: the plane is elastic */
     f.kv_ceiling = 100LL << 30;                  /* far above any share, so no cap fires */
     f.kv_one     = 1LL << 30;
 
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    VramBudget b = resolve_budget(c, { f });
 
     /* Claimable is capacity minus what is held, the driver's drift on it, the headroom and the
      * arena. */
@@ -375,16 +399,8 @@ TEST(derived_budget_takes_the_statics_off_the_top_then_divides_the_rest) {
     CHECK(unclaimed < 114 * MiB);                 /* at most that plus MiB rounding */
 }
 
-static Config derive_config() {
-    Config c = small_config();
-    c.vram_weights_mib = 0; c.vram_kv_mib = 0; c.gpu_headroom_mib = 96;
-    return c;
-}
 static VramFacts big_moe_facts() {
-    VramFacts f{};
-    f.capacity   = 32LL << 30;
-    f.free       = f.capacity - (512LL << 20);
-    f.arena      = 144LL << 20;
+    VramFacts f = card_facts();
     f.statics    = 4LL << 30;
     f.experts    = 40LL << 30;                   /* more than the card: some must stream */
     f.kv_ceiling = 100LL << 30;
@@ -400,8 +416,7 @@ TEST(a_lending_cache_takes_everything_the_experts_can_do_without) {
     f.lends     = true;
     f.expert_floor = 16LL << 30;                 /* the host pool takes 24 of the 40 */
     Config c = derive_config();
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    VramBudget b = resolve_budget(c, { f });
     CHECK(b.lends);
     CHECK_EQ(b.expert_floor, 16LL << 30);
     CHECK_EQ(b.experts, b.expert_floor);
@@ -412,8 +427,7 @@ TEST(a_lending_cache_takes_everything_the_experts_can_do_without) {
     VramFacts g = f;
     g.expert_floor = 12LL << 30;
     Config c2 = derive_config();
-    VramBudget b2;
-    CHECK_OK(vram_budget_resolve(c2, { g }, &b2));
+    VramBudget b2 = resolve_budget(c2, { g });
     CHECK_EQ(b2.experts, b.experts - (4LL << 30));
     CHECK_EQ(b2.kv, b.kv + (4LL << 30));
     CHECK_EQ(b2.statics, b.statics);
@@ -426,8 +440,7 @@ TEST(without_a_lender_the_experts_come_first_and_the_cache_keeps_one_sequence) {
     f.lends     = false;
     f.expert_floor = 16LL << 30;
     Config c = derive_config();
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    VramBudget b = resolve_budget(c, { f });
     CHECK(!b.lends);
     CHECK_EQ(b.kv, f.kv_one);
     CHECK_EQ(b.experts, b.elastic - f.kv_one);
@@ -443,8 +456,7 @@ TEST(a_cache_at_its_one_sequence_floor_keeps_every_mib_of_it) {
     f.lends     = false;
     f.arena    += 12345;
     Config c = derive_config();
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    VramBudget b = resolve_budget(c, { f });
     CHECK_EQ(b.kv, f.kv_one);
     CHECK(c.vram_weights_mib * MiB > b.weights);   /* the weights did round up */
     CHECK_EQ(c.vram_kv_mib * MiB, f.kv_one);
@@ -455,8 +467,7 @@ TEST(a_cache_at_its_one_sequence_floor_keeps_every_mib_of_it) {
     g.expert_floor = g.experts;
     g.arena       += 12345;
     Config c2 = derive_config();
-    VramBudget b2;
-    CHECK_OK(vram_budget_resolve(c2, { g }, &b2));
+    VramBudget b2 = resolve_budget(c2, { g });
     CHECK_EQ(b2.kv, g.kv_one);
     CHECK_EQ(c2.vram_kv_mib * MiB, g.kv_one);
 }
@@ -468,8 +479,7 @@ TEST(the_cache_keeps_one_full_length_sequence_even_against_the_expert_floor) {
     f.lends     = true;
     f.expert_floor = f.experts;                  /* every expert wants the card */
     Config c = derive_config();
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    VramBudget b = resolve_budget(c, { f });
     CHECK_EQ(b.kv, f.kv_one);
     CHECK_EQ(b.experts, b.elastic - f.kv_one);
 
@@ -479,8 +489,7 @@ TEST(the_cache_keeps_one_full_length_sequence_even_against_the_expert_floor) {
     g.expert_floor = 1LL << 30;
     g.kv_ceiling = 3LL << 30;
     Config c2 = derive_config();
-    VramBudget b2;
-    CHECK_OK(vram_budget_resolve(c2, { g }, &b2));
+    VramBudget b2 = resolve_budget(c2, { g });
     CHECK_EQ(b2.kv, g.kv_ceiling);
     CHECK_EQ(b2.experts, b2.elastic - g.kv_ceiling);
 }
@@ -497,13 +506,9 @@ TEST(an_explicit_layer_offload_takes_statics_off_the_card_for_one_sequence) {
     f.kv_ceiling = 64LL << 30;
     f.kv_one     = 8LL << 30;
     for (const char* pl : { "all_vram", "layer_offload" }) {
-        Config c = small_config();
-        c.vram_weights_mib = 0;
-        c.vram_kv_mib      = 0;
-        c.gpu_headroom_mib = 96;
+        Config c = derive_config();
         c.placement = pl;
-        VramBudget b;
-        CHECK_OK(vram_budget_resolve(c, { f }, &b));
+        VramBudget b = resolve_budget(c, { f });
         if (!std::strcmp(pl, "all_vram")) {
             CHECK_EQ(b.statics, f.statics);
             CHECK(b.kv < f.kv_one);
@@ -524,8 +529,7 @@ TEST(prefill_staging_can_borrow_expert_slack_when_the_cache_is_small) {
     f.expert_floor = 16LL << 30;
     f.expert_layer_max = 2LL << 30;
     Config c = derive_config();
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    VramBudget b = resolve_budget(c, { f });
     CHECK(b.stage > 0);
     CHECK(b.report.find("out of the experts") != std::string::npos);
     CHECK_EQ(b.kv, f.kv_one);
@@ -536,8 +540,7 @@ TEST(prefill_staging_can_borrow_expert_slack_when_the_cache_is_small) {
     // With no host-pool slack, staging must not evict an expert that has no other home.
     f.expert_floor = b.elastic - f.kv_one;
     Config tight = derive_config();
-    VramBudget no_ring;
-    CHECK_OK(vram_budget_resolve(tight, { f }, &no_ring));
+    VramBudget no_ring = resolve_budget(tight, { f });
     CHECK_EQ(no_ring.stage, 0ll);
     CHECK_EQ(no_ring.kv, f.kv_one);
     CHECK_EQ(no_ring.experts, f.expert_floor);
@@ -552,8 +555,7 @@ TEST(prefill_staging_preserves_cache_coverage_when_experts_can_pay) {
     f.expert_floor = 16LL << 30;
     f.expert_layer_max = 2LL << 30;
     Config c = derive_config();
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    VramBudget b = resolve_budget(c, { f });
     CHECK(b.stage > 0);
     CHECK_EQ(b.kv, f.kv_ceiling);
     CHECK(b.experts >= f.expert_floor);
@@ -604,24 +606,73 @@ TEST(an_uneven_world_leaves_the_prefill_ring_to_each_rank) {
     zero.arena = 32LL << 20;
     Config c = derive_config();
     c.placement = "expert_tiered";
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { dear, dear, zero }, &b));
+    VramBudget b = resolve_budget(c, { dear, dear, zero });
     CHECK(b.stage_per_rank);
     CHECK_EQ(b.stage, 0ll);
     CHECK(b.report.find("per rank") != std::string::npos);
     /* The split itself is the dearest rank's, as without a ring. */
     Config ce = derive_config();
     ce.placement = "expert_tiered";
-    VramBudget even;
-    CHECK_OK(vram_budget_resolve(ce, { dear, dear }, &even));
+    VramBudget even = resolve_budget(ce, { dear, dear });
     CHECK_EQ(b.experts, even.experts);
     CHECK_EQ(b.kv, even.kv);
     CHECK_EQ(c.vram_weights_mib, ce.vram_weights_mib);
     Config ca = derive_config();
     ca.placement = "auto";
-    VramBudget a;
-    CHECK_OK(vram_budget_resolve(ca, { dear, dear, zero }, &a));
+    VramBudget a = resolve_budget(ca, { dear, dear, zero });
     CHECK(!a.stage_per_rank);
+}
+
+/* An uneven world whose cache lends keeps the common ring when the cache can pay for it and the
+ * per-rank path would refuse a rank: both ranks sit at the host pool's floor, so their overflow
+ * fills the pool and it has no room for the experts a rank's own ring would displace. Here the
+ * second rank plans two MiB less arena, as Flash-Next's does at two ranks, and the split is the
+ * even world's, ring included, paid by the cache. */
+TEST(an_uneven_world_at_the_host_pool_floor_keeps_the_common_prefill_ring) {
+    VramFacts f = big_moe_facts();
+    f.lends = true;
+    f.kv_one = 64LL << 20;
+    f.expert_floor = 16LL << 30;               /* the host pool takes 24 of the 40 */
+    f.expert_layer_max = 2LL << 30;
+    VramFacts g = f;
+    g.arena -= 2LL << 20;
+    Config cu = derive_config(), ce = derive_config();
+    cu.placement = ce.placement = "expert_tiered";
+    cu.host_pool_mib = ce.host_pool_mib = 24 * 1024;
+    VramBudget uneven = resolve_budget(cu, { f, g });
+    VramBudget even = resolve_budget(ce, { f, f });
+    CHECK(!uneven.stage_per_rank);
+    CHECK(uneven.stage > 0);
+    CHECK_EQ(uneven.experts, uneven.expert_floor);
+    CHECK_EQ(uneven.experts + uneven.kv + uneven.stage, uneven.elastic);
+    CHECK(uneven.report.find("out of the cache") != std::string::npos);
+    CHECK_EQ(uneven.stage, even.stage);
+    CHECK_EQ(uneven.kv, even.kv);
+    CHECK_EQ(cu.vram_weights_mib, ce.vram_weights_mib);
+    CHECK_EQ(cu.vram_kv_mib, ce.vram_kv_mib);
+}
+
+/* The same lending cache beside a rank that holds every expert on the card: that rank has no
+ * overflow, so the pool has room for the other ranks' rings and they are sized per rank, out of
+ * the experts, with the cache left whole. */
+TEST(an_uneven_world_with_host_pool_room_still_sizes_the_prefill_ring_per_rank) {
+    VramFacts dear = big_moe_facts();
+    dear.lends = true;
+    dear.kv_one = 64LL << 20;
+    dear.expert_floor = 16LL << 30;
+    dear.expert_layer_max = 2LL << 30;
+    VramFacts zero = dear;
+    zero.experts = 8LL << 30;                  /* all of them within the common weights pool */
+    zero.expert_floor = 0;
+    zero.expert_layer_max = 1LL << 30;
+    zero.arena = 32LL << 20;
+    Config c = derive_config();
+    c.placement = "expert_tiered";
+    c.host_pool_mib = 24 * 1024;
+    VramBudget b = resolve_budget(c, { dear, dear, zero });
+    CHECK(b.stage_per_rank);
+    CHECK_EQ(b.stage, 0ll);
+    CHECK_EQ(b.experts, b.expert_floor);
 }
 
 /* One rank's ring against its own pools: none with every expert resident; with experts off the
@@ -693,16 +744,12 @@ TEST(neither_side_is_given_more_than_it_could_use) {
     Config c = small_config();
     c.vram_weights_mib = 0; c.vram_kv_mib = 0; c.gpu_headroom_mib = 96;
 
-    VramFacts f{};
-    f.capacity   = 32LL << 30;
-    f.free       = f.capacity - (512LL << 20);
-    f.arena      = 144LL << 20;
+    VramFacts f = card_facts();
     f.statics    = 2LL << 30;
     f.experts    = 4LL << 30;
     f.kv_ceiling = 1200LL << 20;
 
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    VramBudget b = resolve_budget(c, { f });
     CHECK_EQ(b.experts, f.experts);
     CHECK_EQ(b.kv, f.kv_ceiling);
     CHECK_EQ(b.weights, b.statics + b.experts);
@@ -718,18 +765,14 @@ TEST(a_dense_model_has_no_expert_share_to_lose) {
     c.max_seqs = 8;
     c.max_ctx  = 131072;
 
-    VramFacts f{};
-    f.capacity   = 32LL << 30;
-    f.free       = f.capacity - (512LL << 20);
-    f.arena      = 144LL << 20;
+    VramFacts f = card_facts();
     /* Deliberately not a whole MiB: with no expert share padding it, the weights budget is the
      * static footprint to the byte, and MiB truncation could leave the pool short. */
     f.statics    = (1331LL << 20) + 12345;
     f.experts    = 0;
     f.kv_ceiling = 10LL << 30;
 
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b));
+    VramBudget b = resolve_budget(c, { f });
     CHECK_EQ(b.experts, 0ll);
     CHECK_EQ(b.kv, f.kv_ceiling);                 /* everything a paged cache can address */
     CHECK_EQ(b.experts + b.kv + b.unusable, b.elastic);
@@ -745,31 +788,20 @@ TEST(a_dense_model_has_no_expert_share_to_lose) {
  * backs it with, and streams are created after the card is read, so omitting them eats the
  * headroom. The rank that needs most sets the term, as with every fold here. */
 TEST(the_engine_s_queues_come_off_the_card_before_the_split) {
-    Config c = small_config();
-    c.vram_weights_mib = 0;
-    c.vram_kv_mib      = 0;
-    c.gpu_headroom_mib = 96;
-    VramFacts f{};
-    f.capacity   = 32LL << 30;
-    f.free       = f.capacity - (512LL << 20);
-    f.arena      = 144LL << 20;
+    Config c = derive_config();
+    VramFacts f = card_facts();
     f.staging    = 98LL << 20;
     f.statics    = 2LL << 30;
     f.experts    = 200LL << 30;
     f.kv_ceiling = 100LL << 30;
-    VramBudget b0;
-    CHECK_OK(vram_budget_resolve(c, { f }, &b0));
+    VramBudget b0 = resolve_budget(c, { f });
 
     /* A fresh config, since the resolver writes its answer back into the one it is given. */
-    Config c2 = small_config();
-    c2.vram_weights_mib = 0;
-    c2.vram_kv_mib      = 0;
-    c2.gpu_headroom_mib = 96;
+    Config c2 = derive_config();
     VramFacts g = f, h = f;
     g.n_queues = 2; g.queue_bytes = 33LL << 20;
     h.n_queues = 3; h.queue_bytes = 33LL << 20;     /* a rank with a second compute lane */
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c2, { g, h }, &b));
+    VramBudget b = resolve_budget(c2, { g, h });
     CHECK_EQ(b.queues, 99LL << 20);
     CHECK_EQ(b.n_queues, 3);
     CHECK_EQ(b.claimable, b0.claimable - (99LL << 20));
@@ -786,14 +818,8 @@ TEST(the_engine_s_queues_come_off_the_card_before_the_split) {
 /* The runtime keeps queue scratch resident once a kernel with a private segment has run
  * (rad_dev_resident_scratch_bytes); it is part of the hardware queues' term, the largest rank's. */
 TEST(resident_queue_scratch_is_charged_with_the_hardware_queues) {
-    Config c = small_config();
-    c.vram_weights_mib = 0;
-    c.vram_kv_mib      = 0;
-    c.gpu_headroom_mib = 96;
-    VramFacts f{};
-    f.capacity   = 32LL << 30;
-    f.free       = f.capacity - (512LL << 20);
-    f.arena      = 144LL << 20;
+    Config c = derive_config();
+    VramFacts f = card_facts();
     f.staging    = 98LL << 20;
     f.statics    = 2LL << 30;
     f.experts    = 200LL << 30;
@@ -818,10 +844,7 @@ TEST(resident_queue_scratch_is_charged_with_the_hardware_queues) {
 }
 
 TEST(the_smallest_card_binds_and_a_short_one_refuses_by_name) {
-    Config c = small_config();
-    c.vram_weights_mib = 0;
-    c.vram_kv_mib      = 0;
-    c.gpu_headroom_mib = 96;
+    Config c = derive_config();
 
     VramFacts big{}, small{};
     big.capacity   = 32LL << 30;  big.free   = big.capacity - (512LL << 20);
@@ -829,8 +852,7 @@ TEST(the_smallest_card_binds_and_a_short_one_refuses_by_name) {
     small = big;
     small.capacity = 16LL << 30;  small.free = small.capacity - (512LL << 20);
 
-    VramBudget b;
-    CHECK_OK(vram_budget_resolve(c, { big, small }, &b));
+    VramBudget b = resolve_budget(c, { big, small });
     CHECK_EQ(b.capacity, 16LL << 30);             /* one split must fit every card */
 
     /* A card the fixed terms alone overrun is refused with the shortfall named. */
@@ -873,8 +895,7 @@ TEST(group_sizing_wastes_nothing) {
 /* ================================================================== KV manager */
 
 TEST(kv_configure_reports_and_sizes) {
-    Fixture f;
-    CHECK_OK(f.build());
+    Fixture f(true);
     const KVGroupPlan* full = f.kv.plan(G_FULL);
     const KVGroupPlan* gdn  = f.kv.plan(G_GDN);
     CHECK(full && gdn);
@@ -1045,8 +1066,7 @@ static KVGroupInfo paged_group(const char* name, int kind, int64_t heads, int64_
  * one. GLM-5.3's two full groups show the difference: kv_latent (49 152 B a block) streams;
  * kv_dsa_index (1 632 B) is read over the whole history every step and stays resident. */
 TEST(kv_stream_group_picks_a_wired_full_group_not_merely_the_widest) {
-    std::vector<KVGroupInfo> g;
-    g.push_back(null_group());
+    std::vector<KVGroupInfo> g = { null_group() };
     const std::vector<int32_t> full_layers = { 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 45 };
     KVGroupInfo latent = paged_group("kv_latent", RAD_KV_FULL, 1, 4, full_layers);
     latent.decl.dtype = RAD_BF16;
@@ -1241,8 +1261,7 @@ TEST(a_streamed_group_addresses_its_context_but_backs_only_the_resident_window) 
     /* Block ids still run over the context. A sequence longer than the window asks for more ids
      * than the pool backs and gets them, because its table names logical blocks -- which is exactly
      * why a streamed plan may not be carved without somewhere for them to live. */
-    CHECK_OK(f.kv.add_sequence(1));
-    CHECK_OK(f.kv.ensure(1, 16 * 8));                      /* eight blocks, twice the window */
+    f.add_ensure(1, 16 * 8);                      /* eight blocks, twice the window */
     const std::vector<int32_t>& bt = f.kv.block_table(1, G_FULL);
     CHECK(bt.size() >= 8);
     int32_t hi = 0;
@@ -1423,8 +1442,7 @@ TEST(a_plan_that_does_not_stream_allocates_and_reports_nothing) {
     /* The inert case every existing server runs: no cap_resident_tokens(), so stream_cost() is
      * zero, alloc_stream() takes nothing, the ABI view is null (every group fully resident) and
      * the report has no streaming line. */
-    Fixture f;
-    CHECK_OK(f.build());
+    Fixture f(true);
     const KVManager::StreamCost cost = f.kv.stream_cost();
     CHECK_EQ(cost.groups, (int64_t)0);
     CHECK_EQ(cost.host_bytes, (int64_t)0);
@@ -1681,7 +1699,12 @@ TEST(a_ring_below_one_decode_step_s_selection_is_raised_to_the_ceiling) {
 TEST(kvstream_fill_clears_garbage_maps_and_ctl_after_elastic_reback) {
     /* On park -> restore, the elastic KV pool is discarded and re-backed with uninitialised pages.
      * kvstream_fill() must restore every residency/slot entry to -1 and every slot_state and ctl
-     * word (including overflow latch and cumulative counters) to 0. */
+     * word (including overflow latch and cumulative counters) to 0. The poison and the checks are
+     * host loads and stores on the maps, which on a card are VRAM (see
+     * a_streamed_plans_maps_are_device_memory_read_back_on_its_stream). */
+    if (!device_is_host())
+        SKIP("the maps are poisoned and read with host loads on the host backend only (%s here)",
+             device_backend_name());
     Fixture f;
     f.cfg.checkpoint_slots = 0;
     f.cfg.max_ctx = 65536;
@@ -1884,13 +1907,11 @@ TEST(a_manager_whose_carve_was_refused_refuses_rather_than_reads_past_a_vector) 
 }
 
 TEST(kv_alloc_extend_free_and_the_free_list) {
-    Fixture f;
-    CHECK_OK(f.build());
+    Fixture f(true);
     const int64_t n0 = f.kv.free_blocks(G_FULL);
     const int64_t s0 = f.kv.free_states(G_GDN);
 
-    CHECK_OK(f.kv.add_sequence(1));
-    CHECK_OK(f.kv.ensure(1, 1));
+    f.add_ensure(1, 1);
     CHECK_EQ((long long)f.kv.block_table(1, G_FULL).size(), 1ll);
     CHECK(f.kv.state_slot(1, G_GDN) >= 0);                 /* the same manager owns the GDN slot */
     CHECK_EQ(f.kv.free_blocks(G_FULL), n0 - 1);
@@ -1910,8 +1931,7 @@ TEST(kv_alloc_extend_free_and_the_free_list) {
 
     /* Churn catches a free list that leaks one block per sequence. */
     for (uint64_t i = 0; i < 200; ++i) {
-        CHECK_OK(f.kv.add_sequence(100 + i));
-        CHECK_OK(f.kv.ensure(100 + i, 40));
+        f.add_ensure(100 + i, 40);
         f.kv.free_sequence(100 + i);
     }
     CHECK_EQ(f.kv.free_blocks(G_FULL), n0);
@@ -1919,12 +1939,10 @@ TEST(kv_alloc_extend_free_and_the_free_list) {
 }
 
 TEST(kv_copy_on_write_on_fork) {
-    Fixture f;
-    CHECK_OK(f.build());
+    Fixture f(true);
     const int64_t n0 = f.kv.free_blocks(G_FULL);
 
-    CHECK_OK(f.kv.add_sequence(1));
-    CHECK_OK(f.kv.ensure(1, 24));                       /* 2 blocks; the second is half full */
+    f.add_ensure(1, 24);                       /* 2 blocks; the second is half full */
     auto parent = f.kv.block_table(1, G_FULL);
     CHECK_EQ((long long)parent.size(), 2ll);
 
@@ -1959,8 +1977,7 @@ TEST(kv_copy_on_write_on_fork) {
 }
 
 TEST(kv_preemption_by_recompute_and_the_undeadlockable_request) {
-    Fixture f;
-    CHECK_OK(f.build());
+    Fixture f(true);
     const int64_t total = f.kv.total_blocks(G_FULL);
 
     /* A request bigger than the whole pool is failed, not preempted for: preempting everything
@@ -1975,8 +1992,7 @@ TEST(kv_preemption_by_recompute_and_the_undeadlockable_request) {
      * hog and the newcomer (max_seqs is 8, one state slot per sequence). */
     const int64_t per = 16 * 16;             /* 16 blocks each */
     for (uint64_t i = 1; i <= 4; ++i) {
-        CHECK_OK(f.kv.add_sequence(i));
-        CHECK_OK(f.kv.ensure(i, per));
+        f.add_ensure(i, per);
     }
 
     /* Drain the rest so the next ensure cannot be served. */
@@ -2004,8 +2020,7 @@ TEST(kv_preemption_by_recompute_and_the_undeadlockable_request) {
  * seed_window() gives a resumed sequence fresh pages at the same floor. A table whose floor moved
  * past P answers false, falling back to a full re-prefill. */
 TEST(kv_window_snapshot_rows_and_seed) {
-    std::vector<KVGroupInfo> g;
-    g.push_back(null_group());
+    std::vector<KVGroupInfo> g = { null_group() };
     g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 0 }, 64));
     Config cfg = small_config();
     Pools p;
@@ -2163,8 +2178,7 @@ TEST(window_prefix_tail_edit_resumes_at_an_earlier_interval_snapshot) {
 }
 
 TEST(kv_window_group_recycles_below_the_window) {
-    std::vector<KVGroupInfo> g;
-    g.push_back(null_group());
+    std::vector<KVGroupInfo> g = { null_group() };
     g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 0 }, 64));
 
     Config cfg = small_config();
@@ -2234,8 +2248,7 @@ TEST(kv_conv_slot_is_a_rolling_window) {
      * read at the last accepted token's slot, so a speculative rejection changes the read offset
      * rather than recomputing (spec §10). The same manager sizes the slot; two allocators would
      * disagree about what a sequence owns. */
-    std::vector<KVGroupInfo> g;
-    g.push_back(null_group());
+    std::vector<KVGroupInfo> g = { null_group() };
     KVGroupInfo k;
     k.name = "conv";
     k.decl.kind = RAD_KV_CONV;
@@ -2291,8 +2304,7 @@ TEST(kv_refuses_a_state_slot_the_kernels_would_not_index) {
         return k;
     };
     auto configure = [](const KVGroupInfo& k) -> int {
-        std::vector<KVGroupInfo> g;
-        g.push_back(null_group());
+        std::vector<KVGroupInfo> g = { null_group() };
         g.push_back(k);
         Config cfg = small_config();
         cfg.n_spec = 3;
@@ -2312,8 +2324,7 @@ TEST(kv_refuses_a_state_slot_the_kernels_would_not_index) {
 }
 
 TEST(kv_adopts_the_blocks_a_cache_hit_found) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false));
+    Fixture f(/*with_linear=*/false);
     auto prompt = tok_run(555, 96);
     publish(f, 1, prompt, 64);                 /* 4 blocks indexed */
 
@@ -2392,8 +2403,7 @@ TEST(chained_hash_identity) {
 /* ================================================================== prefix cache */
 
 TEST(prefix_cache_hits_the_shared_prefix_only) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false));
+    Fixture f(/*with_linear=*/false);
     CHECK(f.pc.enabled());
     CHECK_EQ(f.pc.block_size(), 16ll);
 
@@ -2427,8 +2437,7 @@ TEST(prefix_cache_hits_the_shared_prefix_only) {
  * next prompt could be the same conversation going on; a prompt that follows one of them further, or
  * is all cached, is at no branch. */
 TEST(a_hit_reports_the_head_two_cached_prompts_left_differently) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
     const auto head = tok_run(10, 64);                  /* 4 blocks every prompt starts with */
     auto with_tail = [&](int32_t base) {
         auto p = head;
@@ -2460,8 +2469,7 @@ TEST(a_hit_reports_the_head_two_cached_prompts_left_differently) {
 }
 
 TEST(prefix_cache_lru_eviction_order) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false));
+    Fixture f(/*with_linear=*/false);
 
     auto a = tok_run(100, 32), b = tok_run(200, 32), c = tok_run(300, 32);
     publish(f, 1, a, 16);           /* one indexed block each */
@@ -2490,8 +2498,7 @@ TEST(prefix_cache_lru_eviction_order) {
  * still a prefix a lookup reaches. Taking the first block first would leave the rest unreachable
  * and still held. */
 TEST(pressure_takes_a_conversation_s_end_before_its_start) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false));
+    Fixture f(/*with_linear=*/false);
     const auto a = tok_run(100, 16 * 5);
     publish(f, 1, a, 16 * 4);
     f.kv.free_sequence(1);
@@ -2505,8 +2512,7 @@ TEST(pressure_takes_a_conversation_s_end_before_its_start) {
 TEST(prefix_cache_holds_a_reference_on_every_indexed_block) {
     /* Invariant: a block named by the cache is never on the free list, so it cannot be handed to
      * another sequence under a cache entry. */
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false));
+    Fixture f(/*with_linear=*/false);
     auto a = tok_run(100, 32);
     publish(f, 1, a, 32);
     int32_t blk = f.kv.block_table(1, G_FULL)[0];
@@ -2522,8 +2528,7 @@ TEST(prefix_cache_holds_a_reference_on_every_indexed_block) {
  * the pool counts every held block, and on a conversational server most of a full pool is
  * finished turns kept for reuse. */
 TEST(the_cache_reports_the_context_it_is_holding) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false));
+    Fixture f(/*with_linear=*/false);
     CHECK_EQ(f.pc.size() * f.pc.block_size(), 0);
 
     auto a = tok_run(100, 32);
@@ -2550,8 +2555,7 @@ TEST(the_cache_reports_the_context_it_is_holding) {
 /* ================================================================== the split lookup */
 
 TEST(split_lookup_reuses_attention_between_checkpoints) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
     CHECK_EQ(f.pc.checkpoint_interval(), 64ll);
     CHECK_EQ(f.pc.block_size(), 16ll);
 
@@ -2613,8 +2617,7 @@ TEST(split_lookup_reuses_attention_between_checkpoints) {
  * below the cap, unless that gives back more than max_give_back, in which case the whole hit
  * stands. Statistics count one lookup either way. */
 TEST(a_capped_lookup_lands_on_a_checkpoint_at_or_below_the_cap) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
     auto prompt = tok_run(7000, 336);
     publish(f, 1, prompt, 320);
     const std::vector<BlockHash> hs = chain_of(prompt);
@@ -2680,8 +2683,7 @@ TEST(tip_only_keeps_a_snapshot_below_the_drafter_floor) {
 }
 
 TEST(a_refill_capped_hit_after_tip_only_retention_still_gives_the_drafter_its_window) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
     f.pc.set_policy(std::make_unique<KeepTipOnly>());
     f.pc.set_drafter_floor(100);
     auto prompt = tok_run(7000, 336);
@@ -2715,8 +2717,7 @@ TEST(a_refill_capped_hit_after_tip_only_retention_still_gives_the_drafter_its_wi
 /* A checkpoint at a prompt's tail, off the interval, is one the next turn resumes from: lookup
  * takes the deepest snapshot under the hit at any block boundary. */
 TEST(a_checkpoint_at_the_tail_of_a_prompt_is_found_and_the_deepest_wins) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
     const auto prompt = tok_run(7000, 336);
     publish(f, 1, prompt, 320);
     const std::vector<BlockHash> hs = chain_of(prompt);
@@ -2740,8 +2741,7 @@ TEST(a_checkpoint_at_the_tail_of_a_prompt_is_found_and_the_deepest_wins) {
  * tip rather than one tip per turn. A diverging conversation takes over only the snapshots within
  * the prefix it shares. */
 TEST(a_turn_that_extends_a_conversation_takes_over_its_snapshots) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
     const auto p1 = tok_run(7000, 336);
     publish(f, 1, p1, 320);
     const std::vector<BlockHash> hs = chain_of(p1);
@@ -2795,8 +2795,7 @@ static KVGroupInfo gdn_group(std::vector<int32_t> layers) {
 
 /* Handles: 1 = the coarse group (`a`-token blocks), 2 = the fine one (`b`), 3 = linear state. */
 static std::vector<KVGroupInfo> mixed_groups(int64_t a, int64_t b, bool with_linear) {
-    std::vector<KVGroupInfo> g;
-    g.push_back(null_group());
+    std::vector<KVGroupInfo> g = { null_group() };
     g.push_back(paged_group("coarse", RAD_KV_FULL, 2, a, { 0, 1 }));
     g.push_back(paged_group("fine", RAD_KV_FULL, 1, b, { 2 }));
     if (with_linear) g.push_back(gdn_group({ 3, 4 }));
@@ -2890,8 +2889,7 @@ TEST(a_mixed_publish_short_of_a_groups_blocks_is_refused_and_takes_nothing) {
     Fixture f;
     REQUIRE_EQ(f.build_groups(mixed_groups(2, 1, false)), RAD_OK);
     const auto p = tok_run(40, 32);
-    CHECK_OK(f.kv.add_sequence(1));
-    CHECK_OK(f.kv.ensure(1, 32));
+    f.add_ensure(1, 32);
     std::vector<std::vector<int32_t>> bt = { f.kv.block_table(1, 1), f.kv.block_table(1, 2) };
     std::vector<std::vector<int32_t>> shorter = bt;
     shorter[1].resize(31);                           /* 16 entries need 32 one-token blocks */
@@ -3035,8 +3033,7 @@ TEST(geometric_backoff_keeps_the_tip_and_its_ancestors) {
  * slots one interval at a time, still resumes a turn that diverges anywhere in it less than twice
  * the divergence's depth below it (or two intervals, near the tail). */
 TEST(geometric_backoff_reaches_deep_through_repeated_retention) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
     const int64_t tip = 37 * 64 + 48;
     const auto prompt = tok_run(4242, (int)tip + 16);
     const std::vector<BlockHash> hs = chain_of(prompt);
@@ -3057,8 +3054,7 @@ TEST(geometric_backoff_reaches_deep_through_repeated_retention) {
 }
 
 TEST(checkpoint_retention_is_budgeted_and_keeps_the_tip) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
 
     auto prompt = tok_run(4242, 16 * 64);
     const std::vector<BlockHash> hs = chain_of(prompt);
@@ -3092,8 +3088,7 @@ TEST(checkpoint_retention_is_budgeted_and_keeps_the_tip) {
  * would leave the restore naming a released slot. Geometric backoff over {64..512} releases 192,
  * so the hit is made to land there. */
 TEST(a_snapshot_handed_out_this_step_survives_retention) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
 
     const auto a = tok_run(4242, 16 * 33);
     publish(f, 1, a, 16 * 32);
@@ -3132,8 +3127,7 @@ TEST(a_snapshot_handed_out_this_step_survives_retention) {
  * there, and its next turn resumes there again. That snapshot is kept past the step until the
  * session writes a newer tip. Geometric backoff over {64..512} would release 192. */
 TEST(a_snapshot_a_lookup_resumed_from_outlives_retention_until_a_newer_tip) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/16));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/16);
     const auto a = tok_run(4242, 16 * 41);
     publish(f, 1, a, 16 * 40);
     const std::vector<BlockHash> hs = chain_of(a);
@@ -3160,8 +3154,7 @@ TEST(a_snapshot_a_lookup_resumed_from_outlives_retention_until_a_newer_tip) {
 /* The store full of tips and one snapshot every turn resumes from: the tips go first, oldest
  * first, since a hand-out is a use and a tip has no other protection. */
 TEST(a_full_store_evicts_the_least_recently_used_snapshot_tip_or_not) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
     f.pc.set_policy(std::make_unique<KeepAll>());
     const auto a = tok_run(5151, 16 * 9);
     publish(f, 1, a, 16 * 8);
@@ -3199,8 +3192,7 @@ TEST(a_full_store_evicts_the_least_recently_used_snapshot_tip_or_not) {
 }
 
 TEST(a_snapshot_handed_out_this_step_is_not_evicted) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/1));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
     const auto a = tok_run(5151, 16 * 9);
     publish(f, 1, a, 16 * 8);
     const std::vector<BlockHash> hs = chain_of(a);
@@ -3231,8 +3223,7 @@ TEST(a_snapshot_handed_out_this_step_is_not_evicted) {
  * ("the store does not hold that slot") and the step loop stops the engine. A reservation keeps
  * its slot until its commit, or until the next step begins, as a handed-out snapshot does. */
 TEST(a_reservation_this_step_survives_retention) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
 
     const auto a = tok_run(4242, 16 * 33);
     publish(f, 1, a, 16 * 32);
@@ -3280,8 +3271,7 @@ TEST(a_reservation_this_step_survives_retention) {
  * so a second reservation in the same step is refused instead of taking it; once committed, it
  * is a snapshot like any other and the next step's reservation may take the slot. */
 TEST(a_reservation_this_step_is_not_evicted) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/1));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
     const auto a = tok_run(5151, 16 * 9);
     const std::vector<BlockHash> hs = chain_of(a);
 
@@ -3309,8 +3299,7 @@ TEST(a_dead_sessions_tip_is_evictable_so_the_slot_pool_cannot_wedge) {
      * were unevictable the pool would wedge and every later request get RAD_E_FULL. A session is a
      * request id; requests end but their checkpoints stay (keyed by prefix hash for the next turn),
      * so a tip is not necessarily live. */
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
 
     auto prompt = tok_run(909, 16 * 8);
     const std::vector<BlockHash> hs = chain_of(prompt);
@@ -3343,8 +3332,7 @@ TEST(a_sessions_index_entry_does_not_outlive_its_last_snapshot) {
     /* A session emptied by retention rather than eviction. Drive one session past the slot budget
      * under keep-tip-only (which releases all but the tip on the first squeeze), then evict that
      * tip via other sessions. No index entry may remain. */
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
     f.pc.set_policy(std::make_unique<KeepTipOnly>());
 
     auto prompt = tok_run(313, 16 * 32);
@@ -3668,8 +3656,7 @@ static int64_t agents_store(const Config& c, const AgentLoad& L, int64_t interva
  * from the start of its turn, as it is after the publish. A snapshot past the hit stays where it
  * was; a lookup naming no request moves nothing. */
 TEST(an_admission_takes_over_the_snapshots_on_the_chain_it_hit) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
     const auto p1 = tok_run(7000, 336);
     publish(f, 1, p1, 320);
     const std::vector<BlockHash> hs = chain_of(p1);
@@ -3695,8 +3682,7 @@ TEST(an_admission_takes_over_the_snapshots_on_the_chain_it_hit) {
  * snapshot; as one it keeps one ladder and P's survives. */
 TEST(a_running_turn_does_not_evict_a_waiting_conversations_snapshot) {
     for (const bool named : { false, true }) {
-        Fixture f;
-        CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/8);
         const auto p = tok_run(500000, 96);
         const std::vector<BlockHash> ph = chain_of(p);
         ckpt_at(f, 100, ph, 64);
@@ -3747,8 +3733,7 @@ TEST(a_sessions_standing_share_is_what_retention_keeps) {
     CHECK(std::string(make_checkpoint_policy("geometric-backoff", 64)->name()) ==
           "geometric-backoff");
 
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/128));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/128);
     const auto s = tok_run(1, 6272 + 16);
     const std::vector<BlockHash> hs = chain_of(s);
     size_t most = 0;
@@ -3908,6 +3893,9 @@ struct Lender {
     KVManager kv;
     Config    cfg = small_config();
 
+    Lender() = default;
+    explicit Lender(int64_t chunk_tokens) { CHECK_OK(build(chunk_tokens)); }
+
     /* The buffer derives from the chunk: its floor is one step's worth of the group, and a step
      * batches at most --max-num-batched-tokens tokens. A test wanting a bigger buffer asks for a
      * bigger chunk, the same lever the engine has. */
@@ -3920,11 +3908,14 @@ struct Lender {
         return kv.configure(hybrid_groups(/*with_linear=*/false), cfg, pools.kv());
     }
     int64_t bs() const { return kv.plan(G_FULL)->block_size; }
+    void add_ensure(uint64_t id, int64_t n_tok) {
+        CHECK_OK(kv.add_sequence(id));
+        CHECK_OK(kv.ensure(id, n_tok));
+    }
 };
 
 TEST(a_new_cache_lends_nothing_and_hands_out_its_whole_carve) {
-    Lender e;
-    CHECK_OK(e.build());
+    Lender e(2048);
     /* The first request never waits for a recall: lending is the arbiter's decision once the
      * cache reports what it can spare, not a starting state. */
     CHECK_EQ(e.kv.loan_tokens(), 0);
@@ -3934,8 +3925,7 @@ TEST(a_new_cache_lends_nothing_and_hands_out_its_whole_carve) {
 }
 
 TEST(an_idle_cache_lends_all_but_its_buffer) {
-    Lender e;
-    CHECK_OK(e.build());
+    Lender e(2048);
     const int64_t all = e.kv.total_blocks(G_FULL);
     const int64_t spare = e.kv.spare_tokens();
     CHECK(spare > 0);
@@ -3965,8 +3955,7 @@ TEST(an_idle_cache_lends_all_but_its_buffer) {
 }
 
 TEST(a_block_something_holds_is_never_lent) {
-    Lender e;
-    CHECK_OK(e.build());
+    Lender e(2048);
     const int64_t all = e.kv.total_blocks(G_FULL);
 
     /* Take every block, then release all but the highest: one held block at the top, which the
@@ -3996,8 +3985,7 @@ TEST(a_block_something_holds_is_never_lent) {
 }
 
 TEST(the_lowest_free_block_is_the_one_handed_out) {
-    Lender e;
-    CHECK_OK(e.build());
+    Lender e(2048);
     int32_t a = -1, b = -1, c = -1;
     CHECK_OK(e.kv.reserve_block(G_FULL, &a));
     CHECK_OK(e.kv.reserve_block(G_FULL, &b));
@@ -4052,8 +4040,7 @@ TEST(admission_reports_only_recoverable_external_capacity_as_a_fleet_wait) {
 }
 
 TEST(a_request_past_the_mark_takes_the_loan_back) {
-    Lender e;
-    CHECK_OK(e.build());
+    Lender e(2048);
     const int64_t all = e.kv.total_blocks(G_FULL);
     const int64_t spare = e.kv.spare_tokens();
     CHECK_OK(e.kv.set_loan(spare));
@@ -4066,8 +4053,7 @@ TEST(a_request_past_the_mark_takes_the_loan_back) {
     /* Longer than the cache keeps, well within its carve. */
     const int64_t tokens = (idle + all) / 2 * e.bs();
     CHECK(e.kv.can_ever_fit(tokens));
-    CHECK_OK(e.kv.add_sequence(1));
-    CHECK_OK(e.kv.ensure(1, tokens));
+    e.add_ensure(1, tokens);
     CHECK_EQ(calls, 1);                                 /* one recall for the whole request */
     CHECK(asked >= 0 && asked < spare);
     CHECK_EQ(e.kv.loan_tokens(), asked);
@@ -4085,8 +4071,7 @@ TEST(a_request_past_the_mark_takes_the_loan_back) {
 /* If the slabs cannot make the recall, the request is refused and nothing moves; taking the
  * blocks back regardless would hand a sequence memory an expert unit is still reading from. */
 TEST(a_recall_the_slab_cannot_make_refuses_the_request) {
-    Lender e;
-    CHECK_OK(e.build());
+    Lender e(2048);
     const int64_t all = e.kv.total_blocks(G_FULL);
     CHECK_OK(e.kv.set_loan(e.kv.spare_tokens()));
     const int64_t idle = e.kv.live_blocks(G_FULL);
@@ -4114,8 +4099,7 @@ TEST(the_derived_buffer_is_one_chunk_of_the_group) {
  * every rank takes the same one, so a rank with a deeper loan must refuse rather than overwrite
  * its slab's weights. */
 TEST(a_named_block_above_the_mark_is_refused) {
-    Lender e;
-    CHECK_OK(e.build());
+    Lender e(2048);
     CHECK_OK(e.kv.set_loan(e.kv.spare_tokens()));
     const int64_t live = e.kv.live_blocks(G_FULL);
     CHECK(live < e.kv.total_blocks(G_FULL));
@@ -4147,8 +4131,7 @@ TEST(a_follower_takes_the_leaders_mark) {
 /* A snapshot slot is host memory the KV pool never sees: taking, writing and releasing one changes
  * nothing the pool reports, and checkpoint_ptr writes land in the store's slot. */
 TEST(a_checkpoint_slot_is_host_memory_and_costs_the_pool_nothing) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
     CHECK_EQ(f.kv.checkpoint_slots(), 4);
     CHECK_EQ(f.kv.free_checkpoint_slots(), 4);
     const int64_t used = f.pools.kv().used();
@@ -4171,8 +4154,7 @@ TEST(a_checkpoint_slot_is_host_memory_and_costs_the_pool_nothing) {
 
 /* Without a store no slot is handed out, rather than a pointer to unowned memory. */
 TEST(without_a_store_no_checkpoint_slot_is_handed_out) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/0));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/0);
     CHECK_EQ(f.kv.checkpoint_slots(), 0);
     int32_t s = -1;
     CHECK_EQ(f.kv.alloc_checkpoint(&s), RAD_E_FULL);
@@ -4215,10 +4197,19 @@ static IdleTiers::Config tier_config(int64_t host_bytes, int64_t entry) {
 static BlockHash bh(uint64_t n) { return BlockHash{n, n * 0x9e3779b97f4a7c15ull + 1}; }
 static const uint64_t SEC = 1000000000ull;
 
+static std::vector<TierJob> writeback_jobs(IdleTiers& t, int64_t need) {
+    std::vector<TierJob> jobs;
+    t.plan_writeback(need, &jobs);
+    return jobs;
+}
+
+static void init_tiers(IdleTiers& t, int64_t host_bytes = 4096, int64_t entry = 1024) {
+    CHECK_OK(t.configure(tier_config(host_bytes, entry)));
+}
+
 /* Plans every waiting copy and reports each as landed, as the engine does. */
 static std::vector<TierJob> copy_now(IdleTiers& t, bool ok = true) {
-    std::vector<TierJob> jobs;
-    t.plan_writeback(1 << 20, &jobs);
+    auto jobs = writeback_jobs(t, 1 << 20);
     for (TierJob& j : jobs) t.report(j, ok);
     return jobs;
 }
@@ -4232,14 +4223,13 @@ static bool drop_now(IdleTiers& t, const BlockHash& k) {
 
 TEST(a_published_entry_is_copied_at_once_and_keeps_its_vram) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(4096, 1024)));
+    init_tiers(t);
     CHECK(t.host_on());
 
     t.note_used(bh(1), {10}, 1 * SEC);
     CHECK(t.writeback_waiting());
 
-    std::vector<TierJob> jobs;
-    t.plan_writeback(16, &jobs);
+    auto jobs = writeback_jobs(t, 16);
     REQUIRE_EQ(jobs.size(), 1u);
     CHECK(jobs[0].kind == TierJob::Kind::WriteBack);
     CHECK(jobs[0].key == bh(1));
@@ -4249,8 +4239,7 @@ TEST(a_published_entry_is_copied_at_once_and_keeps_its_vram) {
 
     /* Pending excludes it from a second plan and from a drop: until the copy lands, the VRAM copy
      * is the only complete one. */
-    std::vector<TierJob> again;
-    t.plan_writeback(16, &again);
+    auto again = writeback_jobs(t, 16);
     CHECK_EQ(again.size(), 0u);
     CHECK(!t.droppable(bh(1)));
 
@@ -4271,7 +4260,7 @@ TEST(a_published_entry_is_copied_at_once_and_keeps_its_vram) {
 
 TEST(giving_up_a_clean_entry_s_vram_moves_no_bytes) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(4096, 1024)));
+    init_tiers(t);
     t.note_used(bh(1), {10}, 1 * SEC);
     copy_now(t);
 
@@ -4281,18 +4270,16 @@ TEST(giving_up_a_clean_entry_s_vram_moves_no_bytes) {
     CHECK_EQ(t.stats().dropped, 1);
     CHECK_EQ(t.stats().to_host, 1);               /* the one earlier copy */
     CHECK_EQ(t.arena().used_slots(), 1);          /* the copy is now the entry */
-    std::vector<TierJob> jobs;
-    t.plan_writeback(16, &jobs);
+    auto jobs = writeback_jobs(t, 16);
     CHECK_EQ(jobs.size(), 0u);                    /* nothing left to copy */
 }
 
 TEST(a_failed_copy_leaves_the_entry_in_vram_and_tries_again) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(1024, 1024)));   /* exactly one slot */
+    init_tiers(t, 1024, 1024);   /* exactly one slot */
     t.note_used(bh(1), {10}, 0);
 
-    std::vector<TierJob> jobs;
-    t.plan_writeback(16, &jobs);
+    auto jobs = writeback_jobs(t, 16);
     REQUIRE_EQ(jobs.size(), 1u);
     CHECK(t.arena().full());
 
@@ -4304,8 +4291,7 @@ TEST(a_failed_copy_leaves_the_entry_in_vram_and_tries_again) {
     CHECK_EQ(t.stats().to_host, 0);
 
     /* A failed copy is retried. */
-    std::vector<TierJob> retry;
-    t.plan_writeback(16, &retry);
+    auto retry = writeback_jobs(t, 16);
     CHECK_EQ(retry.size(), 1u);
 }
 
@@ -4313,10 +4299,9 @@ TEST(a_failed_copy_leaves_the_entry_in_vram_and_tries_again) {
  * together take consecutive slots. */
 TEST(a_batch_of_copies_takes_consecutive_arena_slots) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(64 * 1024, 1024)));
+    init_tiers(t, 64 * 1024, 1024);
     for (uint64_t i = 1; i <= 8; ++i) t.note_used(bh(i), {(int32_t)(10 + i)}, i * SEC);
-    std::vector<TierJob> jobs;
-    t.plan_writeback(64, &jobs);
+    auto jobs = writeback_jobs(t, 64);
     REQUIRE_EQ(jobs.size(), 8u);
     for (size_t i = 0; i < jobs.size(); ++i)
         CHECK_EQ(jobs[i].host_slot, jobs[0].host_slot + (int32_t)i);
@@ -4352,7 +4337,7 @@ TEST(host_arena_runs_stop_at_a_used_slot_and_wrap) {
 
 TEST(a_full_arena_holds_the_copy_back_and_makes_room_from_the_oldest_host_entry) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(2048, 1024)));   /* two slots */
+    init_tiers(t, 2048, 1024);   /* two slots */
     std::vector<BlockHash> lost;
     t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
 
@@ -4391,11 +4376,10 @@ TEST(forgetting_an_entry_mid_copy_does_not_erase_it_under_the_engine) {
     /* An entry evicted from the prefix cache mid-copy must keep its record: the engine's job names
      * it and report() dereferences it afterwards. */
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(4096, 1024)));
+    init_tiers(t);
     t.note_used(bh(7), {70}, 0);
 
-    std::vector<TierJob> jobs;
-    t.plan_writeback(16, &jobs);
+    auto jobs = writeback_jobs(t, 16);
     REQUIRE_EQ(jobs.size(), 1u);
     CHECK(!t.doomed(bh(7)));
 
@@ -4411,7 +4395,7 @@ TEST(forgetting_an_entry_mid_copy_does_not_erase_it_under_the_engine) {
 
 TEST(a_restore_keeps_the_host_copy_so_the_entry_lands_clean) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(4096, 1024)));
+    init_tiers(t);
     t.note_used(bh(5), {50}, 0);
     copy_now(t);
     drop_now(t, bh(5));
@@ -4441,7 +4425,7 @@ TEST(a_restore_keeps_the_host_copy_so_the_entry_lands_clean) {
 
 TEST(only_what_a_turn_added_is_copied_after_a_restore) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(64 * 1024, 1024)));
+    init_tiers(t, 64 * 1024, 1024);
     for (uint64_t i = 1; i <= 3; ++i) t.note_used(bh(i), {(int32_t)i}, 1 * SEC);
     copy_now(t);
     for (uint64_t i = 1; i <= 3; ++i) {
@@ -4454,8 +4438,7 @@ TEST(only_what_a_turn_added_is_copied_after_a_restore) {
     }
     /* The next turn publishes the whole chain again, two blocks longer. */
     for (uint64_t i = 1; i <= 5; ++i) t.note_used(bh(i), {(int32_t)(20 + i)}, 20 * SEC);
-    std::vector<TierJob> jobs;
-    t.plan_writeback(64, &jobs);
+    auto jobs = writeback_jobs(t, 64);
     REQUIRE_EQ(jobs.size(), 2u);
     CHECK(jobs[0].key == bh(4));
     CHECK(jobs[1].key == bh(5));
@@ -4463,7 +4446,7 @@ TEST(only_what_a_turn_added_is_copied_after_a_restore) {
 
 TEST(a_failed_restore_that_started_drops_the_entry) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(4096, 1024)));
+    init_tiers(t);
     std::vector<BlockHash> lost;
     t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
     t.note_used(bh(3), {30}, 0);
@@ -4487,7 +4470,7 @@ TEST(a_failed_restore_that_started_drops_the_entry) {
 TEST(a_restore_that_never_started_leaves_the_entry_where_it_was) {
     /* The pool ran out before this entry, so nothing was touched and its host copy stays valid. */
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(4096, 1024)));
+    init_tiers(t);
     t.note_used(bh(3), {30}, 0);
     copy_now(t);
     drop_now(t, bh(3));
@@ -4504,7 +4487,7 @@ TEST(a_restore_that_never_started_leaves_the_entry_where_it_was) {
 
 TEST(a_recomputed_entry_gives_up_its_tier_copy_and_is_copied_afresh) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(4096, 1024)));
+    init_tiers(t);
     t.note_used(bh(2), {20}, 1 * SEC);
     copy_now(t);
     drop_now(t, bh(2));
@@ -4514,8 +4497,7 @@ TEST(a_recomputed_entry_gives_up_its_tier_copy_and_is_copied_afresh) {
     CHECK(t.tier_of(bh(2)) == KVTier::Device);
     CHECK_EQ(t.arena().used_slots(), 0);
     CHECK(!t.droppable(bh(2)));            /* the new blocks have no copy yet */
-    std::vector<TierJob> jobs;
-    t.plan_writeback(16, &jobs);
+    auto jobs = writeback_jobs(t, 16);
     REQUIRE_EQ(jobs.size(), 1u);
     REQUIRE_EQ(jobs[0].blocks.size(), 1u);
     CHECK_EQ(jobs[0].blocks[0], 77);
@@ -4523,7 +4505,7 @@ TEST(a_recomputed_entry_gives_up_its_tier_copy_and_is_copied_afresh) {
 
 TEST(the_session_view_reports_where_a_conversation_actually_is) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(2048, 1024)));
+    init_tiers(t, 2048, 1024);
     t.set_model("q38-flashnext");
 
     std::vector<BlockHash> chain = {bh(1), bh(2), bh(3)};
@@ -4554,7 +4536,7 @@ TEST(the_session_view_reports_where_a_conversation_actually_is) {
  * many conversations share them. */
 TEST(the_session_view_says_what_a_return_reuses_and_what_is_off_the_card) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(2048, 1024)));
+    init_tiers(t, 2048, 1024);
 
     for (uint64_t i = 1; i <= 3; ++i) t.note_used(bh(i), {(int32_t)i}, 0);
     t.note_session(1, {bh(1), bh(2), bh(3)}, 48, 0);
@@ -4584,7 +4566,7 @@ TEST(the_session_view_says_what_a_return_reuses_and_what_is_off_the_card) {
     /* A return resumes at the deepest snapshot its chain reaches; one on the shared prefix is
      * reachable from both. */
     IdleTiers u;
-    CHECK_OK(u.configure(tier_config(0, 1024)));
+    init_tiers(u, 0, 1024);
     for (uint64_t i : {1, 2, 3, 9}) u.note_used(bh(i), {(int32_t)i}, 0);
     u.note_snapshot(bh(1), 0, 16);
     u.note_snapshot(bh(9), 1, 48);
@@ -4603,7 +4585,7 @@ TEST(the_session_view_says_what_a_return_reuses_and_what_is_off_the_card) {
  * request added a row and each insert walked all of them (#375). */
 TEST(a_shared_root_keeps_a_bounded_session_table) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(0, 1024)));
+    init_tiers(t, 0, 1024);
     constexpr uint64_t kRows = 1500;
     for (uint64_t i = 1; i <= kRows; ++i)
         t.note_session(i, {bh(1), bh(1000 + i)}, 32, i * SEC);
@@ -4625,13 +4607,12 @@ TEST(a_shared_root_keeps_a_bounded_session_table) {
 
 TEST(tiers_stay_off_until_a_size_is_given) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(0, 1024)));
+    init_tiers(t, 0, 1024);
     CHECK(!t.host_on());
     CHECK(!t.host_on());
     t.note_used(bh(1), {10}, 0);
     CHECK(!t.writeback_waiting());
-    std::vector<TierJob> jobs;
-    t.plan_writeback(16, &jobs);
+    auto jobs = writeback_jobs(t, 16);
     t.plan(16, &jobs);
     CHECK_EQ(jobs.size(), 0u);
     /* No per-block state either, which would cost every operator a map proportional to the
@@ -4676,10 +4657,9 @@ TEST(the_tiers_are_told_the_cache_s_block_ids_and_not_the_requests) {
      * Given the second request's ids, the tiers would later gather from blocks the pool had
      * reassigned, storing another sequence's KV under this prefix, and release a reference nobody
      * took. */
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false, /*ckpt_slots=*/0));
+    Fixture f(/*with_linear=*/false, /*ckpt_slots=*/0);
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(1 << 20, 1024)));
+    init_tiers(t, 1 << 20, 1024);
     f.pc.set_tiers(&t);
 
     auto prompt = tok_run(7400, 336);
@@ -4692,8 +4672,7 @@ TEST(the_tiers_are_told_the_cache_s_block_ids_and_not_the_requests) {
     std::vector<int32_t> second = f.kv.block_table(2, f.pc.cached_groups()[0]);
     CHECK(second[0] != first[0]);
 
-    std::vector<TierJob> jobs;
-    t.plan_writeback(512, &jobs);
+    auto jobs = writeback_jobs(t, 512);
     CHECK(jobs.size() >= 20u);
     /* Every job names a block the cache holds. */
     for (const TierJob& j : jobs) {
@@ -4733,10 +4712,9 @@ static std::vector<IdleTiers::SessionInfo> rows_of(IdleTiers& t, const std::stri
 }
 
 TEST(a_released_conversation_goes_from_the_tip_down_to_what_another_one_shares) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false, /*ckpt_slots=*/0));
+    Fixture f(/*with_linear=*/false, /*ckpt_slots=*/0);
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(1 << 20, 1024)));
+    init_tiers(t, 1 << 20, 1024);
     f.pc.set_tiers(&t);
 
     /* Conversation A over three turns under three request ids: each turn extends the last. The
@@ -4787,10 +4765,9 @@ TEST(a_released_conversation_goes_from_the_tip_down_to_what_another_one_shares) 
 }
 
 TEST(keep_tokens_leaves_the_chains_start_standing_in_whole_blocks) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false, /*ckpt_slots=*/0));
+    Fixture f(/*with_linear=*/false, /*ckpt_slots=*/0);
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(1 << 20, 1024)));
+    init_tiers(t, 1 << 20, 1024);
     f.pc.set_tiers(&t);
 
     auto b = tok_run(100, 32); for (int i = 0; i < 64; ++i) b.push_back(900 + i);   /* 6 blocks */
@@ -4822,8 +4799,7 @@ TEST(keep_tokens_leaves_the_chains_start_standing_in_whole_blocks) {
 }
 
 TEST(a_release_takes_the_sessions_snapshots_past_the_kept_prefix_and_leaves_live_blocks) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
     IdleTiers t;
     IdleTiers::Config tc = tier_config(1 << 20, 1024);
     tc.ckpt_bytes = f.kv.checkpoint_bytes();
@@ -4833,8 +4809,7 @@ TEST(a_release_takes_the_sessions_snapshots_past_the_kept_prefix_and_leaves_live
 
     const auto a = tok_run(100, 128);                      /* 8 blocks, checkpoints at 64, 128 */
     const std::vector<BlockHash> hs = chain_of(a);
-    CHECK_OK(f.kv.add_sequence(3));
-    CHECK_OK(f.kv.ensure(3, 128));
+    f.add_ensure(3, 128);
     ckpt_at(f, 3, hs, 64);
     ckpt_at(f, 3, hs, 128);
     f.pc.begin_step();
@@ -4896,8 +4871,7 @@ TEST(a_release_takes_the_sessions_snapshots_past_the_kept_prefix_and_leaves_live
  */
 
 TEST(kv_pool_bytes_are_the_plan_and_used_is_what_is_held) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true));
+    Fixture f(/*with_linear=*/true);
 
     const KVGroupPlan* pg = f.kv.plan(G_FULL);
     const KVGroupPlan* ps = f.kv.plan(G_GDN);
@@ -4915,8 +4889,7 @@ TEST(kv_pool_bytes_are_the_plan_and_used_is_what_is_held) {
 
     CHECK_EQ(f.kv.pool_bytes_used(G_FULL), 0ll);
 
-    CHECK_OK(f.kv.add_sequence(1));
-    CHECK_OK(f.kv.ensure(1, 32));                       /* two 16-token blocks */
+    f.add_ensure(1, 32);                       /* two 16-token blocks */
     CHECK_EQ(f.kv.block_table(1, G_FULL).size(), 2u);
     CHECK_EQ(f.kv.pool_bytes_used(G_FULL), 2 * pg->bytes_per_block);
     /* The recurrent state is charged as soon as the sequence exists, when its slot becomes
@@ -4931,8 +4904,7 @@ TEST(kv_pool_bytes_are_the_plan_and_used_is_what_is_held) {
 /* Used bytes track the free list, not the sequence table, so they mean "VRAM the next request
  * cannot get": a finished turn's blocks held by the prefix cache still occupy the card. */
 TEST(kv_bytes_in_use_counts_a_block_only_the_cache_still_holds) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false));
+    Fixture f(/*with_linear=*/false);
     const int64_t per = f.kv.plan(G_FULL)->bytes_per_block;
 
     publish(f, 1, tok_run(100, 32), 32);
@@ -4956,6 +4928,12 @@ struct TierFixture {
     Fixture f;
     IdleTiers t;
     int64_t per = 0;
+
+    TierFixture() = default;
+    explicit TierFixture(bool with_linear, int64_t ckpt_slots = 0) {
+        CHECK_OK(build(with_linear, ckpt_slots));
+    }
+
     int build(bool with_linear = false, int64_t ckpt_slots = 0) {
         int s = f.build(with_linear, ckpt_slots);
         if (s < 0) return s;
@@ -4968,8 +4946,7 @@ struct TierFixture {
 };
 
 TEST(dropping_a_clean_entry_gives_its_vram_back_and_keeps_it_restorable) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const auto prompt = tok_run(7600, 336);
     publish(x.f, 1, prompt, 320);                   /* twenty 16-token blocks */
     x.f.kv.free_sequence(1);                        /* finished: only the cache holds them */
@@ -5013,8 +4990,7 @@ struct Stragglers {
     }
     /* A sequence that comes and goes: what makes drop_clean look again. */
     void pass() {
-        CHECK_OK(f.kv.add_sequence(77));
-        CHECK_OK(f.kv.ensure(77, 16));
+        f.add_ensure(77, 16);
         f.kv.free_sequence(77);
     }
 };
@@ -5098,8 +5074,7 @@ TEST(a_recomputed_shared_prefix_keeps_its_original_host_copy_and_snapshot) {
      * differently. Publishing it must not replace the original bytes underneath the longer
      * conversation's still-valid recurrent snapshot. Device-resident entries already keep the
      * first copy; host-resident entries must obey the same rule. */
-    TierFixture x;
-    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/4);
     const auto prompt = tok_run(7600, 336);
     const auto keys = chain_of(prompt);
     publish(x.f, 1, prompt, 320);
@@ -5137,8 +5112,7 @@ TEST(a_recomputed_shared_prefix_keeps_its_original_host_copy_and_snapshot) {
 TEST(an_entry_a_running_sequence_reads_is_dropped_once_the_sequence_lets_go) {
     /* Dropping a block a sequence also holds would free nothing while the entry read off-device,
      * so the next lookup would restore a second copy beside it. */
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     publish(x.f, 1, tok_run(7600, 336), 320);       /* sequence 1 is still running */
     copy_now(x.t);
     CHECK_EQ(x.f.pc.drop_clean(), 0);
@@ -5150,8 +5124,7 @@ TEST(an_entry_a_running_sequence_reads_is_dropped_once_the_sequence_lets_go) {
 }
 
 TEST(a_failed_copy_leaves_the_vram_exactly_where_it_was) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const auto prompt = tok_run(7600, 336);
     publish(x.f, 1, prompt, 320);
     x.f.kv.free_sequence(1);
@@ -5162,8 +5135,7 @@ TEST(a_failed_copy_leaves_the_vram_exactly_where_it_was) {
 }
 
 TEST(pressure_on_the_pool_moves_a_clean_entry_and_drops_one_with_no_copy) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const auto a = tok_run(7600, 336);
     const auto b = tok_run(9600, 336);
     publish(x.f, 1, a, 320);
@@ -5188,8 +5160,7 @@ TEST(pressure_on_the_pool_moves_a_clean_entry_and_drops_one_with_no_copy) {
  * sequence holds its blocks and before host copies land, so it must skip entries a sequence holds
  * and entries with no copy yet. */
 TEST(the_trim_keeps_what_a_sequence_holds_and_what_has_no_copy_yet) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const auto a = tok_run(7600, 336);
     const auto b = tok_run(9600, 336);
     const auto c = tok_run(11600, 336);
@@ -5217,8 +5188,7 @@ TEST(the_trim_keeps_what_a_sequence_holds_and_what_has_no_copy_yet) {
 }
 
 TEST(without_tiers_the_trim_frees_only_what_no_sequence_holds) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false));
+    Fixture f(/*with_linear=*/false);
     const auto a = tok_run(7600, 336);
     const auto b = tok_run(9600, 336);
     publish(f, 1, a, 320);
@@ -5235,8 +5205,7 @@ TEST(without_tiers_the_trim_frees_only_what_no_sequence_holds) {
  * then has the engine land in-flight copies and drops those; only what the tiers still cannot
  * take is erased. */
 TEST(pressure_lands_a_waiting_copy_instead_of_erasing_the_entry) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const auto a = tok_run(7600, 336);
     publish(x.f, 1, a, 320);
     x.f.kv.free_sequence(1);                        /* finished; its copy has not landed */
@@ -5262,8 +5231,7 @@ TEST(pressure_lands_a_waiting_copy_instead_of_erasing_the_entry) {
  * hit back with clean entries; while held, the eager drop skips them until the request is gone, so
  * the next attempt finds them in place. */
 TEST(a_held_chain_is_not_dropped_until_its_request_lets_go) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const auto prompt = tok_run(7600, 336);
     publish(x.f, 1, prompt, 320);
     x.f.kv.free_sequence(1);
@@ -5283,10 +5251,9 @@ TEST(a_held_chain_is_not_dropped_until_its_request_lets_go) {
 /* Tiers attached but off behave as no tiers: the engine always attaches them, and a trim waiting
  * for a copy nobody will make would never keep the reserve. */
 TEST(with_the_tiers_attached_and_off_the_trim_still_frees) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false));
+    Fixture f(/*with_linear=*/false);
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(0, 1024)));
+    init_tiers(t, 0, 1024);
     f.pc.set_tiers(&t);
     const auto a = tok_run(7600, 336);
     publish(f, 1, a, 320);
@@ -5298,8 +5265,7 @@ TEST(with_the_tiers_attached_and_off_the_trim_still_frees) {
 }
 
 TEST(a_prefix_computed_again_takes_the_new_blocks_as_its_device_copy) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const auto prompt = tok_run(7600, 336);
     publish(x.f, 1, prompt, 320);
     x.f.kv.free_sequence(1);
@@ -5322,8 +5288,7 @@ TEST(a_prefix_computed_again_takes_the_new_blocks_as_its_device_copy) {
 TEST(evicting_or_clearing_an_entry_on_its_way_back_releases_nothing) {
     /* An entry with a promotion in flight still names its old ids, which the pool may have given
      * to someone else since. */
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const auto prompt = tok_run(7700, 336);
     publish(x.f, 1, prompt, 320);
     x.f.kv.free_sequence(1);
@@ -5360,7 +5325,7 @@ TEST(evicting_or_clearing_an_entry_on_its_way_back_releases_nothing) {
  * full arena drops the least recently used. */
 TEST(a_full_arena_drops_the_least_recently_used_host_entry) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(2048, 1024)));
+    init_tiers(t, 2048, 1024);
     std::vector<BlockHash> lost;
     t.set_drop_sink([&lost](const BlockHash& h) { lost.push_back(h); });
     t.note_used(bh(1), {11}, 5 * SEC);                 /* used last */
@@ -5425,7 +5390,7 @@ TEST(a_full_host_tier_keeps_a_conversation_s_start_and_holds_back_its_end) {
 
 TEST(a_full_arena_dropping_a_conversation_s_first_block_takes_its_row) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(2048, 1024)));
+    init_tiers(t, 2048, 1024);
     t.note_used(bh(1), {11}, 1 * SEC);
     t.note_used(bh(2), {12}, 2 * SEC);
     t.note_session(7, {bh(1), bh(2)}, 32, 2 * SEC);
@@ -5445,7 +5410,7 @@ TEST(a_full_arena_dropping_a_conversation_s_first_block_takes_its_row) {
 
 TEST(the_host_tier_names_what_is_older_than_the_cutoff_oldest_first) {
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(4096, 1024)));
+    init_tiers(t);
     for (uint64_t i = 1; i <= 3; ++i) t.note_used(bh(i), {(int32_t)i}, (4 - i) * SEC);
     copy_now(t);
     for (uint64_t i = 1; i <= 3; ++i) drop_now(t, bh(i));
@@ -5468,8 +5433,7 @@ TEST(the_host_tier_names_what_is_older_than_the_cutoff_oldest_first) {
 }
 
 TEST(an_entry_no_request_used_expires_from_vram_and_a_hit_is_a_use) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false, /*ckpt_slots=*/0));
+    Fixture f(/*with_linear=*/false, /*ckpt_slots=*/0);
     const auto a = tok_run(7600, 336), b = tok_run(9600, 336);
     const uint64_t t0 = rad_mono_ns();
     publish(f, 1, a, 320);
@@ -5493,8 +5457,7 @@ TEST(an_entry_no_request_used_expires_from_vram_and_a_hit_is_a_use) {
 /* A shared prefix outlives a conversation that expires past it: the other conversation's turn
  * stamped the shared blocks too. */
 TEST(a_conversation_expires_from_its_tip_and_a_shared_prefix_stays) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false, /*ckpt_slots=*/0));
+    Fixture f(/*with_linear=*/false, /*ckpt_slots=*/0);
     const auto a = tok_run(7600, 336);
     auto b = a;
     for (int i = 160; i < 336; ++i) b[(size_t)i] = 20000 + i;   /* ten blocks shared */
@@ -5510,8 +5473,7 @@ TEST(a_conversation_expires_from_its_tip_and_a_shared_prefix_stays) {
 }
 
 TEST(an_entry_only_host_memory_holds_expires_and_its_slot_goes_back) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const auto a = tok_run(7600, 336);
     publish(x.f, 1, a, 320);
     x.f.kv.free_sequence(1);
@@ -5533,8 +5495,7 @@ TEST(an_entry_only_host_memory_holds_expires_and_its_slot_goes_back) {
 /* A snapshot expires with its prefix, but one handed out by a lookup this step is kept until the
  * step's admission has restored from it. */
 TEST(a_snapshot_expires_with_its_prefix_and_its_slot_goes_back) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/4));
+    Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
     const auto prompt = tok_run(7000, 336);
     publish(f, 1, prompt, 320);
     f.kv.free_sequence(1);
@@ -5575,8 +5536,7 @@ static int64_t cache_only_recount(Fixture& f, const std::vector<uint64_t>& live)
 }
 
 TEST(the_cache_only_count_follows_every_reference_change) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false));
+    Fixture f(/*with_linear=*/false);
     uint64_t x = 0x2545f4914f6cdd1dull;
     auto rnd = [&x](uint64_t n) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x % n; };
     std::vector<uint64_t> live;
@@ -5627,8 +5587,7 @@ TEST(the_cache_only_count_follows_every_reference_change) {
 }
 
 TEST(the_cache_only_count_follows_a_drop_and_a_restore) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const auto prompt = tok_run(7600, 336);
     publish(x.f, 1, prompt, 320);                   /* twenty blocks, read by sequence 1 */
     CHECK_EQ(x.f.pc.unshared_tokens(), 0ll);
@@ -5682,8 +5641,7 @@ TEST(every_tier_has_its_own_stable_name) {
 /* A restore is sized before it starts, so it recalls the loan for the whole chain at once; a
  * recall per block would drain the slab a buffer at a time. */
 TEST(a_restore_reserves_its_whole_chain_against_one_recall) {
-    Lender e;
-    CHECK_OK(e.build());
+    Lender e(2048);
     const int64_t all = e.kv.total_blocks(G_FULL);
     CHECK_OK(e.kv.set_loan(e.kv.spare_tokens()));
     const int64_t idle = e.kv.live_blocks(G_FULL);
@@ -5787,8 +5745,7 @@ static int64_t same_bytes(Fixture& f, int rank, const std::vector<std::vector<in
  * per-block key cache. An entry is a block in each, so confused offsets within a staging entry
  * would swap group bytes. */
 static std::vector<KVGroupInfo> two_paged_groups() {
-    std::vector<KVGroupInfo> g;
-    g.push_back(null_group());
+    std::vector<KVGroupInfo> g = { null_group() };
     KVGroupInfo a;
     a.name = "attn";
     a.decl.kind = RAD_KV_FULL;
@@ -5881,7 +5838,7 @@ static void run_transfer(const TransferCase& tc) {
      * one; whole, as one run of twenty, where a rank's pitch through the shared slots decides where
      * its rows land. */
     IdleTiers t;
-    CHECK_OK(t.configure(tier_config(40 * slot, slot)));
+    init_tiers(t, 40 * slot, slot);
     REQUIRE_EQ(t.arena().capacity(), 40);
     if (fragment) {
         for (int i = 0; i < 40; ++i) CHECK_EQ(t.arena().alloc(), i);
@@ -5918,8 +5875,7 @@ static void run_transfer(const TransferCase& tc) {
     for (int r = 0; r < world; ++r) fill(*fx[(size_t)r], r, tc.alike);
 
     /* ---- out ---- */
-    std::vector<TierJob> jobs;
-    t.plan_writeback(64, &jobs);
+    auto jobs = writeback_jobs(t, 64);
     REQUIRE_EQ(jobs.size(), 20u);
     for (int r = 0; r < world; ++r)
         CHECK_OK(x[(size_t)r]->issue_copy(jobs, compute[(size_t)r]));
@@ -5952,8 +5908,7 @@ static void run_transfer(const TransferCase& tc) {
     CHECK_EQ(f.pc.drop_clean(), 20);
     for (auto& fp : fx) scribble(*fp);
     /* A new sequence takes the lowest blocks, so the chain cannot return to its old blocks. */
-    CHECK_OK(f.kv.add_sequence(2));
-    CHECK_OK(f.kv.ensure(2, 5 * 16));
+    f.add_ensure(2, 5 * 16);
 
     /* ---- back ---- */
     const std::vector<BlockHash> keys = f.pc.restorable_from(prompt, {});
@@ -6082,8 +6037,7 @@ TEST(kv_bytes_in_use_count_a_speculating_state_once_per_sequence) {
     CHECK_EQ(ps->state_copies, 2ll);
 
     CHECK_EQ(f.kv.pool_bytes_used(G_GDN), 0ll);
-    CHECK_OK(f.kv.add_sequence(1));
-    CHECK_OK(f.kv.ensure(1, 16));
+    f.add_ensure(1, 16);
     CHECK_EQ(f.kv.pool_bytes_used(G_GDN), 2 * ps->bytes_per_state);
     f.kv.free_sequence(1);
     CHECK_EQ(f.kv.pool_bytes_used(G_GDN), 0ll);
@@ -6181,8 +6135,7 @@ TEST(the_host_arena_hands_out_runs_by_its_rule_across_word_boundaries) {
  * of blocks. */
 enum : int32_t { HG_FULL = 1, HG_WIN = 2, HG_LIN = 3, HG_CONV = 4 };
 static std::vector<KVGroupInfo> every_kind_groups() {
-    std::vector<KVGroupInfo> g;
-    g.push_back(null_group());
+    std::vector<KVGroupInfo> g = { null_group() };
     g.push_back(paged_group("full", RAD_KV_FULL, 2, 16, { 0, 1, 2, 3, 4, 5, 6, 7 }));
     g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 8 }, 64));
     KVGroupInfo lin;
@@ -6264,8 +6217,7 @@ TEST(rollback_frees_only_the_rejected_tail_and_keeps_the_state) {
     f.cfg.n_spec = 3;
     REQUIRE_EQ(f.build(/*with_linear=*/true), RAD_OK);
     const int64_t n0 = f.kv.free_blocks(G_FULL);
-    CHECK_OK(f.kv.add_sequence(1));
-    CHECK_OK(f.kv.ensure(1, 40));                                  /* three blocks */
+    f.add_ensure(1, 40);                                  /* three blocks */
     const std::vector<int32_t> was = f.kv.block_table(1, G_FULL);
     const int32_t slot = f.kv.state_slot(1, G_GDN);
     REQUIRE_EQ(was.size(), 3u);
@@ -6289,8 +6241,7 @@ TEST(rollback_frees_only_the_rejected_tail_and_keeps_the_state) {
     CHECK_EQ(f.kv.seq_tokens(1), 31ll);
 
     /* A forked child shares the parent's blocks; its rollback drops only its own references. */
-    CHECK_OK(f.kv.add_sequence(2));
-    CHECK_OK(f.kv.ensure(2, 40));
+    f.add_ensure(2, 40);
     const std::vector<int32_t> par = f.kv.block_table(2, G_FULL);
     const int64_t before_fork = f.kv.free_blocks(G_FULL);
     CHECK_OK(f.kv.fork(2, 3));
@@ -6311,8 +6262,7 @@ TEST(rollback_frees_only_the_rejected_tail_and_keeps_the_state) {
 /* A window that slid past the kept length has already recycled those keys, so the table is
  * dropped and rebased at the kept length's block; the next step grows from there. */
 TEST(rollback_below_a_slid_window_rebases_it) {
-    std::vector<KVGroupInfo> g;
-    g.push_back(null_group());
+    std::vector<KVGroupInfo> g = { null_group() };
     g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 0 }, 64));
     Config cfg = small_config();
     cfg.checkpoint_slots = 0;
@@ -6422,8 +6372,7 @@ TEST(every_table_mutation_marks_the_entries_it_changed) {
 /* The window's shift moves every entry down, so it marks the whole row; so does seeding a
  * resumed sequence's window. */
 TEST(a_window_shift_and_a_seeded_window_mark_the_whole_row) {
-    std::vector<KVGroupInfo> g;
-    g.push_back(null_group());
+    std::vector<KVGroupInfo> g = { null_group() };
     g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 0 }, 64));
     Config cfg = small_config();
     Pools p;
@@ -6463,10 +6412,8 @@ TEST(a_window_shift_and_a_seeded_window_mark_the_whole_row) {
 TEST(giving_idle_state_slots_back_leaves_a_sequence_holding_tokens_its_slot) {
     Fixture f;
     REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
-    CHECK_OK(f.kv.add_sequence(1));
-    CHECK_OK(f.kv.ensure(1, 16));
-    CHECK_OK(f.kv.add_sequence(2));
-    CHECK_OK(f.kv.ensure(2, 16));
+    f.add_ensure(1, 16);
+    f.add_ensure(2, 16);
     const int32_t s1 = f.kv.state_slot(1, G_GDN);
     REQUIRE(s1 >= 0);
     /* Preempted, then handed a slot it holds at zero tokens: that one goes back. */
@@ -7138,8 +7085,7 @@ TEST(each_rank_restores_its_own_shard_of_a_shared_checkpoint) {
  * is seeded with fresh blocks at the same floor and gets the pages back index for index. */
 TEST(a_checkpoint_carries_the_window_page_by_page_and_skips_the_padding) {
     if (!host_backend_or_skip("the window snapshot")) return;
-    std::vector<KVGroupInfo> g;
-    g.push_back(null_group());
+    std::vector<KVGroupInfo> g = { null_group() };
     g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 0, 1 }, 64));
     Config cfg = small_config();
     Pools pools;
@@ -7244,8 +7190,7 @@ TEST(a_checkpoint_carries_linear_state_and_the_window_together) {
         for (int32_t b = 0; b < (int32_t)w->n_blocks; ++b)
             for (int64_t i = 0; i < lb; ++i) block(l, b)[i] = pat(7, l, b, i);
 
-    CHECK_OK(f.kv.add_sequence(1));
-    CHECK_OK(f.kv.ensure(1, 400));
+    f.add_ensure(1, 400);
     const std::vector<int32_t> a = slots_of(f.kv, 1);
     fill_states(f.kv, 0);
     std::vector<int32_t> rows;
@@ -7394,8 +7339,7 @@ static Request turn(uint64_t id, std::vector<int32_t> prompt, std::vector<int32_
  * `ck`, then the prompt ++ output published. Returns the snapshot's slot. */
 static int32_t serve_turn(Fixture& f, PCBinding<PrefixCache>& b, const Request& r, int64_t ck) {
     const int64_t n = (int64_t)(r.prompt.size() + r.output.size());
-    CHECK_OK(f.kv.add_sequence(r.id));
-    CHECK_OK(f.kv.ensure(r.id, n));
+    f.add_ensure(r.id, n);
     int32_t slot = -1;
     CHECK_OK(b.reserve_checkpoint(r, ck, &slot));
     b.commit_checkpoint(r, ck);
@@ -7719,8 +7663,7 @@ TEST(gpu_memory_mib_is_the_inverse_of_gpu_headroom_mib) {
         c.gpu_memory_mib = 4096;
         VramFacts f{};
         f.kv_ceiling = 300LL << 20;
-        VramBudget b;
-        CHECK_OK(vram_budget_resolve(c, { f }, &b));
+        VramBudget b = resolve_budget(c, { f });
         CHECK_EQ(c.gpu_headroom_mib, 96ll);
         CHECK_EQ(c.vram_kv_mib, 300ll);
     }
@@ -8264,8 +8207,7 @@ static void publish_hybrid(TierFixture& x, uint64_t id, const std::vector<int32_
 }
 
 TEST(sweep_dead_gives_up_a_conversation_its_lost_end_left_unusable) {
-    TierFixture x;
-    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
     x.f.pc.set_policy(std::make_unique<KeepAll>());
     const auto a = tok_run(30000, 320);
     publish_hybrid(x, 1, a, { 320 });                  /* 20 blocks, the tip snapshot only */
@@ -8280,8 +8222,7 @@ TEST(sweep_dead_gives_up_a_conversation_its_lost_end_left_unusable) {
 }
 
 TEST(sweep_dead_keeps_what_a_lower_snapshot_resumes_from) {
-    TierFixture x;
-    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
     x.f.pc.set_policy(std::make_unique<KeepAll>());
     const auto a = tok_run(31000, 320);
     publish_hybrid(x, 1, a, { 160, 320 });
@@ -8300,8 +8241,7 @@ TEST(sweep_dead_keeps_what_a_lower_snapshot_resumes_from) {
 
 /* A sound row (its end held, a snapshot right there) is left as it is: nothing past its snapshot. */
 TEST(sweep_dead_leaves_a_sound_conversation_alone) {
-    TierFixture x;
-    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
     x.f.pc.set_policy(std::make_unique<KeepAll>());
     const auto a = tok_run(34000, 320);
     publish_hybrid(x, 1, a, { 320 });
@@ -8316,8 +8256,7 @@ TEST(sweep_dead_leaves_a_sound_conversation_alone) {
 }
 
 TEST(sweep_dead_leaves_a_shared_prefix_and_a_live_sequence_alone) {
-    TierFixture x;
-    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
     x.f.pc.set_policy(std::make_unique<KeepAll>());
     auto a = tok_run(32000, 320);
     auto b = a;
@@ -8334,14 +8273,44 @@ TEST(sweep_dead_leaves_a_shared_prefix_and_a_live_sequence_alone) {
     CHECK_EQ(x.f.pc.lookup(next, {}).n_linear_tokens, 320);   /* b and the shared head intact */
 
     /* A live sequence's blocks are not given up, whatever the snapshots say. */
-    TierFixture y;
-    CHECK_OK(y.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    TierFixture y(/*with_linear=*/true, /*ckpt_slots=*/8);
     y.f.pc.set_policy(std::make_unique<KeepAll>());
     const auto c = tok_run(33000, 320);
     publish_hybrid(y, 3, c, { 320 });                  /* sequence 3 still holds its blocks */
     y.f.pc.drop_offdevice(chain_of(c)[19]);            /* as if the host tier lost the end */
     CHECK_EQ(y.f.pc.sweep_dead(), 0);
     CHECK_EQ(y.f.pc.size(), 19ll);
+}
+
+/* Intact chat / windowed conversations whose deepest snapshot sits below the tip must neither
+ * have their cached tail reclaimed nor make repeat sweeps scan shared prefixes quadratically. */
+TEST(sweep_dead_preserves_intact_chat_with_snapshot_below_tip) {
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
+    x.f.pc.set_policy(std::make_unique<KeepAll>());
+
+    const auto victim = tok_run(36000, 320);
+    auto chat_a = tok_run(37000, 320);
+    auto chat_b = chat_a;
+    for (size_t i = 160; i < chat_b.size(); ++i) chat_b[i] += 13;
+
+    publish_hybrid(x, 1, victim, { 320 });
+    x.f.kv.free_sequence(1);
+    publish_hybrid(x, 2, chat_a, { 160 });
+    x.f.kv.free_sequence(2);
+    publish_hybrid(x, 3, chat_b, { 160 });
+    x.f.kv.free_sequence(3);
+
+    CHECK_EQ(x.f.pc.evict_lru(1), 1);
+    CHECK_EQ(x.f.pc.sweep_dead(), 19);
+    CHECK_EQ(x.f.pc.stats().ckpt_dead, 1ll);
+    CHECK_EQ(x.f.pc.size(), 30ll);   /* chat_a (20 blocks) + chat_b unique suffix (10 blocks) */
+
+    const auto rows = x.t.sessions();
+    REQUIRE_EQ(rows.size(), 2u);
+    for (const auto& row : rows) CHECK_EQ(row.n_tokens, 320);
+    CHECK_EQ(x.f.pc.lookup(chat_a, {}).n_linear_tokens, 160);
+    CHECK_EQ(x.f.pc.lookup(chat_b, {}).n_linear_tokens, 160);
+    CHECK_EQ(x.f.pc.sweep_dead(), 0);
 }
 
 /* Two conversations of 0.6 of the pool each, as the scheduler leaves them: A published and copied
@@ -8386,8 +8355,7 @@ static TwoSessions two_sessions(TierFixture& x, bool b_live, bool a_snapshots) {
 }
 
 TEST(a_restore_gives_up_other_clean_copies_to_bring_the_whole_chain_back) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const TwoSessions s = two_sessions(x, /*b_live=*/false, /*a_snapshots=*/false);
     const int64_t off = (int64_t)x.f.pc.restorable_from(s.a, {}).size();
     const int64_t free_now = x.f.kv.total_blocks(G_FULL) - x.f.kv.held_blocks(G_FULL);
@@ -8411,8 +8379,7 @@ TEST(a_restore_gives_up_other_clean_copies_to_bring_the_whole_chain_back) {
 /* With recurrent state the hit resumes at the deepest snapshot the restored prefix reaches; with
  * the whole chain back, that is the tip, not a snapshot down the retention ladder. */
 TEST(a_restored_hybrid_conversation_resumes_at_its_tip_snapshot) {
-    TierFixture x;
-    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/32));
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/32);
     x.f.pc.set_policy(std::make_unique<GeometricBackoff>(64));
     const TwoSessions s = two_sessions(x, /*b_live=*/false, /*a_snapshots=*/true);
     REQUIRE_EQ(x.f.pc.checkpoints(1).back(), s.n * 16);
@@ -8432,8 +8399,7 @@ TEST(a_restored_hybrid_conversation_resumes_at_its_tip_snapshot) {
  * never takes the conversation's own blocks, which would only have to come back too, nor a chain
  * a running sequence reads, which frees nothing. */
 TEST(a_restore_the_pool_cannot_hold_stops_at_a_snapshot_and_spares_its_own_chain) {
-    TierFixture x;
-    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/32));
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/32);
     x.f.pc.set_policy(std::make_unique<GeometricBackoff>(64));
     const TwoSessions s = two_sessions(x, /*b_live=*/true, /*a_snapshots=*/true);
     const int64_t off = (int64_t)x.f.pc.restorable_from(s.a, {}).size();
@@ -8464,8 +8430,7 @@ TEST(a_restore_the_pool_cannot_hold_stops_at_a_snapshot_and_spares_its_own_chain
 /* A chain another waiting request holds is kept too: that request restored it and was refused,
  * and taking it would only have its next attempt restore it again. */
 TEST(a_restore_does_not_take_a_chain_a_waiting_request_holds) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     const TwoSessions s = two_sessions(x, /*b_live=*/false, /*a_snapshots=*/false);
     copy_now(x.t);                                  /* B is clean, so a trim could take it */
     x.f.pc.hold(9, s.b, {});
@@ -8489,8 +8454,7 @@ TEST(a_restore_does_not_take_a_chain_a_waiting_request_holds) {
 /* A restore asked to come back whole either does, or brings back nothing and is declined: the
  * admission waits a step and asks again (Scheduler::admit_one). */
 TEST(a_whole_only_restore_comes_back_whole_or_not_at_all) {
-    TierFixture x;
-    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/32));
+    TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/32);
     x.f.pc.set_policy(std::make_unique<GeometricBackoff>(64));
     const TwoSessions s = two_sessions(x, /*b_live=*/true, /*a_snapshots=*/true);
     const int64_t off = (int64_t)x.f.pc.restorable_from(s.a, {}).size();
@@ -8509,8 +8473,7 @@ TEST(a_whole_only_restore_comes_back_whole_or_not_at_all) {
 /* Making room for a restore never erases an entry. Without a host tier, or with one attached but
  * off, a trim would erase, since no copy will ever land; so it takes nothing. */
 TEST(making_room_for_a_restore_without_a_host_tier_takes_nothing) {
-    Fixture f;
-    CHECK_OK(f.build(/*with_linear=*/false, /*ckpt_slots=*/0));
+    Fixture f(/*with_linear=*/false, /*ckpt_slots=*/0);
     publish(f, 1, tok_run(7600, 336), 320);         /* twenty 16-token blocks */
     f.kv.free_sequence(1);                          /* finished: only the cache holds them */
     const auto other = tok_run(900000, 336);
@@ -8519,7 +8482,7 @@ TEST(making_room_for_a_restore_without_a_host_tier_takes_nothing) {
     CHECK_EQ(f.pc.resident(), 20ll);
 
     IdleTiers off;
-    CHECK_OK(off.configure(tier_config(0, 1024)));
+    init_tiers(off, 0, 1024);
     REQUIRE(!off.host_on());
     f.pc.set_tiers(&off);
     CHECK_EQ(f.pc.trim_for(other, {}, 20), 0ll);
@@ -8560,10 +8523,7 @@ TEST(a_streamed_groups_maps_are_charged_before_the_pool_is_sized) {
     f.kv.cap_resident_tokens(G_FULL, 64);          /* four blocks of 16 tokens */
     const int64_t need = f.kv.pool_mib_for_tokens(f.cfg.max_ctx, 256);
     REQUIRE(need > 0);
-    f.cfg.vram_kv_mib = need;
-    CHECK_OK(configure_pools(f.pools, f.cfg));
-    CHECK_OK(f.kv.alloc_stream(rad_malloc_allocator(), f.pools.kv()));
-    CHECK_OK(f.kv.carve(f.pools.kv()));
+    f.open_stream(need);
     /* The group that stays resident holds one whole conversation, not the pool's remainder. */
     const KVGroupPlan* bkey = f.kv.plan(3);
     REQUIRE(bkey != nullptr);
@@ -8588,10 +8548,7 @@ TEST(a_dense_read_groups_floor_holds_every_sequence_while_a_sibling_streams) {
     f.kv.cap_resident_tokens(G_FULL, 64);          /* four blocks of 16 tokens */
     const int64_t need = f.kv.pool_mib_for_tokens(f.cfg.max_ctx, 512);
     REQUIRE(need > 0);
-    f.cfg.vram_kv_mib = need;
-    CHECK_OK(configure_pools(f.pools, f.cfg));
-    CHECK_OK(f.kv.alloc_stream(rad_malloc_allocator(), f.pools.kv()));
-    CHECK_OK(f.kv.carve(f.pools.kv()));
+    f.open_stream(need);
     const KVGroupPlan* bkey = f.kv.plan(3);
     REQUIRE(bkey != nullptr);
     CHECK(!bkey->streamed());
@@ -8616,10 +8573,7 @@ TEST(an_entry_with_a_streamed_group_is_never_demoted) {
     f.kv.cap_resident_tokens(G_FULL, 64);              /* four blocks of 16 tokens */
     const int64_t need = f.kv.pool_mib_for_tokens(f.cfg.max_ctx, 256);
     REQUIRE(need > 0);
-    f.cfg.vram_kv_mib = need;
-    CHECK_OK(configure_pools(f.pools, f.cfg));
-    CHECK_OK(f.kv.alloc_stream(rad_malloc_allocator(), f.pools.kv()));
-    CHECK_OK(f.kv.carve(f.pools.kv()));
+    f.open_stream(need);
 
     const std::vector<int32_t>& cg = f.pc.cached_groups();
     IdleTiers t;
@@ -8638,8 +8592,7 @@ TEST(an_entry_with_a_streamed_group_is_never_demoted) {
     const std::vector<BlockHash> hs = chain_of(tokens);
     REQUIRE_EQ(hs.size(), 4u);
 
-    std::vector<TierJob> wb;
-    t.plan_writeback(64, &wb);
+    auto wb = writeback_jobs(t, 64);
     CHECK_EQ(wb.size(), 0u);                           /* the streamed entry is never copied */
     CHECK_EQ(f.pc.drop_clean(), 0ll);                  /* so it is never demoted */
     CHECK(!t.droppable(hs[0]));
@@ -8708,10 +8661,8 @@ TEST(a_host_token_budget_sizes_the_streamed_id_space_mirror_maps_and_stage) {
 
     /* Two full-length sequences spend the budget; a third gets RAD_E_FULL, not an id past the
      * mirror, and an id one of them gives back is handed out again. */
-    CHECK_OK(f.kv.add_sequence(1));
-    CHECK_OK(f.kv.ensure(1, 1024));
-    CHECK_OK(f.kv.add_sequence(2));
-    CHECK_OK(f.kv.ensure(2, 1024));
+    f.add_ensure(1, 1024);
+    f.add_ensure(2, 1024);
     CHECK_EQ(f.kv.held_blocks(G_FULL), (int64_t)128);
     for (uint64_t id : { 1ull, 2ull })
         for (int32_t blk : f.kv.block_table(id, G_FULL)) CHECK(blk >= 0 && blk < 128);
@@ -8778,10 +8729,7 @@ TEST(the_dense_read_floor_runs_out_at_the_host_token_budget) {
     CHECK_EQ(f.kv.paged_tokens(need << 20), (int64_t)100000);
     CHECK_EQ(full.kv.paged_tokens(need_full << 20), (int64_t)65536);
 
-    f.cfg.vram_kv_mib = need;
-    CHECK_OK(configure_pools(f.pools, f.cfg));
-    CHECK_OK(f.kv.alloc_stream(rad_malloc_allocator(), f.pools.kv()));
-    CHECK_OK(f.kv.carve(f.pools.kv()));
+    f.open_stream(need);
     const KVGroupPlan* bkey = f.kv.plan(3);
     const KVGroupPlan* attn = f.kv.plan(G_FULL);
     REQUIRE(bkey != nullptr);
@@ -9010,14 +8958,12 @@ static constexpr uint64_t GOLDEN_VEC_HI = 0x910500c8ceaf280cull;
 static constexpr uint64_t GOLDEN_VEC_LO = 0x71e5231722e17966ull;
 
 static std::vector<BlockHash> cvec_chain(uint64_t binding_salt, bool on, const Request& base) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     PCBinding<PrefixCache> b(&x.f.pc);
     b.salt_id = binding_salt;
     Request r = base;
     r.sp.use_control_vector = on;
-    CHECK_OK(x.f.kv.add_sequence(r.id));
-    CHECK_OK(x.f.kv.ensure(r.id, 336));
+    x.f.add_ensure(r.id, 336);
     std::vector<std::vector<int32_t>> bt;
     for (int32_t g : x.f.pc.cached_groups()) bt.push_back(x.f.kv.block_table(r.id, g));
     CHECK_OK(b.insert(r, bt, 320));
@@ -9071,8 +9017,7 @@ TEST(control_vector_slot_salts_partition_blocks_and_snapshots) {
 /* The host tier's restore plan takes the request's salt over the one its caller passes (0 with
  * slots), so a dropped chain comes back only to the vector that wrote it. */
 TEST(a_restore_plan_follows_the_requests_slot_salt) {
-    TierFixture x;
-    CHECK_OK(x.build());
+    TierFixture x(false);
     PCBinding<PrefixCache> b(&x.f.pc);
     auto via = [](uint64_t id, uint64_t salt) {
         Request r = turn(id, tok_run(7600, 336), {});
@@ -9168,10 +9113,9 @@ TEST(reborn_entry_while_pending_doomed_survives_and_second_forget_clears_it) {
      * report() must resurrect it on Device with the new blocks and free the old host slot. */
     {
         IdleTiers t;
-        CHECK_OK(t.configure(tier_config(4096, 1024)));
+        init_tiers(t);
         t.note_used(bh(7), {70}, 0);
-        std::vector<TierJob> jobs;
-        t.plan_writeback(16, &jobs);
+        auto jobs = writeback_jobs(t, 16);
         REQUIRE_EQ(jobs.size(), 1u);
 
         t.forget(bh(7));
@@ -9184,8 +9128,7 @@ TEST(reborn_entry_while_pending_doomed_survives_and_second_forget_clears_it) {
         CHECK(t.writeback_waiting());
         CHECK_EQ(t.arena().used_slots(), 0);
 
-        std::vector<TierJob> jobs2;
-        t.plan_writeback(16, &jobs2);
+        auto jobs2 = writeback_jobs(t, 16);
         REQUIRE_EQ(jobs2.size(), 1u);
         REQUIRE_EQ(jobs2[0].blocks.size(), 1u);
         CHECK_EQ(jobs2[0].blocks[0], 99);
@@ -9194,10 +9137,9 @@ TEST(reborn_entry_while_pending_doomed_survives_and_second_forget_clears_it) {
     /* (B) Second forget() after rebirth clears reborn state so report() erases the record. */
     {
         IdleTiers t;
-        CHECK_OK(t.configure(tier_config(4096, 1024)));
+        init_tiers(t);
         t.note_used(bh(7), {70}, 0);
-        std::vector<TierJob> jobs;
-        t.plan_writeback(16, &jobs);
+        auto jobs = writeback_jobs(t, 16);
         REQUIRE_EQ(jobs.size(), 1u);
 
         t.forget(bh(7));
@@ -9234,4 +9176,62 @@ TEST(prefix_cache_clear_retires_unpinned_checkpoints_and_keeps_pinned_ones) {
     f.pc.commit_checkpoint(ch[1]);
     f.pc.clear();
     CHECK_EQ(f.ck.used_slots(), 0);
+}
+
+/* KVStreamStore's destructor frees any still-live host mirror via the allocator passed to alloc(),
+ * so tests (and early returns / failed REQUIREs) never leak the mirror, while an explicit
+ * free_stream() before teardown does not double-free (issue #743). */
+TEST(kvstream_store_destructor_releases_host_mirror) {
+    struct CountingAlloc : MemAllocator {
+        int allocs = 0;
+        int frees  = 0;
+        void* alloc(int64_t bytes, int kind) override {
+            ++allocs;
+            return rad_malloc_allocator().alloc(bytes, kind);
+        }
+        void free(void* p, int kind) override {
+            ++frees;
+            rad_malloc_allocator().free(p, kind);
+        }
+        const char* name() const override { return "counting"; }
+    };
+
+    /* (1) Going out of scope without free_stream() releases the host mirror. */
+    {
+        CountingAlloc a;
+        {
+            Fixture f;
+            f.cfg.checkpoint_slots = 0;
+            f.cfg.max_seqs = 1;
+            f.cfg.max_ctx = 1024;
+            f.cfg.vram_kv_mib = 8;
+            CHECK_OK(f.kv.plan_groups(hybrid_groups(), f.cfg));
+            f.kv.cap_resident_tokens(G_FULL, 64);
+            CHECK_OK(configure_pools(f.pools, f.cfg));
+            CHECK_OK(f.kv.alloc_stream(a, f.pools.kv()));
+            CHECK_EQ(a.allocs, 1);
+            CHECK_EQ(a.frees, 0);
+        }
+        CHECK_EQ(a.frees, 1);
+    }
+
+    /* (2) Calling free_stream() explicitly does not double-free on destruction. */
+    {
+        CountingAlloc a;
+        {
+            Fixture f;
+            f.cfg.checkpoint_slots = 0;
+            f.cfg.max_seqs = 1;
+            f.cfg.max_ctx = 1024;
+            f.cfg.vram_kv_mib = 8;
+            CHECK_OK(f.kv.plan_groups(hybrid_groups(), f.cfg));
+            f.kv.cap_resident_tokens(G_FULL, 64);
+            CHECK_OK(configure_pools(f.pools, f.cfg));
+            CHECK_OK(f.kv.alloc_stream(a, f.pools.kv()));
+            f.kv.free_stream(a);
+            CHECK_EQ(a.allocs, 1);
+            CHECK_EQ(a.frees, 1);
+        }
+        CHECK_EQ(a.frees, 1);
+    }
 }

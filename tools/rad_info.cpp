@@ -396,8 +396,12 @@ int print_plugins(const std::string& home) {
                        p.reference ? ", a reference implementation" : "",
                        p.device_code_absent ? ", no device code for this card" : "");
         } else if (p.kind == RAD_PLUGIN_ARCH) {
-            what = fmt("architecture  %s @ %s", p.arch_id.c_str(),
-                       p.arch_quant.empty() ? "(unquantised)" : p.arch_quant.c_str());
+            std::string claims;
+            for (const Plugin::ArchClaim& c : p.arch_claims) {
+                if (!claims.empty()) claims += ", ";
+                claims += c.arch_id + " @ " + (c.quant.empty() ? "(unquantised)" : c.quant);
+            }
+            what = "architecture  " + claims;
         } else {
             std::string names;
             for (const auto& q : reg.quantizers())
@@ -431,7 +435,7 @@ int print_unreferenced(const RadFile& f, int64_t min_bytes) {
     add(h.enc_off,   h.enc_count * sizeof(RadEncoding));
     add(h.vocab_off, h.vocab_bytes);
     add(h.prof_off,  h.prof_count * sizeof(RadFileProfile));
-    add(h.reserved[RAD_HDR_AUX_VOCAB_OFF], h.reserved[RAD_HDR_AUX_VOCAB_BYTES]);
+    add(h.aux_vocab_off, h.aux_vocab_bytes);
     for (int64_t i = 0; i < f.entry_count(); ++i) {
         const RadFileEntry& e = f.entry(i);
         for (uint32_t k = 0; k < e.n_planes; ++k) {

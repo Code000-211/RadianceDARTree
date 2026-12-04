@@ -4,8 +4,10 @@
  * exact, features and the additive part to bf16), lili_attn and lili_factor to bf16, lili_walk's
  * scores to f32 rounding and its tokens exactly wherever the winning margin is not a near-tie. */
 #include "rad_abi.h"
+#include "gen_plugin.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
+#include "emu_test_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,43 +17,16 @@
 #include <string>
 #include <vector>
 
+using emu_test::Params;
+using emu_test::tens;
+
 static std::mt19937 rng(77);
 static float nrm() { static std::normal_distribution<float> d(0.f, 1.f); return d(rng); }
-
-static RadTensor tens(void* p, uint32_t dt, std::vector<int64_t> shape) {
-    RadTensor t{}; t.data = p; t.dtype = dt; t.rank = (uint32_t)shape.size();
-    int64_t st = 1;
-    for (int i = (int)shape.size() - 1; i >= 0; --i) { t.shape[i] = shape[i]; t.stride[i] = st; st *= shape[i]; }
-    return t;
-}
 static std::vector<uint16_t> bfv(size_t n, float sc, std::vector<float>* f) {
-    std::vector<uint16_t> b(n);
-    f->resize(n);
-    for (size_t i = 0; i < n; ++i) { b[i] = rad_f32_to_bf16(nrm() * sc); (*f)[i] = rad_bf16_to_f32(b[i]); }
-    return b;
+    return emu_test::bfv(n, sc, f, nrm);
 }
-struct Params {
-    std::vector<RadParam> p;
-    std::vector<std::string> s;
-    void i(const char* k, long long v) { RadParam x{}; x.key = k; x.kind = RAD_P_INT; x.ival = v; p.push_back(x); }
-    void f(const char* k, double v) { RadParam x{}; x.key = k; x.kind = RAD_P_F64; x.dval = v; p.push_back(x); }
-    void str(const char* k, const char* v) { RadParam x{}; x.key = k; x.kind = RAD_P_STR; x.sval = v; p.push_back(x); }
-};
-/* rel_l2 and the worst element relative to the reference's scale */
 static bool close(const char* what, const std::vector<double>& ref, const std::vector<float>& got, double tol) {
-    double se = 0, sr = 0, worst = 0, scale = 1e-30;
-    long nan = 0;
-    for (double r : ref) scale = std::max(scale, std::fabs(r));
-    for (size_t i = 0; i < ref.size(); ++i) {
-        if (std::isnan(got[i])) { ++nan; continue; }
-        const double e = std::fabs(got[i] - ref[i]);
-        se += e * e; sr += ref[i] * ref[i];
-        worst = std::max(worst, e / scale);
-    }
-    const double rel = std::sqrt(se / std::max(sr, 1e-30));
-    const bool ok = nan == 0 && rel < tol && worst < 8 * tol;
-    std::printf("  %-34s rel_l2 %.2e  worst %.2e  nan %ld  %s\n", what, rel, worst, nan, ok ? "PASS" : "FAIL");
-    return ok;
+    return emu_test::close(what, ref, got, tol, 34);
 }
 
 static int test_cand() {
@@ -98,7 +73,7 @@ static int test_cand() {
     P.i("M", M); P.i("k", K); P.i("world", W); P.i("steps", S); P.i("n", N); P.str("dtype", "bf16"); P.f("eps", 1e-5);
     P.i("row_k", RK);
     RadArgs a{}; a.t = t; a.n_t = 11; a.p = P.p.data(); a.n_p = (int)P.p.size();
-    const int rc = r4d_rad_lili_cand(&a, nullptr);
+    const int rc = gen_rad_lili_cand(&a, nullptr);
     if (rc != RAD_OK) { std::printf("  lili_cand launch %d\n", rc); return 1; }
     bool ok = true;
     std::vector<double> rf, rb;
@@ -147,7 +122,7 @@ static int test_attn() {
     Params P;
     P.i("M", M); P.i("steps", S); P.i("k", K); P.i("n_head", NH); P.i("head_dim", HD); P.str("dtype", "bf16");
     RadArgs a{}; a.t = t; a.n_t = 4; a.p = P.p.data(); a.n_p = (int)P.p.size();
-    const int rc = r4d_rad_lili_attn(&a, nullptr);
+    const int rc = gen_rad_lili_attn(&a, nullptr);
     if (rc != RAD_OK) { std::printf("  lili_attn launch %d\n", rc); return 1; }
     std::vector<double> ref((size_t)M * N);
     const double scale = 1.0 / std::sqrt((double)HD);
@@ -185,7 +160,7 @@ static int test_factor() {
     Params P;
     P.i("M", M); P.i("L", L); P.i("n", N); P.str("dtype", "bf16");
     RadArgs a{}; a.t = t; a.n_t = 3; a.p = P.p.data(); a.n_p = (int)P.p.size();
-    if (r4d_rad_lili_factor(&a, nullptr) != RAD_OK) { std::printf("  lili_factor launch failed\n"); return 1; }
+    if (gen_rad_lili_factor(&a, nullptr) != RAD_OK) { std::printf("  lili_factor launch failed\n"); return 1; }
     long bad = 0;
     for (int i = 0; i < M; ++i) for (int c = 0; c < N; ++c) {
         const uint16_t* r = &y[(size_t)i * 3 * N];
@@ -210,7 +185,7 @@ static int test_walk() {
     Params P;
     P.i("M", M); P.i("steps", S); P.i("k", K); P.i("n", N); P.str("dtype", "bf16"); P.f("eps", 1e-4); P.f("scale", 8.0);
     RadArgs a{}; a.t = t; a.n_t = 5; a.p = P.p.data(); a.n_p = (int)P.p.size();
-    if (r4d_rad_lili_walk(&a, nullptr) != RAD_OK) { std::printf("  lili_walk launch failed\n"); return 1; }
+    if (gen_rad_lili_walk(&a, nullptr) != RAD_OK) { std::printf("  lili_walk launch failed\n"); return 1; }
     std::vector<double> ref((size_t)M * S * K * K);
     long tbad = 0, near = 0;
     for (int m = 0; m < M; ++m) {

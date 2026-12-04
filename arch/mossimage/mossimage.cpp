@@ -47,7 +47,8 @@
  * rotary positions, which the plugin writes into a host buffer itself (write_positions).
  */
 #include <arch/rad_arch.h>
-#include <arch/rad_block_flux2_vae.h>
+#include <arch/rad_dit_common.h>
+#include "rad_block_flux2_vae.h"
 #include <arch/rad_linear.h>
 
 #include <algorithm>
@@ -185,55 +186,12 @@ struct Model {
 
 static Model g_model[MAX_SLOTS];
 
-static rad_op unary(RadBuilder* b, const char* op, int64_t rows, int64_t n, rad_buf in,
-                    rad_buf out) {
-    return rw(b, RAD_OP(b, op, RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
-                                          RAD_STR("dtype", "bf16")),
-                        RAD_NOWEIGHTS),
-              { in }, { out });
-}
-
 /* SiTU over a fused [gate | up] row: y = 4 tanh(g / 4) sigmoid(g) * 25 tanh(u / 25). */
 static rad_op situ(RadBuilder* b, int64_t rows, int64_t n, rad_buf in, rad_buf out) {
     return rw(b, RAD_OP(b, "situ_mul", RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
                                                  RAD_STR("dtype", "bf16"), RAD_F64("gate_cap", 4.0),
                                                  RAD_F64("up_cap", 25.0)),
                         RAD_NOWEIGHTS),
-              { in }, { out });
-}
-
-static rad_op add_rows(RadBuilder* b, int64_t rows, int64_t n, rad_buf a, rad_buf z, rad_buf out) {
-    return rw(b, RAD_OP(b, "add",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
-                                   RAD_STR("dtype", "bf16")),
-                        RAD_NOWEIGHTS),
-              { a, z }, { out });
-}
-
-static rad_op all_reduce(RadBuilder* b, const Geom& g, rad_buf x, int64_t rows, int64_t n) {
-    if (g.world <= 1) return 0;
-    return rw(b, RAD_OP(b, "all_reduce",
-                        RAD_PARAMS(RAD_INT("world_size", g.world),
-                                   RAD_RANGE("numel", n, rows * n), RAD_STR("dtype", "bf16"),
-                                   RAD_INT("exact", g.wire_exact),
-                                   RAD_INT("min_bytes", g.wire_min_bytes)),
-                        RAD_NOWEIGHTS),
-              { x }, { x });
-}
-
-/* A biased bf16 linear over a checkpoint tensor pair. */
-static rad_op gemm_b(RadBuilder* b, const char* wn, const char* bn, const char* sw, const char* sb,
-                     int64_t N, int64_t K, int64_t rows, rad_buf in, rad_buf out, rad_weight* w,
-                     rad_weight* bias, int grp, int access = RAD_ACCESS_PER_REQUEST) {
-    if (map_copy(b, wn, sw) < 0) return 0;
-    if (map_copy(b, bn, sb) < 0) return 0;
-    *w = decl_w(b, wn, RAD_BF16, { N, K }, access, RAD_SHARD_NONE, grp_layer(grp));
-    *bias = decl_w(b, bn, RAD_BF16, { N }, access, RAD_SHARD_NONE, grp_layer(grp));
-    if (!*w || !*bias) return 0;
-    return rw(b, RAD_OP(b, "gemm_nt_bias",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", N), RAD_INT("K", K),
-                                   RAD_STR("dtype", "bf16")),
-                        RAD_WEIGHTS(*w, *bias)),
               { in }, { out });
 }
 
@@ -347,47 +305,29 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
      * `last_hidden_state` (modeling_qwen3_5.py, `hidden_states = self.norm(hidden_states)`), so
      * the pipeline's `output.last_hidden_state` is the POST-norm state. Its gain is zero-centred
      * like the block norms' (wadd 1). */
-    RAD_ARCH_TRY(map_copy(b, nm.f("te.norm.weight"), nm.ckpt("language_model.norm.weight")));
-    m.w_tnorm = decl_w(b, nm.f("te.norm.weight"), RAD_F32, { E }, RAD_ACCESS_PER_TOKEN,
-                       RAD_SHARD_NONE, grp_layer(kGrpTxt));
-    m.op_tnorm = rw(b, RAD_OP(b, "rmsnorm",
-                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                         RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16"),
-                                         RAD_F64("wadd", 1.0)),
-                              RAD_WEIGHTS(m.w_tnorm)),
-                    { m.b_tx }, { m.b_tx });
-
+    m.w_tnorm = wcopy(b, nm.f("te.norm.weight"), nm.ckpt("language_model.norm.weight"), RAD_F32,
+                      { E }, RAD_ACCESS_PER_TOKEN, kGrpTxt);
+    m.op_tnorm = dit_rmsnorm(b, T, E, g.eps, m.w_tnorm, m.b_tx, m.b_tx, 1.0);
     m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", E),
                                          RAD_INT("n_vocab", g.n_vocab_all),
                                          RAD_STR("dtype", "bf16"), RAD_INT("vocab_offset", 0)),
                               RAD_WEIGHTS(m.w_tok)),
                     {}, { m.b_tx });
-    m.op_conv_zero = rw(b, RAD_OP(b, "fill",
-                                  RAD_PARAMS(RAD_RANGE("M", 1, 1), RAD_INT("n", (cw - 1) * cdim),
-                                             RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
-                                  RAD_NOWEIGHTS),
-                        {}, { m.b_tconv });
+    m.op_conv_zero = dit_fill(b, 1, (cw - 1) * cdim, 0.0, m.b_tconv);
     m.te.resize((size_t)g.n_layer);
     for (int64_t l = 0; l < g.n_layer; ++l) {
         TeLayer& L = m.te[(size_t)l];
         const int li = (int)l;
         L.full = is_full_attention(l, interval) ? 1 : 0;
         const char* pre = "language_model.layers";
-        RAD_ARCH_TRY(map_copy(b, nm.f("te.blk.%d.attn_norm.weight", li),
-                              nm.ckpt("%s.%d.input_layernorm.weight", pre, li)));
-        L.w_n1 = decl_w(b, nm.f("te.blk.%d.attn_norm.weight", li), RAD_F32, { E },
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(li));
-        RAD_ARCH_TRY(map_copy(b, nm.f("te.blk.%d.ffn_norm.weight", li),
-                              nm.ckpt("%s.%d.post_attention_layernorm.weight", pre, li)));
-        L.w_n2 = decl_w(b, nm.f("te.blk.%d.ffn_norm.weight", li), RAD_F32, { E },
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(li));
-        L.op_n1 = rw(b, RAD_OP(b, "rmsnorm",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                          RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16"),
-                                          RAD_F64("wadd", 1.0)),
-                               RAD_WEIGHTS(L.w_n1)),
-                     { m.b_tx }, { m.b_th });
+        L.w_n1 = wcopy(b, nm.f("te.blk.%d.attn_norm.weight", li),
+                       nm.ckpt("%s.%d.input_layernorm.weight", pre, li), RAD_F32, { E },
+                       RAD_ACCESS_PER_TOKEN, li);
+        L.w_n2 = wcopy(b, nm.f("te.blk.%d.ffn_norm.weight", li),
+                       nm.ckpt("%s.%d.post_attention_layernorm.weight", pre, li), RAD_F32, { E },
+                       RAD_ACCESS_PER_TOKEN, li);
+        L.op_n1 = dit_rmsnorm(b, T, E, g.eps, L.w_n1, m.b_tx, m.b_th, 1.0);
 
         if (L.full) {
             /* q_proj emits the query and a per-head output gate interleaved at a pitch of
@@ -396,76 +336,37 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
              * (rad_block_attn_gated.h's idiom). k and v are separate projections into separate
              * buffers: the k norm reads head_dim of every head and must see a contiguous row
              * (rad_block_attn_gated_q.h declares them exactly so). */
-            RAD_ARCH_TRY(map_copy(b, nm.f("te.blk.%d.q_norm.weight", li),
-                                  nm.ckpt("%s.%d.self_attn.q_norm.weight", pre, li)));
-            L.w_qn = decl_w(b, nm.f("te.blk.%d.q_norm.weight", li), RAD_BF16, { hd },
-                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(li));
-            RAD_ARCH_TRY(map_copy(b, nm.f("te.blk.%d.k_norm.weight", li),
-                                  nm.ckpt("%s.%d.self_attn.k_norm.weight", pre, li)));
-            L.w_kn = decl_w(b, nm.f("te.blk.%d.k_norm.weight", li), RAD_BF16, { hd },
-                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(li));
-            RAD_ARCH_TRY(L.qg.probe(b, nm, g, nm.f("te.blk.%d.attn_qg", li),
-                                    { nm.ckpt("%s.%d.self_attn.q_proj.weight", pre, li) }));
-            RAD_ARCH_TRY(L.qg.declare(b, nm, g, nm.f("te.blk.%d.attn_qg", li),
-                                      2 * qda, E, RAD_SHARD_NONE, grp_layer(li),
-                                      { nm.ckpt("%s.%d.self_attn.q_proj.weight", pre, li) },
-                                      m.a_th, m.b_tqg));
-            RAD_ARCH_TRY(L.k.probe(b, nm, g, nm.f("te.blk.%d.attn_k", li),
-                                   { nm.ckpt("%s.%d.self_attn.k_proj.weight", pre, li) }));
-            RAD_ARCH_TRY(L.k.declare(b, nm, g, nm.f("te.blk.%d.attn_k", li), kvda, E,
-                                     RAD_SHARD_NONE, grp_layer(li),
-                                     { nm.ckpt("%s.%d.self_attn.k_proj.weight", pre, li) },
-                                     m.a_th, m.b_tk));
-            RAD_ARCH_TRY(L.v.probe(b, nm, g, nm.f("te.blk.%d.attn_v", li),
-                                   { nm.ckpt("%s.%d.self_attn.v_proj.weight", pre, li) }));
-            RAD_ARCH_TRY(L.v.declare(b, nm, g, nm.f("te.blk.%d.attn_v", li), kvda, E,
-                                     RAD_SHARD_NONE, grp_layer(li),
-                                     { nm.ckpt("%s.%d.self_attn.v_proj.weight", pre, li) },
-                                     m.a_th, m.b_tv));
+            L.w_qn = wcopy(b, nm.f("te.blk.%d.q_norm.weight", li),
+                           nm.ckpt("%s.%d.self_attn.q_norm.weight", pre, li), RAD_BF16, { hd },
+                           RAD_ACCESS_PER_TOKEN, li);
+            L.w_kn = wcopy(b, nm.f("te.blk.%d.k_norm.weight", li),
+                           nm.ckpt("%s.%d.self_attn.k_norm.weight", pre, li), RAD_BF16, { hd },
+                           RAD_ACCESS_PER_TOKEN, li);
+            auto full_lin = [&](LinearQ& lin, const char* dn, const char* ck, int64_t N, int64_t K,
+                                ActQ& in, rad_buf out) -> int {
+                RAD_ARCH_TRY(lin.probe(b, nm, g, nm.f("te.blk.%d.%s", li, dn),
+                                       { nm.ckpt("%s.%d.self_attn.%s.weight", pre, li, ck) }));
+                return lin.declare(b, nm, g, nm.f("te.blk.%d.%s", li, dn), N, K, RAD_SHARD_NONE,
+                                   grp_layer(li),
+                                   { nm.ckpt("%s.%d.self_attn.%s.weight", pre, li, ck) }, in, out);
+            };
+            RAD_ARCH_TRY(full_lin(L.qg, "attn_qg", "q_proj", 2 * qda, E, m.a_th, m.b_tqg));
+            RAD_ARCH_TRY(full_lin(L.k, "attn_k", "k_proj", kvda, E, m.a_th, m.b_tk));
+            RAD_ARCH_TRY(full_lin(L.v, "attn_v", "v_proj", kvda, E, m.a_th, m.b_tv));
             /* The q view of the interleaved projection: head_dim columns of every 2*head_dim. */
-            L.op_qn = rw(b, RAD_OP(b, "rmsnorm",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, T * nh_a), RAD_INT("n", hd),
-                                              RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16"),
-                                              RAD_F64("wadd", 1.0)),
-                                   RAD_WEIGHTS(L.w_qn)),
-                         { m.b_tqg }, { m.b_tq });
-            L.op_kn = rw(b, RAD_OP(b, "rmsnorm",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, T * nhk_a),
-                                              RAD_INT("n", hd), RAD_F64("eps", g.eps),
-                                              RAD_STR("dtype", "bf16"), RAD_F64("wadd", 1.0)),
-                                   RAD_WEIGHTS(L.w_kn)),
-                         { m.b_tk }, { m.b_tk });
+            L.op_qn = dit_rmsnorm(b, T * nh_a, hd, g.eps, L.w_qn, m.b_tqg, m.b_tq, 1.0);
+            L.op_kn = dit_rmsnorm(b, T * nhk_a, hd, g.eps, L.w_kn, m.b_tk, m.b_tk, 1.0);
             /* Partial rotary over the leading `n_rot` of 256, M-RoPE's interleaved sections; with
              * one position component that is neox over those 64. */
             L.op_rq = rw(b, decl_rope(b, g, T, hd, nh_a, 0, n_rot, "imrope"), { m.b_tq },
                          { m.b_tq });
             L.op_rk = rw(b, decl_rope(b, g, T, hd, nhk_a, 0, n_rot, "imrope"), { m.b_tk },
                          { m.b_tk });
-            L.op_attn = rw(b, RAD_OP(b, "attn_dense",
-                                     RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd),
-                                                RAD_INT("gqa", nh_a / nhk_a),
-                                                RAD_INT("causal", 1),
-                                                RAD_STR("dtype", "bf16"),
-                                                RAD_F64("scale", 1.0 / std::sqrt((double)hd)),
-                                                RAD_INT("max_seqlen", T)),
-                                     RAD_NOWEIGHTS),
-                           { m.b_tq, m.b_tk, m.b_tv }, { m.b_ta });
-            L.op_sig = rw(b, RAD_OP(b, "sigmoid",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, T * nh_a), RAD_INT("n", hd),
-                                               RAD_STR("dtype", "bf16")),
-                                    RAD_NOWEIGHTS),
-                          { m.b_tqg }, { m.b_tgate });
-            L.op_gmul = rw(b, RAD_OP(b, "mul",
-                                     RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", qda),
-                                                RAD_STR("dtype", "bf16")),
-                                     RAD_NOWEIGHTS),
-                           { m.b_ta, m.b_tgate }, { m.b_ta });
-            RAD_ARCH_TRY(L.o.probe(b, nm, g, nm.f("te.blk.%d.attn_output", li),
-                                   { nm.ckpt("%s.%d.self_attn.o_proj.weight", pre, li) }));
-            RAD_ARCH_TRY(L.o.declare(b, nm, g, nm.f("te.blk.%d.attn_output", li), E, qda,
-                                     RAD_SHARD_NONE, grp_layer(li),
-                                     { nm.ckpt("%s.%d.self_attn.o_proj.weight", pre, li) },
-                                     m.a_tattn, m.b_tadd));
+            L.op_attn = dit_attn_dense(b, "attn_dense", T, hd, nh_a / nhk_a, 1,
+                                       { m.b_tq, m.b_tk, m.b_tv }, m.b_ta, T);
+            L.op_sig = unary(b, "sigmoid", T * nh_a, hd, m.b_tqg, m.b_tgate);
+            L.op_gmul = rows_op(b, "mul", T, qda, { m.b_ta, m.b_tgate }, { m.b_ta });
+            RAD_ARCH_TRY(full_lin(L.o, "attn_output", "o_proj", E, qda, m.a_tattn, m.b_tadd));
         } else {
             RAD_ARCH_TRY(map_concat(b, nm.f("te.blk.%d.ssm_in.weight", li),
                                     { nm.ckpt("%s.%d.linear_attn.in_proj_qkv.weight", pre, li),
@@ -475,42 +376,22 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
             L.w_in = decl_w(b, nm.f("te.blk.%d.ssm_in.weight", li), RAD_BF16, { idim, E },
                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(li), 0,
                             { kdim, kdim, vdim, nh_v, nh_v });
-            RAD_ARCH_TRY(map_copy(b, nm.f("te.blk.%d.ssm_z.weight", li),
-                                  nm.ckpt("%s.%d.linear_attn.in_proj_z.weight", pre, li)));
-            L.w_z = decl_w(b, nm.f("te.blk.%d.ssm_z.weight", li), RAD_BF16, { vdim, E },
-                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(li));
-            RAD_ARCH_TRY(map_copy(b, nm.f("te.blk.%d.ssm_conv1d.weight", li),
-                                  nm.ckpt("%s.%d.linear_attn.conv1d.weight", pre, li)));
-            L.w_conv = decl_w(b, nm.f("te.blk.%d.ssm_conv1d.weight", li), RAD_BF16, { cdim, cw },
-                              RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(li));
-            RAD_ARCH_TRY(map_copy(b, nm.f("te.blk.%d.ssm_a_log", li),
-                                  nm.ckpt("%s.%d.linear_attn.A_log", pre, li)));
-            L.w_a_log = decl_w(b, nm.f("te.blk.%d.ssm_a_log", li), RAD_F32, { nh_v },
-                               RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(li));
-            RAD_ARCH_TRY(map_copy(b, nm.f("te.blk.%d.ssm_dt.bias", li),
-                                  nm.ckpt("%s.%d.linear_attn.dt_bias", pre, li)));
-            L.w_dt_bias = decl_w(b, nm.f("te.blk.%d.ssm_dt.bias", li), RAD_F32, { nh_v },
-                                 RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(li));
-            RAD_ARCH_TRY(map_copy(b, nm.f("te.blk.%d.ssm_norm.weight", li),
-                                  nm.ckpt("%s.%d.linear_attn.norm.weight", pre, li)));
-            L.w_sn = decl_w(b, nm.f("te.blk.%d.ssm_norm.weight", li), RAD_F32, { hv },
-                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(li));
-            RAD_ARCH_TRY(map_copy(b, nm.f("te.blk.%d.ssm_out.weight", li),
-                                  nm.ckpt("%s.%d.linear_attn.out_proj.weight", pre, li)));
-            L.w_out = decl_w(b, nm.f("te.blk.%d.ssm_out.weight", li), RAD_BF16, { E, vdim },
-                             RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(li));
+            auto gdn_w = [&](const char* dn, const char* ck, uint32_t dt,
+                             std::initializer_list<int64_t> sh) {
+                return wcopy(b, nm.f("te.blk.%d.%s", li, dn),
+                             nm.ckpt("%s.%d.linear_attn.%s", pre, li, ck), dt, sh,
+                             RAD_ACCESS_PER_TOKEN, li);
+            };
+            L.w_z       = gdn_w("ssm_z.weight", "in_proj_z.weight", RAD_BF16, { vdim, E });
+            L.w_conv    = gdn_w("ssm_conv1d.weight", "conv1d.weight", RAD_BF16, { cdim, cw });
+            L.w_a_log   = gdn_w("ssm_a_log", "A_log", RAD_F32, { nh_v });
+            L.w_dt_bias = gdn_w("ssm_dt.bias", "dt_bias", RAD_F32, { nh_v });
+            L.w_sn      = gdn_w("ssm_norm.weight", "norm.weight", RAD_F32, { hv });
+            L.w_out     = gdn_w("ssm_out.weight", "out_proj.weight", RAD_BF16, { E, vdim });
 
             const double q_scale = 1.0 / std::sqrt((double)hk);
-            L.op_in = rw(b, RAD_OP(b, "gemm_nt",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", idim),
-                                              RAD_INT("K", E), RAD_STR("dtype", "bf16")),
-                                   RAD_WEIGHTS(L.w_in)),
-                         { m.b_th }, { m.b_tin });
-            L.op_z = rw(b, RAD_OP(b, "gemm_nt",
-                                  RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", vdim),
-                                             RAD_INT("K", E), RAD_STR("dtype", "bf16")),
-                                  RAD_WEIGHTS(L.w_z)),
-                        { m.b_th }, { m.b_tz });
+            L.op_in = gemm_op(b, T, idim, E, L.w_in, m.b_th, m.b_tin);
+            L.op_z  = gemm_op(b, T, vdim, E, L.w_z, m.b_th, m.b_tz);
             L.op_prep = rw(b, RAD_OP(b, "gdn_conv_prep",
                                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_k", hk),
                                                 RAD_INT("head_v", hv), RAD_INT("chunk", kGdnChunk),
@@ -532,20 +413,10 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                               RAD_F64("eps", g.eps), RAD_STR("act", "silu")),
                                    RAD_WEIGHTS(L.w_sn)),
                          { m.b_tgo, m.b_tz }, { m.b_tgo });
-            L.op_out = rw(b, RAD_OP(b, "gemm_nt",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", E),
-                                               RAD_INT("K", vdim), RAD_STR("dtype", "bf16")),
-                                    RAD_WEIGHTS(L.w_out)),
-                          { m.b_tgo }, { m.b_tadd });
+            L.op_out = gemm_op(b, T, E, vdim, L.w_out, m.b_tgo, m.b_tadd);
         }
-        L.op_add1 = add_rows(b, T, E, m.b_tx, m.b_tadd, m.b_tx);
-
-        L.op_n2 = rw(b, RAD_OP(b, "rmsnorm",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                          RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16"),
-                                          RAD_F64("wadd", 1.0)),
-                               RAD_WEIGHTS(L.w_n2)),
-                     { m.b_tx }, { m.b_th });
+        L.op_add1 = add_op(b, T, E, m.b_tx, m.b_tadd, m.b_tx);
+        L.op_n2 = dit_rmsnorm(b, T, E, g.eps, L.w_n2, m.b_tx, m.b_th, 1.0);
         if (li > 0)
             RAD_ARCH_TRY(L.gate_up.probe(b, nm, g, nm.f("te.blk.%d.ffn_gate_up", li),
                                          { nm.ckpt("%s.%d.mlp.gate_proj.weight", pre, li),
@@ -571,8 +442,8 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                     tp ? RAD_SHARD_COL : RAD_SHARD_NONE, grp_layer(li),
                                     { nm.ckpt("%s.%d.mlp.down_proj.weight", pre, li) },
                                     m.a_tffn, m.b_tadd));
-        if (tp) L.op_ar = all_reduce(b, g, m.b_tadd, T, E);
-        L.op_add2 = add_rows(b, T, E, m.b_tx, m.b_tadd, m.b_tx);
+        if (tp) L.op_ar = decl_all_reduce_tp(b, g, m.b_tadd, T);
+        L.op_add2 = add_op(b, T, E, m.b_tx, m.b_tadd, m.b_tx);
     }
     return RAD_OK;
 }
@@ -605,70 +476,47 @@ static int declare_txt(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_xff  = decl_b(b, nm.f("txt.ff"), RAD_BF16, { T, ff });
     m.b_xadd = decl_b(b, nm.f("txt.add"), RAD_BF16, { T, D });
 
-    m.op_tp = gemm_b(b, nm.f("txt.proj.weight"), nm.f("txt.proj.bias"),
-                     nm.ckpt("%s.proj.weight", pre), nm.ckpt("%s.proj.bias", pre), D,
-                     m.gt.n_embd, T, m.b_tx, m.b_xt, &m.w_tp, &m.w_tp_b, grp);
+    m.op_tp = dit_dense_bias(b, nm, "txt.proj", nm.ckpt("%s.proj", pre), D, m.gt.n_embd, T,
+                             m.b_tx, m.b_xt, &m.w_tp, &m.w_tp_b, RAD_ACCESS_PER_REQUEST, grp);
 
     m.txt.resize(2);
     for (int i = 0; i < 2; ++i) {
         TxtLayer& L = m.txt[(size_t)i];
-        RAD_ARCH_TRY(map_copy(b, nm.f("txt.blk.%d.norm1.weight", i),
-                              nm.ckpt("%s.blocks.%d.norm1.weight", pre, i)));
-        L.w_n1 = decl_w(b, nm.f("txt.blk.%d.norm1.weight", i), RAD_F32, { D },
-                        RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_layer(grp));
-        RAD_ARCH_TRY(map_copy(b, nm.f("txt.blk.%d.norm2.weight", i),
-                              nm.ckpt("%s.blocks.%d.norm2.weight", pre, i)));
-        L.w_n2 = decl_w(b, nm.f("txt.blk.%d.norm2.weight", i), RAD_F32, { D },
-                        RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_layer(grp));
-        RAD_ARCH_TRY(map_copy(b, nm.f("txt.blk.%d.q_norm.weight", i),
-                              nm.ckpt("%s.blocks.%d.q_norm.weight", pre, i)));
-        L.w_qn = decl_w(b, nm.f("txt.blk.%d.q_norm.weight", i), RAD_F32, { hd },
-                        RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_layer(grp));
-        RAD_ARCH_TRY(map_copy(b, nm.f("txt.blk.%d.k_norm.weight", i),
-                              nm.ckpt("%s.blocks.%d.k_norm.weight", pre, i)));
-        L.w_kn = decl_w(b, nm.f("txt.blk.%d.k_norm.weight", i), RAD_F32, { hd },
-                        RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_layer(grp));
+        L.w_n1 = wcopy(b, nm.f("txt.blk.%d.norm1.weight", i),
+                       nm.ckpt("%s.blocks.%d.norm1.weight", pre, i), RAD_F32, { D },
+                       RAD_ACCESS_PER_REQUEST, grp);
+        L.w_n2 = wcopy(b, nm.f("txt.blk.%d.norm2.weight", i),
+                       nm.ckpt("%s.blocks.%d.norm2.weight", pre, i), RAD_F32, { D },
+                       RAD_ACCESS_PER_REQUEST, grp);
+        L.w_qn = wcopy(b, nm.f("txt.blk.%d.q_norm.weight", i),
+                       nm.ckpt("%s.blocks.%d.q_norm.weight", pre, i), RAD_F32, { hd },
+                       RAD_ACCESS_PER_REQUEST, grp);
+        L.w_kn = wcopy(b, nm.f("txt.blk.%d.k_norm.weight", i),
+                       nm.ckpt("%s.blocks.%d.k_norm.weight", pre, i), RAD_F32, { hd },
+                       RAD_ACCESS_PER_REQUEST, grp);
 
-        L.op_n1 = rw(b, RAD_OP(b, "rmsnorm",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
-                                          RAD_F64("eps", eps), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(L.w_n1)),
-                     { m.b_xt }, { m.b_xh });
-        L.op_qkv = gemm_b(b, nm.f("txt.%d.qkv.weight", i), nm.f("txt.%d.qkv.bias", i),
-                          nm.ckpt("%s.blocks.%d.qkv.weight", pre, i),
-                          nm.ckpt("%s.blocks.%d.qkv.bias", pre, i), 3 * qd, D, T, m.b_xh,
-                          m.b_xqg, &L.w_qkv, &L.w_qkv_b, grp);
+        L.op_n1 = dit_rmsnorm(b, T, D, eps, L.w_n1, m.b_xt, m.b_xh);
+        L.op_qkv = dit_dense_bias(b, nm, nm.ckpt("txt.%d.qkv", i),
+                                  nm.ckpt("%s.blocks.%d.qkv", pre, i), 3 * qd, D, T, m.b_xh,
+                                  m.b_xqg, &L.w_qkv, &L.w_qkv_b, RAD_ACCESS_PER_REQUEST, grp);
         /* The qkv row is one [q | k | v] of q_head rows: the norms and the rope both read it at
          * its own pitch, so they are the DiT's `qk_norm_rope` in place over the fused row
          * (the four separate norm and rope ops it replaces cannot address a fused row's middle
          * third). Its rope is the DiT's: axial, `16 16 16 16`, full head_dim, the same theta. */
         L.op_qkr = rw(b, RAD_OP(b, "qk_norm_rope",
                                 RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd),
-                                           RAD_INT("n_head", nh),
-                                           RAD_INT("n_head_kv", nhk),
+                                           RAD_INT("n_head", nh), RAD_INT("n_head_kv", nhk),
                                            RAD_F64("theta", g.theta), RAD_F64("eps", eps),
                                            RAD_STR("mode", "axial"), RAD_INT("rotary_dim", hd),
                                            RAD_STR("sections", "16 16 16 16")),
                                 RAD_WEIGHTS(L.w_qn, L.w_kn)),
                       { m.b_xqg }, { m.b_xqg });
-        L.op_attn = rw(b, RAD_OP(b, "attn_dense",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", hd),
-                                            RAD_INT("gqa", nh / nhk), RAD_INT("causal", 0),
-                                            RAD_STR("dtype", "bf16"),
-                                            RAD_F64("scale", 1.0 / std::sqrt((double)hd)),
-                                            RAD_INT("max_seqlen", T)),
-                                 RAD_NOWEIGHTS),
-                       { m.b_xqg }, { m.b_xa });
-        L.op_o = gemm_b(b, nm.f("txt.%d.proj.weight", i), nm.f("txt.%d.proj.bias", i),
-                        nm.ckpt("%s.blocks.%d.proj.weight", pre, i),
-                        nm.ckpt("%s.blocks.%d.proj.bias", pre, i), D, qd, T, m.b_xa, m.b_xadd,
-                        &L.w_o, &L.w_o_b, grp);
-        L.op_add1 = add_rows(b, T, D, m.b_xt, m.b_xadd, m.b_xt);
-        L.op_n2 = rw(b, RAD_OP(b, "rmsnorm",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
-                                          RAD_F64("eps", eps), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(L.w_n2)),
-                     { m.b_xt }, { m.b_xh });
+        L.op_attn = dit_attn_dense(b, "attn_dense", T, hd, nh / nhk, 0, { m.b_xqg }, m.b_xa, T);
+        L.op_o = dit_dense_bias(b, nm, nm.ckpt("txt.%d.proj", i),
+                                nm.ckpt("%s.blocks.%d.proj", pre, i), D, qd, T, m.b_xa, m.b_xadd,
+                                &L.w_o, &L.w_o_b, RAD_ACCESS_PER_REQUEST, grp);
+        L.op_add1 = add_op(b, T, D, m.b_xt, m.b_xadd, m.b_xt);
+        L.op_n2 = dit_rmsnorm(b, T, D, eps, L.w_n2, m.b_xt, m.b_xh);
         /* ffn_gate and ffn_up as one [gate | up] row. */
         RAD_ARCH_TRY(map_concat(b, nm.f("txt.%d.gateup.weight", i),
                                 { nm.ckpt("%s.blocks.%d.ffn_gate.weight", pre, i),
@@ -680,17 +528,12 @@ static int declare_txt(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                         RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_layer(grp));
         L.w_gu_b = decl_w(b, nm.f("txt.%d.gateup.bias", i), RAD_BF16, { 2 * ff },
                           RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_layer(grp));
-        L.op_gu = rw(b, RAD_OP(b, "gemm_nt_bias",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("N", 2 * ff),
-                                          RAD_INT("K", D), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(L.w_gu, L.w_gu_b)),
-                     { m.b_xh }, { m.b_xgu });
+        L.op_gu = gemm_bias_op(b, T, 2 * ff, D, L.w_gu, L.w_gu_b, m.b_xh, m.b_xgu);
         L.op_situ = situ(b, T, ff, m.b_xgu, m.b_xff);
-        L.op_dn = gemm_b(b, nm.f("txt.%d.dn.weight", i), nm.f("txt.%d.dn.bias", i),
-                         nm.ckpt("%s.blocks.%d.ffn_down.weight", pre, i),
-                         nm.ckpt("%s.blocks.%d.ffn_down.bias", pre, i), D, ff, T, m.b_xff,
-                         m.b_xadd, &L.w_dn, &L.w_dn_b, grp);
-        L.op_add2 = add_rows(b, T, D, m.b_xt, m.b_xadd, m.b_xt);
+        L.op_dn = dit_dense_bias(b, nm, nm.ckpt("txt.%d.dn", i),
+                                 nm.ckpt("%s.blocks.%d.ffn_down", pre, i), D, ff, T, m.b_xff,
+                                 m.b_xadd, &L.w_dn, &L.w_dn_b, RAD_ACCESS_PER_REQUEST, grp);
+        L.op_add2 = add_op(b, T, D, m.b_xt, m.b_xadd, m.b_xt);
         if (!L.op_n1 || !L.op_qkv || !L.op_qkr ||
             !L.op_attn || !L.op_o || !L.op_add1 || !L.op_n2 || !L.op_gu || !L.op_situ ||
             !L.op_dn || !L.op_add2)
@@ -727,28 +570,20 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                         RAD_INT("round", 0), RAD_STR("dtype", "bf16")),
                              RAD_NOWEIGHTS),
                    {}, { m.b_tpr });
-    m.op_t1 = gemm_b(b, nm.f("dit.t1.weight"), nm.f("dit.t1.bias"),
-                     nm.ckpt("transformer.time_embedding.0.weight"),
-                     nm.ckpt("transformer.time_embedding.0.bias"), D, fd, S, m.b_tpr, m.b_te1,
-                     &m.w_t1, &m.w_t1_b, gx);
+    m.op_t1 = dit_dense_bias(b, nm, "dit.t1", "transformer.time_embedding.0", D, fd, S, m.b_tpr,
+                             m.b_te1, &m.w_t1, &m.w_t1_b, RAD_ACCESS_PER_REQUEST, gx);
     m.op_ts = unary(b, "silu", S, D, m.b_te1, m.b_te1s);
-    m.op_t2 = gemm_b(b, nm.f("dit.t2.weight"), nm.f("dit.t2.bias"),
-                     nm.ckpt("transformer.time_embedding.2.weight"),
-                     nm.ckpt("transformer.time_embedding.2.bias"), D, D, S, m.b_te1s, m.b_temb,
-                     &m.w_t2, &m.w_t2_b, gx);
-    m.op_mod = gemm_b(b, nm.f("dit.mod.weight"), nm.f("dit.mod.bias"),
-                      nm.ckpt("transformer.shared_block_modulation.weight"),
-                      nm.ckpt("transformer.shared_block_modulation.bias"), 6 * D, D, S,
-                      m.b_temb, m.b_mod, &m.w_mod, &m.w_mod_b, gx);
-    m.op_head = gemm_b(b, nm.f("dit.head.weight"), nm.f("dit.head.bias"),
-                       nm.ckpt("transformer.video_head_modulation.weight"),
-                       nm.ckpt("transformer.video_head_modulation.bias"), 2 * D, D, S,
-                       m.b_temb, m.b_head, &m.w_head, &m.w_head_b, gx);
+    m.op_t2 = dit_dense_bias(b, nm, "dit.t2", "transformer.time_embedding.2", D, D, S, m.b_te1s,
+                             m.b_temb, &m.w_t2, &m.w_t2_b, RAD_ACCESS_PER_REQUEST, gx);
+    m.op_mod = dit_dense_bias(b, nm, "dit.mod", "transformer.shared_block_modulation", 6 * D, D, S,
+                              m.b_temb, m.b_mod, &m.w_mod, &m.w_mod_b, RAD_ACCESS_PER_REQUEST, gx);
+    m.op_head = dit_dense_bias(b, nm, "dit.head", "transformer.video_head_modulation", 2 * D, D, S,
+                               m.b_temb, m.b_head, &m.w_head, &m.w_head_b, RAD_ACCESS_PER_REQUEST,
+                               gx);
     /* `rope.bands`, kept so the container is self-describing: it is the derived ladder
      * (10000^-i/16, bit for bit), which the rope op computes from `theta`. */
-    RAD_ARCH_TRY(map_copy(b, nm.f("dit.rope.bands"), nm.ckpt("transformer.rope.bands")));
-    m.w_bands = decl_w(b, nm.f("dit.rope.bands"), RAD_F32, { 16 }, RAD_ACCESS_RARE,
-                       RAD_SHARD_NONE, grp_layer(gx));
+    m.w_bands = wcopy(b, nm.f("dit.rope.bands"), nm.ckpt("transformer.rope.bands"), RAD_F32,
+                      { 16 }, RAD_ACCESS_RARE, gx);
     if (!m.op_temb || !m.op_t1 || !m.op_ts || !m.op_t2 || !m.op_mod || !m.op_head || !m.w_bands)
         return RAD_E_INVAL;
 
@@ -777,39 +612,17 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 
     m.b_store = decl_b(b, nm.f("dit.store"), RAD_BF16, { 2 * kMaxLanes * 2 * m.cond_rows, D },
                        RAD_BUF_PERSIST);
-    m.op_rows = rw(b, RAD_OP(b, "gather_rows2",
-                             RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", D),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_NOWEIGHTS),
-                   { m.b_store, m.b_ao }, { m.b_h });
+    m.op_rows = rows_op(b, "gather_rows2", R, D, { m.b_store, m.b_ao }, { m.b_h });
     /* `lane_store`: one conditioning's rows into every lane's cell of the store at this branch, at
      * `(2 * lane + branch) * cond_rows` (a `stride` of 2 * cond_rows from the branch's offset). */
-    m.op_store_t = rw(b, RAD_OP(b, "lane_store",
-                                RAD_PARAMS(RAD_RANGE("M", 1, m.cond_rows), RAD_INT("n", D),
-                                           RAD_INT("stride", 2 * m.cond_rows),
-                                           RAD_STR("dtype", "bf16")),
-                                RAD_NOWEIGHTS),
-                      { m.b_xt, m.b_store }, { m.b_store });
+    m.op_store_t = dit_lane_store(b, m.cond_rows, D, 2 * m.cond_rows, "bf16", m.b_xt, m.b_store);
 
     /* ---- the input: the image's latent rows through video_embedder */
-    RAD_ARCH_TRY(map_copy(b, nm.f("dit.ti.weight"), nm.ckpt("transformer.video_embedder.weight")));
-    m.w_ti = decl_w(b, nm.f("dit.ti.weight"), RAD_BF16, { D, C }, RAD_ACCESS_PER_REQUEST,
-                    RAD_SHARD_NONE, grp_layer(gx));
-    RAD_ARCH_TRY(map_copy(b, nm.f("dit.ti.bias"), nm.ckpt("transformer.video_embedder.bias")));
-    m.w_ti_b = decl_w(b, nm.f("dit.ti.bias"), RAD_BF16, { D }, RAD_ACCESS_PER_REQUEST,
-                      RAD_SHARD_NONE, grp_layer(gx));
-    m.op_ti = rw(b, RAD_OP(b, "gemm_nt_bias",
-                           RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("N", D), RAD_INT("K", C),
-                                      RAD_STR("dtype", "bf16")),
-                           RAD_WEIGHTS(m.w_ti, m.w_ti_b)),
-                 { m.b_lat }, { m.b_ao });
+    m.op_ti = dit_dense_bias(b, nm, "dit.ti", "transformer.video_embedder", D, C, R, m.b_lat,
+                             m.b_ao, &m.w_ti, &m.w_ti_b, RAD_ACCESS_PER_REQUEST, gx);
     /* `gather_rows2`: the joint pass's `src` row by row -- a conditioning row from the store, or
      * (a negative index) one of the image's rows, in the compact image order. */
-    m.op_imgrows = rw(b, RAD_OP(b, "gather_rows",
-                                RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", D),
-                                           RAD_STR("dtype", "bf16")),
-                                RAD_NOWEIGHTS),
-                      { m.b_h }, { m.b_hi });
+    m.op_imgrows = rows_op(b, "gather_rows", R, D, { m.b_h }, { m.b_hi });
 
     /* ---- the blocks */
     m.dit.resize((size_t)g.n_layer);
@@ -818,32 +631,32 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         DitLayer& L = m.dit[(size_t)l];
         const int li = (int)l;
         const int grp = kGrpDit + 1 + li;
-        RAD_ARCH_TRY(map_copy(b, nm.f("dit.blk.%d.norm1.weight", li),
-                              nm.ckpt("%s.%d.norm1.weight", pre, li)));
         /* bf16 gains: `rms_mod`'s kernel takes the gain as bf16 (`rms_mod_launch` refuses any
          * other dtype, libr4d/r4d_video.hip), and the checkpoint's f32 gains are within a bf16
          * ulp. */
-        L.w_n1 = decl_w(b, nm.f("dit.blk.%d.norm1.weight", li), RAD_BF16, { D },
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(grp));
-        RAD_ARCH_TRY(map_copy(b, nm.f("dit.blk.%d.norm2.weight", li),
-                              nm.ckpt("%s.%d.norm2.weight", pre, li)));
-        L.w_n2 = decl_w(b, nm.f("dit.blk.%d.norm2.weight", li), RAD_BF16, { D },
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(grp));
-        RAD_ARCH_TRY(map_copy(b, nm.f("dit.blk.%d.q_norm.weight", li),
-                              nm.ckpt("%s.%d.q_norm.weight", pre, li)));
-        L.w_qn = decl_w(b, nm.f("dit.blk.%d.q_norm.weight", li), RAD_F32, { hd },
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(grp));
-        RAD_ARCH_TRY(map_copy(b, nm.f("dit.blk.%d.k_norm.weight", li),
-                              nm.ckpt("%s.%d.k_norm.weight", pre, li)));
-        L.w_kn = decl_w(b, nm.f("dit.blk.%d.k_norm.weight", li), RAD_F32, { hd },
-                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(grp));
+        L.w_n1 = wcopy(b, nm.f("dit.blk.%d.norm1.weight", li),
+                       nm.ckpt("%s.%d.norm1.weight", pre, li), RAD_BF16, { D },
+                       RAD_ACCESS_PER_TOKEN, grp);
+        L.w_n2 = wcopy(b, nm.f("dit.blk.%d.norm2.weight", li),
+                       nm.ckpt("%s.%d.norm2.weight", pre, li), RAD_BF16, { D },
+                       RAD_ACCESS_PER_TOKEN, grp);
+        L.w_qn = wcopy(b, nm.f("dit.blk.%d.q_norm.weight", li),
+                       nm.ckpt("%s.%d.q_norm.weight", pre, li), RAD_F32, { hd },
+                       RAD_ACCESS_PER_TOKEN, grp);
+        L.w_kn = wcopy(b, nm.f("dit.blk.%d.k_norm.weight", li),
+                       nm.ckpt("%s.%d.k_norm.weight", pre, li), RAD_F32, { hd },
+                       RAD_ACCESS_PER_TOKEN, grp);
         /* `rms_mod`: the branch gated in, the RMS norm with its gain, then (1 + scale) and the
          * shift, from the six-row modulation table (`b_mod`, sliced per branch below). */
-        L.op_n1 = rw(b, RAD_OP(b, "rms_mod",
-                               RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", D), RAD_F64("eps", eps),
-                                          RAD_INT("gated", l > 0 ? 1 : 0), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(L.w_n1)),
-                     { m.b_ao, m.b_h, m.b_mod }, { m.b_hm });
+        auto blk_rmod = [&](rad_weight w, int gated) {
+            return rw(b, RAD_OP(b, "rms_mod",
+                                RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", D),
+                                           RAD_F64("eps", eps), RAD_INT("gated", gated),
+                                           RAD_STR("dtype", "bf16")),
+                                RAD_WEIGHTS(w)),
+                      { m.b_ao, m.b_h, m.b_mod }, { m.b_hm });
+        };
+        L.op_n1 = blk_rmod(L.w_n1, l > 0 ? 1 : 0);
         if (li > 0)
             RAD_ARCH_TRY(L.qkv.probe(b, nm, g, nm.f("dit.blk.%d.attn_qkv", li),
                                      { nm.ckpt("%s.%d.proj.q.weight", pre, li),
@@ -864,25 +677,14 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                            RAD_STR("sections", "16 16 16 16")),
                                 RAD_WEIGHTS(L.w_qn, L.w_kn)),
                       { m.b_qkv }, { m.b_qkv });
-        L.op_attn = rw(b, RAD_OP(b, "attn_dense",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("head_dim", hd),
-                                            RAD_INT("gqa", g.gqa()), RAD_INT("causal", 0),
-                                            RAD_STR("dtype", "bf16"),
-                                            RAD_F64("scale", 1.0 / std::sqrt((double)hd)),
-                                            RAD_INT("max_seqlen", R)),
-                                 RAD_NOWEIGHTS),
-                       { m.b_qkv }, { m.b_attn });
+        L.op_attn = dit_attn_dense(b, "attn_dense", R, hd, g.gqa(), 0, { m.b_qkv }, m.b_attn, R);
         RAD_ARCH_TRY(L.o.probe(b, nm, g, nm.f("dit.blk.%d.attn_output", li),
                                { nm.ckpt("%s.%d.proj.o.weight", pre, li) }));
         RAD_ARCH_TRY(L.o.declare(b, nm, g, nm.f("dit.blk.%d.attn_output", li), D, qd,
                                  RAD_SHARD_COL, grp_layer(grp),
                                  { nm.ckpt("%s.%d.proj.o.weight", pre, li) }, m.a_attn, m.b_ao));
-        L.op_ar1 = all_reduce(b, g, m.b_ao, R, D);
-        L.op_n2 = rw(b, RAD_OP(b, "rms_mod",
-                               RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", D), RAD_F64("eps", eps),
-                                          RAD_INT("gated", 1), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(L.w_n2)),
-                     { m.b_ao, m.b_h, m.b_mod }, { m.b_hm });
+        L.op_ar1 = decl_all_reduce_tp(b, g, m.b_ao, R);
+        L.op_n2 = blk_rmod(L.w_n2, 1);
         /* The checkpoint's `ffn_up_gate` is [up | gate] and `situ_mul` reads [gate | up], so the
          * map swaps the halves (as minimaxh3 does for its SwiGLU), under a name of its own
          * (`ffn_gateup`) so that `rad-convert --reuse` cannot carry an up-first entry over. The
@@ -904,36 +706,26 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                     RAD_SHARD_COL, grp_layer(grp),
                                     { nm.ckpt("%s.%d.proj.ffn_down.weight", pre, li) },
                                     m.a_ffn, m.b_ao));
-        L.op_ar2 = all_reduce(b, g, m.b_ao, R, D);
+        L.op_ar2 = decl_all_reduce_tp(b, g, m.b_ao, R);
     }
 
-    RAD_ARCH_TRY(map_copy(b, nm.f("dit.fn.weight"), nm.ckpt("transformer.final_norm_video.weight")));
-    m.w_fn = decl_w(b, nm.f("dit.fn.weight"), RAD_BF16, { D }, RAD_ACCESS_PER_REQUEST,
-                    RAD_SHARD_NONE, grp_layer(gx));
-    RAD_ARCH_TRY(map_copy(b, nm.f("dit.fl.weight"), nm.ckpt("transformer.final_linear_video.weight")));
-    m.w_fl = decl_w(b, nm.f("dit.fl.weight"), RAD_BF16, { C, D }, RAD_ACCESS_PER_REQUEST,
-                    RAD_SHARD_NONE, grp_layer(gx));
+    m.w_fn = wcopy(b, nm.f("dit.fn.weight"), nm.ckpt("transformer.final_norm_video.weight"),
+                   RAD_BF16, { D }, RAD_ACCESS_PER_REQUEST, gx);
+    m.w_fl = wcopy(b, nm.f("dit.fl.weight"), nm.ckpt("transformer.final_linear_video.weight"),
+                   RAD_BF16, { C, D }, RAD_ACCESS_PER_REQUEST, gx);
     /* The LAST block's feed-forward branch gated into the joint rows: every block defers its FFN
      * residual to the NEXT block's `rms_mod` (`x = bf16(x + bf16(g y))`), so after block 41 that
      * branch sits in `b_ao` and nothing adds it -- the head would then read the image rows missing
      * block 41's FFN contribution. The reference adds it inside the block itself
      * (`x = x + down(situ(...)) * gate_f`), and the gate is the shared modulation's `gate_f` row
      * (krea2 issues the same trailing `gate_add`). */
-    m.op_gfin = rw(b, RAD_OP(b, "gate_add",
-                             RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", D),
-                                        RAD_STR("dtype", "bf16"), RAD_STR("act", "none")),
-                             RAD_NOWEIGHTS),
-                 { m.b_ao, m.b_mod, m.b_h }, { m.b_h });
+    m.op_gfin = dit_gate_add(b, R, D, "none", { m.b_ao, m.b_mod, m.b_h }, m.b_h);
     m.op_fin = rw(b, RAD_OP(b, "rms_mod",
                             RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", D), RAD_F64("eps", eps),
                                        RAD_INT("gated", 0), RAD_STR("dtype", "bf16")),
                             RAD_WEIGHTS(m.w_fn)),
                   { m.b_hi, m.b_head }, { m.b_hm });
-    m.op_pout = rw(b, RAD_OP(b, "gemm_nt",
-                             RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("N", C), RAD_INT("K", D),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_WEIGHTS(m.w_fl)),
-                   { m.b_hm }, { m.b_v });
+    m.op_pout = gemm_op(b, R, C, D, m.w_fl, m.b_hm, m.b_v);
     if (!m.w_fn || !m.w_fl || !m.op_fin || !m.op_gfin || !m.op_pout) return RAD_E_INVAL;
 
     /* ---- the sampler: the latents in bf16, as every sibling image plugin keeps them. libr4d's
@@ -949,21 +741,9 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
      * sliced issue: the negative branch skips block 22, so that block runs over the positive
      * entry's rows only (the reference's default `uncond_skip_layers=(22,)`). */
     m.b_posc  = decl_b(b, nm.f("dit.posfc"), RAD_F32, { 4, R }, RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
-    m.op_randn = rw(b, RAD_OP(b, "randn_lanes",
-                              RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", C),
-                                         RAD_INT("stride", m.max_tok), RAD_STR("dtype", "bf16")),
-                              RAD_NOWEIGHTS),
-                    { m.b_state }, { m.b_state });
-    m.op_lgather = rw(b, RAD_OP(b, "lane_gather",
-                                RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", C),
-                                           RAD_INT("stride", m.max_tok), RAD_STR("dtype", "bf16")),
-                                RAD_NOWEIGHTS),
-                      { m.b_state }, { m.b_lat });
-    m.op_euler = rw(b, RAD_OP(b, "flow_euler",
-                              RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", C),
-                                         RAD_INT("stride", m.max_tok), RAD_STR("dtype", "bf16")),
-                              RAD_NOWEIGHTS),
-                    { m.b_v, m.b_state, m.b_prev }, { m.b_state, m.b_prev });
+    m.op_randn   = dit_randn_lanes(b, R, C, m.max_tok, m.b_state);
+    m.op_lgather = dit_lane_gather(b, R, C, m.max_tok, m.b_state, m.b_lat);
+    m.op_euler   = dit_flow_euler(b, R, C, m.max_tok, m.b_v, m.b_state, m.b_prev);
     if (!m.op_randn || !m.op_lgather || !m.op_euler) return RAD_E_INVAL;
     return RAD_OK;
 }
@@ -980,9 +760,12 @@ static int declare_unused(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     Names& nm = m.nm;
     auto plain = [&](const char* name, const char* src, std::initializer_list<int64_t> shape,
                      int grp) -> int {
-        if (map_copy(b, name, src) < 0) return RAD_E_INVAL;
-        return decl_w(b, name, RAD_BF16, shape, RAD_ACCESS_RARE, RAD_SHARD_NONE, grp_layer(grp))
-                   ? RAD_OK : RAD_E_INVAL;
+        return wcopy(b, name, src, RAD_BF16, shape, RAD_ACCESS_RARE, grp) ? RAD_OK : RAD_E_INVAL;
+    };
+    auto plain_wb = [&](const char* dn, const char* src, std::initializer_list<int64_t> shape,
+                        int grp) -> int {
+        RAD_ARCH_TRY(plain(nm.f("%s.weight", dn), nm.ckpt("%s.weight", src), shape, grp));
+        return plain(nm.f("%s.bias", dn), nm.ckpt("%s.bias", src), { *shape.begin() }, grp);
     };
     const char* vp = "visual";
     if (rad_meta_geti(meta, "vision_config.depth", 0) > 0) {
@@ -990,160 +773,87 @@ static int declare_unused(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         const int64_t w = rad_meta_geti(meta, "vision_config.hidden_size", 1152);
         const int64_t ff = rad_meta_geti(meta, "vision_config.intermediate_size", 4304);
         const int64_t mp = rad_meta_geti(meta, "vision_config.spatial_merge_size", 2);
-        RAD_ARCH_TRY(plain(nm.f("v.patch.weight"), nm.ckpt("%s.patch_embed.proj.weight", vp),
-                           { w, 3, 2, 16, 16 }, kGrpVision));
-        RAD_ARCH_TRY(plain(nm.f("v.patch.bias"), nm.ckpt("%s.patch_embed.proj.bias", vp), { w },
-                           kGrpVision));
+        const int64_t wm = w * mp * mp;
+        RAD_ARCH_TRY(plain_wb("v.patch", nm.ckpt("%s.patch_embed.proj", vp),
+                              { w, 3, 2, 16, 16 }, kGrpVision));
         RAD_ARCH_TRY(plain(nm.f("v.pos.weight"), nm.ckpt("%s.pos_embed.weight", vp), { 2304, w },
                            kGrpVision));
+        struct VSpec { const char* dn; const char* ck; int64_t r; int64_t c; };
+        const VSpec blk[] = {
+            { "n1",  "norm1",          w,     0  },
+            { "n2",  "norm2",          w,     0  },
+            { "qkv", "attn.qkv",       3 * w, w  },
+            { "o",   "attn.proj",      w,     w  },
+            { "fc1", "mlp.linear_fc1", ff,    w  },
+            { "fc2", "mlp.linear_fc2", w,     ff },
+        };
         for (int64_t l = 0; l < depth; ++l) {
             const int li = (int)l;
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.n1.weight", li), nm.ckpt("%s.blocks.%d.norm1.weight", vp, li),
-                               { w }, kGrpVision));
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.n1.bias", li), nm.ckpt("%s.blocks.%d.norm1.bias", vp, li),
-                               { w }, kGrpVision));
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.n2.weight", li), nm.ckpt("%s.blocks.%d.norm2.weight", vp, li),
-                               { w }, kGrpVision));
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.n2.bias", li), nm.ckpt("%s.blocks.%d.norm2.bias", vp, li),
-                               { w }, kGrpVision));
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.qkv.weight", li), nm.ckpt("%s.blocks.%d.attn.qkv.weight", vp, li),
-                               { 3 * w, w }, kGrpVision));
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.qkv.bias", li), nm.ckpt("%s.blocks.%d.attn.qkv.bias", vp, li),
-                               { 3 * w }, kGrpVision));
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.o.weight", li), nm.ckpt("%s.blocks.%d.attn.proj.weight", vp, li),
-                               { w, w }, kGrpVision));
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.o.bias", li), nm.ckpt("%s.blocks.%d.attn.proj.bias", vp, li),
-                               { w }, kGrpVision));
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.fc1.weight", li), nm.ckpt("%s.blocks.%d.mlp.linear_fc1.weight", vp, li),
-                               { ff, w }, kGrpVision));
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.fc1.bias", li), nm.ckpt("%s.blocks.%d.mlp.linear_fc1.bias", vp, li),
-                               { ff }, kGrpVision));
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.fc2.weight", li), nm.ckpt("%s.blocks.%d.mlp.linear_fc2.weight", vp, li),
-                               { w, ff }, kGrpVision));
-            RAD_ARCH_TRY(plain(nm.f("v.blk.%d.fc2.bias", li), nm.ckpt("%s.blocks.%d.mlp.linear_fc2.bias", vp, li),
-                               { w }, kGrpVision));
+            for (const VSpec& s : blk) {
+                const char* dn = nm.ckpt("v.blk.%d.%s", li, s.dn);
+                const char* ck = nm.ckpt("%s.blocks.%d.%s", vp, li, s.ck);
+                RAD_ARCH_TRY(s.c ? plain_wb(dn, ck, { s.r, s.c }, kGrpVision)
+                                 : plain_wb(dn, ck, { s.r }, kGrpVision));
+            }
         }
-        RAD_ARCH_TRY(plain(nm.f("v.m.norm.weight"), nm.ckpt("%s.merger.norm.weight", vp), { w },
-                           kGrpVision));
-        RAD_ARCH_TRY(plain(nm.f("v.m.norm.bias"), nm.ckpt("%s.merger.norm.bias", vp), { w },
-                           kGrpVision));
-        RAD_ARCH_TRY(plain(nm.f("v.m.fc1.weight"), nm.ckpt("%s.merger.linear_fc1.weight", vp),
-                           { w * mp * mp, w * mp * mp }, kGrpVision));
-        RAD_ARCH_TRY(plain(nm.f("v.m.fc1.bias"), nm.ckpt("%s.merger.linear_fc1.bias", vp),
-                           { w * mp * mp }, kGrpVision));
-        RAD_ARCH_TRY(plain(nm.f("v.m.fc2.weight"), nm.ckpt("%s.merger.linear_fc2.weight", vp),
-                           { 4096, w * mp * mp }, kGrpVision));
-        RAD_ARCH_TRY(plain(nm.f("v.m.fc2.bias"), nm.ckpt("%s.merger.linear_fc2.bias", vp),
-                           { 4096 }, kGrpVision));
+        RAD_ARCH_TRY(plain_wb("v.m.norm", nm.ckpt("%s.merger.norm", vp), { w }, kGrpVision));
+        RAD_ARCH_TRY(plain_wb("v.m.fc1", nm.ckpt("%s.merger.linear_fc1", vp),
+                              { wm, wm }, kGrpVision));
+        RAD_ARCH_TRY(plain_wb("v.m.fc2", nm.ckpt("%s.merger.linear_fc2", vp),
+                              { 4096, wm }, kGrpVision));
     }
     /* The VAE's encoder: AutoencoderKLFlux2 is one component and /v1/images/edits is refused. */
     {
         const int64_t zd = rad_meta_geti(meta, "vae.latent_channels", 32);
         const int64_t nres = rad_meta_geti(meta, "vae.layers_per_block", 2);
         const int64_t chs[4] = { 128, 256, 512, 512 };
-        RAD_ARCH_TRY(plain(nm.f("venc.conv_in.weight"), nm.ckpt("vae.encoder.conv_in.weight"),
-                           { chs[0], 3, 3, 3 }, kGrpVae));
-        RAD_ARCH_TRY(plain(nm.f("venc.conv_in.bias"), nm.ckpt("vae.encoder.conv_in.bias"),
-                           { chs[0] }, kGrpVae));
+        RAD_ARCH_TRY(plain_wb("venc.conv_in", "vae.encoder.conv_in", { chs[0], 3, 3, 3 }, kGrpVae));
         for (int i = 0; i < 4; ++i) {
             const int64_t cin = i ? chs[i - 1] : chs[0], cout = chs[i];
             for (int64_t r = 0; r < nres; ++r) {
                 const int64_t ci = r ? cout : cin;
-                RAD_ARCH_TRY(plain(nm.f("venc.d%d.r%d.n1.weight", i, (int)r),
-                                   nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d.norm1.weight", i, (int)r),
-                                   { ci }, kGrpVae));
-                RAD_ARCH_TRY(plain(nm.f("venc.d%d.r%d.n1.bias", i, (int)r),
-                                   nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d.norm1.bias", i, (int)r),
-                                   { ci }, kGrpVae));
-                RAD_ARCH_TRY(plain(nm.f("venc.d%d.r%d.c1.weight", i, (int)r),
-                                   nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d.conv1.weight", i, (int)r),
-                                   { cout, ci, 3, 3 }, kGrpVae));
-                RAD_ARCH_TRY(plain(nm.f("venc.d%d.r%d.c1.bias", i, (int)r),
-                                   nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d.conv1.bias", i, (int)r),
-                                   { cout }, kGrpVae));
-                RAD_ARCH_TRY(plain(nm.f("venc.d%d.r%d.n2.weight", i, (int)r),
-                                   nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d.norm2.weight", i, (int)r),
-                                   { cout }, kGrpVae));
-                RAD_ARCH_TRY(plain(nm.f("venc.d%d.r%d.n2.bias", i, (int)r),
-                                   nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d.norm2.bias", i, (int)r),
-                                   { cout }, kGrpVae));
-                RAD_ARCH_TRY(plain(nm.f("venc.d%d.r%d.c2.weight", i, (int)r),
-                                   nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d.conv2.weight", i, (int)r),
-                                   { cout, cout, 3, 3 }, kGrpVae));
-                RAD_ARCH_TRY(plain(nm.f("venc.d%d.r%d.c2.bias", i, (int)r),
-                                   nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d.conv2.bias", i, (int)r),
-                                   { cout }, kGrpVae));
-                if (r == 0 && cin != cout) {
-                    RAD_ARCH_TRY(plain(nm.f("venc.d%d.r%d.sc.weight", i, (int)r),
-                                       nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d.conv_shortcut.weight", i, (int)r),
-                                       { cout, cin, 1, 1 }, kGrpVae));
-                    RAD_ARCH_TRY(plain(nm.f("venc.d%d.r%d.sc.bias", i, (int)r),
-                                       nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d.conv_shortcut.bias", i, (int)r),
-                                       { cout }, kGrpVae));
-                }
+                const char* dp = nm.ckpt("venc.d%d.r%d", i, (int)r);
+                const char* cp = nm.ckpt("vae.encoder.down_blocks.%d.resnets.%d", i, (int)r);
+                RAD_ARCH_TRY(plain_wb(nm.ckpt("%s.n1", dp), nm.ckpt("%s.norm1", cp), { ci },
+                                      kGrpVae));
+                RAD_ARCH_TRY(plain_wb(nm.ckpt("%s.c1", dp), nm.ckpt("%s.conv1", cp),
+                                      { cout, ci, 3, 3 }, kGrpVae));
+                RAD_ARCH_TRY(plain_wb(nm.ckpt("%s.n2", dp), nm.ckpt("%s.norm2", cp), { cout },
+                                      kGrpVae));
+                RAD_ARCH_TRY(plain_wb(nm.ckpt("%s.c2", dp), nm.ckpt("%s.conv2", cp),
+                                      { cout, cout, 3, 3 }, kGrpVae));
+                if (r == 0 && cin != cout)
+                    RAD_ARCH_TRY(plain_wb(nm.ckpt("%s.sc", dp), nm.ckpt("%s.conv_shortcut", cp),
+                                          { cout, cin, 1, 1 }, kGrpVae));
             }
-            if (i < 3) {
-                RAD_ARCH_TRY(plain(nm.f("venc.d%d.ds.weight", i),
-                                   nm.ckpt("vae.encoder.down_blocks.%d.downsamplers.0.conv.weight", i),
-                                   { cout, cout, 3, 3 }, kGrpVae));
-                RAD_ARCH_TRY(plain(nm.f("venc.d%d.ds.bias", i),
-                                   nm.ckpt("vae.encoder.down_blocks.%d.downsamplers.0.conv.bias", i),
-                                   { cout }, kGrpVae));
-            }
-            if (i == 3) break;
-            /* The last down block (index 3) has no downsampler. */
-            continue;
+            if (i < 3)
+                RAD_ARCH_TRY(plain_wb(nm.ckpt("venc.d%d.ds", i),
+                                      nm.ckpt("vae.encoder.down_blocks.%d.downsamplers.0.conv", i),
+                                      { cout, cout, 3, 3 }, kGrpVae));
         }
         for (int i = 0; i < 2; ++i) {
             const char* nn[2] = { "norm1", "norm2" };
             const char* cc[2] = { "conv1", "conv2" };
             for (int q = 0; q < 2; ++q) {
-                RAD_ARCH_TRY(plain(nm.f("venc.m.r%d.%s.weight", i, nn[q]),
-                                   nm.ckpt("vae.encoder.mid_block.resnets.%d.%s.weight", i, nn[q]),
-                                   { 512 }, kGrpVae));
-                RAD_ARCH_TRY(plain(nm.f("venc.m.r%d.%s.bias", i, nn[q]),
-                                   nm.ckpt("vae.encoder.mid_block.resnets.%d.%s.bias", i, nn[q]),
-                                   { 512 }, kGrpVae));
-                RAD_ARCH_TRY(plain(nm.f("venc.m.r%d.%s.weight", i, cc[q]),
-                                   nm.ckpt("vae.encoder.mid_block.resnets.%d.%s.weight", i, cc[q]),
-                                   { 512, 512, 3, 3 }, kGrpVae));
-                RAD_ARCH_TRY(plain(nm.f("venc.m.r%d.%s.bias", i, cc[q]),
-                                   nm.ckpt("vae.encoder.mid_block.resnets.%d.%s.bias", i, cc[q]),
-                                   { 512 }, kGrpVae));
+                RAD_ARCH_TRY(plain_wb(nm.ckpt("venc.m.r%d.%s", i, nn[q]),
+                                      nm.ckpt("vae.encoder.mid_block.resnets.%d.%s", i, nn[q]),
+                                      { 512 }, kGrpVae));
+                RAD_ARCH_TRY(plain_wb(nm.ckpt("venc.m.r%d.%s", i, cc[q]),
+                                      nm.ckpt("vae.encoder.mid_block.resnets.%d.%s", i, cc[q]),
+                                      { 512, 512, 3, 3 }, kGrpVae));
             }
         }
-        RAD_ARCH_TRY(plain(nm.f("venc.m.gn.weight"),
-                           nm.ckpt("vae.encoder.mid_block.attentions.0.group_norm.weight"),
-                           { 512 }, kGrpVae));
-        RAD_ARCH_TRY(plain(nm.f("venc.m.gn.bias"),
-                           nm.ckpt("vae.encoder.mid_block.attentions.0.group_norm.bias"),
-                           { 512 }, kGrpVae));
-        for (const char* pr : { "to_q", "to_k", "to_v" }) {
-            RAD_ARCH_TRY(plain(nm.f("venc.m.%s.weight", pr),
-                               nm.ckpt("vae.encoder.mid_block.attentions.0.%s.weight", pr),
-                               { 512, 512 }, kGrpVae));
-            RAD_ARCH_TRY(plain(nm.f("venc.m.%s.bias", pr),
-                               nm.ckpt("vae.encoder.mid_block.attentions.0.%s.bias", pr),
-                               { 512 }, kGrpVae));
-        }
-        RAD_ARCH_TRY(plain(nm.f("venc.m.o.weight"),
-                           nm.ckpt("vae.encoder.mid_block.attentions.0.to_out.0.weight"),
-                           { 512, 512 }, kGrpVae));
-        RAD_ARCH_TRY(plain(nm.f("venc.m.o.bias"),
-                           nm.ckpt("vae.encoder.mid_block.attentions.0.to_out.0.bias"), { 512 },
-                           kGrpVae));
-        RAD_ARCH_TRY(plain(nm.f("venc.out_norm.weight"), nm.ckpt("vae.encoder.conv_norm_out.weight"),
-                           { 512 }, kGrpVae));
-        RAD_ARCH_TRY(plain(nm.f("venc.out_norm.bias"), nm.ckpt("vae.encoder.conv_norm_out.bias"),
-                           { 512 }, kGrpVae));
-        RAD_ARCH_TRY(plain(nm.f("venc.out.weight"), nm.ckpt("vae.encoder.conv_out.weight"),
-                           { 2 * zd, 512, 3, 3 }, kGrpVae));
-        RAD_ARCH_TRY(plain(nm.f("venc.out.bias"), nm.ckpt("vae.encoder.conv_out.bias"),
-                           { 2 * zd }, kGrpVae));
-        RAD_ARCH_TRY(plain(nm.f("venc.q.weight"), nm.ckpt("vae.quant_conv.weight"),
-                           { 2 * zd, 2 * zd, 1, 1 }, kGrpVae));
-        RAD_ARCH_TRY(plain(nm.f("venc.q.bias"), nm.ckpt("vae.quant_conv.bias"), { 2 * zd },
-                           kGrpVae));
+        RAD_ARCH_TRY(plain_wb("venc.m.gn", "vae.encoder.mid_block.attentions.0.group_norm",
+                              { 512 }, kGrpVae));
+        for (const char* pr : { "to_q", "to_k", "to_v" })
+            RAD_ARCH_TRY(plain_wb(nm.ckpt("venc.m.%s", pr),
+                                  nm.ckpt("vae.encoder.mid_block.attentions.0.%s", pr),
+                                  { 512, 512 }, kGrpVae));
+        RAD_ARCH_TRY(plain_wb("venc.m.o", "vae.encoder.mid_block.attentions.0.to_out.0",
+                              { 512, 512 }, kGrpVae));
+        RAD_ARCH_TRY(plain_wb("venc.out_norm", "vae.encoder.conv_norm_out", { 512 }, kGrpVae));
+        RAD_ARCH_TRY(plain_wb("venc.out", "vae.encoder.conv_out", { 2 * zd, 512, 3, 3 }, kGrpVae));
+        RAD_ARCH_TRY(plain_wb("venc.q", "vae.quant_conv", { 2 * zd, 2 * zd, 1, 1 }, kGrpVae));
     }
     return RAD_OK;
 }
@@ -1233,30 +943,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * two networks need not agree (the text refiner between them is bf16 in every container). */
     m.dit.resize((size_t)gd.n_layer);
     m.te.resize((size_t)m.gt.n_layer);
-    {
-        LinearQ& probe = m.dit[0].qkv;
-        RAD_ARCH_TRY(probe.probe(b, nm, gd, "dit.blk.0.attn_qkv",
+    RAD_ARCH_TRY(dit_probe_quant(b, nm, gd, m.dit[0].qkv, "dit.blk.0.attn_qkv",
                                  { nm.ckpt("transformer.layers.0.proj.q.weight"),
                                    nm.ckpt("transformer.layers.0.proj.k.weight"),
-                                   nm.ckpt("transformer.layers.0.proj.v.weight") }));
-        RadEncoding e{};
-        const bool known = weight_enc(b, nm.f("dit.blk.0.attn_qkv.weight"), &e);
-        const bool plain = known && rad_enc_is(&e, "plain");
-        gd.w_bf16 = plain;
-        m.i8 = known && (linear_is_w8h(e) || linear_is_wnh(e));
-        if (m.i8) m.g8 = linear_w8h_group(e);
-    }
-    {
-        LinearQ& probe = m.te[0].gate_up;
-        RAD_ARCH_TRY(probe.probe(b, nm, m.gt, "te.blk.0.ffn_gate_up",
+                                   nm.ckpt("transformer.layers.0.proj.v.weight") },
+                                 &gd.w_bf16, &m.i8, &m.g8));
+    RAD_ARCH_TRY(dit_probe_quant(b, nm, m.gt, m.te[0].gate_up, "te.blk.0.ffn_gate_up",
                                  { nm.ckpt("language_model.layers.0.mlp.gate_proj.weight"),
-                                   nm.ckpt("language_model.layers.0.mlp.up_proj.weight") }));
-        RadEncoding e{};
-        const bool known = weight_enc(b, nm.f("te.blk.0.ffn_gate_up.weight"), &e);
-        m.gt.w_bf16 = known && rad_enc_is(&e, "plain");
-        m.i8t = known && (linear_is_w8h(e) || linear_is_wnh(e));
-        if (m.i8t) m.g8t = linear_w8h_group(e);
-    }
+                                   nm.ckpt("language_model.layers.0.mlp.up_proj.weight") },
+                                 &m.gt.w_bf16, &m.i8t, &m.g8t));
 
     m.C = rad_meta_geti(meta, "transformer.latent_channels", 128);
     if (m.C != 4 * rad_meta_geti(meta, "vae.latent_channels", 32)) {
@@ -1639,9 +1334,8 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
                 brows(m.b_head, S));
 
     /* ---- the image's latent rows, compact, through video_embedder */
-    RAD_ISSUE_N(c, m.op_randn, NI, praw(G->flags, RAD_I32, S), praw(G->seed, RAD_U32, 2 * S),
-                lanes, icu, brows(m.b_state, LR));
-    RAD_ISSUE_N(c, m.op_lgather, NI, brows(m.b_state, LR), lanes, icu, brows(m.b_lat, NI));
+    dit_issue_randn_gather(c, m.op_randn, m.op_lgather, NI, S, G, lanes, icu, m.b_state, LR,
+                           m.b_lat);
     RAD_ISSUE_N(c, m.op_ti, NI, brows(m.b_lat, NI), RAD_W(m.w_ti), RAD_W(m.w_ti_b), RAD_NONE,
                 brows(m.b_ao, NI));
     /* ---- the joint rows: a conditioning row from the store, or an image row (`src` signed) */
@@ -1673,11 +1367,7 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_fin, NI, RAD_NONE, RAD_NONE, brows(m.b_head, S), RAD_W(m.w_fn), icu,
                 brows(m.b_hi, NI), brows(m.b_hm, NI), RAD_NONE);
     RAD_ISSUE_N(c, m.op_pout, NI, brows(m.b_hm, NI), RAD_W(m.w_fl), brows(m.b_v, NI));
-    RAD_ISSUE_N(c, m.op_euler, NI, brows(m.b_v, NI), praw(G->sigma, RAD_F32, S),
-                praw(G->sigma_next, RAD_F32, S), praw(G->cfg, RAD_F32, S),
-                praw(G->pair, RAD_I32, S), lanes, praw(G->flags, RAD_I32, S),
-                praw(G->seed, RAD_U32, 2 * S), icu, RAD_NONE, RAD_NONE, brows(m.b_state, LR),
-                brows(m.b_prev, LR));
+    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_v, m.b_state, m.b_prev, LR);
 }
 
 /* One picture through the decoder: the BatchNorm's denormalisation, the 2x2 unpack and the FLUX.2
@@ -1698,16 +1388,10 @@ static void step_decode(RadCtx* c, const RadBatch* batch, const Model& m) {
 
 static void step(RadCtx* c, const RadBatch* batch) {
     const Model& m = g_model[rad_slot(c)];
-    if (!batch->gen || !batch->gen_b) {
-        rad_step_fail(c, "mossimage is an image generator and runs generator passes only");
-        return;
-    }
-    switch (batch->gen) {
-    case RAD_GEN_PASS_COND:    step_cond(c, batch, m); return;
-    case RAD_GEN_PASS_DENOISE: step_denoise(c, batch, m); return;
-    case RAD_GEN_PASS_DECODE:  step_decode(c, batch, m); return;
-    default: rad_step_fail(c, "mossimage: a generator pass of a kind this plugin does not know");
-    }
+    dit_step_dispatch(c, batch, "mossimage",
+                      [&]() { step_cond(c, batch, m); },
+                      [&]() { step_denoise(c, batch, m); },
+                      [&]() { step_decode(c, batch, m); });
 }
 
 /* ================================================================== the probe */

@@ -853,8 +853,6 @@ const DeviceBackend* aql_backend_if_present(void);
  * host memory, the placement a card whose PCI BAR is smaller than its VRAM gets, so that path runs
  * on any card. Takes effect only before the backend starts; RAD_E_STATE after. */
 int     aql_force_host_kargs(void);
-/* Bytes copied to or from pageable host memory so far; each such copy is a host wait. */
-int64_t aql_pageable_bytes(void);
 /* Fat binaries registered so far, counted whichever backend runs: the registration hooks are this
  * build's exported symbols and see every dlopen'ed plugin's device code, card or not. Serves as
  * the host backend's code_mark in a HIP build. */

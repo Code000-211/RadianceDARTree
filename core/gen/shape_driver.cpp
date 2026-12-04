@@ -11,11 +11,9 @@ namespace gen {
 
 namespace {
 
-constexpr int64_t kAlign = 256;
-
 /* Region offsets and sizes, in the enum's order (shape_driver.h), and the total; shared by the
  * allocation and the VRAM budget. */
-int64_t carve(const RadShapeGenDecl& d, int64_t (*bytes)[2], int n) {
+int64_t carve_shape(const RadShapeGenDecl& d, int64_t (*bytes)[2], int n) {
     const int64_t side = d.enc_size / d.enc_patch;
     const int64_t want[] = {
         side * side * 3 * d.enc_patch * d.enc_patch * 4,   /* R_PATCH: f32 */
@@ -30,13 +28,7 @@ int64_t carve(const RadShapeGenDecl& d, int64_t (*bytes)[2], int n) {
         d.max_query * 3 * 4,   /* R_QUERY: f32 */
         2 * 4,                 /* R_QCU */
     };
-    int64_t off = 0;
-    for (int r = 0; r < n; ++r) {
-        bytes[r][0] = off;
-        bytes[r][1] = want[r];
-        off = align_up(off + want[r], kAlign);
-    }
-    return off;
+    return carve_regions(want, bytes, n);
 }
 
 }  /* namespace */
@@ -44,7 +36,7 @@ int64_t carve(const RadShapeGenDecl& d, int64_t (*bytes)[2], int n) {
 int64_t ShapeDriver::device_bytes(const Program& prog) {
     if (!prog.is_shape_generator()) return 0;
     int64_t b[R_N][2];
-    return carve(prog.shape_gen, b, R_N);
+    return carve_shape(prog.shape_gen, b, R_N);
 }
 
 int ShapeDriver::init(const Program& prog, const std::vector<RankIO>& ranks) {
@@ -52,53 +44,24 @@ int ShapeDriver::init(const Program& prog, const std::vector<RankIO>& ranks) {
     if (!prog.is_shape_generator()) return RAD_E_STATE;
     decl_ = prog.shape_gen;
     info_ = shape_info(decl_, prog.sgen_name);
-    ranks_ = ranks;
     n_patch_ = (decl_.enc_size / decl_.enc_patch) * (decl_.enc_size / decl_.enc_patch);
     patch_dim_ = 3 * decl_.enc_patch * decl_.enc_patch;
     int64_t b[R_N][2];
-    bytes_ = carve(decl_, b, R_N);
-    for (int r = 0; r < R_N; ++r) {
-        reg_[r].off = b[r][0];
-        reg_[r].bytes = b[r][1];
-        reg_[r].used = 0;
-    }
-    host_ = static_cast<char*>(rad_dev_alloc(bytes_, RAD_MEM_HOST_PINNED));
+    const int64_t total = carve_shape(decl_, b, R_N);
+    RAD_TRY(init_staging(b, total, ranks, "shape generator"));
     field_host_ = static_cast<float*>(rad_dev_alloc(decl_.max_query * 4, RAD_MEM_HOST_PINNED));
-    if (!host_ || !field_host_) {
-        RAD_ERR("shape generator: no pinned host memory for the pass staging and the field "
-                "(%lld + %lld bytes)", (long long)bytes_, (long long)(decl_.max_query * 4));
+    if (!field_host_) {
+        RAD_ERR("shape generator: no pinned host memory for the field (%lld bytes)",
+                (long long)(decl_.max_query * 4));
         return RAD_E_NOMEM;
     }
-    std::memset(host_, 0, (size_t)bytes_);
-    dev_.assign(ranks_.size(), nullptr);
-    for (size_t r = 0; r < ranks_.size(); ++r) {
-        RAD_TRY(rad_dev_set(ranks_[r].device));
-        dev_[r] = rad_dev_alloc(bytes_, RAD_MEM_DEVICE);
-        if (!dev_[r]) {
-            RAD_ERR("shape generator: rank %zu has no room for the pass staging (%lld bytes)", r,
-                    (long long)bytes_);
-            return RAD_E_NOMEM;
-        }
-    }
-    if (!ranks_.empty()) RAD_TRY(rad_dev_set(ranks_[0].device));
-    out_.assign(ranks_.size(), RadBatch{});
     sout_.assign(ranks_.size(), RadShapeGenBatch{});
-    free_lanes_.clear();
-    for (int64_t i = decl_.max_lanes - 1; i >= 0; --i) free_lanes_.push_back((int32_t)i);
+    init_lanes(decl_.max_lanes);
     return RAD_OK;
 }
 
-void ShapeDriver::fini() {
-    for (size_t r = 0; r < dev_.size(); ++r)
-        if (dev_[r]) {
-            if (r < ranks_.size()) rad_dev_set(ranks_[r].device);
-            rad_dev_free(dev_[r], RAD_MEM_DEVICE);
-        }
-    dev_.clear();
-    if (!ranks_.empty()) rad_dev_set(ranks_[0].device);
-    if (host_) rad_dev_free(host_, RAD_MEM_HOST_PINNED);
+void ShapeDriver::fini_extra() {
     if (field_host_) rad_dev_free(field_host_, RAD_MEM_HOST_PINNED);
-    host_ = nullptr;
     field_host_ = nullptr;
 }
 
@@ -134,66 +97,7 @@ int ShapeDriver::submit(std::unique_ptr<ShapeRequest> r, std::string* why) {
     t.resolution = res;
     t.guidance = cfg;
     t.t_submit_ns = (int64_t)rad_mono_ns();
-    std::lock_guard<std::mutex> lk(mu_);
-    if (closed_) {
-        if (why) *why = closed_why_;
-        return closed_status_;
-    }
-    j->id = next_id_++;
-    j->req = std::move(r);
-    jobs_.push_back(std::move(j));
-    return RAD_OK;
-}
-
-void ShapeDriver::shutdown(const char* why, int status) {
-    std::lock_guard<std::mutex> lk(mu_);
-    closed_ = true;
-    closed_why_ = why ? why : "the engine stopped";
-    closed_status_ = status;
-    for (auto& j : jobs_) j->req->ticket->finish(status, closed_why_);
-}
-
-int64_t ShapeDriver::queued() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    int64_t n = 0;
-    for (const auto& j : jobs_) if (!j->admitted) ++n;
-    return n;
-}
-
-int64_t ShapeDriver::running() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    int64_t n = 0;
-    for (const auto& j : jobs_) if (j->admitted) ++n;
-    return n;
-}
-
-ShapeDriver::Job* ShapeDriver::job_locked(uint64_t id) {
-    for (auto& j : jobs_) if (j->id == id) return j.get();
-    return nullptr;
-}
-
-void ShapeDriver::release_locked(Job& j) {
-    if (j.lane >= 0) {
-        free_lanes_.push_back(j.lane);
-        j.lane = -1;
-    }
-}
-
-void ShapeDriver::fail_locked(Job& j, int status, const std::string& why) {
-    j.failed = true;
-    j.req->ticket->finish(status, why);
-}
-
-/* In arrival order: a request needs only a lane. */
-void ShapeDriver::admit_locked() {
-    for (auto& jp : jobs_) {
-        Job& j = *jp;
-        if (j.admitted || j.failed) continue;
-        if (free_lanes_.empty()) break;
-        j.lane = free_lanes_.back();
-        free_lanes_.pop_back();
-        j.admitted = true;
-    }
+    return enqueue(std::move(j), std::move(r), why);
 }
 
 /* A level of the grid begins: its field unsampled, its points `pts` (every point when `all`). */
@@ -210,17 +114,6 @@ void ShapeDriver::start_level(Job& j, size_t level, std::vector<uint32_t>&& pts,
 }
 
 /* ================================================================== staging */
-int ShapeDriver::upload() {
-    for (size_t r = 0; r < ranks_.size(); ++r)
-        for (int g = 0; g < R_N; ++g) {
-            if (reg_[g].used <= 0) continue;
-            const int st = rad_memcpy_async((char*)dev_[r] + reg_[g].off, host_ + reg_[g].off,
-                                            reg_[g].used, ranks_[r].stream);
-            if (st < 0) { fatal_ = st; return st; }
-        }
-    return RAD_OK;
-}
-
 void ShapeDriver::stage_common(const Job& j) {
     const int32_t lanes[2] = { j.lane, j.lane };
     const int32_t cu[3] = { 0, (int32_t)decl_.latent_rows, (int32_t)(2 * decl_.latent_rows) };
@@ -265,24 +158,7 @@ void ShapeDriver::base_batches(const Job& j, int64_t n_tok, int kind, int step) 
 }
 
 /* ================================================================== the passes */
-const RadBatch* ShapeDriver::next(int step) {
-    std::lock_guard<std::mutex> lk(mu_);
-    pass_ = Pass{};
-    rb_.clear();
-    if (closed_) return nullptr;
-    /* Retire finished, failed and cancelled jobs, returning their lanes before admitting. Safe
-     * because next() runs between passes, with nothing in flight. */
-    for (auto it = jobs_.begin(); it != jobs_.end();) {
-        Job& j = **it;
-        const bool cancelled = j.req->ticket->cancel.load(std::memory_order_acquire);
-        if (!(j.failed || cancelled || j.finished)) { ++it; continue; }
-        if (cancelled && !j.failed && !j.finished)
-            j.req->ticket->finish(RAD_E_CANCELLED, "the request was cancelled");
-        release_locked(j);
-        it = jobs_.erase(it);
-    }
-    admit_locked();
-
+const RadBatch* ShapeDriver::pick_pass_locked(int step) {
     /* 1. The decoding of a denoised lane: its latent, then its grid. */
     for (auto& jp : jobs_) {
         Job& j = *jp;
@@ -302,13 +178,8 @@ const RadBatch* ShapeDriver::next(int step) {
     return nullptr;
 }
 
-const RadBatch* ShapeDriver::batch_for(int rank) const {
-    if (rank < 0 || (size_t)rank >= out_.size() || pass_.kind == 0) return nullptr;
-    return &out_[(size_t)rank];
-}
-
 const RadBatch* ShapeDriver::build_cond(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     std::memcpy(hptr<float>(R_PATCH), j.req->patches.data(), j.req->patches.size() * 4);
     reg_[R_PATCH].used = (int64_t)j.req->patches.size() * 4;
     stage_common(j);
@@ -328,7 +199,7 @@ const RadBatch* ShapeDriver::build_step(Job& j, int step) {
     const uint32_t lo = (uint32_t)j.req->seed, hi = (uint32_t)(j.req->seed >> 32);
     const uint32_t seed[4] = { lo, hi, lo, hi };
     auto stage = [&](int r, const void* p, int64_t n) {
-        std::memcpy(host_ + reg_[r].off, p, (size_t)n);
+        std::memcpy(hptr<char>(r), p, (size_t)n);
         reg_[r].used = n;
     };
     stage(R_SIGMA, sig, sizeof sig);
@@ -392,9 +263,7 @@ const RadBatch* ShapeDriver::build_query(Job& j, int step) {
     return &out_[0];
 }
 
-int ShapeDriver::done() {
-    std::lock_guard<std::mutex> lk(mu_);
-    const int64_t now = (int64_t)rad_mono_ns();
+void ShapeDriver::finish_pass_locked(int64_t now) {
     Job* j = job_locked(pass_.job);
     switch (j ? pass_.kind : 0) {
     case RAD_GEN_PASS_SCOND:
@@ -446,9 +315,6 @@ int ShapeDriver::done() {
     default:
         break;
     }
-    pass_ = Pass{};
-    rb_.clear();
-    return RAD_OK;
 }
 
 }  /* namespace gen */

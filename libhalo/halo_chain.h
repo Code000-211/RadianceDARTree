@@ -97,11 +97,17 @@ __device__ __forceinline__ const HaloChainRec* halo_chain_rec() {
 #define HALO_CHAIN_SLOW 16
 #endif
 // The acquire behind a chained wait: the vector caches by the fence, the scalar data cache by
-// hand, which the fence leaves (see the head of this file). Every wave, for the compute unit it
-// runs on.
+// hand, which the fence leaves (see the head of this file). On gfx10 and gfx11 a scalar miss goes
+// on to the GL1, and the fence's vector-path buffer_gl1_inv is not ordered before a scalar load
+// behind it; s_gl1_inv empties the GL1 from the scalar path ahead of s_dcache_inv (see
+// core/device/chain_kernel.h). Every wave, for the compute unit it runs on.
 __device__ __forceinline__ void halo_chain_acquire() {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#if defined(__GFX10__) || defined(__GFX11__)
+    asm volatile("s_gl1_inv\n\ts_dcache_inv" ::: "memory");
+#else
     asm volatile("s_dcache_inv" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ void halo_chain_wait() {

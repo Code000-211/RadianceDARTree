@@ -52,7 +52,7 @@
 #include <arch/rad_block_moe_q.h>
 #include <arch/rad_block_vit.h>
 #include <arch/rad_block_dflash2.h>
-#include <arch/rad_block_lilicorr.h>
+#include "rad_block_lilicorr.h"
 #include "radio.h"
 #include <cmath>
 #include <cstring>

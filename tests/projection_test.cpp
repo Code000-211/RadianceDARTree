@@ -25,11 +25,12 @@
 #include "sched/derive.h"
 
 #include "../arch/common/rad_arch.h"
+#include "plugin_loader.h"
 
 #include <cmath>
 #include <cstring>
-#include <dlfcn.h>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -71,44 +72,33 @@ int run_derive(const Step& s, int32_t* out, int64_t cap, int64_t* n_out) {
 /* libref's kernel table, dlopen'd from the build's radiance home (ctest sets RADIANCE_HOME), the
  * same way ref_test reaches it. */
 const RadKernelInfo* libref_kernel(const char* op) {
-    static int (*count)(void) = nullptr;
-    static const RadKernelInfo* (*at)(int) = nullptr;
-    if (!count) {
-        std::vector<std::string> paths;
+    static KernelPlugin plug;
+    if (!plug.handle) {
         const std::string home = ::home();
-        paths.push_back(home + "/kernels/libref.so");
-        paths.push_back("build/radiance_home/kernels/libref.so");
-        paths.push_back("./libref.so");
-        for (const std::string& p : paths) {
-            void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
-            if (!h) continue;
-            count = (int (*)(void)) dlsym(h, "rad_kernel_count");
-            at = (const RadKernelInfo* (*)(int)) dlsym(h, "rad_kernel_at");
-            if (count && at) break;
-            count = nullptr;
-            at = nullptr;
+        for (const std::string& p : { home + "/kernels/libref.so",
+                                      std::string("build/radiance_home/kernels/libref.so"),
+                                      std::string("./libref.so") }) {
+            if (plug.open(p.c_str(), false)) break;
         }
-        if (!count) return nullptr;
+        if (!plug.handle) return nullptr;
     }
-    for (int i = 0; i < count(); ++i) {
-        const RadKernelInfo* k = at(i);
-        if (k && k->op && std::strcmp(k->op, op) == 0) return k;
-    }
-    return nullptr;
+    return plug.find_if([op](const RadKernelInfo* k) {
+        return k->op && std::strcmp(k->op, op) == 0;
+    });
 }
 
 /* A kernel row of a host library, by the library's file name; null when it was not built. */
 const RadKernelInfo* host_kernel(const char* lib, const char* op) {
-    void* h = dlopen((::home() + "/kernels/" + lib).c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!h) return nullptr;
-    auto count = (int (*)(void)) dlsym(h, "rad_kernel_count");
-    auto at = (const RadKernelInfo* (*)(int)) dlsym(h, "rad_kernel_at");
-    if (!count || !at) return nullptr;
-    for (int i = 0; i < count(); ++i) {
-        const RadKernelInfo* k = at(i);
-        if (k && k->op && std::strcmp(k->op, op) == 0) return k;
+    static std::map<std::string, std::unique_ptr<KernelPlugin>> cache;
+    auto& entry = cache[lib];
+    if (!entry) {
+        auto p = std::make_unique<KernelPlugin>();
+        if (p->open((::home() + "/kernels/" + lib).c_str(), false)) entry = std::move(p);
     }
-    return nullptr;
+    if (!entry) return nullptr;
+    return entry->find_if([op](const RadKernelInfo* k) {
+        return k->op && std::strcmp(k->op, op) == 0;
+    });
 }
 
 /* One hc_project launch as an arch issues it: `v` is one layer's direction in the table, the

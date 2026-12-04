@@ -38,7 +38,7 @@ core/engine*      the engine that ties them together; core/main.cpp is the `radi
 libref/           every op, naively and correctly, host domain: the oracle and last resort
 libr4d/           the RDNA4 (gfx12xx) kernel library: kernels, rows, layouts, fusion claims
 libr3d/           the RDNA3/3.5 (gfx11xx) kernel library
-libhalo/          the Strix Halo (gfx1151) kernel library
+libhalo/          the RDNA3/3.5 (gfx11xx) WMMA kernel library
 libavx/           the same vocabulary in x86 SIMD, host domain: the production host kernels,
                   built on every x86-64 build because the engine refuses to serve an op that
                   resolves only to libref (without debug-accept-reference-kernels)
@@ -47,13 +47,6 @@ plugin/spechub/   the draft-coupling ops (`mtp_couple_propose`, `mtp_couple_veri
                   `dflash_couple_propose`, `draft-coupling: on`): schemas and shapes on the host,
                   launches on the card and in a host reference
 plugin/glm/       GLM-5.3-Flash's fused kernels, ops only glm5next issues
-plugin/exl3i/     EXL3-V3 on gfx1201: `exl3i_dense` (trellis linears at any rate in 1/8 steps), the
-                  A8 path's quantiser, the head's rerank and the trellis and fwht128 token tables
-plugin/exl3quant/ the `exl3i` quantiser: imports EXL3-V3 levels into the exl3i encoding
-plugin/qwen35_exl3/, plugin/gemma4_exl3/
-                  the architectures (`qwen35`, `exl3`) and (`gemma4`, `exl3`) over those linears
-plugin/exl3import/ the EXL3-V3 decode (the oracle) and interface headers the four share
-plugin/lora_plain/ optional host kernel plugin decoding rotated int8 weights for runtime LoRA
 arch/<id>/        one architecture plugin per directory
 tools/            rad-info, rad-convert, rad-sidecar, rad-export, rad-kbench, rad-tune,
                   rad-schemas, rad-tokcheck, rad-yaml, rad-chatparse, rad-gbnf-check
@@ -129,7 +122,7 @@ at speculation 7 (17 MiB without speculation).
 are the same memory, so a memset on host memory passes in a no-ROCm build and fails on a card. Use
 `RAD_MEM_HOST_PINNED` or `RAD_MEM_HOST_MAPPED`, or memset on the host. `rad_memcpy_async` accepts
 pageable memory but bounces it through pinned memory and waits, so a pageable copy on the step path
-is a host stall; `aql_pageable_bytes()` counts them.
+is a host stall.
 
 **Kernel plugins launch with `hipLaunchKernel` and the engine dispatches them.** On a card every
 stream is an HSA queue the engine owns and writes AQL packets into (`core/device/aql.cpp`). The

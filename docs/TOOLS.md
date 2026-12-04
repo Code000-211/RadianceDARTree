@@ -66,14 +66,14 @@ One rule per line (`#` starts a comment); the **first** glob pattern matching a 
 *.experts.*.weight          gptq        tcq=4 tcq_code=mad block=1x128 scale=bf16
 ```
 
-**Built-in quantisers (`libquant` + `plugin/exl3quant`):**
+**Built-in quantisers (`libquant`):**
 - `rtn` — Round-to-nearest (`rule=absmax|mx|fixed|search`).
 - `gptq` — Hessian error feedback (`act_order=1`, `tcq_order=1`, `cd=N`, `rescale=1`, `dyn=1`).
 - `gptqsim` — Runs `gptq` and stores decoded plain `bf16` (W16A16 simulation).
 - `awq`, `autoround`, `paroquant` — Activation-aware / learned rounding / Givens rotation quantisers.
 - `ggml` — 19 llama.cpp K-/I-quant and legacy formats (`q4_0`..`q8_0`, `q2_K`..`q6_K`, `iq1_s`..`iq4_xs`).
 - `m2xfp4`, `bf16x12`, `cast` — Specialised formats and plain float casts.
-- `exl3i` (`plugin/exl3quant`) — EXL3-V3 trellis import at any 1/8-bit rate (`mad` codebook).
+- `exl3i` (out-of-tree `exl3quant` plugin) — EXL3-V3 trellis import at any 1/8-bit rate (`mad` codebook).
 
 See `data/recipes/` for production recipes and [`docs/IQR.md`](IQR.md) / [`docs/MOE-W4.md`](MOE-W4.md) for format details.
 

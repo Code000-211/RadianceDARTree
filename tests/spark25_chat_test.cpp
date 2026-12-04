@@ -1,5 +1,6 @@
 /* Spark's reasoning and XML/KV tool calls, including streaming at every byte. */
 #include "rad_test.h"
+#include "chatparse_test_util.h"
 #include "text/chat.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
@@ -7,41 +8,16 @@
 
 #include "util/json.h"
 #include <cstdlib>
-#include <fstream>
-#include <sstream>
 
 using namespace rad;
 using json = Json;
 
-static const json& tools() {
-    static const json t = json::parse(R"([
-      {"type":"function","function":{"name":"weather","parameters":{"type":"object",
-       "properties":{"city":{"type":"string"},"days":{"type":"integer"},
-                     "verbose":{"type":"boolean"},"units":{"type":"array","items":{"type":"string"}}}}}},
-      {"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}
-    ])");
-    return t;
-}
+static const json& tools() { return rad_chattest::sample_tools(); }
 
-static ChatFormat format() {
-    ChatFormat f;
-    std::string why;
-    CHECK_OK(chat_format_from_abi(spark25_bf16::spark_chat_format(), &f, &why));
-    CHECK_OK(chat_format_check(f, &why));
-    return f;
-}
+static ChatFormat format() { return rad_chattest::format_from_abi(spark25_bf16::spark_chat_format()); }
 
 static std::shared_ptr<const ReplyParser> parser(const std::string& prefix, bool with_tools = true) {
-    std::string why;
-    ChatFormat f = format();
-    std::shared_ptr<const ReplyFormat> rf;
-    std::shared_ptr<const ReplyParser> p;
-    CHECK_OK(ReplyFormat::compile(f, &rf, &why));
-    ReplyOptions opts;
-    opts.generation_prompt = prefix;
-    opts.tools = with_tools ? &tools() : nullptr;
-    if (rf) CHECK_OK(ReplyParser::create(rf, opts, &p, &why));
-    return p;
+    return rad_chattest::make_parser(format(), prefix, with_tools ? &tools() : nullptr);
 }
 
 TEST(thinking_and_typed_calls_survive_one_byte_streaming) {
@@ -66,18 +42,7 @@ TEST(thinking_and_typed_calls_survive_one_byte_streaming) {
     CHECK(args["units"] == json::array({"C", "F"}));
     CHECK_EQ(expected.calls[1].name, std::string("ping"));
     CHECK(json::parse(expected.calls[1].arguments) == json::object());
-    auto stream = p->open();
-    for (char c : s) stream->feed(std::string_view(&c, 1), nullptr);
-    stream->finish(nullptr);
-    const ReplyMessage& got = stream->message();
-    CHECK_EQ(got.reasoning, expected.reasoning);
-    CHECK_EQ(got.content, expected.content);
-    REQUIRE_EQ(got.calls.size(), expected.calls.size());
-    for (size_t i = 0; i < got.calls.size(); ++i) {
-        CHECK_EQ(got.calls[i].name, expected.calls[i].name);
-        CHECK_EQ(got.calls[i].arguments, expected.calls[i].arguments);
-        CHECK(got.calls[i].closed);
-    }
+    rad_chattest::check_one_byte_stream(*p, s, expected);
 }
 
 TEST(thinking_off_and_an_unclosed_thought_before_a_call) {

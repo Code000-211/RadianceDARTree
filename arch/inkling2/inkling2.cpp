@@ -42,7 +42,7 @@
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_block_hc.h>
-#include <arch/rad_block_inkling2_tower.h>
+#include "rad_block_inkling2_tower.h"
 #include <arch/rad_inkling2_chat.h>
 #include <rad_prefill_split.h>
 
@@ -201,7 +201,7 @@ struct Model {
 
     std::vector<Layer> layers;
 
-    /* The vision tower (arch/common/rad_block_inkling2_tower.h), declared last, and the scatter
+    /* The vision tower (arch/inkling2/rad_block_inkling2_tower.h), declared last, and the scatter
      * of its rows over the placeholders: after the embedding norm, so a picture's rows go in raw
      * (the reference norms token rows only). */
     Inkling2Tower vit;

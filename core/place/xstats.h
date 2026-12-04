@@ -50,7 +50,6 @@ namespace rad {
 
 enum XsKind : int { kXsPrefill = 0, kXsDecode = 1, kXsMixed = 2, kXsDraft = 3 };
 constexpr int kXsKinds = 4;
-const char* xs_kind_name(int kind);
 
 /* A trunk pass's kind from its batch shape (RadBatch::n_seq_decode). */
 inline int xs_trunk_kind(int64_t n_seq, int64_t n_seq_decode) {

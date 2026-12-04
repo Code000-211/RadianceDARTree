@@ -11,10 +11,9 @@
  */
 #pragma once
 
-#include "ggml.h"   /* upstream's log.h includes ggml.h for ggml_log_level, and lifted files rely
-                     * on that transitively -- json-partial.cpp uses GGML_ASSERT without
-                     * including ggml.h itself. Carrying the same transitive include keeps
-                     * those files unedited. */
+#include "ggml.h"   /* upstream's log.h includes ggml.h for ggml_log_level, and lifted files may
+                     * rely on that transitively (e.g. GGML_ASSERT without including ggml.h
+                     * itself). Carrying the same transitive include keeps lifted files unedited. */
 #include <cstdio>
 
 namespace rad_vendor_log {

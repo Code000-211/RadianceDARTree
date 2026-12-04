@@ -6,4 +6,4 @@ if(NOT COMMAND rad_add_plugin)
   rad_plugin_defaults()
 endif()
 
-rad_add_plugin(spark25_bf16 architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/spark25_bf16.cpp)
+rad_add_plugin(spark25_bf16 architectures SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/spark25_plugin.cpp)

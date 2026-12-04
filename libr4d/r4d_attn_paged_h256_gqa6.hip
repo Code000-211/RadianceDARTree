@@ -281,11 +281,13 @@ extern "C" int r4d_rad_attn_prefill_h256_bf16(const RadArgs* a, RadStream s) {
  * tokens deep and more past it) can give a shorter query more splits (at gqa 6 and 16384 tokens, 5
  * rows a sequence need 1.67x the band bound 6's). The laws are closed forms, so the sweep is cheap. */
 // Per-geometry byte counts over the shared partial layout, so one sweep serves all.
-// which: 0 = h256/gqa6, 1 = h128/gqa4, 2 = h256/gqa2 (Gemma 4 windowed).
+// which: 0 = h256/gqa6, 1 = h128/gqa4, 2 = h256/gqa2 (Gemma 4 windowed), 3 = h128/gqa2
+// windowed (Gemma 3), 4 = h128/gqa8 windowed (a DFlash2 drafter).
 static int64_t decode_scratch_bytes_of(const R4DArgs* r, int which) {
     if (which == 1) return (int64_t)r4d_attn_decode_h128_gqa4_scratch_bytes(r);
     if (which == 2) return (int64_t)r4d_attn_decode_h256_gqa2_scratch_bytes(r);
     if (which == 3) return (int64_t)r4d_attn_decode_h128_gqa2w_scratch_bytes(r);
+    if (which == 4) return (int64_t)r4d_attn_decode_h128_gqa8w_scratch_bytes(r);
     return (int64_t)r4d_attn_decode_h256_gqa6_scratch_bytes(r);
 }
 
@@ -359,6 +361,16 @@ static int decode_common(const RadArgs* a, R4DArgs* r, int head_dim, int which, 
     return RAD_OK;
 }
 
+#define DEF_SCR(name, ...) \
+    extern "C" int64_t name(const RadArgs* a) { return decode_scratch(a, __VA_ARGS__); }
+#define DEF_DEC(name, fn, chk, ...)                                                                \
+    extern "C" int name(const RadArgs* a, RadStream s) {                                           \
+        if ((chk) && check_dims_once() != RAD_OK) return R4D_NO(RAD_E_SHAPE);                      \
+        R4DArgs r;                                                                                 \
+        const int rc = decode_common(a, &r, __VA_ARGS__);                                          \
+        return rc != RAD_OK ? rc : fn(&r, (hipStream_t)s);                                         \
+    }
+
 /* The i8 cache: a token's row is 2 * 256 + 4 = 516 bytes (int8 K and V, an f16 scale each). */
 extern "C" int r4d_rad_attn_prefill_h256_i8(const RadArgs* a, RadStream s) {
     if (check_dims_once() != RAD_OK) return R4D_NO(RAD_E_SHAPE);
@@ -369,115 +381,39 @@ extern "C" int r4d_rad_attn_prefill_h256_i8(const RadArgs* a, RadStream s) {
     return r4d_attn_prefill_h256_gqa6_i8kv(&r, (hipStream_t)s);
 }
 
-extern "C" int64_t r4d_rad_attn_decode_h256_i8_scratch(const RadArgs* a) {
-    return decode_scratch(a, 256, 0, 516);
-}
+DEF_SCR(r4d_rad_attn_decode_h256_i8_scratch, 256, 0, 516)
+DEF_DEC(r4d_rad_attn_decode_h256_i8, r4d_attn_decode_h256_gqa6_i8kv, true, 256, 0, 516)
+DEF_DEC(r4d_rad_attn_decode_h256_bf16, r4d_attn_decode_h256_gqa6_bf16kv, true, 256, 0)
+DEF_DEC(r4d_rad_attn_decode_h128_bf16, r4d_attn_decode_h128_gqa4_bf16kv, false, 128, 1)
+DEF_SCR(r4d_rad_attn_decode_h128_i8_scratch, 128, 1, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_i8, r4d_attn_decode_h128_gqa4_i8kv, false, 128, 1, 260)
 
-extern "C" int r4d_rad_attn_decode_h256_i8(const RadArgs* a, RadStream s) {
-    if (check_dims_once() != RAD_OK) return R4D_NO(RAD_E_SHAPE);
-    R4DArgs r;
-    int rc = decode_common(a, &r, 256, 0, 516);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h256_gqa6_i8kv(&r, (hipStream_t)s);
-}
+/* Gemma 4 dense sliding window (head_dim 256, gqa 2, window 1024) decode. */
+DEF_SCR(r4d_rad_attn_decode_h256_gqa2_scratch, 256, 2)
+DEF_SCR(r4d_rad_attn_decode_h256_gqa2_i8_scratch, 256, 2, 516)
+DEF_DEC(r4d_rad_attn_decode_h256_gqa2_i8, r4d_attn_decode_h256_gqa2_i8kv, false, 256, 2, 516)
+DEF_DEC(r4d_rad_attn_decode_h256_gqa2_bf16, r4d_attn_decode_h256_gqa2_bf16kv, false, 256, 2)
 
-extern "C" int r4d_rad_attn_decode_h256_bf16(const RadArgs* a, RadStream s) {
-    if (check_dims_once() != RAD_OK) return R4D_NO(RAD_E_SHAPE);
-    R4DArgs r;
-    int rc = decode_common(a, &r, 256, 0);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h256_gqa6_bf16kv(&r, (hipStream_t)s);
-}
+/* Gemma 3 sliding window (head_dim 128, gqa 2, window 1024) decode. */
+DEF_SCR(r4d_rad_attn_decode_h128_gqa2w_scratch, 128, 3)
+DEF_SCR(r4d_rad_attn_decode_h128_gqa2w_i8_scratch, 128, 3, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa2w_i8, r4d_attn_decode_h128_gqa2w_i8kv, false, 128, 3, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa2w_bf16, r4d_attn_decode_h128_gqa2w_bf16kv, false, 128, 3)
 
-extern "C" int r4d_rad_attn_decode_h128_bf16(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 128, 1);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h128_gqa4_bf16kv(&r, (hipStream_t)s);
-}
+/* A DFlash2 drafter's sliding window (head_dim 128, gqa 8, window 2048) decode; its prefill entry
+ * points are in r4d_attn_paged_h128_gqa8w.hip. */
+DEF_SCR(r4d_rad_attn_decode_h128_gqa8w_scratch, 128, 4)
+DEF_SCR(r4d_rad_attn_decode_h128_gqa8w_i8_scratch, 128, 4, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa8w_i8, r4d_attn_decode_h128_gqa8w_i8kv, false, 128, 4, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_attn_decode_h128_gqa8w_bf16kv, false, 128, 4)
 
-/* The i8 cache at this geometry: a token's row is 2 * 128 + 4 = 260 bytes. */
-extern "C" int64_t r4d_rad_attn_decode_h128_i8_scratch(const RadArgs* a) {
-    return decode_scratch(a, 128, 1, 260);
-}
+/* attn_paged_qrow: q read at its own row pitch (R4DArgs::q_ld). */
+DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_scratch, 256, 2, 0, 1, true)
+DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_i8_scratch, 256, 2, 516, 1, true)
+DEF_DEC(r4d_rad_attn_qrow_decode_h256_gqa2_i8, r4d_attn_decode_h256_gqa2_qld_i8kv, false, 256, 2, 516, 1, true)
+DEF_DEC(r4d_rad_attn_qrow_decode_h256_gqa2_bf16, r4d_attn_decode_h256_gqa2_qld_bf16kv, false, 256, 2, 0, 1, true)
 
-extern "C" int r4d_rad_attn_decode_h128_i8(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 128, 1, 260);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h128_gqa4_i8kv(&r, (hipStream_t)s);
-}
-
-/* Gemma 4 dense sliding window (head_dim 256, gqa 2, window 1024) decode; its prefill entry points
- * are in r4d_attn_paged_h256_gqa2.hip. No check_dims_once: this is not the geometry that reports
- * dims. */
-extern "C" int64_t r4d_rad_attn_decode_h256_gqa2_scratch(const RadArgs* a) {
-    return decode_scratch(a, 256, 2);
-}
-
-extern "C" int64_t r4d_rad_attn_decode_h256_gqa2_i8_scratch(const RadArgs* a) {
-    return decode_scratch(a, 256, 2, 516);
-}
-extern "C" int r4d_rad_attn_decode_h256_gqa2_i8(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 256, 2, 516);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h256_gqa2_i8kv(&r, (hipStream_t)s);
-}
-
-extern "C" int r4d_rad_attn_decode_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 256, 2);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h256_gqa2_bf16kv(&r, (hipStream_t)s);
-}
-
-/* Gemma 3 sliding window (head_dim 128, gqa 2, window 1024) decode; its prefill entry points
- * are in r4d_attn_paged_h128_gqa2w.hip. */
-extern "C" int64_t r4d_rad_attn_decode_h128_gqa2w_scratch(const RadArgs* a) {
-    return decode_scratch(a, 128, 3);
-}
-
-extern "C" int64_t r4d_rad_attn_decode_h128_gqa2w_i8_scratch(const RadArgs* a) {
-    return decode_scratch(a, 128, 3, 260);
-}
-extern "C" int r4d_rad_attn_decode_h128_gqa2w_i8(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 128, 3, 260);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h128_gqa2w_i8kv(&r, (hipStream_t)s);
-}
-
-extern "C" int r4d_rad_attn_decode_h128_gqa2w_bf16(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 128, 3);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h128_gqa2w_bf16kv(&r, (hipStream_t)s);
-}
-
-/* The same decode under attn_paged_qrow: q read at its own row pitch (R4DArgs::q_ld), the sliding
- * layers' q where Gemma 4 31B's fused q|k|v projection left it. Same kernel, same arithmetic. */
-extern "C" int64_t r4d_rad_attn_qrow_decode_h256_gqa2_scratch(const RadArgs* a) {
-    return decode_scratch(a, 256, 2, 0, 1, true);
-}
-extern "C" int64_t r4d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a) {
-    return decode_scratch(a, 256, 2, 516, 1, true);
-}
-extern "C" int r4d_rad_attn_qrow_decode_h256_gqa2_i8(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 256, 2, 516, 1, true);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h256_gqa2_qld_i8kv(&r, (hipStream_t)s);
-}
-extern "C" int r4d_rad_attn_qrow_decode_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 256, 2, 0, 1, true);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h256_gqa2_qld_bf16kv(&r, (hipStream_t)s);
-}
-
-/* ...under attn_paged_qrow_tree: the same, with the tree verify's mask from `spec_parent` (operand
- * 8, one int32 a query row; docs/OPS.md). Causal only, as the op is. */
+/* ...under attn_paged_qrow_tree: the same, with the tree verify's mask from `spec_parent`. */
 static int tree_operand(const RadArgs* a, R4DArgs* r) {
     const RadTensor* tp = a->n_t > 8 ? r4d_opt(a, 8) : nullptr;
     if (!tp || !tp->data) return R4D_NO(RAD_E_INVAL);
@@ -487,24 +423,18 @@ static int tree_operand(const RadArgs* a, R4DArgs* r) {
     r->spec_parent = (const int*)tp->data;
     return RAD_OK;
 }
-extern "C" int r4d_rad_attn_qrow_tree_decode_h256_gqa2_i8(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 256, 2, 516, 1, true);
-    if (rc == RAD_OK) rc = tree_operand(a, &r);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h256_gqa2_qld_tree_i8kv(&r, (hipStream_t)s);
-}
-extern "C" int r4d_rad_attn_qrow_tree_decode_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 256, 2, 0, 1, true);
-    if (rc == RAD_OK) rc = tree_operand(a, &r);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h256_gqa2_qld_tree_bf16kv(&r, (hipStream_t)s);
-}
+#define DEF_TREE_DEC(name, fn, ...)                                                                \
+    extern "C" int name(const RadArgs* a, RadStream s) {                                           \
+        R4DArgs r;                                                                                 \
+        int rc = decode_common(a, &r, __VA_ARGS__);                                                \
+        if (rc == RAD_OK) rc = tree_operand(a, &r);                                                \
+        return rc != RAD_OK ? rc : fn(&r, (hipStream_t)s);                                         \
+    }
+DEF_TREE_DEC(r4d_rad_attn_qrow_tree_decode_h256_gqa2_i8, r4d_attn_decode_h256_gqa2_qld_tree_i8kv, 256, 2, 516, 1, true)
+DEF_TREE_DEC(r4d_rad_attn_qrow_tree_decode_h256_gqa2_bf16, r4d_attn_decode_h256_gqa2_qld_tree_bf16kv, 256, 2, 0, 1, true)
+#undef DEF_TREE_DEC
 
-/* attn_paged_tree at this unit's own geometry (h256, gqa 6, dense q): Qwen3.8-27B's verify of a
- * DFlash2 tree, over the int8 and bf16 caches. The scratch hooks are the chain rows': the split
- * law and the partial layout are the same, sized from the row's own q_len band. */
+/* attn_paged_tree at this unit's own geometry (h256, gqa 6, dense q). */
 template <int KVP, int XOPT>
 static int tree_decode_h256(const RadArgs* a, RadStream s, long long row) {
     if (check_dims_once() != RAD_OK) return R4D_NO(RAD_E_SHAPE);
@@ -521,26 +451,10 @@ extern "C" int r4d_rad_attn_tree_decode_h256_bf16(const RadArgs* a, RadStream s)
     return tree_decode_h256<1, 0>(a, s, 0);
 }
 
-/* Head_dim 128 at 8 queries per kv head, any window, causal or not, q_len up to 16, under
- * attn_paged_qrow: the gqa-4 kernel with each kv head mapped onto two query groups
- * (R4DArgs::kv_rep = 2), the 31B's DFlash drafter's attention over a cache that holds each kv head
- * once. The workgroup holds q_len * 4 rows, so a block of 16 fits where gqa 8 (128 rows) does not;
- * the two groups of a kv head read its blocks twice, as the copies they replace did. */
-extern "C" int64_t r4d_rad_attn_qrow_h128_gqa8_scratch(const RadArgs* a) {
-    return decode_scratch(a, 128, 1, 0, 2, true);
-}
-extern "C" int64_t r4d_rad_attn_qrow_h128_gqa8_i8_scratch(const RadArgs* a) {
-    return decode_scratch(a, 128, 1, 260, 2, true);
-}
-extern "C" int r4d_rad_attn_qrow_h128_gqa8_i8(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 128, 1, 260, 2, true);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h128_gqa4_rep_i8kv(&r, (hipStream_t)s);
-}
-extern "C" int r4d_rad_attn_qrow_h128_gqa8_bf16(const RadArgs* a, RadStream s) {
-    R4DArgs r;
-    int rc = decode_common(a, &r, 128, 1, 0, 2, true);
-    if (rc != RAD_OK) return rc;
-    return r4d_attn_decode_h128_gqa4_rep_bf16kv(&r, (hipStream_t)s);
-}
+/* Head_dim 128 at 8 queries per kv head (kv_rep = 2), under attn_paged_qrow. */
+DEF_SCR(r4d_rad_attn_qrow_h128_gqa8_scratch, 128, 1, 0, 2, true)
+DEF_SCR(r4d_rad_attn_qrow_h128_gqa8_i8_scratch, 128, 1, 260, 2, true)
+DEF_DEC(r4d_rad_attn_qrow_h128_gqa8_i8, r4d_attn_decode_h128_gqa4_rep_i8kv, false, 128, 1, 260, 2, true)
+DEF_DEC(r4d_rad_attn_qrow_h128_gqa8_bf16, r4d_attn_decode_h128_gqa4_rep_bf16kv, false, 128, 1, 0, 2, true)
+#undef DEF_DEC
+#undef DEF_SCR

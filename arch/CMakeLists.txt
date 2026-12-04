@@ -52,7 +52,3 @@ endforeach()
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/common/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/arch
         FILES_MATCHING PATTERN "*.h")
-install(FILES ${CMAKE_SOURCE_DIR}/plugin/exl3import/include/exl3i_moe_abi.h
-              ${CMAKE_SOURCE_DIR}/plugin/exl3import/include/exl3i_encoding.h
-              ${CMAKE_SOURCE_DIR}/plugin/exl3import/common/exl3i_decode.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/arch)

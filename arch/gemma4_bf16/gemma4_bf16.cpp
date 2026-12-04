@@ -22,7 +22,8 @@
 #include <arch/rad_block_gemma4_vision.h>
 #include <arch/rad_block_hc.h>
 #include <arch/rad_gemma4_chat.h>
-#include <arch/rad_gemma4_dflash.h>
+#include <arch/rad_gemma4_common.h>
+#include <arch/rad_block_dflash1.h>
 #include <arch/rad_block_dflash2.h>
 
 #include <algorithm>
@@ -53,58 +54,12 @@ using namespace rad::arch;
  * (`cast`, then w4a16_asym or w5a16), so there its junction also writes that norm output where the
  * unfused norm would, into the linear's input row, and the cast and the skinny GEMM run as before. */
 
-/* layer_types is optional. When present it must name every layer "full_attention" or
- * "sliding_attention"; when absent, layer l is global when (l + 1) % interval == 0. */
-static int g4_parse_types(const char* lt, int64_t n, std::vector<int>& is_global) {
-    RAD_ARCH_TRY(parse_layer_kinds("gemma4", lt, {"full_attention"}, "sliding_attention",
-                                   &is_global));
-    if ((int64_t)is_global.size() != n) {
-        fprintf(stderr, "radiance: gemma4: layer_types names %zu layers and the model has %lld\n",
-                is_global.size(), (long long)n);
-        return RAD_E_INVAL;
-    }
-    return RAD_OK;
-}
-
-static int g4_schedule(const RadModelMeta* m, int64_t n, int64_t interval,
-                       std::vector<int>& is_global) {
-    const char* lt = meta_text_gets(m, "layer_types", nullptr);
-    if (lt && *lt) {
-        RAD_ARCH_TRY(g4_parse_types(lt, n, is_global));
-    } else {
-        if (interval <= 0) {
-            fprintf(stderr, "radiance: gemma4: no layer_types and invalid full_attention_interval %lld\n",
-                    (long long)interval);
-            return RAD_E_INVAL;
-        }
-        is_global.resize((size_t)n);
-        for (int64_t l = 0; l < n; ++l) is_global[(size_t)l] = is_full_attention(l, interval);
-    }
-    return RAD_OK;
-}
 
 /* A linear's weight is its checkpoint's `X.weight`. Google's CT-INT4 (QAT) release ships
  * `X.weight_packed` and `X.weight_scale`, which the checkpoint reader imports as `X.weight`
  * (core/format/checkpoint.h), so one name map serves both releases. */
 
-/* The two attention classes share the residual stream and the FFN but differ in head geometry,
- * the value path and the RoPE. The main Geom (from geom_from) is the slider; the global class is
- * read from the container head and folded in here. */
-struct ClassGeom {
-    int64_t n_head = 0, n_head_kv = 0, head_dim = 0, n_rot = 0;
-    int64_t window = 0;
-    double  theta  = 1.0;
-    float   scale  = 1.0f;
-    bool    head_ladder = false;   /* true: proportional over head_dim (global) */
-    bool    has_v       = true;    /* false: k == v (global) */
-    /* Fewer KV heads than ranks: each rank keeps the one at row `kv_off` of the n_head_kv_all,
-     * shared with the other world / n_head_kv_all ranks of its group. */
-    bool    kv_rep      = false;
-    int64_t kv_off = 0, n_head_kv_all = 0;
-    int64_t q_dim()  const { return n_head * head_dim; }
-    int64_t kv_dim() const { return n_head_kv * head_dim; }
-    int64_t gqa()    const { return n_head / n_head_kv; }
-};
+/* ClassGeom, g4_parse_types, g4_schedule live in arch/common/rad_gemma4_common.h. */
 
 /* ---- one linear, plain bf16 or w4a8. The recipe quantises GEMM weights to int4 codes with an
  * f16 scale per [1 x 128]; a weight no rule matches stays bf16. The weight's encoding picks the
@@ -114,253 +69,7 @@ struct ClassGeom {
  * scale; i8a8's producer), and not w4a16, whose row expects an f16 activation and does not check
  * the operand dtype, so bf16 bits would be misread as f16. The name map is made before the weight
  * is queried (Builder::finish() needs the map entry before the declaration). */
-struct G4Linear {
-    rad_weight w = 0, ws = 0;   /* the codes + scale (w4a8), or the single bf16 weight */
-    rad_op     op = 0, op_q = 0;   /* the quantised GEMM and, for w4a8, its activation quantiser */
-    rad_buf    q8 = 0, s8 = 0;     /* the int8 pair (i8 codes + f32 row scale) the quantiser writes */
-    int64_t    N = 0, K = 0;
-    bool       quant = false;   /* true: w4a8 / w8a8 over a per-row int8 activation */
-    /* true: i8a8 as arch/gemma3's G3Linear: int8 codes with a bf16 scale per [1 x 128] (libquant
-     * `codes=i8 group=128 scale=bf16`) over quant_act_i8g, an activation scale per (row, 128).
-     * Gemma 4 E4B's activations carry a few channels 40-200 times the row's median (the down
-     * projection's input most), and one int8 scale a row spends its codes on them. Its junctions
-     * are the `_i8g` twins (see "Residual junctions" above). */
-    bool       i8g = false;
-    /* true: asymmetric int4 as arch/gemma3's G3Linear: u4 codes, a u8 zero point and an f16 scale
-     * per [1 x 128] (libquant `codes=u4 zero=u8 group=128 scale=f16`), gemm_nt_q at w4a8i8_asym
-     * over the same per-(row, 128) int8 activation as i8g. */
-    bool       a4 = false;
-    /* true with a4: the same grid at five bits, u5 codes and a zero point 0..31 (libquant
-     * `codes=u5 zero=u8 group=128 scale=f16`), ParoQuant int5's grid with no rotation. Read by
-     * w5a8i8 and w5a16 where a4 reads w4a8i8_asym and w4a16_asym, over the same activations. */
-    bool       w5 = false;
-    bool       grouped() const { return i8g || a4; }
-    /* reads an int8 pair a junction can write, at either grid */
-    bool       pair() const { return quant || grouped(); }
-    /* the pair's scales a row: one, or one per 128 columns */
-    int64_t    scale_w() const { return grouped() ? K / RAD_SCALE_GROUP : 1; }
-    rad_buf    in = 0;            /* the bf16 input row `a` given at declare */
-    /* a4 at decode heights, as LinearQ's w4 (rad_linear.h): up to kA4Split rows the bf16 input is
-     * cast to f16 (`a16`) for w4a16_asym's skinny kernel; w4a8i8_asym has only a prefill kernel,
-     * which at one row does 16 times the matrix work and reads its weight a quarter as fast. */
-    static constexpr int64_t kA4Split = 64;
-    int64_t    a4_split = 0;      /* rows up to which op_dec serves; 0: no decode band */
-    rad_buf    a16 = 0;
-    rad_op     op_a16 = 0, op_dec = 0;
-    /* Reads another linear's int8 pair. q, k and v quantise the same norm output on the same
-     * per-row grid, so with `in_from` set at declare this linear reads that linear's pair and
-     * declares no quantiser of its own: one dispatch instead of three. */
-    bool       shared_in = false;
-
-    int  declare(RadBuilder* b, Names& nm, const Geom& g, const char* base,
-                 std::initializer_list<const char*> src,
-                 int64_t n_out, int64_t n_in, int shard, RadWeightGroup grp,
-                 rad_buf a, rad_buf y,
-                 std::initializer_list<int64_t> row_parts = {},
-                 const G4Linear* in_from = nullptr);
-    void step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const;
-    /* the GEMM alone, for a caller that wrote the int8 pair itself (a fused norm + quantiser); an
-     * a4 linear's decode band reads the bf16 input row instead, which that caller then wrote */
-    void gemm(RadCtx* c, rad_buf y, int64_t T) const;
-    /* The same two over rows [r0, r0 + n) of the step: a slice of the prefill overlap. The
-     * quantiser and the GEMM are a row at a time above their bands, so a slice's rows are the
-     * whole step's (see "the prefill overlap" below). */
-    void step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n) const;
-    void gemm_rows(RadCtx* c, rad_buf y, int64_t r0, int64_t n) const;
-    /* This rank's rows of each row part where they are not an even share (a replicated KV head),
-     * on the weight and on its scale plane: every grid here keeps one scale row a weight row. */
-    int  span_parts(RadBuilder* b, const int64_t* lo, const int64_t* hi, const int64_t* total,
-                    int n) const {
-        for (rad_weight x : { w, ws }) {
-            if (!x) continue;
-            RAD_ARCH_TRY(n == 1 ? rad_weight_shard_span(b, x, lo[0], hi[0])
-                                : rad_weight_shard_span_parts(b, x, lo, hi, total, n));
-        }
-        return RAD_OK;
-    }
-};
-
-/* An empty `src` means the caller made the weight's name map (a probe asked it first). */
-inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char* base,
-                            std::initializer_list<const char*> src,
-                            int64_t n_out, int64_t n_in, int shard, RadWeightGroup grp,
-                            rad_buf a, rad_buf y,
-                            std::initializer_list<int64_t> row_parts,
-                            const G4Linear* in_from) {
-    N = n_out; K = n_in; in = a;
-    if (N <= 0 || K <= 0) return RAD_E_INVAL;
-    const char* wn = nm.f("%s.weight", base);
-    if (src.size() == 1)     RAD_ARCH_TRY(map_copy(b, wn, *src.begin()));
-    else if (src.size() > 1) RAD_ARCH_TRY(map_concat(b, wn, src, 0));
-    RadEncoding enc{};
-    const bool known = weight_enc(b, wn, &enc);
-    /* A builder with no model behind it (a test, a synthetic tool) answers RAD_E_NOTFOUND, and
-     * the weight is read as plain bf16. */
-    const bool plain = !known || (rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
-                                  enc.plane[0].dtype == RAD_BF16);
-    int64_t parts[RAD_MAX_ROW_PARTS] = {0};
-    int np = 0;
-    for (int64_t p : row_parts) if (np < RAD_MAX_ROW_PARTS) parts[np++] = p;
-
-    if (plain) {
-        w = decl_w(b, wn, RAD_BF16, { N, K }, RAD_ACCESS_PER_TOKEN, shard, grp, 0, row_parts);
-        if (!w) return RAD_E_INVAL;
-        op = decl_gemm_nt(b, g, N, K, w, a, y);
-        return op ? RAD_OK : RAD_E_INVAL;
-    }
-
-    /* A w4 weight: i4 codes and an f16 scale per [1 x 128]. gemm_nt_q at w4a8 reads an int8
-     * activation and an f32 per-row scale, so a quantiser over the bf16 plane `a` writes the int8
-     * pair (q8, s8). The codes + scale layout is the same as w4a16's, so containers serve
-     * unchanged. An 8-bit weight on the same grid (i8 codes, f16 scale per [1 x 128]): gemm_nt_q
-     * at w8a8 reads the same int8 activation and per-row scale as w4a8, so the quantiser is
-     * shared. A recipe uses it for linears int4 hurts (attention, down_proj). */
-    const uint32_t cdt = known && enc.n_planes > 0 ? enc.plane[0].dtype : 0;
-    i8g = known && linear_is_w8(enc);
-    a4 = known && (linear_is_asym(enc, RAD_U4) || linear_is_asym(enc, RAD_U5));
-    w5 = a4 && cdt == RAD_U5;
-    if (i8g || a4) {
-        if (N % 16 || K % RAD_SCALE_GROUP) {
-            fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; it takes rows in 16s and K in "
-                            "whole %d-column activation scale groups\n", base, (long long)N,
-                    (long long)K, RAD_SCALE_GROUP);
-            return RAD_E_INVAL;
-        }
-        if (a4) {
-            w  = decl_view(b, wn, nullptr, "codes", w5 ? RAD_U5 : RAD_U4, { N, K }, RAD_ACCESS_PER_TOKEN,
-                           shard, grp, parts, np);
-            ws = decl_view(b, nm.f("%s.scale", base), wn, "scale,zero", RAD_F16, { N, K },
-                           RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
-        } else {
-            w  = decl_view(b, wn, nullptr, "codes", RAD_I8, { N, K }, RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
-            ws = decl_view(b, nm.f("%s.scale", base), wn, "scale", RAD_BF16, { N, K / RAD_SCALE_GROUP },
-                           RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
-        }
-        if (!w || !ws) return RAD_E_INVAL;
-        /* not an a4 linear's pair: below its decode band it writes none */
-        if (in_from && in_from->grouped() && !in_from->a4 && in_from->q8 && in_from->K == K) {
-            q8 = in_from->q8;
-            s8 = in_from->s8;
-            shared_in = true;
-        } else {
-            q8 = decl_b(b, nm.f("%s.q8", base), RAD_I8,  { g.max_tok, K });
-            s8 = decl_b(b, nm.f("%s.s8", base), RAD_F32, { g.max_tok, K / RAD_SCALE_GROUP });
-            if (!q8 || !s8) return RAD_E_INVAL;
-            op_q = decl_quant_act(b, "quant_act_i8g", g.max_tok, K, RAD_SCALE_GROUP, a, q8, s8);
-            if (!op_q) return RAD_E_INVAL;
-        }
-        op = decl_gemm_q(b, g.max_tok, N, K, RAD_SCALE_GROUP,
-                         w5 ? "w5a8i8" : a4 ? "w4a8i8_asym" : "i8a8", w, ws, { q8, s8 }, y);
-        if (!op) return RAD_E_INVAL;
-        if (a4) {
-            a4_split = std::min<int64_t>(kA4Split, g.max_tok);
-            a16 = decl_b(b, nm.f("%s.a16", base), RAD_F16, { a4_split, K });
-            if (!a16) return RAD_E_INVAL;
-            op_a16 = cast_op(b, a4_split, K, g.dtype, "f16", a, a16);
-            op_dec = decl_gemm_q(b, a4_split, N, K, RAD_SCALE_GROUP, w5 ? "w5a16" : "w4a16_asym", w,
-                                 ws, { a16 }, y);
-            if (!op_a16 || !op_dec) return RAD_E_INVAL;
-        }
-        return RAD_OK;
-    }
-    if (known && linear_is_grid_w4(enc)) {
-        if (N % 16 || K % 128) {
-            fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; a w4 weight takes rows in "
-                            "16s and K in whole 128-column scale groups.\n", base,
-                    (long long)N, (long long)K);
-            return RAD_E_INVAL;
-        }
-        const char* sn = nm.f("%s.scale", base);
-        w  = decl_view(b, wn, nullptr, "codes", cdt, { N, K }, RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
-        ws = decl_view(b, sn, wn, "scale", RAD_F16, { N, K / 128 }, RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
-        if (!w || !ws) return RAD_E_INVAL;
-        if (in_from && in_from->quant && in_from->q8 && in_from->K == K) {
-            q8 = in_from->q8;
-            s8 = in_from->s8;
-            shared_in = true;
-        } else {
-            q8 = decl_b(b, nm.f("%s.q8", base), RAD_I8,  { g.max_tok, K });
-            s8 = decl_b(b, nm.f("%s.s8", base), RAD_F32, { g.max_tok, 1 });
-        }
-        if (!q8 || !s8) return RAD_E_INVAL;
-        /* quant_act_i8, not quant_act_i8g: the w4a8 and w8a8 GEMMs read codes in the int8 WMMA's
-         * step order with one f32 scale a row (docs/OPS.md). quant_act_i8g writes row-major codes
-         * with a scale per (row, group) for i8a8; paired with these GEMMs it produces NaN logits.
-         * `group` only sizes the optional code sums, which this symmetric grid does not take. */
-        if (!shared_in)
-            op_q = decl_quant_act(b, "quant_act_i8", g.max_tok, K, 128, a, q8, s8);
-        op = decl_gemm_q(b, g.max_tok, N, K, 128, cdt == RAD_I8 ? "w8a8" : "w4a8", w, ws,
-                         { q8, s8 }, y);
-        quant = true;
-        return ((op_q || shared_in) && op) ? RAD_OK : RAD_E_INVAL;
-    }
-
-    char en[256];
-    rad_enc_format(&enc, en, sizeof en);
-    fprintf(stderr, "radiance: '%s' is %s, and this model's linears are plain bf16, w4a8, w8a8, "
-                    "int8 a 128 (i8a8) or asymmetric int4 or int5 a 128 -- none matches\n", wn, en);
-    return RAD_E_DTYPE;
-}
-
-inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const {
-    if (quant) {
-        /* Quantise the bf16 activation into the int8 pair, then run the GEMM. quant_act_i8 takes
-         * x, q, scale, asum; `asum` (the per-group row sums asymmetric grids subtract) is absent on
-         * this symmetric grid and passed as a null tensor, since operands are positional. */
-        if (!shared_in)
-            RAD_ISSUE_N(c, op_q, T, brows(a, T), brows(q8, T), brows(s8, T), RAD_NONE);
-        gemm(c, y, T);
-    } else if (a4 && T <= a4_split) {
-        /* the decode band: f16 copy of the input, the skinny kernel; operands as LinearQ's w4 */
-        RAD_ISSUE_N(c, op_a16, T, brows(a, T), brows(a16, T));
-        RAD_ISSUE_N(c, op_dec, T, brows(a16, T), RAD_NONE, RAD_W(w), RAD_W(ws), brows(y, T),
-                    RAD_NONE, RAD_NONE);
-    } else if (grouped()) {
-        /* quant_act_i8g takes x, q, scale: no optional `asum`. */
-        if (!shared_in)
-            RAD_ISSUE_N(c, op_q, T, brows(a, T), brows(q8, T), brows(s8, T));
-        gemm(c, y, T);
-    } else
-        RAD_ISSUE(c, op, brows(a, T), RAD_W(w), brows(y, T));
-}
-
-inline void G4Linear::gemm(RadCtx* c, rad_buf y, int64_t T) const {
-    if (a4 && T <= a4_split) {
-        /* the decode band reads no pair: the junction wrote the norm output into `in` instead */
-        RAD_ISSUE_N(c, op_a16, T, brows(in, T), brows(a16, T));
-        RAD_ISSUE_N(c, op_dec, T, brows(a16, T), RAD_NONE, RAD_W(w), RAD_W(ws), brows(y, T),
-                    RAD_NONE, RAD_NONE);
-        return;
-    }
-    RAD_ISSUE_N(c, op, T, brows(q8, T), brows(s8, T), RAD_W(w), RAD_W(ws),
-                brows(y, T), RAD_NONE, RAD_NONE);
-}
-
-inline void G4Linear::step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n) const {
-    if (a4 && n <= a4_split) {
-        RAD_ISSUE_N(c, op_a16, n, brow_slice(a, r0, n, K), brows(a16, n));
-        RAD_ISSUE_N(c, op_dec, n, brows(a16, n), RAD_NONE, RAD_W(w), RAD_W(ws),
-                    brow_slice(y, r0, n, N), RAD_NONE, RAD_NONE);
-        return;
-    }
-    if (!quant && !grouped()) {
-        RAD_ISSUE_N(c, op, n, brow_slice(a, r0, n, K), RAD_W(w), brow_slice(y, r0, n, N));
-        return;
-    }
-    if (!shared_in && grouped())
-        RAD_ISSUE_N(c, op_q, n, brow_slice(a, r0, n, K), brow_slice(q8, r0, n, K),
-                    brow_slice(s8, r0, n, scale_w()));
-    else if (!shared_in)
-        RAD_ISSUE_N(c, op_q, n, brow_slice(a, r0, n, K), brow_slice(q8, r0, n, K),
-                    brow_slice(s8, r0, n, 1), RAD_NONE);
-    gemm_rows(c, y, r0, n);
-}
-
-/* A slice of the prefill overlap only, which is above every decode band (kOverlapRows). */
-inline void G4Linear::gemm_rows(RadCtx* c, rad_buf y, int64_t r0, int64_t n) const {
-    RAD_ISSUE_N(c, op, n, brow_slice(q8, r0, n, K), brow_slice(s8, r0, n, scale_w()), RAD_W(w),
-                RAD_W(ws), brow_slice(y, r0, n, N), RAD_NONE, RAD_NONE);
-}
+#include <arch/rad_gemma_linear.h>
 
 /* ---- one attention block, parameterised by class. */
 struct Gemma4Attn {
@@ -1390,408 +1099,8 @@ struct G4Junction {
 static constexpr int kHeadPosOffset = 0;
 static constexpr int kHeadDepth     = 3;
 
-struct Gemma4Head {
-    struct HLayer {
-        bool        global = false;
-        int         trunk_layer = 0;   /* the trunk layer whose cache this layer reads */
-        rad_kvgroup kv = 0;
-        ClassGeom   cls{};
-        rad_buf     q = 0, attn = 0;   /* the class's own rows: the two widths differ */
-        rad_weight  w_norm = 0, w_qn = 0, w_post = 0, w_fnorm = 0, w_fpost = 0, w_scalar = 0;
-        G4Linear    ln_q{}, ln_o{}, ln_gu{}, ln_down{};
-        rad_op      op_norm = 0, op_qn = 0, op_rq = 0, op_attn = 0, op_ar = 0, op_post = 0,
-                    op_add = 0, op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0,
-                    op_scale = 0;
-    };
-
-    Geom    g{};            /* the trunk's, with max_tok cut to the head's rows */
-    int64_t n = 0;          /* the head's width (1024 on the 31B) */
-    int64_t n_trunk = 0;    /* the trunk's width, which the two projections join */
-    int64_t n_ff = 0;       /* this rank's share of the feed-forward */
-    int64_t rows = 0;       /* the most rows one pass carries: one per drafting sequence */
-    double  softcap = 0.0;  /* 0: none, which is what the 31B's head says */
-    std::vector<HLayer> layers;
-
-    rad_buf src = 0;        /* the trunk's final-normed hidden state, [max_tok, n_trunk] */
-    rad_buf logits = 0;     /* the trunk's logits plane: the sampler reads the head's from it */
-    rad_buf b_c = 0, b_e = 0, b_x = 0, b_h = 0, b_gu = 0, b_ffn = 0, b_hd = 0, b_hn = 0;
-    rad_weight w_tok = 0, w_norm = 0, w_lm = 0;
-    G4Linear   ln_pre{}, ln_post{};
-    rad_op op_hsrc = 0, op_hcopy = 0, op_embed = 0, op_embed_ar = 0, op_ecopy = 0, op_norm = 0,
-           op_logits = 0, op_cap = 0;
-
-    int  declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, const Geom& trunk,
-                 const ClassGeom& cs, const ClassGeom& cg, rad_kvgroup kv_s, rad_kvgroup kv_g,
-                 int last_sliding, int last_full, int64_t n_main, rad_weight tok_embd,
-                 rad_buf trunk_h, rad_buf trunk_logits);
-    void step(RadCtx* c, const RadBatch* batch) const;
-};
-
-/* Does the container carry an assistant head at all? The 12B's is the same head under another
- * name (Gemma4UnifiedAssistantForCausalLM). */
-static bool has_assistant(const RadModelMeta* m) {
-    const char* a = rad_meta_gets(m, "draft.architectures", "");
-    return a && (std::strstr(a, "Gemma4Assistant") || std::strstr(a, "Gemma4UnifiedAssistant"));
-}
-
-int Gemma4Head::declare(RadBuilder* b, Names& nm, const RadModelMeta* meta, const Geom& trunk,
-                        const ClassGeom& cs, const ClassGeom& cg, rad_kvgroup kv_s,
-                        rad_kvgroup kv_g, int last_sliding, int last_full, int64_t n_main,
-                        rad_weight tok_embd, rad_buf trunk_h, rad_buf trunk_logits) {
-    g = trunk;
-    rows = trunk.max_seqs > 0 ? trunk.max_seqs : 1;
-    g.max_tok = rows;
-    src = trunk_h;
-    logits = trunk_logits;
-    w_tok = tok_embd;
-
-    /* ---- the head's own geometry, and what it must share with the trunk's. */
-    n       = meta_text_geti(meta, "hidden_size", 0, "draft.");
-    n_trunk = rad_meta_geti(meta, "draft.backbone_hidden_size", 0);
-    const long long n_l      = meta_text_geti(meta, "num_hidden_layers", 0, "draft.");
-    const long long n_h      = meta_text_geti(meta, "num_attention_heads", 0, "draft.");
-    const long long n_kv     = meta_text_geti(meta, "num_key_value_heads", 0, "draft.");
-    const long long n_kv_g   = meta_text_geti(meta, "num_global_key_value_heads", n_kv, "draft.");
-    const long long head_s   = meta_text_geti(meta, "head_dim", 0, "draft.");
-    const long long head_g   = meta_text_geti(meta, "global_head_dim", head_s, "draft.");
-    const long long ff       = meta_text_geti(meta, "intermediate_size", 0, "draft.");
-    const long long win      = meta_text_geti(meta, "sliding_window", 0, "draft.");
-    const long long vocab    = meta_text_geti(meta, "vocab_size", 0, "draft.");
-    const long long ordered  = rad_meta_geti(meta, "draft.use_ordered_embeddings", 0);
-    const double    eps      = meta_text_getf(meta, "rms_norm_eps", 0.0, "draft.");
-    const double    theta_s  = meta_text_getf(meta, "rope_parameters.sliding_attention.rope_theta", 0.0, "draft.");
-    const double    theta_g  = meta_text_getf(meta, "rope_parameters.full_attention.rope_theta", 0.0, "draft.");
-    double          prf      = meta_text_getf(meta, "rope_parameters.full_attention.partial_rotary_factor", -1.0, "draft.");
-    softcap = meta_text_getf(meta, "final_logit_softcapping", 0.0, "draft.");
-    if (!(prf > 0.0)) prf = 1.0;
-
-    if (n <= 0 || n_l <= 0 || n_h <= 0 || ff <= 0 || !(eps > 0.0)) {
-        fprintf(stderr, "radiance: gemma4 assistant: the `draft.` config is incomplete (hidden %lld, "
-                        "layers %lld, heads %lld, ffn %lld, eps %g)\n",
-                (long long)n, n_l, n_h, ff, eps);
-        return RAD_E_INVAL;
-    }
-    /* The head reads the trunk's cache, so everything the cache's shape depends on must agree:
-     * the two head widths, the two kv head counts and the window. A head that disagrees was trained
-     * with another trunk. The counts are the model's, not a rank's: a replicated kv head (fewer
-     * than ranks) is one head on every rank. */
-    if (n_trunk != trunk.n_embd || vocab != trunk.n_vocab_all || head_s != cs.head_dim ||
-        head_g != cg.head_dim || n_kv != cs.n_head_kv_all || n_kv_g != cg.n_head_kv_all ||
-        win != cs.window) {
-        fprintf(stderr, "radiance: gemma4 assistant: this head was not made for this trunk -- it "
-                        "states width %lld, vocabulary %lld, heads %lld/%lld x %lld/%lld kv over a "
-                        "window of %lld; the trunk's cache is %lld/%lld kv heads of %lld/%lld over "
-                        "%lld, at width %lld and vocabulary %lld\n",
-                (long long)n_trunk, vocab, n_kv, n_kv_g, head_s, head_g, win,
-                (long long)cs.n_head_kv_all, (long long)cg.n_head_kv_all,
-                (long long)cs.head_dim, (long long)cg.head_dim, (long long)cs.window,
-                (long long)trunk.n_embd, (long long)trunk.n_vocab_all);
-        return RAD_E_INVAL;
-    }
-    /* The queries must rotate as the trunk's keys did, or q.k measures the wrong distance. */
-    const int64_t rot_g = (int64_t)(head_g * prf + 0.5);
-    if (theta_s != cs.theta || theta_g != cg.theta || rot_g != cg.n_rot) {
-        fprintf(stderr, "radiance: gemma4 assistant: its rotary (theta %g / %g, %lld of %lld global "
-                        "dims) is not the trunk's (%g / %g, %lld): its queries would meet the "
-                        "trunk's keys at the wrong angle\n",
-                theta_s, theta_g, (long long)rot_g, head_g, cs.theta, cg.theta,
-                (long long)cg.n_rot);
-        return RAD_E_INVAL;
-    }
-    /* Centroid masking (use_ordered_embeddings) scores a top-k of vocabulary clusters instead of
-     * the whole head. The 31B's head does not use it and it is not implemented, so it is refused. */
-    if (ordered) {
-        fprintf(stderr, "radiance: gemma4 assistant: use_ordered_embeddings (centroid-masked logits) "
-                        "is not implemented\n");
-        return RAD_E_UNSUPPORTED;
-    }
-    int64_t nh = 0;
-    if (divide_or_fail(n_h, trunk.world, "draft num_attention_heads", &nh) < 0) return RAD_E_INVAL;
-    if (divide_or_fail(ff, trunk.world, "draft intermediate_size", &n_ff) < 0) return RAD_E_INVAL;
-    if (nh % cs.n_head_kv || nh % cg.n_head_kv) {
-        fprintf(stderr, "radiance: gemma4 assistant: %lld query heads a rank do not group over %lld "
-                        "sliding / %lld global kv heads\n",
-                (long long)nh, (long long)cs.n_head_kv, (long long)cg.n_head_kv);
-        return RAD_E_INVAL;
-    }
-
-    /* The layer schedule: `layer_types` names every layer, as the trunk's does. */
-    std::vector<int> is_global;
-    {
-        const char* lt = rad_meta_gets(meta, "draft.text_config.layer_types",
-                                       rad_meta_gets(meta, "draft.layer_types", nullptr));
-        if (!lt || !*lt || g4_parse_types(lt, n_l, is_global) < 0) {
-            fprintf(stderr, "radiance: gemma4 assistant: the `draft.` config's layer_types does not "
-                            "name its %lld layers\n", n_l);
-            return RAD_E_INVAL;
-        }
-    }
-
-    const int64_t base = n_main;   /* the head's weight groups, past the trunk's layers */
-    g.eps = (float)eps;
-
-    /* ---- the rows. The two classes keep their own query and attention rows, as in the trunk. */
-    ClassGeom hs = cs; hs.n_head = nh;
-    ClassGeom hgc = cg; hgc.n_head = nh;
-    b_c   = decl_b(b, nm.f("mtp_c"),   g.act_dtype, {rows, 2 * n_trunk});
-    b_e   = decl_b(b, nm.f("mtp_e"),   g.act_dtype, {rows, n_trunk});
-    b_x   = decl_b(b, nm.f("mtp_x"),   g.act_dtype, {rows, n});
-    b_h   = decl_b(b, nm.f("mtp_h"),   g.act_dtype, {rows, n});
-    b_gu  = decl_b(b, nm.f("mtp_gu"),  g.act_dtype, {rows, 2 * n_ff});
-    b_ffn = decl_b(b, nm.f("mtp_ffn"), g.act_dtype, {rows, n_ff});
-    b_hd  = decl_b(b, nm.f("mtp_hd"),  g.act_dtype, {rows, n});
-    b_hn  = decl_b(b, nm.f("mtp_hn"),  g.act_dtype, {rows, n_trunk});
-    const rad_buf q_s = decl_b(b, nm.f("mtp_qs"), g.act_dtype, {rows, hs.q_dim()});
-    const rad_buf a_s = decl_b(b, nm.f("mtp_as"), g.act_dtype, {rows, hs.q_dim()});
-    const rad_buf q_g = decl_b(b, nm.f("mtp_qg"), g.act_dtype, {rows, hgc.q_dim()});
-    const rad_buf a_g = decl_b(b, nm.f("mtp_ag"), g.act_dtype, {rows, hgc.q_dim()});
-
-    /* ---- the entry: the trunk's hidden state into the right half of `c`, the trunk's scaled
-     * embedding into the left. A history pass gathers the hidden state from the trunk's rows; a
-     * round copies the head's own h' from the previous round. Both write the half in place, since
-     * gather and cast take the destination's row pitch from the operand. */
-    op_hsrc = rw(b, RAD_OP(b, "gather_rows",
-                   RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n_trunk), RAD_STR("dtype", g.dtype)),
-                   RAD_NOWEIGHTS),
-                 {src}, {b_c});
-    op_hcopy = cast_op(b, rows, n_trunk, g.dtype, g.dtype, b_hn, b_c);
-    op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                    RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", n_trunk),
-                               RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                               RAD_INT("vocab_offset", g.vocab_off),
-                               RAD_F64("mult", gemma4::embed_scale(n_trunk))),
-                    RAD_WEIGHTS(w_tok)),
-                  {}, {b_e});
-    if (g.world > 1)
-        op_embed_ar = decl_all_reduce_exact(b, g, b_e, n_trunk, rows, g.dtype);
-    op_ecopy = cast_op(b, rows, n_trunk, g.dtype, g.dtype, b_e, b_c);
-    if (!op_hsrc || !op_hcopy || !op_embed || !op_ecopy) return RAD_E_INVAL;
-
-    /* pre_projection: the joined row to the head's width. Replicated, like the stream it reads
-     * and writes. */
-    RAD_ARCH_TRY(ln_pre.declare(b, nm, g, nm.f("mtp.pre_proj"), { nm.ckpt("draft.pre_projection.weight") },
-                                n, 2 * n_trunk, RAD_SHARD_NONE, grp_layer((int)(base + n_l)),
-                                b_c, b_x));
-
-    /* The head's n-wide norm (plain gain), residual add and all-reduce. */
-    auto norm = [&](rad_weight w, rad_buf x, rad_buf y) {
-        return rw(b, RAD_OP(b, "rmsnorm",
-                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
-                                RAD_F64("wadd", 0.0), RAD_STR("dtype", g.dtype)),
-                     RAD_WEIGHTS(w)),
-                  {x}, {y});
-    };
-    auto add = [&]() {
-        return rw(b, RAD_OP(b, "add",
-                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("dtype", g.dtype)),
-                     RAD_NOWEIGHTS),
-                  {b_x, b_h}, {b_x});
-    };
-    auto all_reduce = [&]() {
-        return decl_all_reduce(b, g, b_h, n, rows, g.dtype);
-    };
-
-    /* ---- the layers. */
-    layers.resize((size_t)n_l);
-    for (int64_t l = 0; l < n_l; ++l) {
-        HLayer& L = layers[(size_t)l];
-        const int gl = (int)(base + l);
-        L.global = is_global[(size_t)l] == 1;
-        L.cls = L.global ? hgc : hs;
-        L.trunk_layer = L.global ? last_full : last_sliding;
-        L.kv = L.global ? kv_g : kv_s;
-        L.q = L.global ? q_g : q_s;
-        L.attn = L.global ? a_g : a_s;
-        if (L.trunk_layer < 0) {
-            fprintf(stderr, "radiance: gemma4 assistant: layer %lld reads a %s trunk layer and the "
-                            "trunk has none\n", (long long)l, L.global ? "full" : "sliding");
-            return RAD_E_INVAL;
-        }
-        const char* pre = "draft.model.layers";
-        RAD_ARCH_TRY(map_copy(b, nm.f("mtp.blk.%lld.attn_norm.weight", (long long)l),
-                              nm.ckpt("%s.%lld.input_layernorm.weight", pre, (long long)l)));
-        RAD_ARCH_TRY(map_copy(b, nm.f("mtp.blk.%lld.attn_q_norm.weight", (long long)l),
-                              nm.ckpt("%s.%lld.self_attn.q_norm.weight", pre, (long long)l)));
-        RAD_ARCH_TRY(map_copy(b, nm.f("mtp.blk.%lld.attn_post_norm.weight", (long long)l),
-                              nm.ckpt("%s.%lld.post_attention_layernorm.weight", pre, (long long)l)));
-        RAD_ARCH_TRY(map_copy(b, nm.f("mtp.blk.%lld.ffn_norm.weight", (long long)l),
-                              nm.ckpt("%s.%lld.pre_feedforward_layernorm.weight", pre, (long long)l)));
-        RAD_ARCH_TRY(map_copy(b, nm.f("mtp.blk.%lld.ffn_post_norm.weight", (long long)l),
-                              nm.ckpt("%s.%lld.post_feedforward_layernorm.weight", pre, (long long)l)));
-        RAD_ARCH_TRY(map_copy(b, nm.f("mtp.blk.%lld.layer_scalar", (long long)l),
-                              nm.ckpt("%s.%lld.layer_scalar", pre, (long long)l)));
-        L.w_norm   = decl_w(b, nm.f("mtp.blk.%lld.attn_norm.weight", (long long)l), RAD_BF16, {n},
-                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(gl));
-        L.w_qn     = decl_w(b, nm.f("mtp.blk.%lld.attn_q_norm.weight", (long long)l), RAD_BF16,
-                            {L.cls.head_dim}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(gl));
-        L.w_post   = decl_w(b, nm.f("mtp.blk.%lld.attn_post_norm.weight", (long long)l), RAD_BF16, {n},
-                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(gl));
-        L.w_fnorm  = decl_w(b, nm.f("mtp.blk.%lld.ffn_norm.weight", (long long)l), RAD_BF16, {n},
-                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(gl));
-        L.w_fpost  = decl_w(b, nm.f("mtp.blk.%lld.ffn_post_norm.weight", (long long)l), RAD_BF16, {n},
-                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(gl));
-        L.w_scalar = decl_w(b, nm.f("mtp.blk.%lld.layer_scalar", (long long)l), RAD_BF16, {1},
-                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(gl));
-
-        RAD_ARCH_TRY(L.ln_q.declare(b, nm, g, nm.f("mtp.blk.%lld.attn_q", (long long)l),
-                                    { nm.ckpt("%s.%lld.self_attn.q_proj.weight", pre, (long long)l) },
-                                    L.cls.q_dim(), n, RAD_SHARD_ROW, grp_layer(gl), b_h, L.q));
-        RAD_ARCH_TRY(L.ln_o.declare(b, nm, g, nm.f("mtp.blk.%lld.attn_o", (long long)l),
-                                    { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
-                                    n, L.cls.q_dim(), RAD_SHARD_COL, grp_layer(gl), L.attn, b_h));
-        RAD_ARCH_TRY(L.ln_gu.declare(b, nm, g, nm.f("mtp.blk.%lld.ffn_gate_up", (long long)l),
-                                     { nm.ckpt("%s.%lld.mlp.gate_proj.weight", pre, (long long)l),
-                                       nm.ckpt("%s.%lld.mlp.up_proj.weight",   pre, (long long)l) },
-                                     2 * n_ff, n, RAD_SHARD_ROW, grp_layer(gl), b_h, b_gu,
-                                     { n_ff, n_ff }));
-        RAD_ARCH_TRY(L.ln_down.declare(b, nm, g, nm.f("mtp.blk.%lld.ffn_down", (long long)l),
-                                       { nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, (long long)l) },
-                                       n, n_ff, RAD_SHARD_COL, grp_layer(gl), b_ffn, b_h));
-
-        L.op_norm = norm(L.w_norm, b_x, b_h);
-        L.op_qn = rw(b, RAD_OP(b, "rmsnorm",
-                       RAD_PARAMS(RAD_RANGE("M", 1, rows * L.cls.n_head), RAD_INT("n", L.cls.head_dim),
-                                  RAD_F64("eps", eps), RAD_F64("wadd", 0.0), RAD_STR("dtype", g.dtype)),
-                       RAD_WEIGHTS(L.w_qn)),
-                     {L.q}, {L.q});
-        L.op_rq = rw(b, RAD_OP(b, "rope",
-                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", L.cls.head_dim),
-                                  RAD_INT("n_head", L.cls.n_head), RAD_INT("n_head_kv", 0),
-                                  RAD_F64("theta", L.cls.theta), RAD_F64("scale", L.cls.scale),
-                                  RAD_STR("mode", "neox"), RAD_INT("rotary_dim", L.cls.n_rot),
-                                  RAD_STR("ladder", L.cls.head_ladder ? "head" : "rotary")),
-                       RAD_NOWEIGHTS),
-                     {L.q}, {L.q});
-        /* One query row per sequence over the trunk's cache, at scale 1 like the trunk. The
-         * context is the committed positions (rad_drafter_shared_kv), so only the decode band
-         * exists. */
-        L.op_attn = rw(b, RAD_OP(b, "attn_paged",
-                         RAD_PARAMS(RAD_RANGE("q_len", 1, 1), RAD_INT("head_dim", L.cls.head_dim),
-                                    RAD_INT("gqa", L.cls.gqa()), RAD_INT("causal", 1),
-                                    RAD_INT("window", L.cls.window), RAD_INT("n_head", L.cls.n_head),
-                                    RAD_INT("block_size", RAD_KV_BLOCK), RAD_INT("max_seqs", rows),
-                                    RAD_INT("max_ctx", g.max_ctx), RAD_F64("scale", 1.0),
-                                    RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
-                         RAD_NOWEIGHTS),
-                       {L.q}, {L.attn});
-        if (g.world > 1) L.op_ar = all_reduce();
-        L.op_post  = norm(L.w_post, b_h, b_h);
-        L.op_add   = add();
-        L.op_fnorm = norm(L.w_fnorm, b_x, b_h);
-        L.op_act = rw(b, RAD_OP(b, "gelu_mul",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n_ff), RAD_STR("dtype", g.dtype)),
-                        RAD_NOWEIGHTS),
-                      {b_gu}, {b_ffn});
-        if (g.world > 1) L.op_far = all_reduce();
-        L.op_fpost = norm(L.w_fpost, b_h, b_h);
-        L.op_fadd  = add();
-        L.op_scale = rw(b, RAD_OP(b, "scale",
-                          RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_STR("dtype", g.dtype)),
-                          RAD_WEIGHTS(L.w_scalar)),
-                        {b_x}, {b_x});
-        if (!L.op_norm || !L.op_qn || !L.op_rq || !L.op_attn || !L.op_post || !L.op_add ||
-            !L.op_fnorm || !L.op_act || !L.op_fpost || !L.op_fadd || !L.op_scale ||
-            (g.world > 1 && (!L.op_ar || !L.op_far)))
-            return RAD_E_INVAL;
-    }
-
-    /* ---- the exit: the final norm, the head's own lm_head, and h' for the next round. */
-    RAD_ARCH_TRY(map_copy(b, nm.f("mtp.output_norm.weight"), nm.ckpt("draft.model.norm.weight")));
-    RAD_ARCH_TRY(map_copy(b, nm.f("mtp.output.weight"), nm.ckpt("draft.model.embed_tokens.weight")));
-    w_norm = decl_w(b, nm.f("mtp.output_norm.weight"), RAD_BF16, {n}, RAD_ACCESS_PER_TOKEN,
-                    RAD_SHARD_NONE, grp_layer((int)(base + n_l)));
-    /* Vocab-sharded like the trunk's: the draft's logits go through the same sampler chain, which
-     * merges the ranks' candidates. Declared at its codes' dtype (bf16 as shipped, or int8 / block
-     * fp8 where a recipe makes it so), selecting the matching logits_gemm kernel. It is a round's
-     * largest read, and quantising it only affects proposals, which the trunk verifies. */
-    w_lm = decl_w(b, nm.f("mtp.output.weight"), weight_codes_dtype(b, nm.f("mtp.output.weight"), RAD_BF16),
-                  {g.n_vocab, n}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_layer((int)(base + n_l)));
-    op_norm = norm(w_norm, b_x, b_hd);
-    op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_vocab", g.n_vocab),
-                                RAD_INT("n_embd", n), RAD_STR("dtype", g.dtype)),
-                     RAD_WEIGHTS(w_lm)),
-                   {b_hd}, {logits});
-    if (softcap > 0.0)
-        op_cap = rw(b, RAD_OP(b, "logit_softcap",
-                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_vocab),
-                                 RAD_F64("cap", softcap), RAD_STR("dtype", "f32")),
-                      RAD_NOWEIGHTS),
-                    {logits}, {logits});
-    if (!op_norm || !op_logits || (softcap > 0.0 && !op_cap)) return RAD_E_INVAL;
-    /* post_projection last: h' is the next round's input, read by the head's first op
-     * (op_hcopy). Declared here, its buffer lives across the whole head, so nothing in a pass can
-     * overwrite it before the next round reads it. */
-    RAD_ARCH_TRY(ln_post.declare(b, nm, g, nm.f("mtp.post_proj"), { nm.ckpt("draft.post_projection.weight") },
-                                 n_trunk, n, RAD_SHARD_NONE, grp_layer((int)(base + n_l)),
-                                 b_hd, b_hn));
-
-    rad_note(b, "the assistant head is declared: %lld layer(s) of width %lld at absolute %lld..%lld, "
-                "reading the trunk's cache at layer %d (sliding) and %d (full); no cache of its own, "
-                "every round at the committed position",
-             (long long)n_l, (long long)n, (long long)base, (long long)(base + n_l - 1),
-             last_sliding, last_full);
-    return RAD_OK;
-}
-
-/* One pass, over the batch staged for a head with no cache of its own: one row per drafting
- * sequence, at the committed position, with the context ending there. */
-void Gemma4Head::step(RadCtx* c, const RadBatch* batch) const {
-    const int64_t T = batch->n_tok;
-    if (T <= 0) return;
-    if (batch->draft_pass < 0) {
-        /* Every row must be a drafting row, as rad_drafter_shared_kv requested; anything else
-         * was built for a head with its own cache. */
-        if (batch->n_draft_out != T || batch->n_out != T) {
-            rad_step_fail(c, "the gemma4 assistant head was handed a history pass that is not one row "
-                             "a drafting sequence; it keeps no cache of its own and drafts from that "
-                             "shape only (rad_drafter_shared_kv)");
-            return;
-        }
-        RAD_ISSUE_N(c, op_hsrc, T, RAD_B(src), praw(batch->out_ids, RAD_I32, T),
-                    bcol(b_c, n_trunk, n_trunk, T));
-    } else {
-        RAD_ISSUE_N(c, op_hcopy, T, brows(b_hn, T), bcol(b_c, n_trunk, n_trunk, T));
-    }
-    RAD_ISSUE(c, op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(b_e, T));
-    if (op_embed_ar) RAD_ISSUE_N(c, op_embed_ar, T * n_trunk, brows(b_e, T), RAD_NONE);
-    RAD_ISSUE_N(c, op_ecopy, T, brows(b_e, T), bcol(b_c, 0, n_trunk, T));
-    ln_pre.step(c, b_c, b_x, T);
-
-    for (const HLayer& L : layers) {
-        const RadKVGroupBatch* kvb = kv_batch(batch, L.kv);
-        RAD_ISSUE(c, L.op_norm, brows(b_x, T), RAD_W(L.w_norm), brows(b_h, T));
-        L.ln_q.step(c, b_h, L.q, T);
-        RAD_ISSUE_N(c, L.op_qn, T * L.cls.n_head, brows(L.q, T), RAD_W(L.w_qn), brows(L.q, T));
-        RAD_ISSUE(c, L.op_rq, brows(L.q, T), rope_posmc(g, batch, T));
-        RAD_ISSUE_N(c, L.op_attn, batch->max_q_len,
-                    brows(L.q, T), kv_cache(L.kv, L.trunk_layer),
-                    praw2(kvb ? kvb->block_table : nullptr, RAD_I32, batch->n_seq,
-                          kvb ? kvb->block_table_pitch : 0),
-                    praw(kvb ? kvb->seqused : nullptr, RAD_I32, batch->n_seq),
-                    RAD_NONE, RAD_NONE,
-                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
-                    brows(L.attn, T));
-        L.ln_o.step(c, L.attn, b_h, T);
-        if (L.op_ar) RAD_ISSUE_N(c, L.op_ar, T * n, brows(b_h, T), RAD_NONE);
-        RAD_ISSUE_N(c, L.op_post, T, brows(b_h, T), RAD_W(L.w_post), brows(b_h, T));
-        RAD_ISSUE(c, L.op_add, brows(b_x, T), brows(b_h, T), brows(b_x, T));
-
-        RAD_ISSUE(c, L.op_fnorm, brows(b_x, T), RAD_W(L.w_fnorm), brows(b_h, T));
-        L.ln_gu.step(c, b_h, b_gu, T);
-        RAD_ISSUE(c, L.op_act, brows(b_gu, T), brows(b_ffn, T));
-        L.ln_down.step(c, b_ffn, b_h, T);
-        if (L.op_far) RAD_ISSUE_N(c, L.op_far, T * n, brows(b_h, T), RAD_NONE);
-        RAD_ISSUE_N(c, L.op_fpost, T, brows(b_h, T), RAD_W(L.w_fpost), brows(b_h, T));
-        RAD_ISSUE(c, L.op_fadd, brows(b_x, T), brows(b_h, T), brows(b_x, T));
-        RAD_ISSUE(c, L.op_scale, brows(b_x, T), RAD_W(L.w_scalar), brows(b_x, T));
-    }
-
-    RAD_ISSUE(c, op_norm, brows(b_x, T), RAD_W(w_norm), brows(b_hd, T));
-    RAD_ISSUE_N(c, op_logits, T, brows(b_hd, T), RAD_W(w_lm), brows(logits, T));
-    if (op_cap) RAD_ISSUE_N(c, op_cap, T, brows(logits, T), brows(logits, T));
-    ln_post.step(c, b_hd, b_hn, T);
-}
+using Gemma4Head = Gemma4HeadT<G4Linear>;
+static bool has_assistant(const RadModelMeta* m) { return g4_has_assistant(m); }
 
 /* The prefill overlap's smallest slice (trunk_overlap). It is above every row band the sliced
  * kernels have, with room to spare: the int8 GEMMs' skinny band (64) and r4d_act_threads' last
@@ -1906,11 +1215,11 @@ struct Model {
     /* z-lab's DFlash drafter (arch/common/rad_gemma4_dflash.h), declared only when the container
      * carries one and the deployment speculates: the trunk layers it taps, the [max_tok, taps x
      * n_embd] plane the taps fill, the block and its own KV group. */
-    enum { MAX_TAPS = gemma4::Dflash1::MAX_TAPS };
+    enum { MAX_TAPS = Dflash1::MAX_TAPS };
     int             n_taps = 0;
     int             tap_layer[MAX_TAPS] = {};
     rad_buf         b_dfsrc = 0;
-    gemma4::Dflash1 df{};
+    Dflash1 df{};
     rad_kvgroup     kv_draft = 0;
     bool            have_df = false;
     /* Or a DFlash2 drafter (arch/common/rad_block_dflash2.h): RedHatAI's speculators-format one
@@ -1931,259 +1240,24 @@ static Model g_model[MAX_SLOTS];
 
 /* A DFlash2 drafter's config key, from vLLM's speculators layout (the speculator's keys at the
  * top of `draft.`) or z-lab's (under `draft.dflash_config.`), whichever the checkpoint has. */
-static long long df2_geti(const RadModelMeta* meta, const char* key, long long dflt) {
-    char k[160];
-    std::snprintf(k, sizeof k, "draft.%s", key);
-    const long long v = rad_meta_geti(meta, k, LLONG_MIN);
-    if (v != LLONG_MIN) return v;
-    std::snprintf(k, sizeof k, "draft.dflash_config.%s", key);
-    return rad_meta_geti(meta, k, dflt);
-}
-
-/* The DFlash2 drafter: RedHatAI/gemma-4-31B-it-speculator.dflash2, a speculators-format DFlash2
- * (z-lab's architecture, trained by Red Hat on gemma-4-31B-it's outputs) in place of z-lab's
- * DFlash. rad_block_dflash2.h is the block; this reads its config and wires it to the trunk.
- *
- * From the checkpoint and speculators' code (models/dflash2, models/dflash/core.py):
- *
- *   - five Qwen3-shaped layers at the trunk's width, every one sliding (2048) and non-causal;
- *   - the target's table as a plain nn.Embedding: no Gemma sqrt(hidden) scale (z-lab's DFlash
- *     goes through the target's scaled module; this one does not), so the block's unscaled
- *     lookup is right;
- *   - the target's head as a plain linear, no soft-cap, which the block's head is;
- *   - taps counted as vLLM captures them, the residual entering a layer (gemma4::dflash2_taps);
- *   - block 8: the anchor predicts nothing, seven drafts (sample_from_anchor false).
- *
- * The head reads the 8-bit copy the -df2 recipe makes (rad_block_dflash2.h, head_i8), so the
- * selector ranks what an 8-bit head proposes. Nothing here is defaulted quietly: a config this
- * block does not implement is refused by name. */
 static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                            Model& m) {
-    Names& nm = m.nm;
-    Geom   dg{};
-    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "gemma4 DFlash2"));
-    const char* lp = drafter_layer_prefix(meta);
-    char key[160];
-    std::snprintf(key, sizeof key, "%shidden_size", lp);
-    if (rad_meta_geti(meta, key, dg.n_embd) != dg.n_embd) {
-        fprintf(stderr, "radiance: gemma4: the DFlash2 drafter is %lld wide and the trunk %lld; its "
-                        "fc and residual stream are the trunk's width\n",
-                rad_meta_geti(meta, key, 0), (long long)dg.n_embd);
-        return RAD_E_UNSUPPORTED;
-    }
-    std::snprintf(key, sizeof key, "%shidden_act", lp);
-    const char* act = rad_meta_gets(meta, key, "silu");
-    if (std::strcmp(act, "silu")) {
-        fprintf(stderr, "radiance: gemma4: the DFlash2 drafter's MLP uses %s; the block's is silu\n",
-                act);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (df2_geti(meta, "sample_from_anchor", 0)) {
-        fprintf(stderr, "radiance: gemma4: this DFlash2 drafter samples from its anchor row; the "
-                        "block's anchor predicts nothing\n");
-        return RAD_E_UNSUPPORTED;
-    }
-
-    Dflash2::Config dc{};
-    dc.n_taps   = m.n_taps;
-    dc.block    = ctx->max_spec + 1;
-    /* A tree (m.tree, asked before the trunk) is `max_spec` nodes grown over the lattice of the
-     * block the drafter was trained at, whatever its width: the block is the trained one and
-     * --num-speculative-tokens counts nodes. */
-    if (m.tree && gemma4::dflash_block(meta) > 1) {
-        dc.block      = gemma4::dflash_block(meta);
-        dc.tree_nodes = ctx->max_spec;
-    }
-    dc.taps     = df2_geti(meta, "conv_kernel_size", 2);
-    dc.group    = df2_geti(meta, "conv_group_size", 16);
-    dc.sel_rank = df2_geti(meta, "selector_rank", 0);
-    dc.sel_topk = df2_geti(meta, "selector_top_k", 0);
-    dc.prefetch = ctx->weight_prefetch_off ? 0 : gemma4::kPrefetchBytes;
-    if (dc.sel_rank <= 0 || dc.sel_topk <= 0) {
-        fprintf(stderr, "radiance: gemma4: the DFlash2 drafter states no selector geometry (rank "
-                        "%lld, top_k %lld)\n", (long long)dc.sel_rank, (long long)dc.sel_topk);
-        return RAD_E_INVAL;
-    }
-    /* Attention: one window for every layer, since the block issues one attention op. A sliding
-     * window non-causal within the block is speculators' sliding_window_non_causal; z-lab's
-     * layout says is_causal. */
-    {
-        std::snprintf(key, sizeof key, "%slayer_types", lp);
-        std::vector<int> sliding;
-        if (const char* lt = rad_meta_gets(meta, key, nullptr))
-            RAD_ARCH_TRY(parse_layer_kinds("gemma4 DFlash2", lt, {"sliding_attention"},
-                                           "full_attention", &sliding));
-        const bool any_full = std::find(sliding.begin(), sliding.end(), 0) != sliding.end();
-        const bool any_slide = std::find(sliding.begin(), sliding.end(), 1) != sliding.end();
-        if (any_full && any_slide) {
-            fprintf(stderr, "radiance: gemma4: the DFlash2 drafter mixes sliding and full layers; "
-                            "the block takes one attention width for all of them\n");
-            return RAD_E_UNSUPPORTED;
-        }
-        std::snprintf(key, sizeof key, "%ssliding_window", lp);
-        const long long win = rad_meta_geti(meta, key, 0);
-        std::snprintf(key, sizeof key, "%suse_sliding_window", lp);
-        if (any_slide || rad_meta_geti(meta, key, 0))
-            dc.window = df2_geti(meta, "swa_window_size", win);
-        const long long nc = rad_meta_geti(meta, "draft.sliding_window_non_causal", -1);
-        dc.causal = nc >= 0 ? (nc ? 0 : 1) : (rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0);
-    }
-
-    /* The query block must be a power of two (the convolution masks a row's position with
-     * block_size - 1), and the depth the probe named is the trained one. */
-    const long long trained = gemma4::dflash_block(meta);
-    if (dc.block < 2 || (dc.block & (dc.block - 1))) {
-        fprintf(stderr, "radiance: gemma4: DFlash2's convolution masks the block position with "
-                        "block_size - 1, so the query block must be a power of two; %d draft "
-                        "tokens make it %lld (trained at %lld)\n",
-                ctx->max_spec, (long long)dc.block, trained);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (trained > 0 && trained != dc.block)
-        rad_note(b, "DFlash2 was trained at block_size %lld (%lld draft tokens) and runs at %lld; "
-                    "it accepts less away from its trained block", trained, trained - 1,
-                 (long long)dc.block);
-    /* The three scalars rad_block_dflash2.h does not apply (z-lab's names; speculators has none). */
-    if (rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0) != 1.0 ||
-        rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0) != 1.0 ||
-        rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0) != 0.0) {
-        fprintf(stderr, "radiance: gemma4: this DFlash2 checkpoint scales its embedding or its "
-                        "logits, or soft-caps them; the block applies none of the three\n");
-        return RAD_E_UNSUPPORTED;
-    }
-
-    RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, (int)m.n_main, &m.kv_draft));
-
-    const int64_t qd  = dg.n_head * dg.head_dim;
-    const int64_t kvd = dg.n_head_kv * dg.head_dim;
-    int64_t qr = dg.max_seqs * dc.block;
-    if (qr > dg.max_tok) qr = dg.max_tok;
-    const int64_t sr   = dg.max_seqs * dc.steps();
-    const int64_t spad = ((sr + 15) / 16) * 16;
-
-    Dflash2::Wire& dw = m.df2w;
-    dw.src     = m.b_dfsrc;
-    dw.c       = decl_b(b, nm.f("df_c"),    dg.act_dtype, {dg.max_tok, dg.n_embd});
-    dw.ck      = decl_b(b, nm.f("df_ck"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.cv      = decl_b(b, nm.f("df_cv"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.x       = decl_b(b, nm.f("df_x"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h       = decl_b(b, nm.f("df_h"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h2      = decl_b(b, nm.f("df_h2"),   dg.act_dtype, {qr, dg.n_embd});
-    dw.coef    = decl_b(b, nm.f("df_coef"), dg.act_dtype, {qr, dc.coef_dim(dg.n_embd)});
-    dw.q       = decl_b(b, nm.f("df_q"),    dg.act_dtype, {qr, qd});
-    dw.k       = decl_b(b, nm.f("df_k"),    dg.act_dtype, {qr, kvd});
-    dw.v       = decl_b(b, nm.f("df_v"),    dg.act_dtype, {qr, kvd});
-    dw.attn    = decl_b(b, nm.f("df_attn"), dg.act_dtype, {qr, qd});
-    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
-    dw.ffn     = decl_b(b, nm.f("df_ffn"),  dg.act_dtype, {qr, dg.n_ff});
-    /* The codes the drafter's linears read: int8 with one f32 scale per (row, group) for linears
-     * stored rotated int8 (the -df2 recipe's), which the drafter's `fc` tells; E4M3 with a scale
-     * per 128 for an MXFP4 drafter (rad_linear.h's DenseQ). */
-    RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
-    dc.fc_mapped = true;
-    const uint32_t dqt = dc.act_i8 ? RAD_I8 : RAD_F8E4M3;
-    const int64_t  dqg = dc.act_i8 ? dc.act_g8 : (int64_t)RAD_SCALE_GROUP;
-    if (dc.act_i8 && ((dc.n_taps * dg.n_embd) % dqg || dg.n_embd % dqg || qd % dqg ||
-                      dg.n_ff % dqg)) {
-        fprintf(stderr, "radiance: a rotated int8 drafter takes widths in whole %lld-column scale "
-                        "groups; this one is n_embd %lld, q %lld, n_ff %lld\n", (long long)dqg,
-                (long long)dg.n_embd, (long long)qd, (long long)dg.n_ff);
-        return RAD_E_INVAL;
-    }
-    auto dqs = [&](int64_t n) { return (n + dqg - 1) / dqg; };
-    dw.srcq    = decl_b(b, nm.f("df_srcq"), dqt,     {dg.max_tok, dc.n_taps * dg.n_embd});
-    dw.srcs    = decl_b(b, nm.f("df_srcs"), RAD_F32, {dg.max_tok, dqs(dc.n_taps * dg.n_embd)});
-    dw.cq      = decl_b(b, nm.f("df_cq"),   dqt,     {dg.max_tok, dg.n_embd});
-    dw.cs      = decl_b(b, nm.f("df_cs"),   RAD_F32, {dg.max_tok, dqs(dg.n_embd)});
-    dw.h2q     = decl_b(b, nm.f("df_h2q"),  dqt,     {qr, dg.n_embd});
-    dw.h2s     = decl_b(b, nm.f("df_h2s"),  RAD_F32, {qr, dqs(dg.n_embd)});
-    dw.atq     = decl_b(b, nm.f("df_atq"),  dqt,     {qr, qd});
-    dw.ats     = decl_b(b, nm.f("df_ats"),  RAD_F32, {qr, dqs(qd)});
-    dw.ffq     = decl_b(b, nm.f("df_ffq"),  dqt,     {qr, dg.n_ff});
-    dw.ffs     = decl_b(b, nm.f("df_ffs"),  RAD_F32, {qr, dqs(dg.n_ff)});
-    dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
-    dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
-    dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
-    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
-    dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    /* No rescoring against the trunk's head: the -df2 recipe's head is already 8-bit, so the
-     * candidates are the ones an 8-bit head ranks (rad_block_dflash2.h, head_i8). */
-    const int64_t tw = dc.sel_topk;
-    dw.cand    = decl_b(b, nm.f("df_cand"),  RAD_I32, {sr, tw});
-    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
-    if (Dflash2::head_sharded(dg)) {
-        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
-        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
-    }
-    const int64_t nodes = dc.tree_nodes > 0 ? dc.tree_nodes : dc.steps();
-    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, nodes});
-    /* Trees (RadBuildCtx::draft_tree; the trunk's attention already has its tree form): the
-     * selector's lattice grown best-first into `steps` nodes, each edge weighed by the softmax of
-     * its scores over a temperature. 1.25 measured best at 7 nodes on the speculator benchmarks
-     * (greedy, and sampled at 0.7 and 1.0); its path probabilities are calibrated there. */
-    if (m.tree) {
-        dc.tree = true;
-        dc.tree_temp = 1.25;
-        dw.parents = decl_b(b, nm.f("dflash_parents"), RAD_I32, {dg.max_seqs, nodes});
-        /* A block of 16 (the DBloom drafter): its 15-node tree's verify rows pay at one sequence
-         * and not at many, so the query pass is declared at half the block too, over which the
-         * drafter grows a 7-node tree of its own: the drafter's short block
-         * (rad_drafter_short_block), which the core runs from two decoding sequences on
-         * (--draft-short-from auto). A shorter block's tree verifies as few rows as that already. */
-        if (dc.block >= 16 && (dc.block & (dc.block - 1)) == 0) {
-            dc.short_block = 1;
-            dc.short_rows  = dc.block / 2;
-        }
-    }
-
-    /* The head copy comes from the tied table, under the block's own name; the recipe makes it
-     * 8-bit. */
-    RAD_ARCH_TRY(m.df2.declare(b, nm, dg, dc, (int)m.n_main, m.kv_draft, m.w_tok, "draft",
-                               nm.ckpt("model.language_model.embed_tokens.weight"), dw));
+    Dflash2MetaOpts o{};
+    o.tag                  = "gemma4 DFlash2";
+    o.log_prefix           = "radiance: gemma4";
+    o.ck_head              = "model.language_model.embed_tokens.weight";
+    o.base_layer           = (int)m.n_main;
+    o.n_taps               = m.n_taps;
+    o.prefetch             = ctx->weight_prefetch_off ? 0 : gemma4::kPrefetchBytes;
+    o.trained_blk          = rad::arch::dflash_block(meta);
+    o.src_buf              = m.b_dfsrc;
+    o.tok_embd             = m.w_tok;
+    o.check_embd           = true;
+    o.speculators          = true;
+    o.short_half_on_tree16 = true;
+    o.tree                 = &m.tree;
+    RAD_ARCH_TRY(declare_dflash2_from_meta(b, m.nm, meta, ctx, m.g, o, &m.df2, &m.df2w, &m.kv_draft));
     m.have_df2 = true;
-    m.tree = m.df2.cfg.tree;   /* false where dflash_tree did not resolve */
-    if (!m.tree && nodes != dc.steps()) {
-        fprintf(stderr, "radiance: gemma4: a DFlash2 tree of %lld nodes needs dflash_tree, which no "
-                        "library serves here; the block's chain is %lld\n", (long long)nodes,
-                (long long)dc.steps());
-        return RAD_E_UNSUPPORTED;
-    }
-
-    RadDrafterDecl drf{};
-    drf.name           = "dflash2";
-    drf.kind           = RAD_DRAFT_BLOCK;
-    drf.depth          = ctx->max_spec;
-    drf.block          = dc.block;
-    drf.proposal       = dw.tokens;
-    drf.proposal_pitch = nodes;
-    drf.window         = dc.window;
-    drf.mask_token     = (int32_t)df2_geti(meta, "mask_token_id", -1);
-    if (drf.mask_token < 0) {
-        fprintf(stderr, "radiance: gemma4: this DFlash2 checkpoint declares no mask_token_id, and "
-                        "every drafted position embeds it\n");
-        return RAD_E_FORMAT;
-    }
-    RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
-    if (m.tree) {
-        RAD_ARCH_TRY(rad_drafter_tree(b, dw.parents));
-        if (m.df2.block_lo > 0) {
-            RAD_ARCH_TRY(rad_drafter_short_block(b, m.df2.block_lo));
-            rad_note(b, "DFlash2 drafter: a short block of %lld rows, a tree of %lld nodes over it",
-                     (long long)m.df2.block_lo, (long long)m.df2.sel_lo_nodes);
-        }
-        rad_note(b, "DFlash2 drafter: a tree of %lld nodes a step (softmax temperature %.3g) over "
-                    "the lattice of its %lld-row block, verified in %lld rows", (long long)nodes,
-                 dc.tree_temp, (long long)dc.block, (long long)nodes + 1);
-    }
-
-    rad_note(b, "DFlash2 drafter: %lld layers at absolute %lld.., %lld heads / %lld kv x %lld, ffn "
-                "%lld, %s attention with a %lld-token window, %d trunk taps; one forward proposes "
-                "%lld tokens through the candidate selector, its head %s",
-             (long long)dg.n_layer, (long long)m.n_main, (long long)dg.n_head_all,
-             (long long)dg.n_head_kv_all, (long long)dg.head_dim, (long long)dg.n_ff_all,
-             dc.causal ? "causal" : "non-causal", (long long)dc.window, m.n_taps,
-             (long long)dc.steps(), m.df2.head_i8 ? "8-bit" : m.df2.head_bf16 ? "bf16" : "2-bit");
     return RAD_OK;
 }
 
@@ -2373,9 +1447,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * serve speculates. The plane is declared here and written by an op declared inside each layer
      * it taps, because the buffer planner's liveness is declaration order (the tap below). */
     {
-        const int n = gemma4::dflash_kind(meta) == 2
+        const int n = rad::arch::dflash_kind(meta) == 2
             ? gemma4::dflash2_taps(meta, ctx, g.n_layer, m.tap_layer, Model::MAX_TAPS)
-            : gemma4::Dflash1::taps(meta, ctx, g.n_layer, m.tap_layer, Model::MAX_TAPS);
+            : Dflash1::taps(meta, ctx, g.n_layer, m.tap_layer, Model::MAX_TAPS);
         if (n < 0) return n;
         m.n_taps = n;
         if (n > 0)
@@ -2517,7 +1591,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * from this plugin's probe; rad_drafter_tree): asked of every layer's attention here, before
      * the drafter, and used only if every layer has it. Not where a layer reads another layer's
      * cache (KV sharing, Gemma 4 E2B/E4B): untested there. */
-    const bool tree_want = ctx->max_spec > 0 && m.n_taps > 0 && gemma4::dflash_kind(meta) == 2 &&
+    const bool tree_want = ctx->max_spec > 0 && m.n_taps > 0 && rad::arch::dflash_kind(meta) == 2 &&
                            kv_shared == 0 && ctx->draft_tree != 0;
     bool tree_all = tree_want;
 
@@ -2810,17 +1884,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         rad_note(b, "DFlash2 tree: no library serves tree attention for every layer here "
                     "(attn_paged_qrow_tree / attn_paged_tree); the drafter proposes a chain");
     m.tree = tree_all;
-    if (m.n_taps > 0 && gemma4::dflash_kind(meta) == 2) {
+    if (m.n_taps > 0 && rad::arch::dflash_kind(meta) == 2) {
         RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m));
     } else if (m.n_taps > 0) {
-        gemma4::Dflash1::Trunk t{};
+        Dflash1::Trunk t{};
         t.n_taps     = m.n_taps;
         t.escale     = gemma4::embed_scale(g.n_embd);
         t.src        = m.b_dfsrc;
         t.w_tok      = m.w_tok;
         t.tok_src    = nm.ckpt("model.language_model.embed_tokens.weight");
         t.base_layer = (int)m.n_main;
-        RAD_ARCH_TRY(gemma4::Dflash1::declare_drafter(b, meta, ctx, nm, g, t, &m.df, &m.kv_draft));
+        RAD_ARCH_TRY(Dflash1::declare_drafter(b, meta, ctx, nm, g, t, &m.df, &m.kv_draft));
         m.have_df = true;
     }
 
@@ -2832,9 +1906,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         int64_t head_groups = 0;
         if (has_assistant(meta))
             head_groups = meta_text_geti(meta, "num_hidden_layers", 0, "draft.") + 1;
-        else if (gemma4::dflash_kind(meta) == 1)
+        else if (rad::arch::dflash_kind(meta) == 1)
             head_groups = rad_meta_geti(meta, "draft.num_hidden_layers", 0);
-        else if (gemma4::dflash_kind(meta) == 2) {
+        else if (rad::arch::dflash_kind(meta) == 2) {
             char k[160];
             std::snprintf(k, sizeof k, "%snum_hidden_layers", drafter_layer_prefix(meta));
             head_groups = rad_meta_geti(meta, k, 0);

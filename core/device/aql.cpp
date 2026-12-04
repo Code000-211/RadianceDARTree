@@ -445,7 +445,9 @@ bool init_devices() {
                      "difference where the slot allows it",
                      i, bus);
         }
-        if (g_force_host_kargs.load(std::memory_order_acquire) && !g.dev[(size_t)i].host_kargs) {
+        const char* fhk = std::getenv("RADIANCE_AQL_HOST_KARGS");
+        if ((g_force_host_kargs.load(std::memory_order_acquire) || (fhk && fhk[0] == '1')) &&
+            !g.dev[(size_t)i].host_kargs) {
             g.dev[(size_t)i].host_kargs = true;
             RAD_INFO("device: card %d (%s) keeps kernel arguments in pinned host memory, as a "
                      "test asked", i, bus);
@@ -638,6 +640,13 @@ struct Stream {
      * adds 1 to (in the slot after the argument ring), the blocks of chained kernels issued so
      * far, and whether the last packet on the queue was a chained kernel. */
     uint64_t*       chain_ctr = nullptr;
+    /* Whether launches on this queue may chain. A chained kernel's blocks add to the counter that
+     * follows the argument ring, and a chained prologue waiting on an earlier packet spins on it;
+     * with the ring in pinned host memory every one of those adds and spins crosses the link, so
+     * chaining is off there (RADIANCE_AQL_HOST_CHAIN=1 forces it back on). What that costs is only
+     * the launch overlap chained launches buy: a row plays unchained and correct, a few
+     * microseconds later. */
+    bool            chain_ok = false;
     uint64_t        chain_issued = 0;
     /* The blocks issued before the last packet that depends on what precedes it: what a chained
      * kernel played beside that packet (an overlap) waits for, since it reads nothing issued
@@ -1418,7 +1427,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     p->completion_signal.handle = 0;
     constexpr uint16_t setup = 3u << HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
     /* A chained kernel (RadKernelChainFn, named r4dchain*): its record in the slot's tail. */
-    const bool chain = k->chained && rad_dev_chain_enabled() && s->chain_ctr &&
+    const bool chain = k->chained && rad_dev_chain_enabled() && s->chain_ctr && s->chain_ok &&
                        n <= RAD_CHAIN_KARG_OFF;
     if (k->chained) chain_record(s, slot, chain, s->chain_issued);
     const bool bare = chain && chain_bare(s);
@@ -1548,7 +1557,8 @@ struct PlayRun {
         /* A chained record plays from this queue's own argument slot, where its chain record goes:
          * the tape's copy is shared by every play, and the next step's play may be written while
          * this one runs. */
-        const bool chain = r.chain && tape && s->chain_ctr && r.karg_len <= RAD_CHAIN_KARG_OFF;
+        const bool chain = r.chain && tape && s->chain_ctr && s->chain_ok &&
+                           r.karg_len <= RAD_CHAIN_KARG_OFF;
         /* A dispatch that depends on what precedes it; the rest overlap the packets in flight
          * (they touch nothing issued since the last dependent one). A plain overlap counts as
          * dependent while the frontier is open: the analysis let it start beside the last
@@ -1819,11 +1829,10 @@ Loc locate(const void* p, const Stream* s, const void** gpu) {
     }
 }
 
-std::atomic<int64_t> g_pageable_bytes{0};
 
 }  // namespace
 
-void set_next_fence(uint8_t f) { t_next_fence = f; }
+static void set_next_fence(uint8_t f) { t_next_fence = f; }
 
 }  // namespace aql
 
@@ -1922,6 +1931,10 @@ int a_stream_create(RadStream* out, int high_priority) {
     s->hdp = d.host_kargs ? nullptr : d.hdp_flush;
     s->chain_ctr = reinterpret_cast<uint64_t*>(s->karg + (size_t)(s->mask + 1) * kKargSlot);
     *reinterpret_cast<volatile uint64_t*>(s->chain_ctr) = 0;
+    {
+        const char* hc = std::getenv("RADIANCE_AQL_HOST_CHAIN");
+        s->chain_ok = !d.host_kargs || (hc && hc[0] == '1');
+    }
     _mm_sfence();
     void* bb = nullptr;
     if (hsa_amd_memory_pool_allocate(G().host_fine, kBounceBytes, 0, &bb) != HSA_STATUS_SUCCESS ||
@@ -2814,10 +2827,8 @@ int blit_copy(Stream* s, void* dst, const void* src, int64_t bytes, uint8_t fenc
 }
 
 /* Pageable memory is bounced through pinned memory and waited for, one bounce buffer at a time,
- * as HIP does. The bytes are counted (aql_pageable_bytes) because a pageable copy on the step
- * path is a host wait mid-step. */
+ * as HIP does. A pageable copy on the step path is a host wait mid-step. */
 int pageable_copy(Stream* s, void* dst, Loc ld, const void* src, Loc ls, int64_t bytes) {
-    g_pageable_bytes.fetch_add(bytes, std::memory_order_relaxed);
     if (capturing() && t_tape->bad.empty())
         t_tape->bad = fmt("a copy of %lld bytes to or from pageable memory, which stages through "
                           "the host and waits", (long long)bytes);
@@ -4872,6 +4883,11 @@ int chain_probe(void* stream, unsigned* x, unsigned* seen, unsigned pairs, unsig
     return RAD_OK;
 }
 
+int chains(void* stream) {
+    Stream* s = ours(stream);
+    return s && rad_dev_chain_enabled() && s->chain_ctr && s->chain_ok;
+}
+
 int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigned* seen, unsigned n) {
     Stream* s = ours(stream);
     if (!s || !src || !dst || !seen || !s->chain_ctr || bytes == 0 || (bytes & 15)) return RAD_E_INVAL;
@@ -4991,7 +5007,6 @@ const DeviceBackend* aql_backend_if_present(void) {
     return b;
 }
 
-int64_t aql_pageable_bytes(void) { return aql::g_pageable_bytes.load(std::memory_order_relaxed); }
 
 int aql_force_host_kargs(void) {
     if (aql::G().ok) return RAD_E_STATE;

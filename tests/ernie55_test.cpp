@@ -2,39 +2,16 @@
 #define RAD_ARCH_NO_EXPORTS 1
 
 #include "arch_fakes.h"
+#include "plugin_loader.h"
 
 #include "../arch/ernie55/ernie55.cpp"
 
-#include <dlfcn.h>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
 
 namespace {
-
-RadEncoding rad_enc_iq8r() {
-    RadEncoding e{};
-    rad_enc_copy_str(e.scheme, "affine");
-    rad_enc_copy_str(e.transform, "fwht128");
-    e.n_planes = 3;
-    rad_enc_copy_str(e.plane[0].role, "codes");
-    e.plane[0].kind = RAD_PLANE_TILED;
-    e.plane[0].dtype = RAD_I8;
-    e.plane[0].block[0] = 1;
-    e.plane[0].block[1] = 1;
-    rad_enc_copy_str(e.plane[1].role, "scale");
-    e.plane[1].kind = RAD_PLANE_TILED;
-    e.plane[1].dtype = RAD_U8;
-    e.plane[1].block[0] = 1;
-    e.plane[1].block[1] = rad::arch::RAD_I8_GROUP_WIDE;
-    rad_enc_copy_str(e.plane[2].role, "scale.1");
-    e.plane[2].kind = RAD_PLANE_TILED;
-    e.plane[2].dtype = RAD_BF16;
-    e.plane[2].block[0] = 1;
-    e.plane[2].block[1] = 0;
-    return e;
-}
 
 MetaKV ernie55_meta() {
     RadModelMeta m{};
@@ -84,48 +61,6 @@ void ernie55_encs(RadBuilder& b, bool block_fp8_trunk = false) {
         { "attn_output", trunk },
         { "attn_idx_wq_b", trunk },
     };
-}
-
-struct OpSpec {
-    int n_operands = 0, n_req_operands = 0, w_req = 0, w_max = 0, n_tab = 0;
-};
-struct LoadedSchemas {
-    std::map<std::string, OpSpec> ops;
-    bool r4d = false;
-};
-const LoadedSchemas& loaded_schemas() {
-    static LoadedSchemas s;
-    static bool tried = false;
-    if (tried) return s;
-    tried = true;
-    const char* home = std::getenv("RADIANCE_HOME");
-    if (!home) return s;
-    for (const char* lib : { "libr4d.so", "libref.so" }) {
-        const std::string path = std::string(home) + "/kernels/" + lib;
-        void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!h) continue;
-        auto count = (int (*)(void))dlsym(h, "rad_kernel_schema_count");
-        auto at = (const RadOpSchema* (*)(int))dlsym(h, "rad_kernel_schema_at");
-        if (!count || !at) continue;
-        for (int i = 0; i < count(); ++i) {
-            const RadOpSchema* sc = at(i);
-            if (!sc || !sc->op || s.ops.count(sc->op)) continue;
-            OpSpec spec;
-            spec.n_operands = sc->n_operands;
-            for (int k = 0; sc->operands && k < sc->n_operands; ++k) {
-                if (!sc->operands[k].optional) spec.n_req_operands = k + 1;
-                if (sc->operands[k].role == RAD_OPD_WTAB) {
-                    ++spec.n_tab;
-                } else if (sc->operands[k].role == RAD_OPD_WEIGHT) {
-                    ++spec.w_max;
-                    if (!sc->operands[k].optional) ++spec.w_req;
-                }
-            }
-            s.ops[sc->op] = spec;
-        }
-        if (!std::strcmp(lib, "libr4d.so")) s.r4d = true;
-    }
-    return s;
 }
 
 } // namespace

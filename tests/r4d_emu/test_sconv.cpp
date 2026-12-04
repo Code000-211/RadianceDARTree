@@ -4,8 +4,10 @@
  * formula over the committed history, in double, from the bf16 values the kernel reads; the
  * kernel rounds once to bf16, so the bound is a bf16 ulp of the reference. */
 #include "rad_abi.h"
+#include "gen_plugin.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
+#include "emu_test_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,21 +16,8 @@
 
 namespace {
 
-struct Params {
-    std::vector<RadParam> p;
-    void i(const char* k, long long v) { RadParam x{}; x.key = k; x.kind = RAD_P_INT; x.ival = v; p.push_back(x); }
-    void str(const char* k, const char* v) { RadParam x{}; x.key = k; x.kind = RAD_P_STR; x.sval = v; p.push_back(x); }
-};
-
-RadTensor tens(void* p, uint32_t dt, std::vector<int64_t> shape) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = dt;
-    t.rank = (uint32_t)shape.size();
-    int64_t st = 1;
-    for (int i = (int)shape.size() - 1; i >= 0; --i) { t.shape[i] = shape[i]; t.stride[i] = st; st *= shape[i]; }
-    return t;
-}
+using emu_test::Params;
+using emu_test::tens;
 
 /* A deterministic bf16 table, and its values as the kernel sees them. */
 std::vector<uint16_t> bf(const std::vector<float>& v) {
@@ -101,7 +90,7 @@ bool launch_and_check(const char* what, int64_t M, int64_t n, int64_t k, int64_t
     Params P;
     P.i("M", M); P.i("n", n); P.i("width", k); P.i("heads", heads); P.str("dtype", "bf16");
     RadArgs a{}; a.t = t; a.n_t = 9; a.p = P.p.data(); a.n_p = (int)P.p.size();
-    const int rc = r4d_rad_sconv_res(&a, nullptr);
+    const int rc = gen_rad_sconv_res(&a, nullptr);
     if (rc != RAD_OK) { std::printf("  %-44s launch %d\n", what, rc); ++failures; return false; }
     double worst = 0;
     bool ok = true;
@@ -218,7 +207,7 @@ void sconv_add_cases() {
         Params P;
         P.i("M", M); P.i("n", n); P.i("width", k); P.i("heads", 0); P.str("dtype", "bf16");
         RadArgs a{}; a.t = t; a.n_t = 10; a.p = P.p.data(); a.n_p = (int)P.p.size();
-        const int rc = r4d_rad_sconv_res_add(&a, nullptr);
+        const int rc = gen_rad_sconv_res_add(&a, nullptr);
         if (rc != RAD_OK) { std::printf("  %-44s launch %d\n", what, rc); ++failures; continue; }
         double worst = 0;
         bool ok = true;

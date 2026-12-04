@@ -81,13 +81,17 @@ struct Plugin {
     /* A kernel library that declared itself a reference implementation (RadPluginReferenceFn). */
     bool reference = false;
 
-    /* Architecture plugins are loaded and identified here; the build component drives them. The
-     * registry only guarantees that no two plugins claim the same (architecture id, quantisation)
-     * pair (§2.4): qwen35_bf16 and qwen35_fp8 both answer "qwen35" at two weight formats.
-     * `arch_quant` is "" for a plugin that serves an unquantised container, including one that
-     * predates the export. */
-    std::string arch_id;
-    std::string arch_quant;
+    /* Architecture plugins are loaded and identified here; the build component drives them. A
+     * plugin may claim one or more (architecture id, quantisation) pairs (§2.4); the registry
+     * guarantees that no two claims share the same pair. `quant` is "" for an unquantised
+     * container, and `serves_imports` false keeps that claim out of imported-checkpoint fallback
+     * (startup.h). */
+    struct ArchClaim {
+        std::string arch_id;
+        std::string quant;
+        bool        serves_imports = true;
+    };
+    std::vector<ArchClaim> arch_claims;
     int  (*arch_declare)(RadBuilder*, const RadModelMeta*, const RadBuildCtx*) = nullptr;
     void (*arch_step)(RadCtx*, const RadBatch*) = nullptr;
     uint64_t (*arch_pass_key)(RadCtx*, const RadBatch*, const int32_t*) = nullptr;
@@ -103,9 +107,6 @@ struct Plugin {
     int64_t (*arch_text_prepare)(int, const char*, char*, int64_t) = nullptr;
     /* Required of a video generator (rad_builder.h); null for every other plugin. */
     int64_t (*arch_video_positions)(int, const RadVideoGeom*, float*, int64_t) = nullptr;
-    /* Optional (rad_builder.h, rad_arch_serves_imports); absent is true. False keeps the plugin
-     * out of the pick for an imported checkpoint (startup.h). */
-    bool arch_serves_imports = true;
     /* Optional (rad_builder.h, rad_arch_multi_instance); absent is false: the plugin backs one
      * engine at a time (rad_engine_claim). */
     bool arch_multi_instance = false;
@@ -338,6 +339,8 @@ private:
          * [code_from, code_to) is the device code it brought in. */
         size_t               code_from = 0, code_to = 0;
         bool                 reference = false;   /* RadPluginReferenceFn answered nonzero */
+        bool                 generic = false;     /* RadPluginGenericFn answered nonzero */
+        bool                 uses_generic = false;/* RadPluginUsesGenericFn answered nonzero */
     };
 
     struct SchemaEntry {

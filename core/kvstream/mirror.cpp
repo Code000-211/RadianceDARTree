@@ -45,6 +45,10 @@ int64_t kvstream_map_bytes(int64_t blocks, int64_t slots, int64_t layers) {
     return map_layout(blocks, slots, layers).bytes;
 }
 
+KVStreamStore::~KVStreamStore() {
+    if (host_alloc_) release(*host_alloc_);
+}
+
 void KVStreamStore::cap(int32_t group, int64_t tokens) {
     if (group < 0) return;
     if ((size_t)group >= resident_tokens_.size()) resident_tokens_.resize((size_t)group + 1, 0);
@@ -144,6 +148,7 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         m.slot_block = reinterpret_cast<int32_t*>(at + lay.slot_block);
         m.slot_state = reinterpret_cast<int32_t*>(at + lay.slot_state);
         m.ctl        = reinterpret_cast<int32_t*>(at + lay.ctl);
+        host_alloc_  = &host_alloc;
         set_map(p.index, m);
     }
     return RAD_OK;
@@ -182,6 +187,7 @@ void KVStreamStore::release(MemAllocator& host_alloc) {
         /* Cleared, so a second call is a no-op. */
         m = Map{};
     }
+    host_alloc_ = nullptr;
 }
 
 KVStreamStats KVStreamStore::stats(const std::vector<KVGroupPlan>& plans) const {

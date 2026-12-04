@@ -704,4 +704,39 @@ TEST(scheduler_max_in_flight_is_parsed_and_bounded) {
         "    model: /tmp/m.gguf\n"));
 }
 
+/* Regression for #737: docs/MULTIMODEL.md documents scalar shorthands for park: (ram|disk|unload)
+ * and flex: (true|false) alongside their mapping forms. */
+TEST(park_and_flex_accept_documented_scalar_shorthands) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload(
+        "models:\n"
+        "  a:\n"
+        "    model: /m/a.rad\n"
+        "    park: unload\n"
+        "    flex: true\n"
+        "  b:\n"
+        "    model: /m/b.rad\n"
+        "    park: ram\n"
+        "    flex: false\n"
+        "  c:\n"
+        "    model: /m/c.rad\n"
+        "    park: disk\n",
+        &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 3u);
+    CHECK(fc.models[0].park.vram == fleet::ParkSpec::Vram::None);
+    CHECK(fc.models[0].park.ram == fleet::ParkSpec::Ram::Never);
+    CHECK(fc.models[0].park.restore == fleet::ParkSpec::Restore::Auto);
+    CHECK_EQ(fc.models[0].flex.kv_max_tokens, -1);
+    CHECK_EQ(fc.models[0].flex.experts_max_mib, -1);
+
+    CHECK(fc.models[1].park.ram == fleet::ParkSpec::Ram::Required);
+    CHECK_EQ(fc.models[1].flex.kv_max_tokens, 0);
+    CHECK_EQ(fc.models[1].flex.experts_max_mib, 0);
+
+    CHECK(fc.models[2].park.ram == fleet::ParkSpec::Ram::Allowed);
+
+    CHECK(refused("models:\n  a: {model: /m/a.rad, park: bogus}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, flex: maybe}\n"));
+}
+
 RAD_TEST_MAIN()

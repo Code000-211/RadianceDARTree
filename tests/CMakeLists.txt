@@ -56,7 +56,7 @@ add_test(NAME r3d_moe_iqr_host COMMAND r3d_moe_iqr_host)
 set_tests_properties(r3d_moe_iqr_host PROPERTIES LABELS unit)
 if(TARGET libr3d)
   get_target_property(r3d_targets libr3d HIP_ARCHITECTURES)
-  if(r3d_targets STREQUAL "gfx1100")
+  if("gfx1100" IN_LIST r3d_targets)
     add_executable(r3d_moe_iqr_gpu r3d_moe_iqr_gpu.cpp ../core/util/rad_util.cpp)
     target_link_libraries(r3d_moe_iqr_gpu PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
     target_compile_options(r3d_moe_iqr_gpu PRIVATE -ffp-contract=off)
@@ -75,8 +75,8 @@ if(TARGET libr3d)
   add_executable(r3d_sample_topk_ab r3d_sample_topk_ab.cpp)
   target_link_libraries(r3d_sample_topk_ab PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
   target_compile_options(r3d_sample_topk_ab PRIVATE -ffp-contract=off)
-  add_dependencies(r3d_sample_topk_ab libr3d)
-  add_test(NAME r3d_sample_topk_ab COMMAND r3d_sample_topk_ab $<TARGET_FILE:libr3d>)
+  add_dependencies(r3d_sample_topk_ab libgeneric)
+  add_test(NAME r3d_sample_topk_ab COMMAND r3d_sample_topk_ab $<TARGET_FILE:libgeneric>)
   set_tests_properties(r3d_sample_topk_ab PROPERTIES LABELS gpu RESOURCE_LOCK card SKIP_RETURN_CODE 77)
 endif()
 # Their relayouts' vector loops, at every CPU level (libr4d/r4d_hsimd.h), built for these tests
@@ -208,10 +208,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/sconv_device_test\\.cpp$")
-list(FILTER RAD_TESTS EXCLUDE REGEX "/l2clip_device_test\\.cpp$")
-list(FILTER RAD_TESTS EXCLUDE REGEX "/posemb_device_test\\.cpp$")
-list(FILTER RAD_TESTS EXCLUDE REGEX "/r3d_iqr_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
   if(n IN_LIST RAD_TESTS_NO_CORE)
@@ -242,7 +239,8 @@ foreach(t ${RAD_TESTS})
       endif()
     endif()
   elseif(n STREQUAL "r3d_iqr_test")
-    add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp)
+    add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
+                             ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp)
     target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d)
   elseif(n STREQUAL "r3d_iqr_selection_test")
     add_library(r3d_iqr_fixture MODULE r3d_iqr_fixture.cpp)
@@ -250,7 +248,7 @@ foreach(t ${RAD_TESTS})
     if(TARGET libr3d)
       get_target_property(r3d_targets libr3d HIP_ARCHITECTURES)
     endif()
-    if(r3d_targets STREQUAL "gfx1100")
+    if("gfx1100" IN_LIST r3d_targets)
       target_compile_definitions(r3d_iqr_fixture PRIVATE R3D_IQR_SHIPPED_CATALOGUE)
       target_link_libraries(r3d_iqr_fixture PRIVATE -Wl,--no-as-needed $<TARGET_FILE:libr3d> -Wl,--as-needed)
       add_dependencies(r3d_iqr_fixture libr3d)
@@ -273,15 +271,11 @@ foreach(t ${RAD_TESTS})
     add_executable(${n} ${t})
     target_link_libraries(${n} PRIVATE rad_tokref ${RAD_TEST_CORE})
   elseif(n IN_LIST RAD_TESTS_WITH_TOOLS)
-    add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/tools/kfixture.cpp
-                            ${CMAKE_SOURCE_DIR}/tools/opshapes.cpp
-                            ${CMAKE_SOURCE_DIR}/tools/kbench_core.cpp)
-    target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
-    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools)
+    add_executable(${n} ${t})
+    target_link_libraries(${n} PRIVATE rad_tool_shared ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
   elseif(n IN_LIST RAD_TESTS_WITH_IFACE)
-    add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/tools/iface.cpp)
-    target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
-    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools)
+    add_executable(${n} ${t})
+    target_link_libraries(${n} PRIVATE rad_tool_shared ${RAD_TEST_CORE})
   elseif(n IN_LIST RAD_TESTS_WITH_R4D_HOST)
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr4d/r4d_layout.cpp
                             ${CMAKE_SOURCE_DIR}/libr4d/r4d_fp8_layout.cpp
@@ -292,8 +286,7 @@ foreach(t ${RAD_TESTS})
     # relayout_parity_test also holds tools/opshapes.cpp's fallback table to these hooks' byte
     # totals, so it needs the table's source too.
     if(n STREQUAL relayout_parity_test)
-      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools/opshapes.cpp)
-      target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools)
+      target_link_libraries(${n} PRIVATE rad_tool_shared)
     endif()
     if(n STREQUAL relayout_iqr_test)
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d/r4d_iqr_layout.cpp)
@@ -341,6 +334,9 @@ foreach(t ${RAD_TESTS})
   # engine binary.
   if(n STREQUAL "mem_test")
     set_target_properties(${n} PROPERTIES ENABLE_EXPORTS ON)
+  endif()
+  if(n STREQUAL "mtp_block_test" OR n STREQUAL "mtp_rrs_test" OR n STREQUAL "spechub_device_test")
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/plugin/spechub)
   endif()
   if(n STREQUAL "spechub_device_test")
     # The device verify rows against their host rows: on a card, so it carries the gpu label and
@@ -440,7 +436,7 @@ set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
 
 if(TARGET libr3d)
   get_target_property(r3d_targets libr3d HIP_ARCHITECTURES)
-  if(r3d_targets STREQUAL "gfx1100")
+  if("gfx1100" IN_LIST r3d_targets)
     add_executable(r3d_iqr_device_test r3d_iqr_device_test.cpp)
     target_link_libraries(r3d_iqr_device_test PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
     target_compile_options(r3d_iqr_device_test PRIVATE -ffp-contract=off)
@@ -451,19 +447,51 @@ if(TARGET libr3d)
     add_test(NAME r3d_iqr_device_test_card COMMAND r3d_iqr_device_test $<TARGET_FILE:libr3d>)
     set_tests_properties(r3d_iqr_device_test_card PROPERTIES LABELS gpu RESOURCE_LOCK card
       SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    add_executable(r3dh_iqr_head_device_test r3dh_iqr_head_device_test.cpp)
+    target_link_libraries(r3dh_iqr_head_device_test PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
+    target_compile_options(r3dh_iqr_head_device_test PRIVATE -ffp-contract=off)
+    set_target_properties(r3dh_iqr_head_device_test PROPERTIES ENABLE_EXPORTS ON RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+    add_dependencies(r3dh_iqr_head_device_test libr3d)
+    add_test(NAME r3dh_iqr_head_catalogue_test COMMAND r3dh_iqr_head_device_test $<TARGET_FILE:libr3d> --catalogue-only)
+    set_tests_properties(r3dh_iqr_head_catalogue_test PROPERTIES LABELS unit ENVIRONMENT "${RAD_TEST_ENV}")
+    add_test(NAME r3dh_iqr_head_device_test_card COMMAND r3dh_iqr_head_device_test $<TARGET_FILE:libr3d>)
+    set_tests_properties(r3dh_iqr_head_device_test_card PROPERTIES LABELS gpu RESOURCE_LOCK card
+      SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${RAD_TEST_CARD_ENV}")
   endif()
 endif()
 
-# sconv_res (and sconv_res_add) on the card: libr4d's and libhalo's exported launchers against the
-# formula, over the model's shapes.
-if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libhalo))
-  add_executable(sconv_device_test ${CMAKE_CURRENT_SOURCE_DIR}/sconv_device_test.cpp)
-  set_target_properties(sconv_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-  target_link_libraries(sconv_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+# swiglu_clamped / swiglu_step past 65535 rows (a 16K-token DeepSeek-V4.1 step's routed product is
+# 98304): the grid-stride rows against a double reference and their own bits as a separate op.
+if(TARGET r4d_swiglu_rows_device_test)
+  set_target_properties(r4d_swiglu_rows_device_test PROPERTIES ENABLE_EXPORTS ON)
   if(TARGET libr4d)
-    add_dependencies(sconv_device_test libr4d)
-    add_test(NAME sconv_device_test_card COMMAND sconv_device_test ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
-    set_tests_properties(sconv_device_test_card PROPERTIES
+    add_dependencies(r4d_swiglu_rows_device_test libr4d)
+    add_test(NAME r4d_swiglu_rows_device_test_card COMMAND r4d_swiglu_rows_device_test)
+    set_tests_properties(r4d_swiglu_rows_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
+      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 300)
+  endif()
+endif()
+
+# Card-only plugin device tests: compile a small HIP driver against radiance::abi + HIP runtime +
+# libdl and register a card test for libr4d and/or libhalo when built.
+function(rad_plugin_device_test name)
+  cmake_parse_arguments(P "NEEDS_LIBREF" "" "R4D_ARGS;HALO_ARGS" ${ARGN})
+  if(NOT RAD_HIP_FOUND OR NOT (TARGET libr4d OR TARGET libhalo))
+    return()
+  endif()
+  if(P_NEEDS_LIBREF AND NOT TARGET libref)
+    return()
+  endif()
+  add_executable(${name} ${CMAKE_CURRENT_SOURCE_DIR}/${name}.cpp)
+  set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  target_link_libraries(${name} PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
+  if(P_NEEDS_LIBREF)
+    add_dependencies(${name} libref)
+  endif()
+  if(TARGET libr4d)
+    add_dependencies(${name} libr4d)
+    add_test(NAME ${name}_card COMMAND ${name} ${RAD_PLUGIN_OUT}/kernels/libr4d.so ${P_R4D_ARGS})
+    set_tests_properties(${name}_card PROPERTIES
       LABELS gpu
       RUN_SERIAL TRUE
       SKIP_RETURN_CODE 77
@@ -471,77 +499,23 @@ if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libhalo))
       ENVIRONMENT "${RAD_TEST_CARD_ENV}")
   endif()
   if(TARGET libhalo)
-    add_dependencies(sconv_device_test libhalo)
-    add_test(NAME sconv_device_test_halo_card
-             COMMAND sconv_device_test ${RAD_PLUGIN_OUT}/kernels/libhalo.so halo)
-    set_tests_properties(sconv_device_test_halo_card PROPERTIES
+    add_dependencies(${name} libhalo)
+    add_test(NAME ${name}_halo_card COMMAND ${name} ${RAD_PLUGIN_OUT}/kernels/libhalo.so ${P_HALO_ARGS})
+    set_tests_properties(${name}_halo_card PROPERTIES
       LABELS gpu
       RUN_SERIAL TRUE
       SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
       ENVIRONMENT "${RAD_TEST_CARD_ENV}")
   endif()
-endif()
+endfunction()
 
-# l2_clip on the card: libr4d's and libhalo's exported launchers against the formula, at the
-# model's shapes.
-if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libhalo))
-  add_executable(l2clip_device_test ${CMAKE_CURRENT_SOURCE_DIR}/l2clip_device_test.cpp)
-  set_target_properties(l2clip_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-  target_link_libraries(l2clip_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
-  if(TARGET libr4d)
-    add_dependencies(l2clip_device_test libr4d)
-    add_test(NAME l2clip_device_test_card COMMAND l2clip_device_test ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
-    set_tests_properties(l2clip_device_test_card PROPERTIES
-      LABELS gpu
-      RUN_SERIAL TRUE
-      SKIP_RETURN_CODE 77
-      TIMEOUT ${RAD_TEST_TIMEOUT}
-      ENVIRONMENT "${RAD_TEST_CARD_ENV}")
-  endif()
-  if(TARGET libhalo)
-    add_dependencies(l2clip_device_test libhalo)
-    add_test(NAME l2clip_device_test_halo_card
-             COMMAND l2clip_device_test ${RAD_PLUGIN_OUT}/kernels/libhalo.so halo_rad_l2_clip)
-    set_tests_properties(l2clip_device_test_halo_card PROPERTIES
-      LABELS gpu
-      RUN_SERIAL TRUE
-      SKIP_RETURN_CODE 77
-      TIMEOUT ${RAD_TEST_TIMEOUT}
-      ENVIRONMENT "${RAD_TEST_CARD_ENV}")
-  endif()
-endif()
-
-# posemb_resample on the card: libr4d's row against libref's over the vision tower's grids and the
-# dtype pairs, then grid_embed_hw; libhalo's grid_embed_hw alone (tests/posemb_device_test.cpp).
-if(RAD_HIP_FOUND AND TARGET libref AND (TARGET libr4d OR TARGET libhalo))
-  add_executable(posemb_device_test ${CMAKE_CURRENT_SOURCE_DIR}/posemb_device_test.cpp)
-  set_target_properties(posemb_device_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-  target_link_libraries(posemb_device_test PRIVATE radiance::abi ${RAD_HIP_RUNTIME} ${CMAKE_DL_LIBS})
-  add_dependencies(posemb_device_test libref)
-  if(TARGET libr4d)
-    add_dependencies(posemb_device_test libr4d)
-    add_test(NAME posemb_device_test_card COMMAND posemb_device_test ${RAD_PLUGIN_OUT}/kernels/libr4d.so
-                                          ${RAD_PLUGIN_OUT}/kernels/libref.so)
-    set_tests_properties(posemb_device_test_card PROPERTIES
-      LABELS gpu
-      RUN_SERIAL TRUE
-      SKIP_RETURN_CODE 77
-      TIMEOUT ${RAD_TEST_TIMEOUT}
-      ENVIRONMENT "${RAD_TEST_CARD_ENV}")
-  endif()
-  if(TARGET libhalo)
-    add_dependencies(posemb_device_test libhalo)
-    add_test(NAME posemb_device_test_halo_card COMMAND posemb_device_test
-             ${RAD_PLUGIN_OUT}/kernels/libhalo.so ${RAD_PLUGIN_OUT}/kernels/libref.so --hw-only)
-    set_tests_properties(posemb_device_test_halo_card PROPERTIES
-      LABELS gpu
-      RUN_SERIAL TRUE
-      SKIP_RETURN_CODE 77
-      TIMEOUT ${RAD_TEST_TIMEOUT}
-      ENVIRONMENT "${RAD_TEST_CARD_ENV}")
-  endif()
-endif()
+# sconv_res (and sconv_res_add), l2_clip, and posemb_resample / grid_embed_hw on the card.
+rad_plugin_device_test(sconv_device_test  HALO_ARGS halo)
+rad_plugin_device_test(l2clip_device_test HALO_ARGS halo_rad_l2_clip)
+rad_plugin_device_test(posemb_device_test NEEDS_LIBREF
+  R4D_ARGS  ${RAD_PLUGIN_OUT}/kernels/libref.so
+  HALO_ARGS ${RAD_PLUGIN_OUT}/kernels/libref.so --hw-only)
 
 # ================================================================== the device tests on a card
 #
@@ -625,7 +599,7 @@ endif()
 # binaries as children, so they depend on them and on every plugin the checkpoints select
 # (llama_fp8 for convert_test's --set of an fp8 quantization_config).
 set(RAD_E2E_DEPS radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 lfm2_bf16 gemma4 gemma4_bf16
-                 llama_dense_fp8 llama_fp8 qwenimage21 qwen3_embed qwen3_embed_ffn_iq8r)
+                 llama_fp8 qwenimage21 qwen3_embed)
 if(TARGET libavx)
   list(APPEND RAD_E2E_DEPS libavx)
 endif()
@@ -641,7 +615,7 @@ foreach(t engine_e2e_test convert_test clef_decision_test laya_decision_test spa
       # The tiny clef's golden (tests/mkclefgolden.py) and the one plugin a clef container selects.
       target_compile_definitions(${t} PRIVATE
         RAD_CLEF_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/data/golden/clef_tiny.json")
-      add_dependencies(${t} radiance rad-convert libref libquant clef_bf16)
+      add_dependencies(${t} radiance rad-convert libref libquant clef)
     elseif(t STREQUAL "laya_decision_test")
       # The tiny Laya's golden (tests/mklayagolden.py) and the plugin a Laya container selects.
       target_compile_definitions(${t} PRIVATE
@@ -845,100 +819,126 @@ set_tests_properties(isa_tools PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT})
 # sanitised build also takes that route, since the emulator's fiber switches would confuse the
 # sanitiser. With no clang at all the tests are not registered.
 set(R4D_DIR ${CMAKE_SOURCE_DIR}/libr4d)
+set(GEN_DIR ${CMAKE_SOURCE_DIR}/libgeneric)
 set(R4D_EMU ${CMAKE_CURRENT_SOURCE_DIR}/r4d_emu)
-set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_f32.hip
-                ${R4D_DIR}/r4d_norm_join_bf16.hip ${R4D_DIR}/r4d_expert_scale_bf16.hip
-                ${R4D_DIR}/r4d_qsa_select_bf16.hip ${R4D_DIR}/r4d_lora_bf16.hip ${R4D_DIR}/r4d_glm.hip
-                ${R4D_DIR}/r4d_mhc.hip ${R4D_DIR}/r4d_kda.hip
+set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${GEN_DIR}/gen_pair_argmax_f32.hip
+                ${GEN_DIR}/gen_norm_join_bf16.hip ${GEN_DIR}/gen_expert_scale_bf16.hip
+                ${GEN_DIR}/gen_qsa_select_bf16.hip ${R4D_DIR}/r4d_lora_bf16.hip
+                ${GEN_DIR}/gen_glm.hip ${GEN_DIR}/gen_router.hip
+                ${GEN_DIR}/gen_mhc.hip ${GEN_DIR}/gen_kda.hip
                 ${R4D_DIR}/r4d_mla.hip ${R4D_DIR}/r4d_quant_act_fp8.hip
-                ${R4D_DIR}/r4d_kv_resolve.hip ${R4D_DIR}/r4d_dsa.hip
-                ${R4D_DIR}/r4d_keyed.hip ${R4D_DIR}/r4d_lili.hip
-                ${R4D_DIR}/r4d_vit_muse.hip ${R4D_DIR}/r4d_posemb.hip ${R4D_DIR}/r4d_ple_conv_bf16.hip
-                ${R4D_DIR}/r4d_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${R4D_DIR}/r4d_attn_res.hip ${R4D_DIR}/r4d_situ.hip
+                ${GEN_DIR}/gen_kv_resolve.hip ${R4D_DIR}/r4d_dsa.hip
+                ${R4D_DIR}/r4d_keyed.hip ${GEN_DIR}/gen_lili.hip
+                ${GEN_DIR}/gen_vit_muse.hip ${GEN_DIR}/gen_vision_cold.hip ${GEN_DIR}/gen_ple_conv_bf16.hip
+                ${GEN_DIR}/gen_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${GEN_DIR}/gen_attn_res.hip ${GEN_DIR}/gen_situ.hip
                 ${R4D_DIR}/r4d_inkling.hip ${R4D_DIR}/r4d_ds41_ggml_mr.hip
                 ${R4D_DIR}/r4d_ds41_walk.hip)
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres
                   dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr)
-set(R4D_EMU_BUILT OFF)
-if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-  # No fiber switch for this ISA.
-elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT RAD_ASAN AND NOT RAD_TSAN)
-  set_source_files_properties(${R4D_EMU_HIP} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;c++")
-  add_library(r4d_emu_kernels OBJECT ${R4D_EMU_HIP} ${R4D_EMU}/ref_host.cpp
-                                     ${R4D_EMU}/emu/emu.cpp)
-  target_include_directories(r4d_emu_kernels PUBLIC ${R4D_EMU}/emu ${R4D_EMU} ${R4D_DIR})
-  target_link_libraries(r4d_emu_kernels PUBLIC rad_abi)
-  # As in libr4d: the joins must match the unfused chain bit for bit, so no FMA contraction.
-  target_compile_options(r4d_emu_kernels PRIVATE -ffp-contract=off -Wno-psabi)
-  foreach(t ${R4D_EMU_TESTS})
-    add_executable(r4d_emu_${t} ${R4D_EMU}/test_${t}.cpp)
-    target_link_libraries(r4d_emu_${t} PRIVATE r4d_emu_kernels ${CMAKE_DL_LIBS})
-    target_compile_options(r4d_emu_${t} PRIVATE -ffp-contract=off -Wno-psabi)
-    set_target_properties(r4d_emu_${t} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-  endforeach()
-  set(R4D_EMU_BUILT ON)
-else()
-  if(RAD_HIP_FOUND AND CMAKE_HIP_COMPILER_ID MATCHES "Clang")
-    set(R4D_EMU_CXX ${CMAKE_HIP_COMPILER})
+# Shared compiler discovery and build helper for r4d_emu and halo_emu.
+set(RAD_EMU_NATIVE_CLANG OFF)
+set(RAD_EMU_CXX "")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT RAD_ASAN AND NOT RAD_TSAN)
+    set(RAD_EMU_NATIVE_CLANG ON)
+  elseif(RAD_HIP_FOUND AND CMAKE_HIP_COMPILER_ID MATCHES "Clang")
+    set(RAD_EMU_CXX ${CMAKE_HIP_COMPILER})
   elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    set(R4D_EMU_CXX ${CMAKE_CXX_COMPILER})
+    set(RAD_EMU_CXX ${CMAKE_CXX_COMPILER})
   else()
     find_program(RAD_EMU_CLANG NAMES clang++
-                 DOC "clang++ that builds tests/r4d_emu when the C++ compiler is not clang")
-    set(R4D_EMU_CXX ${RAD_EMU_CLANG})
+                 DOC "clang++ that builds emulator suites when the C++ compiler is not clang")
+    set(RAD_EMU_CXX ${RAD_EMU_CLANG})
   endif()
-  if(R4D_EMU_CXX)
-    set(dir ${CMAKE_CURRENT_BINARY_DIR}/r4d_emu)
+endif()
+
+function(rad_add_emu_suite prefix)
+  cmake_parse_arguments(P "" "SUITE_DIR;SHARED_DIR;BACKEND_DIR;BACKEND_DEF;OUT_BUILT"
+                        "HIP_SOURCES;EXTRA_HOST;TESTS" ${ARGN})
+  set(${P_OUT_BUILT} OFF PARENT_SCOPE)
+  if(NOT RAD_EMU_NATIVE_CLANG AND NOT RAD_EMU_CXX)
+    return()
+  endif()
+  if(RAD_EMU_NATIVE_CLANG)
+    set_source_files_properties(${P_HIP_SOURCES} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;c++")
+    add_library(${prefix}_kernels OBJECT ${P_HIP_SOURCES} ${P_EXTRA_HOST}
+                                         ${P_SHARED_DIR}/ref_host.cpp ${P_SHARED_DIR}/emu/emu.cpp)
+    target_include_directories(${prefix}_kernels PUBLIC ${P_SHARED_DIR}/emu ${P_SHARED_DIR} ${P_BACKEND_DIR} ${CMAKE_SOURCE_DIR}/libgeneric)
+    target_link_libraries(${prefix}_kernels PUBLIC rad_abi)
+    target_compile_options(${prefix}_kernels PRIVATE -ffp-contract=off -Wno-psabi)
+    foreach(t ${P_TESTS})
+      set(_tsrc ${P_SUITE_DIR}/test_${t}.cpp)
+      if(NOT EXISTS ${_tsrc})
+        set(_tsrc ${P_SHARED_DIR}/test_${t}.cpp)
+      endif()
+      add_executable(${prefix}_${t} ${_tsrc})
+      target_link_libraries(${prefix}_${t} PRIVATE ${prefix}_kernels ${CMAKE_DL_LIBS})
+      target_compile_options(${prefix}_${t} PRIVATE -ffp-contract=off -Wno-psabi)
+      if(P_BACKEND_DEF)
+        target_compile_definitions(${prefix}_${t} PRIVATE ${P_BACKEND_DEF})
+      endif()
+      set_target_properties(${prefix}_${t} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+    endforeach()
+  else()
+    set(dir ${CMAKE_CURRENT_BINARY_DIR}/${prefix})
     file(MAKE_DIRECTORY ${dir})
-    set(flags -std=c++20 -O2 -ffp-contract=off -Wno-psabi -I${R4D_EMU}/emu -I${R4D_EMU}
-              -I${CMAKE_SOURCE_DIR}/abi -I${R4D_DIR})
+    set(flags -std=c++20 -O2 -ffp-contract=off -Wno-psabi -I${P_SHARED_DIR}/emu -I${P_SHARED_DIR}
+              -I${P_BACKEND_DIR} -I${CMAKE_SOURCE_DIR}/libgeneric -I${CMAKE_SOURCE_DIR}/abi)
+    if(P_BACKEND_DEF)
+      list(APPEND flags -D${P_BACKEND_DEF})
+    endif()
     set(objs "")
-    foreach(src ${R4D_EMU_HIP} ${R4D_EMU}/ref_host.cpp ${R4D_EMU}/emu/emu.cpp
-                ${R4D_EMU}/test_attn.cpp ${R4D_EMU}/test_pick.cpp ${R4D_EMU}/test_norm.cpp
-                ${R4D_EMU}/test_escale.cpp ${R4D_EMU}/test_qsa.cpp ${R4D_EMU}/test_lora.cpp
-                ${R4D_EMU}/test_f32.cpp ${R4D_EMU}/test_mhc.cpp
-                ${R4D_EMU}/test_kda.cpp ${R4D_EMU}/test_mla.cpp
-                ${R4D_EMU}/test_moefuse.cpp ${R4D_EMU}/test_kvres.cpp
-                ${R4D_EMU}/test_dsa.cpp ${R4D_EMU}/test_lili.cpp
-                ${R4D_EMU}/test_vit.cpp ${R4D_EMU}/test_sconv.cpp
-                ${R4D_EMU}/test_l2clip.cpp ${R4D_EMU}/test_rel.cpp ${R4D_EMU}/test_attnres.cpp
-                ${R4D_EMU}/test_inkling.cpp ${R4D_EMU}/test_ds41mr.cpp
-                ${R4D_EMU}/test_ds41walk.cpp ${R4D_EMU}/test_kvr.cpp)
+    set(srcs ${P_HIP_SOURCES} ${P_EXTRA_HOST} ${P_SHARED_DIR}/ref_host.cpp ${P_SHARED_DIR}/emu/emu.cpp)
+    foreach(t ${P_TESTS})
+      set(_tsrc ${P_SUITE_DIR}/test_${t}.cpp)
+      if(NOT EXISTS ${_tsrc})
+        set(_tsrc ${P_SHARED_DIR}/test_${t}.cpp)
+      endif()
+      list(APPEND srcs ${_tsrc})
+    endforeach()
+    foreach(src ${srcs})
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
       if(src MATCHES "\\.hip$")
         set(lang -x c++)
       endif()
       add_custom_command(OUTPUT ${dir}/${stem}.o
-        COMMAND ${R4D_EMU_CXX} ${flags} -MD -MF ${dir}/${stem}.o.d ${lang} -c ${src}
+        COMMAND ${RAD_EMU_CXX} ${flags} -MD -MF ${dir}/${stem}.o.d ${lang} -c ${src}
                 -o ${dir}/${stem}.o
         DEPENDS ${src}
         DEPFILE ${dir}/${stem}.o.d
-        COMMENT "Building r4d_emu ${stem}.o with ${R4D_EMU_CXX}"
+        COMMENT "Building ${prefix} ${stem}.o with ${RAD_EMU_CXX}"
         VERBATIM)
       if(NOT stem MATCHES "^test_")
         list(APPEND objs ${dir}/${stem}.o)
       endif()
     endforeach()
-    # test_lora and test_kda open libref with dlopen to hold the emulated kernels to it.
     set(dl "")
     foreach(l ${CMAKE_DL_LIBS})
       list(APPEND dl -l${l})
     endforeach()
     set(exes "")
-    foreach(t ${R4D_EMU_TESTS})
-      set(exe ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
+    foreach(t ${P_TESTS})
+      set(exe ${CMAKE_BINARY_DIR}/tests/${prefix}_${t})
       add_custom_command(OUTPUT ${exe}
-        COMMAND ${R4D_EMU_CXX} ${dir}/test_${t}.o ${objs} ${dl} -o ${exe}
+        COMMAND ${RAD_EMU_CXX} ${dir}/test_${t}.o ${objs} ${dl} -o ${exe}
         DEPENDS ${dir}/test_${t}.o ${objs}
-        COMMENT "Linking r4d_emu_${t}"
+        COMMENT "Linking ${prefix}_${t}"
         VERBATIM)
       list(APPEND exes ${exe})
     endforeach()
-    add_custom_target(r4d_emu ALL DEPENDS ${exes})
-    set(R4D_EMU_BUILT ON)
+    add_custom_target(${prefix} ALL DEPENDS ${exes})
   endif()
-endif()
+  set(${P_OUT_BUILT} ON PARENT_SCOPE)
+endfunction()
+
+rad_add_emu_suite(r4d_emu
+  SUITE_DIR   ${R4D_EMU}
+  SHARED_DIR  ${R4D_EMU}
+  BACKEND_DIR ${R4D_DIR}
+  HIP_SOURCES ${R4D_EMU_HIP}
+  TESTS       ${R4D_EMU_TESTS}
+  OUT_BUILT   R4D_EMU_BUILT)
 if(R4D_EMU_BUILT)
   foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
@@ -950,8 +950,9 @@ if(R4D_EMU_BUILT)
              COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_attn --shard ${k}/3)
   endforeach()
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
-                       r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_mla r4d_emu_moefuse
-                       r4d_emu_dsa r4d_emu_lili r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_attnres
+                       r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_f32 r4d_emu_mhc
+                       r4d_emu_kda r4d_emu_mla r4d_emu_moefuse r4d_emu_kvres
+                       r4d_emu_dsa r4d_emu_lili r4d_emu_vit r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_attnres
                        r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
   # The DSpark walk (both kernel forms, 1-4 shards, the key gather's admission): a few minutes on the emulator.
@@ -981,16 +982,15 @@ set(HALO_DIR ${CMAKE_SOURCE_DIR}/libhalo)
 set(HALO_EMU ${CMAKE_CURRENT_SOURCE_DIR}/halo_emu)
 set(HALO_EMU_HIP ${HALO_DIR}/halo_gemm_fp8a8.hip ${HALO_DIR}/halo_gemm_mxfp4a8_tiled.hip
                  ${HALO_DIR}/halo_gemm_mxfp4a8_nt_m64.hip ${HALO_DIR}/halo_gemm_mxfp4a8_decode.hip
-                 ${HALO_DIR}/halo_norm_join_bf16.hip ${HALO_DIR}/halo_expert_scale_bf16.hip
-                 ${HALO_DIR}/halo_pair_argmax_f32.hip ${HALO_DIR}/halo_attn_paged_window.hip
-                 ${HALO_DIR}/halo_qsa_select_bf16.hip ${HALO_DIR}/halo_lora_bf16.hip
-                 ${HALO_DIR}/halo_glm.hip ${HALO_DIR}/halo_mhc.hip
-                 ${HALO_DIR}/halo_gemm_fp8_f32scale.hip ${HALO_DIR}/halo_kda.hip
+                 ${GEN_DIR}/gen_norm_join_bf16.hip ${GEN_DIR}/gen_expert_scale_bf16.hip
+                 ${GEN_DIR}/gen_pair_argmax_f32.hip ${HALO_DIR}/halo_attn_paged_window.hip
+                 ${GEN_DIR}/gen_qsa_select_bf16.hip ${HALO_DIR}/halo_lora_bf16.hip
+                 ${GEN_DIR}/gen_glm.hip ${GEN_DIR}/gen_router.hip ${GEN_DIR}/gen_mhc.hip
+                 ${HALO_DIR}/halo_gemm_fp8_f32scale.hip ${GEN_DIR}/gen_kda.hip
                  ${HALO_DIR}/halo_moe_mxfp4.hip ${HALO_DIR}/halo_mla.hip
-                 ${HALO_DIR}/halo_quant_act_fp8.hip ${HALO_DIR}/halo_kv_resolve.hip
-                 ${HALO_DIR}/halo_dsa.hip ${HALO_DIR}/halo_gemm_nt_f32.hip
-                 ${HALO_DIR}/halo_router_sigmoid_topk_f32.hip ${HALO_DIR}/halo_router_scatter.hip
-                 ${HALO_DIR}/halo_gen.hip ${HALO_DIR}/halo_audio.hip ${HALO_DIR}/halo_encoder_bf16.hip
+                 ${HALO_DIR}/halo_quant_act_fp8.hip ${GEN_DIR}/gen_kv_resolve.hip
+                 ${HALO_DIR}/halo_dsa.hip ${GEN_DIR}/gen_model_bf16.hip
+                 ${GEN_DIR}/gen_image.hip ${GEN_DIR}/gen_audio.hip ${GEN_DIR}/gen_encoder_bf16.hip
                  ${HALO_DIR}/halo_model_bf16.hip ${HALO_DIR}/halo_hc_bf16.hip
                  ${HALO_DIR}/halo_p2p_copy2d.hip
                  ${HALO_DIR}/halo_attn_paged_gqa8.hip ${HALO_DIR}/halo_attn_paged_h128_gqa1.hip
@@ -1012,68 +1012,15 @@ set(HALO_EMU_HIP ${HALO_DIR}/halo_gemm_fp8a8.hip ${HALO_DIR}/halo_gemm_mxfp4a8_t
 # the units that own each geometry) against test_attn's reference.
 set(HALO_EMU_TESTS gemm norm escale pick attn qsa lora f32 mhc fp8f32 kda moemx mla moefuse kvres
                    dsa ref paged)
-set(HALO_EMU_BUILT OFF)
-if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-  # No fiber switch for this ISA.
-elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT RAD_ASAN AND NOT RAD_TSAN)
-  set_source_files_properties(${HALO_EMU_HIP} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;c++")
-  add_library(halo_emu_kernels OBJECT ${HALO_EMU_HIP} ${HALO_EMU}/cfg_host.cpp ${R4D_EMU}/ref_host.cpp
-                                     ${R4D_EMU}/emu/emu.cpp)
-  target_include_directories(halo_emu_kernels PUBLIC ${R4D_EMU}/emu ${R4D_EMU} ${HALO_DIR})
-  target_link_libraries(halo_emu_kernels PUBLIC rad_abi)
-  target_compile_options(halo_emu_kernels PRIVATE -ffp-contract=off -Wno-psabi)
-  foreach(t ${HALO_EMU_TESTS})
-    add_executable(halo_emu_${t} ${HALO_EMU}/test_${t}.cpp)
-    target_link_libraries(halo_emu_${t} PRIVATE halo_emu_kernels ${CMAKE_DL_LIBS})
-    target_compile_options(halo_emu_${t} PRIVATE -ffp-contract=off -Wno-psabi)
-    set_target_properties(halo_emu_${t} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-  endforeach()
-  set(HALO_EMU_BUILT ON)
-elseif(R4D_EMU_CXX)
-  set(dir ${CMAKE_CURRENT_BINARY_DIR}/halo_emu)
-  file(MAKE_DIRECTORY ${dir})
-  set(flags -std=c++20 -O2 -ffp-contract=off -Wno-psabi -I${R4D_EMU}/emu -I${R4D_EMU} -I${HALO_DIR}
-            -I${CMAKE_SOURCE_DIR}/abi)
-  set(objs "")
-  set(srcs ${HALO_EMU_HIP} ${HALO_EMU}/cfg_host.cpp ${R4D_EMU}/ref_host.cpp ${R4D_EMU}/emu/emu.cpp)
-  foreach(t ${HALO_EMU_TESTS})
-    list(APPEND srcs ${HALO_EMU}/test_${t}.cpp)
-  endforeach()
-  foreach(src ${srcs})
-    get_filename_component(stem ${src} NAME_WE)
-    set(lang "")
-    if(src MATCHES "\\.hip$")
-      set(lang -x c++)
-    endif()
-    add_custom_command(OUTPUT ${dir}/${stem}.o
-      COMMAND ${R4D_EMU_CXX} ${flags} -MD -MF ${dir}/${stem}.o.d ${lang} -c ${src}
-              -o ${dir}/${stem}.o
-      DEPENDS ${src}
-      DEPFILE ${dir}/${stem}.o.d
-      COMMENT "Building halo_emu ${stem}.o with ${R4D_EMU_CXX}"
-      VERBATIM)
-    if(NOT stem MATCHES "^test_")
-      list(APPEND objs ${dir}/${stem}.o)
-    endif()
-  endforeach()
-  # test_lora, test_kda and test_ref open libref with dlopen.
-  set(dl "")
-  foreach(l ${CMAKE_DL_LIBS})
-    list(APPEND dl -l${l})
-  endforeach()
-  set(exes "")
-  foreach(t ${HALO_EMU_TESTS})
-    set(exe ${CMAKE_BINARY_DIR}/tests/halo_emu_${t})
-    add_custom_command(OUTPUT ${exe}
-      COMMAND ${R4D_EMU_CXX} ${dir}/test_${t}.o ${objs} ${dl} -o ${exe}
-      DEPENDS ${dir}/test_${t}.o ${objs}
-      COMMENT "Linking halo_emu_${t}"
-      VERBATIM)
-    list(APPEND exes ${exe})
-  endforeach()
-  add_custom_target(halo_emu ALL DEPENDS ${exes})
-  set(HALO_EMU_BUILT ON)
-endif()
+rad_add_emu_suite(halo_emu
+  SUITE_DIR   ${HALO_EMU}
+  SHARED_DIR  ${R4D_EMU}
+  BACKEND_DIR ${HALO_DIR}
+  BACKEND_DEF RAD_EMU_BACKEND_HALO
+  HIP_SOURCES ${HALO_EMU_HIP}
+  EXTRA_HOST  ${HALO_EMU}/cfg_host.cpp
+  TESTS       ${HALO_EMU_TESTS}
+  OUT_BUILT   HALO_EMU_BUILT)
 if(HALO_EMU_BUILT)
   foreach(t gemm norm escale pick qsa lora f32 mhc fp8f32 kda mla moefuse kvres dsa ref paged)
     add_test(NAME halo_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/halo_emu_${t})
@@ -1128,7 +1075,7 @@ set_tests_properties(ops_doc PROPERTIES
 # libr3d and libhalo are only loaded beside the others where a build has gfx11 targets (the image
 # builds all five). tests/kernel_schema_sync.sh diffs every one this build produced at once.
 set(RAD_SCHEMA_SYNC_PLUGINS)
-foreach(p libref libavx libr4d libr3d libhalo glm spechub lora_plain exl3i)
+foreach(p libref libavx libgeneric libr4d libr3d libhalo glm spechub)
   if(TARGET ${p})
     list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/${p}.so)
   endif()
@@ -1140,19 +1087,6 @@ set_tests_properties(kernel_schema_sync PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT ${RAD_TEST_TIMEOUT}
   ENVIRONMENT "ROCR_VISIBLE_DEVICES=99")
-
-# docs/KERNELS.md is generated by rad-kbench and merged by hand; a partial merge can leave a
-# library's "rows not reached" header from one run above a table from another. The counts must
-# agree with each other and with the headline; cheap.
-if(EXISTS ${CMAKE_SOURCE_DIR}/docs/KERNELS.md)
-  add_test(NAME kernel_report_check
-           COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/kernel_report_check.sh
-                   ${CMAKE_SOURCE_DIR}/docs/KERNELS.md)
-  set_tests_properties(kernel_report_check PROPERTIES
-    LABELS "fast;unit"
-    SKIP_RETURN_CODE 77
-    TIMEOUT ${RAD_TEST_TIMEOUT})
-endif()
 
 # tools/rad-export. Its standard-library checks always run; the merge arithmetic runs where torch
 # and safetensors import, and the PEFT comparison where peft and transformers do too.
@@ -1197,7 +1131,7 @@ endif()
 # Installs the build into a prefix, then configures, builds and installs every plugin directory
 # standalone against it with find_package(radiance). The result must match the tree's plugins,
 # vocabulary and registration, and serve rad-kbench's fixture through the installed tools
-# (tests/oot_plugins.sh). The device libraries (libr4d, and plugin/exl3i on a gfx1201 build) are
+# (tests/oot_plugins.sh). The device libraries (libr4d, libr3d, libhalo) are
 # included when the tree built them, with the same HIP compiler, targets, build type and
 # RAD_HIP_VOPD_REPEATABLE. Labelled `oot`: it rebuilds every plugin and
 # takes minutes.
@@ -1216,7 +1150,7 @@ if(RAD_HIP_FOUND AND RAD_HIP_RUNTIME)
   set(RAD_OOT_ENV "ROCM_PATH=${RAD_OOT_ROCM}" "HIP_PATH=${RAD_OOT_ROCM}"
                   "PATH=${RAD_OOT_ROCM}/bin:${RAD_OOT_ROCM}/lib/llvm/bin:$ENV{PATH}")
 endif()
-if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo OR TARGET exl3i))
+if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo))
   string(REPLACE ";" "\\;" RAD_OOT_ALL_ARCH "${RAD_GPU_TARGETS}")
   set(RAD_OOT_COMPILER "${CMAKE_HIP_COMPILER}")
   set(RAD_OOT_TARGETS "${RAD_OOT_ALL_ARCH}")
@@ -1279,6 +1213,24 @@ if(TARGET rad-kbench AND EXISTS ${CMAKE_SOURCE_DIR}/data/kernels_moe.rkb)
     ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};OMP_WAIT_POLICY=passive")
 endif()
 
+# The same replay over every served model's fixture (data/fixtures, see the root CMakeLists), one test a fixture:
+# kbench_model_<leaf>. Labelled `kbench_models` as well, so `ctest -L kbench_models` replays every model.
+foreach(fx IN LISTS RAD_MODEL_FIXTURES)
+  get_filename_component(leaf ${fx} NAME_WLE)
+  if(TARGET rad-kbench)
+    add_test(NAME kbench_model_${leaf}
+             COMMAND rad-kbench --home ${RAD_PLUGIN_OUT} --max-cases 1 --no-ref --strict
+                     --coverage ${RAD_KBENCH_ROWS}
+                     --fixture ${RAD_PLUGIN_OUT}/fixtures/${leaf}.rkb)
+    set_tests_properties(kbench_model_${leaf} PROPERTIES
+      LABELS "${RAD_KBENCH_LABELS};kbench_models"
+      TIMEOUT 3600
+      RESOURCE_LOCK kbench_memory
+      PROCESSORS 4
+      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};OMP_WAIT_POLICY=passive")
+  endif()
+endforeach()
+
 # libref against its own recordings, both fixtures, at tolerance zero: it is deterministic and
 # machine-independent by construction, so any difference is a change in libref (or in the draw)
 # that would otherwise become the next recording's target. This is the oracle's regression test.
@@ -1299,6 +1251,50 @@ if(TARGET rad-kbench AND TARGET libref AND EXISTS ${CMAKE_SOURCE_DIR}/data/kerne
     PROCESSORS 4
     ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};OMP_WAIT_POLICY=passive")
 endif()
+
+# Model-local device kernels are checked on the actual engine queue against libref.
+if(TARGET nemotron35_device_test)
+  set_target_properties(nemotron35_device_test PROPERTIES ENABLE_EXPORTS ON)
+  add_dependencies(nemotron35_device_test libref)
+  if(TARGET libr4d)
+    add_dependencies(nemotron35_device_test libr4d)
+    add_test(NAME nemotron35_device_test_card COMMAND nemotron35_device_test)
+    set_tests_properties(nemotron35_device_test_card PROPERTIES LABELS "gpu"
+      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 180)
+  endif()
+endif()
+
+# The ggml rows' decode band over IQ2_XXS and Q8_0 (r4d_ggml_wmma.hip): random llama.cpp blocks held to
+# a double dequant reference, a row's bits at every M, and the moe rows equal to the gemm's.
+if(TARGET r4d_ggml_wmma_device_test)
+  set_target_properties(r4d_ggml_wmma_device_test PROPERTIES ENABLE_EXPORTS ON)
+  if(TARGET libr4d)
+    add_dependencies(r4d_ggml_wmma_device_test libr4d)
+    add_test(NAME r4d_ggml_wmma_device_test_card COMMAND r4d_ggml_wmma_device_test)
+    set_tests_properties(r4d_ggml_wmma_device_test_card PROPERTIES LABELS "gpu"
+      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 600)
+  endif()
+endif()
+
+# Large BF16 GEMMs require real device memory; ordinary host entries skip them.
+if(TARGET r4d_bf16_capacity_test)
+  set_target_properties(r4d_bf16_capacity_test PROPERTIES ENABLE_EXPORTS ON)
+  if(TARGET libr4d)
+    add_dependencies(r4d_bf16_capacity_test libr4d)
+    add_test(NAME r4d_bf16_capacity_test_card COMMAND r4d_bf16_capacity_test)
+    set_tests_properties(r4d_bf16_capacity_test_card PROPERTIES LABELS "gpu"
+      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 300)
+  endif()
+endif()
+
+# The vendor record, verified: every file under vendor/ -- the lifts, the patch series, the record
+# itself -- hashed against vendor/SHA256SUMS. A changed file the record does not carry, or one that
+# arrived unrecorded, is an unrecorded change to a lifted dependency, which is the thing UPSTREAM
+# exists to prevent and nothing else notices. It reads the source tree only: no build inputs, no
+# machine state, so it runs wherever the suite runs.
+add_test(NAME vendor_sums
+         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vendor_sums.sh ${CMAKE_SOURCE_DIR})
+set_tests_properties(vendor_sums PROPERTIES LABELS "unit" TIMEOUT ${RAD_TEST_TIMEOUT})
 
 # ================================================================== tiers
 #
@@ -1328,47 +1324,3 @@ foreach(cost IN ITEMS kbench_ref:500 r4d_selftest:350 r4d_emu_attn_sweep:80 kben
     set_tests_properties(${t} PROPERTIES COST ${c})
   endif()
 endforeach()
-
-# Model-local device kernels are checked on the actual engine queue against libref.
-if(TARGET nemotron35_device_test)
-  set_target_properties(nemotron35_device_test PROPERTIES ENABLE_EXPORTS ON)
-  add_dependencies(nemotron35_device_test libref)
-  if(TARGET libr4d)
-    add_dependencies(nemotron35_device_test libr4d)
-    add_test(NAME nemotron35_device_test_card COMMAND nemotron35_device_test)
-    set_tests_properties(nemotron35_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
-      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 180)
-  endif()
-endif()
-
-# The ggml rows' decode band over IQ2_XXS and Q8_0 (r4d_ggml_wmma.hip): random llama.cpp blocks held to
-# a double dequant reference, a row's bits at every M, and the moe rows equal to the gemm's.
-if(TARGET r4d_ggml_wmma_device_test)
-  set_target_properties(r4d_ggml_wmma_device_test PROPERTIES ENABLE_EXPORTS ON)
-  if(TARGET libr4d)
-    add_dependencies(r4d_ggml_wmma_device_test libr4d)
-    add_test(NAME r4d_ggml_wmma_device_test_card COMMAND r4d_ggml_wmma_device_test)
-    set_tests_properties(r4d_ggml_wmma_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
-      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 600)
-  endif()
-endif()
-
-# Large BF16 GEMMs require real device memory; ordinary host entries skip them.
-if(TARGET r4d_bf16_capacity_test)
-  set_target_properties(r4d_bf16_capacity_test PROPERTIES ENABLE_EXPORTS ON)
-  if(TARGET libr4d)
-    add_dependencies(r4d_bf16_capacity_test libr4d)
-    add_test(NAME r4d_bf16_capacity_test_card COMMAND r4d_bf16_capacity_test)
-    set_tests_properties(r4d_bf16_capacity_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
-      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 300)
-  endif()
-endif()
-
-# The vendor record, verified: every file under vendor/ -- the lifts, the patch series, the record
-# itself -- hashed against vendor/SHA256SUMS. A changed file the record does not carry, or one that
-# arrived unrecorded, is an unrecorded change to a lifted dependency, which is the thing UPSTREAM
-# exists to prevent and nothing else notices. It reads the source tree only: no build inputs, no
-# machine state, so it runs wherever the suite runs.
-add_test(NAME vendor_sums
-         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/vendor_sums.sh ${CMAKE_SOURCE_DIR})
-set_tests_properties(vendor_sums PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})

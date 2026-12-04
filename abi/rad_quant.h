@@ -115,6 +115,16 @@ const RadQuantizerInfo* rad_quant_at(int i);
  * name: `rad_quant_devices`. */
 typedef int (*RadQuantDevicesFn)(const int* ids, int n);
 
+/* Optional: the weights a calibrated fit found no Hessian for, and so rounded to the nearest
+ * value (the plugin's per-stem 'no calibration for' stderr lines, summed per weight). A plugin
+ * counts the weights this process ran through it: --reuse copies and journal-resumed weights
+ * were never fitted here and are not in the total. rad-convert calls it once after the last
+ * weight: the total opens the end-of-run warning, and a non-zero total is also recorded in the
+ * container as `radiance.rtn-without-calib`. Returns the total (>= 0); with `out` naming n
+ * slots it copies up to n weight names into it (owned by the plugin for the process lifetime)
+ * and writes how many into *n_out. Symbol name: `rad_quant_calib_misses`. */
+typedef int (*RadQuantCalibMissesFn)(const char** out, int n, int* n_out);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

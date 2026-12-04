@@ -453,6 +453,7 @@ struct NormQuant {
     rad_buf    src = 0;
     rad_buf    res = 0;
     rad_op     op = 0;
+    rad_op     op_add = 0;
     /* The same op with the preceding all-reduce folded in, declared when the caller passes
      * `fuse_ar` (this norm is the collective's sole consumer). Both forms are declared and step()
      * chooses, since the wire depends on T; the predecessor asks the same question and skips its
@@ -495,17 +496,34 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
     gm = g;
     this->n = n;                    /* the parameter shadows the member; the member is the pitch */
     plain = !a.cq() && !a.cs();
+    op_add = op_arn = op_arn6 = 0;
     if (plain) {
-        /* No implicit residual or collective is lost: callers using this path
-         * must complete those junctions explicitly. */
-        if (!src || !a.x || !w || n <= 0 || residual || fuse_ar != kArNone)
+        if (!src || !a.x || !w || n <= 0 || (!res && fuse_ar != kArNone))
             return RAD_E_INVAL;
+        const int64_t M = max_rows > 0 ? max_rows : g.max_tok;
+        if (res) {
+            op_add = rw(b, RAD_OP(b, "add",
+                            RAD_PARAMS(RAD_RANGE("M", 1, M), RAD_INT("n", n),
+                                       RAD_STR("dtype", g.dtype)), RAD_NOWEIGHTS),
+                        {res, src}, {res});
+            if (!op_add) return RAD_E_INVAL;
+        }
         op = rw(b, RAD_OP(b, "rmsnorm",
-                    RAD_PARAMS(RAD_RANGE("M", 1, max_rows > 0 ? max_rows : g.max_tok),
+                    RAD_PARAMS(RAD_RANGE("M", 1, M),
                                RAD_INT("n", n), RAD_F64("eps", g.eps),
                                RAD_F64("wadd", g.wadd), RAD_STR("dtype", g.dtype)), RAD_WEIGHTS(w)),
-                {src}, {a.x});
-        return op ? RAD_OK : RAD_E_INVAL;
+                {res ? res : src}, {a.x});
+        if (!op) return RAD_E_INVAL;
+        if (res && fuse_ar != kArNone && g.world == 2) {
+            op_arn = rw(b, RAD_OP(b, "ar_rmsnorm",
+                            RAD_PARAMS(RAD_RANGE("M", 1, M), RAD_INT("n", n),
+                                       RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
+                                       RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                            RAD_WEIGHTS(w)),
+                        {src, res}, {src, res});
+            if (!op_arn) return RAD_E_INVAL;
+        }
+        return RAD_OK;
     }
     /* bf16 models of this family take block inputs from hc_read and declare no block norm; a
      * pre-norm bf16 model uses the bf16 blocks. */
@@ -581,7 +599,10 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
 inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     if (plain) {
-        RAD_ISSUE_N(c, op, rows, brow_slice(src, r0, rows, n), RAD_W(w),
+        if (op_add)
+            RAD_ISSUE_N(c, op_add, rows, brow_slice(res, r0, rows, n),
+                        brow_slice(src, r0, rows, n), brow_slice(res, r0, rows, n));
+        RAD_ISSUE_N(c, op, rows, brow_slice(res ? res : src, r0, rows, n), RAD_W(w),
                     brow_slice(a.x, r0, rows, n));
         return;
     }
@@ -600,7 +621,15 @@ inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows
 inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     if (plain) {
-        RAD_ISSUE_N(c, op, rows, brow_slice(src, r0, rows, n), RAD_W(w),
+        if (op_arn && ar_wire_is_exact(gm, rows)) {
+            RAD_ISSUE_N(c, op_arn, rows, brow_slice(src, r0, rows, n),
+                        brow_slice(res, r0, rows, n), RAD_W(w), brow_slice(a.x, r0, rows, n));
+            return;
+        }
+        if (op_add)
+            RAD_ISSUE_N(c, op_add, rows, brow_slice(res, r0, rows, n),
+                        brow_slice(src, r0, rows, n), brow_slice(res, r0, rows, n));
+        RAD_ISSUE_N(c, op, rows, brow_slice(res ? res : src, r0, rows, n), RAD_W(w),
                     brow_slice(a.x, r0, rows, n));
         return;
     }
@@ -1060,42 +1089,37 @@ inline int map_linear(RadBuilder* b, const char* wn, std::initializer_list<const
     return rad_decl_name_map(b, &mw);
 }
 
-/* The int8 weight LinearQ serves at i8a8: i8 codes, a bf16 scale per [1 x 128], no transform or
- * other plane (libr4d's i8 block layout hook). */
+inline bool enc_affine_scale(const RadEncoding& e, int n_planes, const char* xform,
+                             uint32_t sc_dt, int64_t b0, int64_t b1,
+                             const RadEncPlane** sc_out = nullptr) {
+    if (!rad_enc_is(&e, "affine") || e.n_planes != n_planes || e.plane[0].block[1] != 1)
+        return false;
+    if (xform ? std::strncmp(e.transform, xform, RAD_ENC_STR) != 0 : e.transform[0] != 0)
+        return false;
+    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+    if (!sc || sc->dtype != sc_dt || sc->block[0] != b0 || sc->block[1] != b1) return false;
+    if (sc_out) *sc_out = sc;
+    return true;
+}
+
 inline bool linear_is_row_i8(const RadEncoding& e) {
-    const auto* scale = rad_enc_plane(&e, "scale");
-    return rad_enc_is(&e, "affine") && e.n_planes == 2 && !e.transform[0] &&
-           (e.plane[0].dtype == RAD_I4 || e.plane[0].dtype == RAD_I8) &&
-           e.plane[0].block[1] == 1 && scale && scale->dtype == RAD_F16 &&
-           scale->block[0] == 1 && scale->block[1] == RAD_SCALE_GROUP;
+    return (e.plane[0].dtype == RAD_I4 || e.plane[0].dtype == RAD_I8) &&
+           enc_affine_scale(e, 2, nullptr, RAD_F16, 1, RAD_SCALE_GROUP);
 }
 
 inline bool linear_is_w8(const RadEncoding& e) {
-    if (!rad_enc_is(&e, "affine") || e.n_planes != 2 || e.transform[0]) return false;
-    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
-    return e.plane[0].dtype == RAD_I8 && e.plane[0].block[1] == 1 && sc && sc->dtype == RAD_BF16 &&
-           sc->block[0] == 1 && sc->block[1] == RAD_SCALE_GROUP;
+    return e.plane[0].dtype == RAD_I8 &&
+           enc_affine_scale(e, 2, nullptr, RAD_BF16, 1, RAD_SCALE_GROUP);
 }
 
-/* The w4a8 / w8a8 grid: i4 or i8 codes with an f16 scale per [1 x 128], the encoding gemm_nt_q
- * reads against quant_act_i8's pair. */
-inline bool linear_is_grid_w4(const RadEncoding& e) {
-    if (!rad_enc_is(&e, "affine") || e.n_planes != 2 || e.transform[0]) return false;
-    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
-    const uint32_t cdt = e.plane[0].dtype;
-    return (cdt == RAD_I4 || cdt == RAD_I8) && e.plane[0].block[1] == 1 && sc &&
-           sc->dtype == RAD_F16 && sc->block[0] == 1 && sc->block[1] == 128;
-}
+inline bool linear_is_grid_w4(const RadEncoding& e) { return linear_is_row_i8(e); }
 
-/* The asymmetric grid: `codes` of `code_dtype` (u4, u5), an f16 scale and a u8 zero point per
- * [1 x 128], no transform (libquant `codes=u4 zero=u8 group=128 scale=f16`). */
 inline bool linear_is_asym(const RadEncoding& e, uint32_t code_dtype) {
-    if (!rad_enc_is(&e, "affine") || e.n_planes != 3 || e.transform[0]) return false;
-    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+    if (e.plane[0].dtype != code_dtype ||
+        !enc_affine_scale(e, 3, nullptr, RAD_F16, 1, RAD_SCALE_GROUP))
+        return false;
     const RadEncPlane* zp = rad_enc_plane(&e, "zero");
-    return e.plane[0].dtype == code_dtype && e.plane[0].block[1] == 1 && sc &&
-           sc->dtype == RAD_F16 && sc->block[0] == 1 && sc->block[1] == RAD_SCALE_GROUP && zp &&
-           zp->dtype == RAD_U8 && zp->block[0] == 1 && zp->block[1] == RAD_SCALE_GROUP;
+    return zp && zp->dtype == RAD_U8 && zp->block[0] == 1 && zp->block[1] == RAD_SCALE_GROUP;
 }
 
 /* The same planes rotated by the unnormalised 128-wide Hadamard along K, the 1/128 in the scale
@@ -1251,14 +1275,12 @@ inline bool lora_plain_view_src(std::initializer_list<const char*> src) {
  * rotated int8 codes an i8a8h trunk's producers write, so it mixes with i8a8h linears in one trunk.
  * The scale carries the transform's 1/128, as an i8a8h weight's does. */
 inline bool linear_is_wnh(const RadEncoding& e) {
-    if (!rad_enc_is(&e, "affine") || e.n_planes != 3 ||
-        std::strncmp(e.transform, "fwht128", RAD_ENC_STR) != 0)
-        return false;
-    const RadEncPlane *sc = rad_enc_plane(&e, "scale"), *zp = rad_enc_plane(&e, "zero");
     const uint32_t cd = e.plane[0].dtype;
-    return (cd == RAD_U4 || cd == RAD_U5) && e.plane[0].block[1] == 1 && sc && zp &&
-           sc->dtype == RAD_F16 && sc->block[0] == 1 && sc->block[1] == RAD_SCALE_GROUP &&
-           (zp->dtype == RAD_U8 || zp->dtype == cd) && zp->block[0] == 1 &&
+    if ((cd != RAD_U4 && cd != RAD_U5) ||
+        !enc_affine_scale(e, 3, "fwht128", RAD_F16, 1, RAD_SCALE_GROUP))
+        return false;
+    const RadEncPlane* zp = rad_enc_plane(&e, "zero");
+    return zp && (zp->dtype == RAD_U8 || zp->dtype == cd) && zp->block[0] == 1 &&
            zp->block[1] == RAD_SCALE_GROUP;
 }
 
@@ -1277,10 +1299,8 @@ inline bool trunk_rotation(const RadEncoding& e, int64_t* g8) {
  * no transform (libr4d's MXFP4 layout hook). */
 enum { RAD_MX_GROUP = 32 };
 inline bool linear_is_mxfp4(const RadEncoding& e) {
-    if (!rad_enc_is(&e, "affine") || e.n_planes != 2 || e.transform[0]) return false;
-    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
-    return e.plane[0].dtype == RAD_FP4E2M1 && e.plane[0].block[1] == 1 && sc &&
-           sc->dtype == RAD_E8M0 && sc->block[0] == 1 && sc->block[1] == RAD_MX_GROUP;
+    return e.plane[0].dtype == RAD_FP4E2M1 &&
+           enc_affine_scale(e, 2, nullptr, RAD_E8M0, 1, RAD_MX_GROUP);
 }
 
 /* M2XFP4 (arXiv 2601.19213, weight-side Sg-EM): the MXFP4 weight plus one metadata byte per group
@@ -1402,6 +1422,59 @@ inline rad_op LinearQ::decl_gemm_q(RadBuilder* b, int64_t lo, int64_t hi, int64_
     return rw(b, rad_decl_op(b, "gemm_nt_q", ps, (int)(sizeof ps / sizeof ps[0]), wts.begin(),
                              (int)wts.size()),
               reads, { y });
+}
+
+/* Shared quantised-weight view builders for LinearQ::declare and DenseQ::declare. */
+inline int decl_w8h_views(RadBuilder* b, const char* wn, const char* sn, const RadEncoding& enc,
+                          int64_t N, int64_t K, int64_t wg, bool asym, int access, int shard,
+                          RadWeightGroup grp, const RowParts& rp, rad_weight* w_out,
+                          rad_weight* ws_out, bool* two_out = nullptr, int64_t* w_rb_out = nullptr) {
+    const W8hForm form = linear_w8h_form(enc);
+    const RadEncPlane* tpl = rad_enc_plane(&enc, "trellis");
+    if (w_rb_out) *w_rb_out = (form == W8hForm::Trellis && tpl && tpl->block[1] > 1) ? tpl->block[1] : 0;
+    const char* cv = form == W8hForm::Zero    ? "codes,zero"
+                   : form == W8hForm::Table   ? "codes,table"
+                   : form == W8hForm::Grid    ? "codes,grid"
+                   : form == W8hForm::Trellis ? (linear_w8h_mad(enc) ? "codes,trellis,trellis.mad"
+                                                                     : "codes,trellis")
+                                              : "codes";
+    const bool iq8r = linear_is_iq8r(enc);
+    const bool two  = linear_w8h_scale2(enc) || linear_w8h_rowf(enc) || iq8r;
+    if (two_out) *two_out = two;
+    *w_out = decl_view(b, wn, nullptr, cv, enc.plane[0].dtype, { N, K }, access, shard, grp,
+                       rp.w, rp.n);
+    *ws_out = asym ? decl_view(b, sn, wn, "scale,zero", RAD_F16, { N, K }, access, shard, grp,
+                               rp.w, rp.n)
+            : linear_w8h_rowf(enc)
+                ? decl_view(b, sn, wn, "scale,scale.col", RAD_F32, { N, K }, access, shard, grp,
+                            rp.w, rp.n)
+            : two
+                ? decl_view(b, sn, wn, "scale,scale.1", iq8r ? RAD_U8 : RAD_F8E4M3, { N, K },
+                            access, shard, grp, rp.w, rp.n)
+                : decl_view(b, sn, wn, "scale", RAD_BF16, { N, K / wg }, access, shard, grp,
+                            rp.w, rp.n);
+    return *w_out && *ws_out ? RAD_OK : RAD_E_INVAL;
+}
+
+inline int decl_block_fp8_views(RadBuilder* b, const char* base, const char* wn, const char* sn,
+                                const char* stored, const char* sw, uint32_t scale_dt, int64_t N,
+                                int64_t K, int access, int shard, RadWeightGroup grp,
+                                std::initializer_list<int64_t> row_parts, rad_weight* w_out,
+                                rad_weight* ws_out) {
+    if (N % RAD_SCALE_GROUP || K % RAD_SCALE_GROUP) {
+        fprintf(stderr, "radiance: '%s' is %lldx%lld per rank, which is not a whole number of "
+                        "%dx%d scale blocks. A block-scaled fp8 weight cannot be split inside a "
+                        "block; use a bf16 linear here or a world_size that divides cleanly\n",
+                base, (long long)N, (long long)K, RAD_SCALE_GROUP, RAD_SCALE_GROUP);
+        return RAD_E_INVAL;
+    }
+    RowParts rp;
+    RAD_ARCH_TRY(rp.set(row_parts, RAD_SCALE_GROUP, RAD_SCALE_GROUP, base, "scale blocks"));
+    *w_out  = decl_view(b, wn, stored, "codes", RAD_F8E4M3, { N, K }, access, shard, grp,
+                        rp.w, rp.n);
+    *ws_out = decl_view(b, sn, sw, "scale", scale_dt, { scale_groups(N), scale_groups(K) },
+                        access, shard, grp, rp.s, rp.n);
+    return *w_out && *ws_out ? RAD_OK : RAD_E_INVAL;
 }
 
 inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char* base,
@@ -1598,35 +1671,15 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         RowParts rp;
         RAD_ARCH_TRY(rp.set(row_parts, 1, 1, base, "rows"));
         const char* sn = nm.f("%s.scale", base);
-        /* A narrower i8a8h weight's codes view takes the plane that decodes it too. */
         const W8hForm form = linear_w8h_form(enc);
         iqr = rot8 && !asym && (form == W8hForm::Zero || form == W8hForm::Table ||
                                 form == W8hForm::Grid || form == W8hForm::Trellis);
-        const RadEncPlane* tpl = rad_enc_plane(&enc, "trellis");
-        const bool trb = form == W8hForm::Trellis && tpl && tpl->block[1] > 1;
-        const char* cv = form == W8hForm::Zero    ? "codes,zero"
-                       : form == W8hForm::Table ? "codes,table"
-                       : form == W8hForm::Grid  ? "codes,grid"
-                       : form == W8hForm::Trellis ? (linear_w8h_mad(enc) ? "codes,trellis,trellis.mad"
-                                                                          : "codes,trellis")
-                                                : "codes";
-        /* Declared at the stored codes' dtype; the kernel's layout keeps them at that width
-         * (libr4d's r4d_iqr_layout.cpp). */
-        w  = decl_view(b, wn, nullptr, cv, enc.plane[0].dtype, { N, K }, access, shard, grp,
-                       rp.w, rp.n);
-        /* A view of two planes is declared at the weight's logical extents and sliced in its
-         * columns, the stored planes left to the layout hook. */
-        const bool iq8r = linear_is_iq8r(enc);
-        const bool two = linear_w8h_scale2(enc) || linear_w8h_rowf(enc) || iq8r;
-        ws = asym ? decl_view(b, sn, wn, "scale,zero", RAD_F16, { N, K }, access, shard, grp,
-                              rp.w, rp.n)
-             : linear_w8h_rowf(enc) ? decl_view(b, sn, wn, "scale,scale.col", RAD_F32, { N, K },
-                                                access, shard, grp, rp.w, rp.n)
-             : two ? decl_view(b, sn, wn, "scale,scale.1", iq8r ? RAD_U8 : RAD_F8E4M3, { N, K },
-                               access, shard, grp, rp.w, rp.n)
-                   : decl_view(b, sn, wn, "scale", RAD_BF16, { N, K / wg }, access,
-                               shard, grp, rp.w, rp.n);
-        if (!w || !ws) return RAD_E_INVAL;
+        bool two = false;
+        int64_t w_rb = 0;
+        RAD_ARCH_TRY(decl_w8h_views(b, wn, sn, enc, N, K, wg, asym, access, shard, grp, rp,
+                                    &w, &ws, &two, &w_rb));
+        const bool trb = w_rb > 0;
+        const RadEncPlane* tpl = trb ? rad_enc_plane(&enc, "trellis") : nullptr;
         if (span_hi > 0) {
             /* The (scale, zero) and (scale, scale.1) views are at the logical extents, sliced as
              * the codes are. */
@@ -1755,34 +1808,12 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         }
     }
 
-    /* Block fp8: per-rank extents must be whole scale blocks, checked here to name the weight (this
-     * also catches a tensor-parallel width that cuts a block). */
-    if (N % RAD_SCALE_GROUP || K % RAD_SCALE_GROUP) {
-        fprintf(stderr, "radiance: '%s' is %lldx%lld per rank, which is not a whole number of "
-                        "%dx%d scale blocks. A block-scaled fp8 weight cannot be split inside a "
-                        "block; use a bf16 linear here or a world_size that divides cleanly\n",
-                base, (long long)N, (long long)K, RAD_SCALE_GROUP, RAD_SCALE_GROUP);
-        return RAD_E_INVAL;
-    }
-
-    /* The scale plane is split where the weight is, in RAD_SCALE_GROUP rows: fused [q|k|v] parts of
-     * 1024/1024/3072 rows are 8/8/24 scale rows. Without this the scale would be sliced
-     * contiguously while the weight was not, passing shape checks with wrong values. Parts must be
-     * whole blocks. */
-    RowParts rp;
-    RAD_ARCH_TRY(rp.set(row_parts, RAD_SCALE_GROUP, RAD_SCALE_GROUP, base, "scale blocks"));
-
-    const char* sn = nm.f("%s.scale",  base);
+    const char* sn = nm.f("%s.scale", base);
     const auto* fp8_scale = known ? rad_enc_plane(&enc, "scale") : nullptr;
     f32_scale = fp8_scale && fp8_scale->dtype == RAD_F32;
-    /* One stored weight, two operands: the codes and scale plane of `<base>.weight`, block fp8 in
-     * the checkpoint or made so by rad-convert's recipe. */
-    w  = decl_view(b, wn, stored, "codes", RAD_F8E4M3, { N, K },
-                   access, shard, grp, rp.w, rp.n);
     ws_row_div = RAD_SCALE_GROUP;
-    ws = decl_view(b, sn, sw, "scale", f32_scale ? RAD_F32 : RAD_BF16,
-                   { scale_groups(N), scale_groups(K) }, access, shard, grp, rp.s, rp.n);
-    if (!w || !ws) return RAD_E_INVAL;
+    RAD_ARCH_TRY(decl_block_fp8_views(b, base, wn, sn, stored, sw, f32_scale ? RAD_F32 : RAD_BF16,
+                                      N, K, access, shard, grp, row_parts, &w, &ws));
     /* An uneven slice; the scale plane takes the same slice in blocks. */
     if (span_hi > 0) {
         if (span_lo % RAD_SCALE_GROUP || span_hi % RAD_SCALE_GROUP) {
@@ -1946,37 +1977,15 @@ struct DenseQ {
     rad_op gemm(RadBuilder* b, int64_t hi, int64_t N, int64_t K,
                 std::initializer_list<rad_buf> reads, std::initializer_list<rad_buf> writes,
                 int64_t split_n = 0) const {
-        if (w8h && w_rb > 0)
-            return rw(b, RAD_OP(b, "gemm_nt_q",
-                          RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
-                                     RAD_INT("group", g8), RAD_STR("dtype", "i8a8h"),
-                                     RAD_INT("w_rb", w_rb)),
-                          RAD_WEIGHTS(w, s)),
-                      reads, writes);
-        if (w8h)
-            return rw(b, RAD_OP(b, "gemm_nt_q",
-                          RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
-                                     RAD_INT("group", g8), RAD_STR("dtype", "i8a8h")),
-                          RAD_WEIGHTS(w, s)),
-                      reads, writes);
-        if (mx)
-            return rw(b, RAD_OP(b, "gemm_nt_q",
-                          RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
-                                     RAD_INT("group", RAD_MX_GROUP), RAD_STR("dtype", "mxfp4a8")),
-                          RAD_WEIGHTS(w, s, ref)),
-                      reads, writes);
-        if (split_n > 0)
-            return rw(b, RAD_OP(b, "gemm_nt_q",
-                          RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
-                                     RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "fp8a8"),
-                                     RAD_INT("split_n", split_n)),
-                          RAD_WEIGHTS(w, s)),
-                      reads, writes);
-        return rw(b, RAD_OP(b, "gemm_nt_q",
-                      RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
-                                 RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "fp8a8")),
-                      RAD_WEIGHTS(w, s)),
-                  reads, writes);
+        const int64_t grp = w8h ? g8 : mx ? (int64_t)RAD_MX_GROUP : (int64_t)RAD_SCALE_GROUP;
+        const char*   dt  = w8h ? "i8a8h" : mx ? "mxfp4a8" : "fp8a8";
+        RadParam ps[6] = { RAD_RANGE("M", 1, hi), RAD_INT("N", N), RAD_INT("K", K),
+                           RAD_INT("group", grp), RAD_STR("dtype", dt), {} };
+        int np = 5;
+        if (w8h && w_rb > 0)       ps[np++] = RAD_INT("w_rb", w_rb);
+        else if (!w8h && !mx && split_n > 0) ps[np++] = RAD_INT("split_n", split_n);
+        const rad_weight ws[3] = { w, s, ref };
+        return rw(b, rad_decl_op(b, "gemm_nt_q", ps, np, ws, mx ? 3 : 2), reads, writes);
     }
     /* The op's trailing `b_ref` operand: the reference view for MXFP4, absent otherwise. */
     RadOperand bref() const { return mx ? RAD_W(ref) : RAD_NONE; }
@@ -2030,30 +2039,16 @@ inline int DenseQ::declare(RadBuilder* b, Names& nm, const char* base, int64_t N
             return w && s && ref ? RAD_OK : RAD_E_INVAL;
         }
     }
-    if (N % RAD_SCALE_GROUP || K % RAD_SCALE_GROUP) {
-        fprintf(stderr, "radiance: '%s' is %lldx%lld per rank, which is not a whole number of "
-                        "%dx%d scale blocks. A block-scaled fp8 weight cannot be split inside a "
-                        "block; use a bf16 linear here or a world_size that divides cleanly\n",
-                base, (long long)N, (long long)K, RAD_SCALE_GROUP, RAD_SCALE_GROUP);
-        return RAD_E_INVAL;
-    }
-
-    RowParts rp;
-    RAD_ARCH_TRY(rp.set(row_parts, RAD_SCALE_GROUP, RAD_SCALE_GROUP, base, "scale blocks"));
-
     const char* wn = nm.f("%s.weight", base);
     const char* sn = nm.f("%s.scale",  base);   /* the name map was made above */
-    w = decl_view(b, wn, nullptr, "codes", RAD_F8E4M3, { N, K }, access, shard, grp, rp.w, rp.n);
-    s = decl_view(b, sn, wn, "scale", RAD_BF16, { scale_groups(N), scale_groups(K) }, access, shard,
-                  grp, rp.s, rp.n);
-    return w && s ? RAD_OK : RAD_E_INVAL;
+    return decl_block_fp8_views(b, base, wn, sn, nullptr, wn, RAD_BF16, N, K, access, shard, grp,
+                                row_parts, &w, &s);
 }
 
 inline int DenseQ::declare_w8h(RadBuilder* b, const char* wn, const char* sn,
                                const RadEncoding& enc, int64_t N, int64_t K, int access, int shard,
                                RadWeightGroup grp, std::initializer_list<int64_t> row_parts) {
-    const W8hForm form = linear_w8h_form(enc);
-    if (form == W8hForm::None) return RAD_E_DTYPE;
+    if (linear_w8h_form(enc) == W8hForm::None) return RAD_E_DTYPE;
     mx  = false;
     ref = 0;
     w8h = true;
@@ -2066,29 +2061,8 @@ inline int DenseQ::declare_w8h(RadBuilder* b, const char* wn, const char* sn,
     }
     RowParts rp;
     RAD_ARCH_TRY(rp.set(row_parts, 16, 1, wn, "int8 tiles"));
-    /* The views LinearQ's i8a8h branch declares: a narrower form's codes take the plane that
-     * decodes them, and a scale of two planes is one view at the weight's logical extents, which
-     * the kernel's layout combines. */
-    const RadEncPlane* tpl = rad_enc_plane(&enc, "trellis");
-    w_rb = form == W8hForm::Trellis && tpl && tpl->block[1] > 1 ? tpl->block[1] : 0;
-    const char* cv = form == W8hForm::Zero    ? "codes,zero"
-                   : form == W8hForm::Table   ? "codes,table"
-                   : form == W8hForm::Grid    ? "codes,grid"
-                   : form == W8hForm::Trellis ? (linear_w8h_mad(enc) ? "codes,trellis,trellis.mad"
-                                                                      : "codes,trellis")
-                                              : "codes";
-    const bool iq8r = linear_is_iq8r(enc);
-    w = decl_view(b, wn, nullptr, cv, enc.plane[0].dtype, { N, K }, access, shard, grp, rp.w,
-                  rp.n);
-    s = linear_w8h_rowf(enc)
-            ? decl_view(b, sn, wn, "scale,scale.col", RAD_F32, { N, K }, access, shard, grp, rp.w,
-                        rp.n)
-      : (linear_w8h_scale2(enc) || iq8r)
-            ? decl_view(b, sn, wn, "scale,scale.1", iq8r ? RAD_U8 : RAD_F8E4M3, { N, K }, access,
-                        shard, grp, rp.w, rp.n)
-            : decl_view(b, sn, wn, "scale", RAD_BF16, { N, K / g8 }, access, shard, grp, rp.w,
-                        rp.n);
-    return w && s ? RAD_OK : RAD_E_INVAL;
+    return decl_w8h_views(b, wn, sn, enc, N, K, g8, false, access, shard, grp, rp,
+                          &w, &s, nullptr, &w_rb);
 }
 
 /* gate_up, silu_mul and the E4M3 quantiser in one GEMM epilogue (`gemm_nt_q_gated`, an fp8a8

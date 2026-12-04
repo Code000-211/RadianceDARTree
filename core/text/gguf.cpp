@@ -202,7 +202,8 @@ int GgufFile::open(const char* path) {
     return parse();
 }
 
-int GgufFile::open_memory(std::vector<uint8_t> bytes, const std::string& label) {
+int GgufFile::open_memory(std::vector<uint8_t> bytes, const std::string& label,
+                          bool require_tensor_alignment) {
     close();
     path_ = label;
     if (bytes.empty()) {
@@ -212,10 +213,10 @@ int GgufFile::open_memory(std::vector<uint8_t> bytes, const std::string& label) 
     owned_ = std::move(bytes);
     base_ = owned_.data();
     file_bytes_ = owned_.size();
-    return parse();
+    return parse(require_tensor_alignment);
 }
 
-int GgufFile::parse() {
+int GgufFile::parse(bool require_tensor_alignment) {
     /* Every refusal releases the bytes. */
     auto fail = [this] {
         close();
@@ -392,7 +393,7 @@ int GgufFile::parse() {
      * start on the file's alignment, as ggml's reader requires, so those pointers are aligned
      * for the vector loads of whatever reads them. */
     for (const GgufTensor& ti : tensors_) {
-        if (ti.offset % alignment_ != 0) {
+        if (require_tensor_alignment && ti.offset % alignment_ != 0) {
             RAD_ERR("gguf: %s: tensor '%s' starts at +%llu, off the file's %llu-byte alignment",
                     path_.c_str(), ti.name.c_str(), (unsigned long long)ti.offset,
                     (unsigned long long)alignment_);

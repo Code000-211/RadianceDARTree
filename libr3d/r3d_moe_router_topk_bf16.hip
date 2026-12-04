@@ -325,39 +325,69 @@ int r3d_rad_router_topk_scatter(const RadArgs* a, RadStream s)
 }
 
 
-int r3d_rad_router_sigmoid_topk(const RadArgs* a, RadStream s)
+/* router_gemm_topk_scatter, composed: the router GEMM, the shared expert's one-column gate when
+ * its pair is present, then the top-k and the sort -- the reference's launches in order, each of
+ * them libr3d's own row. This is the oracle the fused row (r3d_router_gemm_scatter.hip) is checked
+ * against; the fused kernel is the one the row table launches. `gate_b` and `gate` come together or
+ * not at all; they are null slots in the gate-absent form, so the required operands are checked by
+ * name, not as a prefix. */
+int r3d_rad_router_gemm_topk_scatter_composed(const RadArgs* a, RadStream s)
 {
-    if (!a || a->n_t < 4) return R3D_NO(RAD_E_INVAL);
-    const long long M = r3d_geti_or(a, "M", 0), ne = r3d_geti_or(a, "n_expert", 0),
-                    tk = r3d_geti_or(a, "top_k", 0);
-    const int norm = (int)r3d_geti_or(a, "norm", 0);
-    const double scale_d = r3d_getf(a, "route_scale", 0.0);
-    const float scale = (float)scale_d;
-    if (M <= 0 || ne <= 0 || tk <= 0 || tk > (long long)kW || tk > ne) return R3D_NO(RAD_E_SHAPE);
-    if (ne > (long long)16 * kW) return R3D_NO(RAD_E_SHAPE);
-    if (scale <= 0.0f) return R3D_NO(RAD_E_SHAPE);
+    if (!a || !a->t || a->n_t < 9) return R3D_NO(RAD_E_INVAL);
+    const RadTensor* A   = r3d_opt(a, 0), *B  = r3d_opt(a, 1), *GB = r3d_opt(a, 2),
+                   *L   = r3d_opt(a, 3), *I  = r3d_opt(a, 4), *W  = r3d_opt(a, 5),
+                   *ST  = r3d_opt(a, 6), *OFF = r3d_opt(a, 7), *CNT = r3d_opt(a, 8),
+                   *G   = r3d_opt(a, 9);
+    const bool gate_b = r3d_has(GB);
+    const bool gate   = r3d_has(G);
+    if (gate_b != gate) return R3D_NO(RAD_E_INVAL);
+    if (!r3d_p(A) || !r3d_wp(B) || !r3d_p(L) || !r3d_wp(I) || !r3d_wp(W) || !r3d_wp(ST) ||
+        !r3d_wp(OFF) || !r3d_wp(CNT))
+        return R3D_NO(RAD_E_INVAL);
+    if (gate_b && (!r3d_wp(GB) || !r3d_wp(G))) return R3D_NO(RAD_E_INVAL);
 
-    const RadTensor* L = r3d_opt(a, 0), *B = r3d_opt(a, 1), *I = r3d_opt(a, 2), *W = r3d_opt(a, 3);
-    if (!r3d_p(L) || !r3d_p(B) || !r3d_wp(I) || !r3d_wp(W)) return R3D_NO(RAD_E_INVAL);
-    if (L->dtype != RAD_BF16 || B->dtype != RAD_F32) return R3D_NO(RAD_E_DTYPE);
-    const uint32_t lg_ld = (uint32_t)r3d_row_pitch(L);
-    if (lg_ld < ne) return R3D_NO(RAD_E_SHAPE);
+    const long long ne = r3d_geti_or(a, "n_expert", 0), nl = r3d_geti_or(a, "n_local", ne),
+                    tk = r3d_geti_or(a, "top_k", 1), K = r3d_geti_or(a, "K", 0);
+    if (ne <= 0 || tk <= 0 || tk > ne || nl <= 0 || nl > ne || K <= 0)
+        return R3D_NO(RAD_E_SHAPE);
 
-    dim3 grid((unsigned)M), blk(kW);
-    const unsigned short* lg = (const unsigned short*)r3d_p(L);
-    const float* bp = (const float*)r3d_p(B);
-    int32_t* ip = (int32_t*)r3d_wp(I);
-    unsigned short* wp = (unsigned short*)r3d_wp(W);
-    if (ne <= (long long)2 * kW)
-        R3D_KLAUNCH(r3d_router_sigmoid_topk_kernel<2>, grid, blk, (hipStream_t)s, lg, bp, ip, wp,
-                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, scale, norm);
-    else if (ne <= (long long)8 * kW)
-        R3D_KLAUNCH(r3d_router_sigmoid_topk_kernel<8>, grid, blk, (hipStream_t)s, lg, bp, ip, wp,
-                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, scale, norm);
-    else
-        R3D_KLAUNCH(r3d_router_sigmoid_topk_kernel<16>, grid, blk, (hipStream_t)s, lg, bp, ip, wp,
-                    (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, scale, norm);
-    return (int)hipGetLastError();
+    /* The router: a [M, K] x b [n_expert, K]^T -> logits. gemm_nt takes a, b, y contiguously. The
+     * GEMM's scratch is this row's arena; the split law is its own. */
+    const RadTensor g3[3] = { *A, *B, *L };
+    const RadParam  gp[3] = { { "N", RAD_P_INT, (long long)ne, 0, nullptr, 0.0 },
+                              { "K", RAD_P_INT, (long long)K, 0, nullptr, 0.0 },
+                              { "dtype", RAD_P_STR, 0, 0, "bf16", 0.0 } };
+    RadArgs ga;
+    std::memset(&ga, 0, sizeof(ga));
+    ga.t = g3; ga.n_t = 3; ga.p = gp; ga.n_p = 3;
+    ga.scratch = a->scratch; ga.scratch_bytes = a->scratch_bytes;
+    ga.rank = a->rank; ga.world_size = a->world_size;
+    int rc = r3d_rad_gemm_nt_bf16_m16(&ga, s);
+    if (rc != RAD_OK) return rc;
+
+    /* The shared expert's gate: the same arithmetic at N = 1, over the same `a`. */
+    if (gate) {
+        const RadTensor p3[3] = { *A, *GB, *G };
+        const RadParam  pp[3] = { { "N", RAD_P_INT, 1, 0, nullptr, 0.0 },
+                                  { "K", RAD_P_INT, (long long)K, 0, nullptr, 0.0 },
+                                  { "dtype", RAD_P_STR, 0, 0, "bf16", 0.0 } };
+        RadArgs pa;
+        std::memset(&pa, 0, sizeof(pa));
+        pa.t = p3; pa.n_t = 3; pa.p = pp; pa.n_p = 3;
+        pa.scratch = a->scratch; pa.scratch_bytes = a->scratch_bytes;
+        pa.rank = a->rank; pa.world_size = a->world_size;
+        rc = r3d_rad_gemm_nt_bf16_m16(&pa, s);
+        if (rc != RAD_OK) return rc;
+    }
+
+    /* The pair over the logits the GEMM just wrote. Every parameter it reads is a parameter of this
+     * op, under the same name -- the fused lists are unions, so `a`'s list passes through. */
+    const RadTensor t6[6] = { *L, *I, *W, *ST, *OFF, *CNT };
+    RadArgs fa;
+    std::memset(&fa, 0, sizeof(fa));
+    fa.t = t6; fa.n_t = 6; fa.p = a->p; fa.n_p = a->n_p;
+    fa.rank = a->rank; fa.world_size = a->world_size;
+    return r3d_rad_router_topk_scatter(&fa, s);
 }
 
 }  // extern "C"

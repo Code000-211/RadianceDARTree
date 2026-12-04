@@ -11,6 +11,7 @@
 #include "lq_ggml.h"
 #include "lq_gptq.h"
 #include "lq_gpu.h"
+#include "lq_hess.h"
 #include "lq_quant.h"
 #include "lq_common.h"
 #include "rad_plugin.h"
@@ -405,3 +406,7 @@ extern "C" const RadQuantizerInfo* rad_quant_at(int i) {
     return (i >= 0 && i < rad_quant_count()) ? table()[(size_t)i] : nullptr;
 }
 extern "C" int rad_quant_devices(const int* ids, int n) { return lq::gpu_set_devices(ids, n); }
+extern "C" int rad_quant_calib_misses(const char** out, int n, int* n_out) {
+    if (n_out) *n_out = (int)lq::calib_miss_names(out, (size_t)(out && n > 0 ? n : 0));
+    return (int)lq::calib_miss_count();
+}

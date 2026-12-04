@@ -33,6 +33,7 @@
  * or `speech.audio.error`.
  */
 #include "server.h"
+#include "media_req.h"
 #include "oai.h"
 
 #include "gen/audio.h"
@@ -216,12 +217,8 @@ int Server::speech_request(const json& body, const std::string& text,
             /* The file: a data: URL, or its base64 alone (as fish-speech's server takes it). */
             const std::string& a = e["audio"].get_ref<const std::string&>();
             std::vector<uint8_t> bytes;
-            if (a.starts_with("data:")) {
-                ApiError ue;
-                if (decode_media_url(a, at + ".audio", &bytes, &ue) < 0) return fail(ue);
-            } else if (!base64_decode(a, &bytes)) {
-                return fail(err_bad(at + ".audio", "invalid base64"));
-            }
+            ApiError ue;
+            if (decode_base64_or_data_url(a, at + ".audio", &bytes, &ue) < 0) return fail(ue);
             /* Mono at the model's rate; one sample past what is left of the budget is decoded,
              * so a clip too long is refused rather than cut. */
             const int64_t left = info.ref_max_samples - (int64_t)r->ref_audio.size();
@@ -355,24 +352,12 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
         if (parse_request_object(req.body, lim_, &body, &err) < 0)
             return error_response(err, req.peer);
     }
-    static const char* kKnown[] = {
-        "model", "input", "instructions", "voice", "response_format", "speed", "stream",
-        "stream_format", "seed", "max_new_tokens", "duration", "num_inference_steps",
-        "guidance_scale", "user", "references",
-    };
-    for (auto it = body.begin(); it != body.end(); ++it) {
-        bool known = false;
-        for (const char* k : kKnown) known = known || it.key() == k;
-        if (!known)
-            return error_response(err_bad(it.key(), "'" + it.key() + "' is not a field of "
-                                                     "/v1/audio/speech"), req.peer);
-    }
-    auto str = [&](const char* k, std::string* out) -> int {
-        if (!body.contains(k) || body[k].is_null()) return 0;
-        if (!body[k].is_string()) return -1;
-        *out = body[k].get<std::string>();
-        return 1;
-    };
+    if (ApiError verr; !vet_known_fields(body, {
+            "model", "input", "instructions", "voice", "response_format", "speed", "stream",
+            "stream_format", "seed", "max_new_tokens", "duration", "num_inference_steps",
+            "guidance_scale", "user", "references" }, "/v1/audio/speech", &verr))
+        return error_response(verr, req.peer);
+    auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     std::string text, fmt;
     if (str("input", &text) <= 0 || text.find_first_not_of(" \t\r\n") == std::string::npos)
         return error_response(err_bad("input", "the text is required, as a non-empty string"),
@@ -501,9 +486,12 @@ HttpResponse Server::stream_speech(std::shared_ptr<gen::AudioTicket> ticket,
                                    const AudioGenInfo& info, int64_t n_tok, uint64_t seed,
                                    bool sse, bool wav) {
     HttpResponse res;
-    res.status = 200;
-    res.content_type = sse ? "text/event-stream" : wav ? "audio/wav" : "audio/pcm";
-    if (sse) res.set_header("Cache-Control", "no-cache");
+    if (sse) {
+        init_sse_response(&res);
+    } else {
+        res.status = 200;
+        res.content_type = wav ? "audio/wav" : "audio/pcm";
+    }
     res.set_header("X-Audio-Sample-Rate", std::to_string(info.sample_rate));
     res.set_header("X-Audio-Channels", std::to_string(info.channels));
     res.set_header("X-Seed", std::to_string(seed));
@@ -540,30 +528,27 @@ HttpResponse Server::stream_speech(std::shared_ptr<gen::AudioTicket> ticket,
             }
             json ev;
             ev["type"] = "speech.audio.delta";
-            ev["audio"] = base64_encode(pcm.data(), pcm.size());
+            ev["audio"] = encode_b64_output(pcm);
             ev["response_format"] = "pcm";
             ev["sample_rate"] = rate;
             ev["channels"] = channels;
-            chunk += "event: speech.audio.delta\ndata: " + json_dump(ev) + "\n\n";
+            chunk += sse_named_event("speech.audio.delta", ev);
             return true;
         }
         if (to) return !stopping_.load();
         st->finished = true;
         if (!st->released) { st->released = true; release(1); }
         if (!sse) return !chunk.empty();
-        json ev;
         if (ticket->status() < 0 || st->next == 0) {
-            ev["type"] = "speech.audio.error";
-            ev["error"] = json{
-                { "message", ticket->why().empty() ? "the audio generator failed" : ticket->why() },
-                { "type", ticket->status() == RAD_E_INVAL ? "invalid_request_error"
-                                                          : "server_error" } };
+            chunk += sse_error_event("speech.audio.error", ticket->status(), ticket->why(),
+                                     "the audio generator failed");
         } else {
+            json ev;
             ev["type"] = "speech.audio.done";
             ev["usage"] = json{ { "input_tokens", n_tok }, { "output_tokens", ticket->frames },
                                 { "total_tokens", n_tok + ticket->frames } };
+            chunk += sse_typed_event(ev);
         }
-        chunk += "event: " + ev["type"].get<std::string>() + "\ndata: " + json_dump(ev) + "\n\n";
         return true;
     };
     res.on_close = [this, ticket, st](bool ok) {

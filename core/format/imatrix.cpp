@@ -1,7 +1,10 @@
-/* imatrix.cpp -- the two llama.cpp imatrix formats and the small GGUF walker the newer one needs.
- * Little-endian only. Every read is bounds-checked against the mapping: the file is untrusted.
+/* imatrix.cpp -- the two llama.cpp imatrix formats. The newer GGUF format delegates container
+ * parsing to GgufFile (text/gguf.h); the legacy binary format is walked with a bounds-checked
+ * cursor. Little-endian only. Every read is bounds-checked against the mapping: the file is
+ * untrusted.
  */
 #include "imatrix.h"
+#include "text/gguf.h"
 
 #include <cerrno>
 #include <cstring>
@@ -13,11 +16,6 @@
 namespace rad {
 namespace {
 
-/* GGUF's value type tags, enough to know how far to step. */
-enum : uint32_t {
-    GT_U8 = 0, GT_I8 = 1, GT_U16 = 2, GT_I16 = 3, GT_U32 = 4, GT_I32 = 5, GT_F32 = 6,
-    GT_BOOL = 7, GT_STR = 8, GT_ARR = 9, GT_U64 = 10, GT_I64 = 11, GT_F64 = 12
-};
 constexpr uint32_t GGML_TYPE_F32 = 0;
 
 struct Cursor {
@@ -36,34 +34,6 @@ struct Cursor {
         if (!take(sizeof(T), &q)) return false;
         std::memcpy(out, q, sizeof(T));
         return true;
-    }
-    bool str(std::string* out) {
-        uint64_t n = 0;
-        if (!get(&n)) return false;
-        const void* q = nullptr;
-        if (!take(n, &q)) return false;
-        if (out) out->assign((const char*)q, (size_t)n);
-        return true;
-    }
-    /* Step over a value of any type without interpreting it; arrays recurse. */
-    bool skip_value(uint32_t type) {
-        switch (type) {
-            case GT_U8: case GT_I8: case GT_BOOL:            return take(1);
-            case GT_U16: case GT_I16:                        return take(2);
-            case GT_U32: case GT_I32: case GT_F32:           return take(4);
-            case GT_U64: case GT_I64: case GT_F64:           return take(8);
-            case GT_STR:                                     return str(nullptr);
-            case GT_ARR: {
-                uint32_t et = 0; uint64_t n = 0;
-                if (!get(&et) || !get(&n)) return false;
-                /* An array of arrays is refused, as the GGUF reader refuses it: each level costs a
-                 * file 12 bytes and this walker a stack frame. */
-                if (et == GT_ARR) { ok = false; return false; }
-                for (uint64_t i = 0; i < n && ok; ++i) if (!skip_value(et)) return false;
-                return ok;
-            }
-            default: ok = false; return false;
-        }
     }
 };
 
@@ -181,127 +151,47 @@ int ImatrixFile::read_legacy(const uint8_t* p, uint64_t n) {
 
 /* ------------------------------------------------------------------ gguf */
 int ImatrixFile::read_gguf(const uint8_t* p, uint64_t n) {
-    Cursor c{ p + 4, p + n };
-
-    uint32_t version = 0;
-    uint64_t n_tensors = 0, n_kv = 0;
-    if (!c.get(&version) || !c.get(&n_tensors) || !c.get(&n_kv)) {
-        RAD_ERR("%s: truncated GGUF header", path_.c_str());
-        return RAD_E_FORMAT;
-    }
-    if (version != 3) {
-        RAD_ERR("%s: GGUF version %u; this reader handles 3", path_.c_str(), version);
+    GgufFile g;
+    const int rc = g.open_memory(std::vector<uint8_t>(p, p + n), path_,
+                                 /*require_tensor_alignment=*/false);
+    if (rc < 0) return rc;
+    if (g.version() != 3) {
+        RAD_ERR("%s: GGUF version %u; this reader handles 3", path_.c_str(), g.version());
         return RAD_E_FORMAT;
     }
 
-    uint64_t alignment = 32;   /* GGUF's default when general.alignment is absent */
-
-    for (uint64_t i = 0; i < n_kv; ++i) {
-        std::string key;
-        uint32_t type = 0;
-        if (!c.str(&key) || !c.get(&type)) {
-            RAD_ERR("%s: truncated at KV %llu", path_.c_str(), (unsigned long long)i);
-            return RAD_E_FORMAT;
-        }
-        if (key == "general.alignment" && type == GT_U32) {
-            uint32_t a = 0;
-            if (!c.get(&a)) break;
-            if (a == 0 || (a & (a - 1)) != 0) {
-                RAD_ERR("%s: general.alignment is %u, which is not a power of two", path_.c_str(), a);
-                return RAD_E_FORMAT;
-            }
-            alignment = a;
-        } else if (key == "imatrix.chunk_count" && type == GT_U32) {
-            uint32_t v = 0; if (!c.get(&v)) break; chunk_count_ = v;
-        } else if (key == "imatrix.chunk_size" && type == GT_U32) {
-            uint32_t v = 0; if (!c.get(&v)) break; chunk_size_ = v;
-        } else if (key == "imatrix.datasets" && type == GT_ARR) {
-            uint32_t et = 0; uint64_t cnt = 0;
-            if (!c.get(&et) || !c.get(&cnt)) break;
-            for (uint64_t k = 0; k < cnt && c.ok; ++k) {
-                if (et == GT_STR) { std::string s; if (!c.str(&s)) break;
-                                    if (dataset_.empty()) dataset_ = s; }
-                else if (!c.skip_value(et)) break;
-            }
-        } else if (!c.skip_value(type)) {
-            RAD_ERR("%s: KV '%s' has type %u, which this walker does not know how to step over",
-                    path_.c_str(), key.c_str(), type);
-            return RAD_E_FORMAT;
-        }
-    }
-    if (!c.ok) { RAD_ERR("%s: truncated in the KV block", path_.c_str()); return RAD_E_FORMAT; }
-
-    /* The tensor count comes from the file and sizes an allocation. Each tensor info is at least
-     * 24 bytes, so refuse a count the file cannot hold before reserve(). */
-    constexpr uint64_t kMinInfoBytes = 8 + 4 + 4 + 8;
-    if (n_tensors > (uint64_t)(c.end - c.p) / kMinInfoBytes) {
-        RAD_ERR("%s: the header declares %llu tensors, and the %llu bytes after the KV block "
-                "cannot hold that many tensor infos", path_.c_str(),
-                (unsigned long long)n_tensors, (unsigned long long)(c.end - c.p));
-        return RAD_E_FORMAT;
-    }
-
-    struct Info { std::string name; std::vector<uint64_t> dims; uint32_t type; uint64_t off; };
-    std::vector<Info> infos;
-    infos.reserve((size_t)n_tensors);
-
-    for (uint64_t i = 0; i < n_tensors; ++i) {
-        Info t{};
-        uint32_t nd = 0;
-        if (!c.str(&t.name) || !c.get(&nd) || nd > 4) {
-            RAD_ERR("%s: truncated or malformed tensor info %llu", path_.c_str(),
-                    (unsigned long long)i);
-            return RAD_E_FORMAT;
-        }
-        t.dims.resize(nd);
-        for (uint32_t d = 0; d < nd; ++d) if (!c.get(&t.dims[d])) break;
-        if (!c.get(&t.type) || !c.get(&t.off)) {
-            RAD_ERR("%s: truncated tensor info for '%s'", path_.c_str(), t.name.c_str());
-            return RAD_E_FORMAT;
-        }
-        infos.push_back(std::move(t));
-    }
-
-    const uint64_t here = (uint64_t)(c.p - p);
-    const uint64_t data_start = (here + alignment - 1) / alignment * alignment;
-    if (data_start > n) {
-        RAD_ERR("%s: the data section starts past the end of the file", path_.c_str());
-        return RAD_E_FORMAT;
-    }
+    if (const GgufKV* kv = g.find("imatrix.chunk_count");
+        kv && !kv->is_array && kv->type == GGUF_U32 && !kv->i.empty())
+        chunk_count_ = kv->i[0];
+    if (const GgufKV* kv = g.find("imatrix.chunk_size");
+        kv && !kv->is_array && kv->type == GGUF_U32 && !kv->i.empty())
+        chunk_size_ = kv->i[0];
+    if (const GgufKV* kv = g.find("imatrix.datasets");
+        kv && kv->is_array && kv->type == GGUF_STR && !kv->s.empty())
+        dataset_ = kv->s[0];
 
     /* Join `<base>.in_sum2` with `<base>.counts`, in file order. `held` (parallel to entries_) is
      * how many floats each half spans in the file, for the extent checks below. */
     std::unordered_map<std::string, size_t> by_base;
     struct Held { uint64_t sum2 = 0, counts = 0; };
     std::vector<Held> held;
-    const uint64_t data_floats = (n - data_start) / sizeof(float);
 
-    for (const Info& t : infos) {
-        const bool is_sum2   = t.name.size() > 8 && t.name.compare(t.name.size() - 8, 8, ".in_sum2") == 0;
-        const bool is_counts = t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".counts") == 0;
+    for (const GgufTensor& t : g.tensors()) {
+        const bool is_sum2 =
+            t.name.size() > 8 && t.name.compare(t.name.size() - 8, 8, ".in_sum2") == 0;
+        const bool is_counts =
+            t.name.size() > 7 && t.name.compare(t.name.size() - 7, 7, ".counts") == 0;
         if (!is_sum2 && !is_counts) continue;
-        if (t.type != GGML_TYPE_F32) {
+        if (t.ggml_type != GGML_TYPE_F32) {
             RAD_WARN("%s: '%s' is ggml type %u, not f32 -- ignored", path_.c_str(),
-                     t.name.c_str(), t.type);
+                     t.name.c_str(), t.ggml_type);
             continue;
         }
 
-        /* The element count is a product of four file values; bound it by the data section before
-         * each multiply so it cannot wrap. */
-        uint64_t numel = 1;
-        bool     fits  = true;
-        for (uint64_t d : t.dims) if (d == 0) numel = 0;
-        for (uint64_t d : t.dims) {
-            if (numel == 0) break;
-            if (numel > data_floats / d) { fits = false; break; }
-            numel *= d;
-        }
-        const uint64_t bytes = numel * sizeof(float);
-        if (!fits || t.off > n - data_start || bytes > n - data_start - t.off) {
-            RAD_ERR("%s: '%s' runs past the end of the file", path_.c_str(), t.name.c_str());
-            return RAD_E_FORMAT;
-        }
-        const float* fp = (const float*)(p + data_start + t.off);
+        /* Point into our own mmap (`p`), which outlives `g`. GgufFile::open_memory already
+         * validated that [g.data_off() + t.offset, +t.bytes) lies inside [0, n). */
+        const float* fp = reinterpret_cast<const float*>(p + g.data_off() + t.offset);
+        const uint64_t numel = t.bytes / sizeof(float);
 
         std::string base = t.name.substr(0, t.name.size() - (is_sum2 ? 8 : 7));
         auto it = by_base.find(base);
@@ -316,8 +206,8 @@ int ImatrixFile::read_gguf(const uint8_t* p, uint64_t n) {
         ImatrixEntry& e = entries_[it->second];
         if (is_sum2) {
             e.sum2     = fp;
-            e.cols     = t.dims.empty() ? 0 : (int64_t)t.dims[0];
-            e.n_expert = t.dims.size() > 1 ? (int64_t)t.dims[1] : 1;
+            e.cols     = t.n_dims > 0 ? t.ne[0] : 0;
+            e.n_expert = t.n_dims > 1 ? t.ne[1] : 1;
             held[it->second].sum2 = numel;
         } else {
             e.counts = fp;

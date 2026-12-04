@@ -1,0 +1,66 @@
+# Qwen4-35B-A3B conversion
+
+The BF16 [Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c06f0c19d9411aba77f8d5948f69ae825c7161cb) declares `qwen4_moe`. Its 40-layer graph uses the `qwen4exp` plugin with 256 routed experts, top-8 routing, a hidden width of 2048 and an expert width of 512. The converter reads the BPE vocabulary and chat template from the release’s `tokenizer-compat/` directory.
+
+Qwen’s Python encoder distinguishes literal user text from protocol markers. For example, asking it to quote `<|im_start|>` yields different input IDs from tokenizing the rendered Jinja string. The official compatibility tokenizer and Python encoder produced identical IDs on 143 ordinary raw strings and 64 sampled chat documents in a CPU check. See [Qwen’s tokenizer compatibility notes](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c06f0c19d9411aba77f8d5948f69ae825c7161cb/README-tokenizer.md#compatibility).
+
+From a Radiance build with libr4d and libquant, export the BF16 reference with the native MTP block:
+
+```sh
+export RADIANCE_HOME="$PWD/build/radiance_home"
+build/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 3 \
+    --kernels libr4d:libavx:libref -o qwen4-35b-a3b-bf16.rad
+```
+
+The [IQR-V4 recipe](../data/recipes/qwen4-35b-a3b-iqr-v4.recipe) uses four-bit trellis codes for routed gate/up projections and the W4NL codebook for their down projections. The MTP layer is block 40. The HC up projection uses 64-column groups, and the PLE table uses the scalar from Qwen’s [35B FP8 release](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/7e689cc8aa1658cac9c3186dacd502852f312385).
+
+Collect BF16-domain Grams from the same checkpoint. The [calibration script](../scripts/qwen4_35b_calibrate.py) uses the eager Transformers model, observes both expert projections and replays the checkpoint’s MTP block with the next token supplied by the corpus. It checks the number of captured routed rows in each layer. It accepts a chat Parquet file with a `messages` column, such as [HuggingFaceH4/no_robots](https://huggingface.co/datasets/HuggingFaceH4/no_robots/tree/e6f9a4ac5c37faeb744ba9ecf0473184d7f8105b). Run it with PyTorch, transformers 5.26.0, safetensors and pyarrow. Choose a fresh result directory.
+
+```sh
+python scripts/qwen4_35b_calibrate.py "$CHECKPOINT" "$CHAT_PARQUET" "$RESULTS" \
+    --sequences 32 --length 256 --batch-size 2 --threads 16
+```
+
+Add `--device cuda` to calibrate on one ROCm GPU. The script places one decoder layer on the card at a time, keeps the PLE embedding table in host RAM and collects the draft activations on the same card. It computes the held-out reference logits with the original BF16 Transformers model on CPU in either mode. With a small GDN/QSA/PLE/MTP fixture, streaming and full residency on the same R9700 produced 13 byte-identical Gram files and identical expert energies over 128 tokens.
+
+This example uses 8,192 trunk tokens and 8,160 adjacent teacher-forced pairs for MTP. A down projection gets its own Gram when it saw at least 2,048 routed rows. Other experts use their layer’s pooled Gram. Increase the corpus to give more experts their own Gram. The collector also writes the measured pre-down activation energy per expert and one held-out BF16 logit vector. To protect selected expert pairs, put their BF16 cast rules in a separate recipe and pass it ahead of the base recipe. Check the conversion log for missing-Gram or round-to-nearest fallbacks.
+
+```sh
+export CALIB="$(realpath "$RESULTS/bf16-grams")"
+build/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 3 \
+    --kernels libr4d:libavx:libref --kv-cache-dtype i8 \
+    --recipe data/recipes/qwen4-35b-a3b-iqr-v4-protected.recipe \
+    --recipe data/recipes/qwen4-35b-a3b-iqr-v4.recipe \
+    -o qwen4-35b-a3b-iqr-v4.rad
+```
+
+The [BF16 protection overlay](../data/recipes/qwen4-35b-a3b-iqr-v4-protected.recipe) used for the local export keeps ten routed experts from five layers in BF16. These five pairs accounted for 32.81–47.38% of the measured pre-down energy in their respective layers. Sixty-six expert down projections reached the 2,048-row threshold for individual Grams across the 40 trunk layers and one MTP layer. The remaining ones used pooled Grams.
+
+The model has eight query heads per KV head and uses four-token QSA pages. The RDNA4 kernel catalogue provides this combination for BF16 and int8 KV caches. With `--max-ctx 4096 --max-tok 128 --max-spec 3 --plan-only`, both cache types resolve offline. The base recipe plans 22,149 logical weights, including 21,353 assigned a quantization rule, and estimates 39.14 GiB before expert protection. For GPU packing, replace `--cpu` with `--gpus 0` for one visible GPU or `--gpus 0,1` for two. This enables the trellis quantizer on those GPUs. Host-only quantizers still run on CPU. The 1,024 × 2,048 gate/up matrix of expert 0 in layer 0 was also checked with the Gram from 8,192 real calibration tokens. The CPU and R9700 produced identical bytes in all five planes. With OpenBLAS enabled at build time, one conversion including Hessian factorization took 7.24 seconds on CPU and 1.58 seconds on the R9700. The eight GQA8 kernel entries passed the device numerical checks for prefill, decode and both fused gate variants. See [MoE calibration](MOE-W4.md#calibration) for the Gram file format and per-expert down-projection fallback.
+
+## Validated 35B export
+
+The exported RAD2 file with the protection overlay contains 22,149 logical weights in 42,168,680,448 bytes (39.27 GiB). The PLE n-gram table accounts for 19.07 GiB and all routed expert projections, including MTP, account for 16.25 GiB. All 20,992 routed projections matched their expected plane layouts. The 333 vision tensors and the 20 protected expert projections matched the BF16 container byte for byte. The SHA-256 of the local export was `d8cf7e224461c9fca8ec0bb732eef5b2ecfcd43029670290712ce89ff39e57e0`.
+
+Eight short passages in English, Chinese, code, arithmetic and JSON provided 217 next-token positions on identical input IDs. The Radiance comparisons used BF16 KV and disabled drafting. KL is measured from the reference distribution to the candidate.
+
+| Reference | Candidate | Top-1 matches | Mean KL |
+|---|---|---:|---:|
+| Transformers BF16 on CPU | Radiance BF16 on CPU | 199/217 | 0.02402 |
+| Transformers BF16 on CPU | Radiance IQR-V4 on R9700 | 193/217 | 0.03972 |
+| Radiance BF16 on CPU | Radiance IQR-V4 on R9700 | 192/217 | 0.03887 |
+
+These measurements cover short-text numerical agreement across the listed backends. In a separate TP1 generation check using int8 KV and three speculative tokens, the converted model completed `The capital of France is` starting with `Paris.` and accepted 6 of 18 proposed draft tokens over a 12-token reply. The same instance identified two 256 × 256 solid-color images as red and blue.
+
+## Data-free IQ8R & DFlash2 drafter
+
+For a calibration-free rotated-int8 export (54.19 GiB with vision and PLE table), use the [IQ8R recipe](../data/recipes/qwen4-35b-a3b-iq8r.recipe). RadixArk’s [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter can be bundled during conversion or merged into an existing `.rad` container with `--reuse`:
+
+```sh
+build/bin/rad-convert "$CHECKPOINT" --reuse qwen4-35b-a3b-iq8r.rad \
+    --recipe data/recipes/qwen4-35b-a3b-iq8r.recipe \
+    --draft-model /srv/models/hf/RadixArk/Qwen4-35B-A3B-Dflash2 \
+    -o qwen4-35b-a3b-iq8r-df2.rad
+```
+
+A pre-built container is published at [StillDeadcode/qwen4-35b-a3b-iq8r-rtn](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn).

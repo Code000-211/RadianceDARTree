@@ -8,6 +8,7 @@
  */
 #pragma once
 #include "rad_core.h"
+#include "gen/ticket.h"
 #include "mm/processor.h"
 #include "wan_unipc.h"
 
@@ -37,21 +38,8 @@ struct VideoEvent {
 };
 
 /* As Ticket (gen.h) is for an image: the driver thread writes, the caller reads. */
-class VideoTicket {
+class VideoTicket : public TicketChannel<VideoEvent> {
 public:
-    /* driver side */
-    void push(VideoEvent&& e);
-    void finish(int status, const std::string& why = std::string());
-
-    /* caller side: the next event, or false once the request has ended and every event was
-     * taken. Waits at most `ms` milliseconds; `*timed_out` marks a false that was a timeout. */
-    bool next(VideoEvent* out, int ms, bool* timed_out);
-    bool finished() const;
-    int  status() const;
-    std::string why() const;
-
-    std::atomic<bool> cancel{false};
-
     /* What the request makes, written by the driver at submit: the frames and their size, the
      * steps, and the soundtrack's rate and channels. A request whose length the model predicts
      * has its `frames`, `steps` and `rows` rewritten once, before its LENGTH event. */
@@ -66,14 +54,6 @@ public:
     int64_t in_tokens = 0, rows = 0;
     int64_t t_submit_ns = 0, t_cond_ns = 0, t_small_ns = 0, t_upscaled_ns = 0, t_denoised_ns = 0,
             t_done_ns = 0;
-
-private:
-    mutable std::mutex      mu_;
-    std::condition_variable cv_;
-    std::deque<VideoEvent>  q_;
-    bool                    done_ = false;
-    int                     status_ = RAD_OK;
-    std::string             why_;
 };
 
 /* A reference medium or a keyframe of a request: a picture, a video, a video's own soundtrack, a

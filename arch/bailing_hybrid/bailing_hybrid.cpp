@@ -1135,36 +1135,16 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 
 }  /* namespace bailing_hybrid */
 
-/* The GGUF release wrappers (arch/bailing_hybrid_gguf* and kin) define these to their file's
- * `general.file_type` and plugin name and include the file; the base plugin keeps the empty
- * quant. The name is spelled by a macro, not by RAD_ARCH_PLUGIN's stringifier: a macro argument
- * that reaches `#` expands as written, and a wrapper that only renames the namespace would ship
- * five plugins all called "bailing_hybrid". */
-#ifndef BAILING_HYBRID_QUANT
-#define BAILING_HYBRID_QUANT ""
-#endif
-#ifndef BAILING_HYBRID_PLUGIN
-#define BAILING_HYBRID_PLUGIN "bailing_hybrid"
-#endif
-
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(bailing_hybrid)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
-extern "C" const char* rad_arch_id(void) { return "bailinghybrid"; }
-extern "C" const char* rad_arch_quant(void) { return BAILING_HYBRID_QUANT; }
-extern "C" int rad_arch_declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* c) {
-    return bailing_hybrid::declare(b, m, c);
-}
-extern "C" void rad_arch_step(struct RadCtx* c, const struct RadBatch* batch) {
-    bailing_hybrid::step(c, batch);
-}
-extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
-extern "C" uint64_t rad_plugin_abi_layout(void) { return rad_abi_layout(); }
-extern "C" const RadPluginInfo* rad_plugin_info(void) {
-    static const RadPluginInfo info = {
-        RAD_PLUGIN_ARCH, BAILING_HYBRID_PLUGIN, "0.1.0",
-        "Ling-3.0 (bailing_hybrid): KDA and dense latent attention, group-routed experts", "" };
-    return &info;
-}
+RAD_ARCH_PLUGIN_CLAIMS(bailing_hybrid, "0.1.0",
+                       "Ling-3.0 (bailing_hybrid): KDA and dense latent attention, group-routed experts",
+                       { "bailinghybrid", "",              0,                         0 },
+                       { "bailinghybrid", "gguf_ftype_7",  RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "bailinghybrid", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "bailinghybrid", "gguf_ftype_17", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "bailinghybrid", "gguf_ftype_18", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "bailinghybrid", "gguf_ftype_25", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
 #endif

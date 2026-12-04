@@ -224,24 +224,6 @@ int halo_dflash_select_bf16(
 // Replaces causal_conv1d_fn + fused_post_conv_prep + chunk_local_cumsum. Strides are in elements;
 // x may be a padded view (the qkvz split). `hi_i32` is has_init's width: 1 for int32, 0 for
 // unsigned char (reading int32 flags as bytes is right only when the value is 0).
-int halo_gdn_conv_prep_w4_h128_bf16(
-        const void* x, long xpitch, const void* wgt, const void* bias, void* cstate,
-        long cs_seq, long cs_dim, long cs_tok, const void* cache_idx, long ci_stride,
-        const void* has_init, int hi_i32,
-        const void* a, const void* b, long ab_stride, int ab_is_bf16,
-        const void* A_log, const void* dt_bias, void* q, void* k, void* v, void* g, void* beta,
-        const void* cu, int N, int T, int H, int Hg, int K, int V, int width, float softplus_thr,
-        void* stream);
-
-// The same convolution for a decode step over a speculative window. The state cache is a rolling
-// buffer of width-1 + num_spec entries read at the slot the last accepted token left; q / k / v
-// are written straight into their own layouts. Replaces causal_conv1d_update and its cat.
-int halo_gdn_conv_update_w4_h128_bf16(
-        const void* x, long xpitch, const void* wgt, const void* bias, void* cstate,
-        long cs_seq, long cs_dim, long cs_tok, int state_len_max, const void* cache_idx,
-        long ci_stride, const void* num_accepted, void* q, void* k, void* v, const void* cu,
-        int N, int H, int Hg, int K, int V, int width, int max_query_len, void* stream);
-
 // The gated RMS norm on the layer's output: out = rms(x) . w . act(z), one row per (token, head).
 // Replaces FLA's rmsnorm_fn. act: 0 = silu/swish, 1 = sigmoid. Prefill only; the decode kernel
 // folds the same arithmetic into its epilogue.

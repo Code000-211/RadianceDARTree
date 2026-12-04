@@ -92,6 +92,7 @@
 #include "rad_block_attn_gated_q.h"
 #include "rad_block_mlp_q.h"
 #include "rad_block_vit.h"
+#include "rad_draft_head.h"
 #include "rad_spechub.h"
 
 namespace rad {
@@ -166,7 +167,7 @@ struct MtpBlockQ {
     int64_t    rows    = 0;    /* the widest pass: one row per token of a prefill chunk */
     int64_t    off_e = 0, off_h = 0;   /* the two halves' column offsets inside `c` */
     rad_weight w_tok = 0, w_lm = 0, w_fc = 0, w_norm = 0, w_pre_h = 0, w_pre_e = 0;
-    rad_weight w_dh = 0, w_dhs = 0;    /* the 2-bit lm_head and its (scale, zero) plane */
+    DraftHeadQ2 dhead{};               /* 2-bit lm_head + topk */
     bool       q2 = false;             /* is the draft round reading it? */
     AttnGatedQ attn{};
     Ffn          mlp{};
@@ -177,7 +178,6 @@ struct MtpBlockQ {
     bool       media = false;
     MediaRows  mrows{};
     rad_op     op_norm = 0, op_dsel = 0, op_dback = 0, op_logits = 0;
-    rad_op     op_dquant = 0, op_dlogits = 0, op_dtopk = 0;
     rad_buf    couple_draws = 0, couple_state = 0;
     rad_op     op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
     CalibTap   draft_head_calib{};
@@ -341,37 +341,14 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
          * MiB per card at 2 bits and keeps the draft path single-rank. (The stored bytes are also
          * tile-major, 16 output rows per packed block, so a shard would have to be whole tiles.) */
         const char* dhn = nm.f("mtp.draft_head.weight");
-        RadEncoding enc{}, expected = rad_enc_affine(RAD_U2, RAD_F16, 1, MTP_W2_GROUP);
-        rad_enc_add_plane(&expected, "zero", RAD_U8, 1, MTP_W2_GROUP);
-        if (!weight_enc(b, dhn, &enc) || !rad_enc_equal(&enc, &expected)) {
-            std::fprintf(stderr, "radiance: %s requires unrotated U2 codes with an F16 scale and "
-                                 "U8 zero per group of 128\n", dhn);
-            return RAD_E_DTYPE;
-        }
-        w_dh  = decl_view(b, dhn, nullptr, "codes", RAD_U2, {g.n_vocab_all, g.n_embd},
-                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
-        w_dhs = decl_view(b, nm.f("mtp.draft_head.scale"), dhn, "scale,zero", RAD_F16,
-                          {g.n_vocab_all, g.n_embd}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
-                          grp_layer(l));
-        if (!w_dh || !w_dhs) return RAD_E_INVAL;
-
-        op_dquant = rw(b, RAD_OP(b, "quant_act_i8",
-                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
-                                     RAD_INT("n", g.n_embd), RAD_INT("group", MTP_W2_GROUP),
-                                     RAD_STR("dtype", g.dtype)),
-                          RAD_NOWEIGHTS),
-                      {w.hout}, {w.dq, w.ds, w.dsum});
-
-        op_dlogits = decl_gemm_q(b, g.max_seqs, g.n_vocab_all, g.n_embd, MTP_W2_GROUP, "w2a8",
-                                 w_dh, w_dhs, { w.dq, w.ds, w.dsum }, w.dlog);
-
-        op_dtopk = rw(b, RAD_OP(b, "row_topk",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
-                                    RAD_INT("N", g.n_vocab_all), RAD_INT("R", proposal_pitch(w.coupled)),
-                                    RAD_STR("dtype", g.dtype)),
-                         RAD_NOWEIGHTS),
-                     {w.dlog}, {w.didx, w.dval});
-        if (!op_dquant || !op_dlogits || !op_dtopk) return RAD_E_INVAL;
+        RAD_ARCH_TRY(dhead.declare_weights(b, dhn, nm.f("mtp.draft_head.scale"),
+                                           g.n_vocab_all, g.n_embd, RAD_SHARD_NONE, grp_layer(l),
+                                           false, true));
+        RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_seqs, g.n_vocab_all,
+                                        w.hout, w.dq, w.ds, w.dsum, w.dlog));
+        RAD_ARCH_TRY(dhead.topk.declare_merge(b, g, g.max_seqs, g.n_vocab_all,
+                                              proposal_pitch(w.coupled), g.dtype, g.dtype, false,
+                                              w.dlog, w.didx, w.dval, 0, 0));
         if (w.coupled) {
             /* The engine binds these persistent planes by name. The U2 projection is
              * replicated over the full vocabulary, so its shortlist already holds global ids. */
@@ -394,7 +371,8 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
      * lm_head's first op read it, the planner could give its bytes to later ops (silently lowering
      * acceptance). */
     {
-        const rad_op last = w.coupled ? op_couple[g.max_spec - 1] : q2 ? op_dtopk : op_logits;
+        const rad_op last = w.coupled ? op_couple[g.max_spec - 1]
+                                      : q2 ? dhead.topk.op_topk : op_logits;
         if (rad_op_reads(b, last, &w.hout, 1) < 0) return RAD_E_INVAL;
     }
     return RAD_OK;
@@ -477,16 +455,8 @@ inline void MtpBlockQ<Ffn>::step(RadCtx* c, const RadBatch* batch) const {
         return;  /* calib-corpus needs the head input, not a speculative proposal */
     }
     if (q2) {
-        /* `dsum` is group-major [n_embd/group][ceil(L/16)*16], so it has no row slice; pass it
-         * whole. */
-        RAD_ISSUE_N(c, op_dquant, L, brows(w.hout, L), brows(w.dq, L), brows(w.ds, L),
-                    RAD_B(w.dsum));
-        /* The trailing `b_ref` is mxfp4's and absent; operands are positional, so pass RAD_NONE
-         * (rad_linear.h). */
-        RAD_ISSUE_N(c, op_dlogits, L, brows(w.dq, L), brows(w.ds, L), RAD_W(w_dh), RAD_W(w_dhs),
-                    brows(w.dlog, L), RAD_B(w.dsum), RAD_NONE);
-        RAD_ISSUE_N(c, op_dtopk, L, brows(w.dlog, L), brows(w.didx, L), brows(w.dval, L),
-                    RAD_NONE);   /* the `pairs` slot, absent: operands are positional */
+        dhead.step_logits(c, L, w.hout, w.dq, w.ds, w.dsum, w.dlog);
+        dhead.topk.step_topk(c, L, w.dlog, w.didx, w.dval, 0);
         if (w.coupled) {
             const int rd = r < 0 ? 1 : r;   /* history already supplied round one's rows */
             RAD_ISSUE_N(c, op_couple[rd - 1], L, brows(w.didx, L), brows(w.dval, L),

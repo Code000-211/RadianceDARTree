@@ -1,0 +1,21 @@
+# Optional overlay for Qwen/Qwen4-35B-A3B at c06f0c19d9411aba77f8d5948f69ae825c7161cb.
+# Pass before qwen4-35b-a3b-iqr-v4.recipe. The base recipe matches the other experts.
+# no_robots train at e6f9a4ac5c37faeb744ba9ecf0473184d7f8105b, seed 3540,
+# 32 documents x 256 tokens. Sum squared pre-down activations for each expert.
+# Take the two highest-energy experts per trunk layer, then the five layer pairs
+# with the largest combined fraction of their layer above 10%.
+# Layer 11, pair share 47.3779%
+blk.11.ffn_*_exps.154.weight cast dtype=bf16
+blk.11.ffn_*_exps.209.weight cast dtype=bf16
+# Layer 36, pair share 45.0784%
+blk.36.ffn_*_exps.17.weight cast dtype=bf16
+blk.36.ffn_*_exps.231.weight cast dtype=bf16
+# Layer 39, pair share 39.5951%
+blk.39.ffn_*_exps.251.weight cast dtype=bf16
+blk.39.ffn_*_exps.162.weight cast dtype=bf16
+# Layer 38, pair share 38.9275%
+blk.38.ffn_*_exps.214.weight cast dtype=bf16
+blk.38.ffn_*_exps.90.weight cast dtype=bf16
+# Layer 37, pair share 32.8051%
+blk.37.ffn_*_exps.12.weight cast dtype=bf16
+blk.37.ffn_*_exps.86.weight cast dtype=bf16

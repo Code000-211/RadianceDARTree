@@ -863,6 +863,16 @@ extern "C" int r3d_rad_gemm_nt_q_w2a8_tiled(const RadArgs* args, RadStream s)
 {
     if (!args || args->n_t < 5) return R3D_NO(RAD_E_INVAL);
 
+    {   /* the planes header is read on the host: a device-only plane (the MTP head's) is declined, not dereferenced */
+        const void* bs = r3d_opt(args, 3) ? r3d_p(r3d_opt(args, 3)) : nullptr;
+        if (bs) {
+            hipPointerAttribute_t at{};
+            if (hipPointerGetAttributes(&at, bs) == hipSuccess && at.type == hipMemoryTypeDevice && at.hostPointer == nullptr)
+                return R3D_NO(RAD_E_UNSUPPORTED);
+            (void)hipGetLastError();
+        }
+    }
+
     const char* dt = r3d_gets(args, "dtype");
     int cdt = -1;
     if (dt && std::strcmp(dt, "w2a8") == 0) cdt = 2;
@@ -993,13 +1003,10 @@ extern "C" int r3d_rad_gemm_nt_q_w2a8_tiled(const RadArgs* args, RadStream s)
     return RAD_OK;
 }
 
-/* The row's impl axis picks the decode: the table (0) and the ALU formula (1). The _alu entry
- * point stays for a checker that names it directly. */
+/* The row's impl axis picks the decode: the table (0) and the ALU formula (1). */
 extern "C" int r3d_rad_gemm_nt_q_fp8_tiled(const RadArgs* a, RadStream s)
 {
     R3dGemmCfg c;
     r3d_cfg_gemm(a, &c);
     return r3d_fp8a8_tiled_dispatch(a, s, c.impl);
 }
-extern "C" int r3d_rad_gemm_nt_q_fp8_tiled_alu(const RadArgs* a, RadStream s)
-{ return r3d_fp8a8_tiled_dispatch(a, s, 1); }

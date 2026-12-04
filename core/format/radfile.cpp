@@ -257,8 +257,7 @@ int RadFile::validate() {
     if (!need(span_n(hdr_->prof_off, hdr_->prof_count, sizeof(RadFileProfile)),
               "the expert profile")) return RAD_E_FORMAT;
     if (!need(span_ok(hdr_->vocab_off, hdr_->vocab_bytes), "the vocab section")) return RAD_E_FORMAT;
-    if (!need(span_ok(hdr_->reserved[RAD_HDR_AUX_VOCAB_OFF],
-                      hdr_->reserved[RAD_HDR_AUX_VOCAB_BYTES]), "the second vocab section"))
+    if (!need(span_ok(hdr_->aux_vocab_off, hdr_->aux_vocab_bytes), "the second vocab section"))
         return RAD_E_FORMAT;
     if (!need(span_ok(hdr_->data_off, hdr_->data_bytes), "the data blob")) return RAD_E_FORMAT;
 
@@ -505,8 +504,7 @@ int RadFile::validate() {
         return RAD_OK;
     };
     RAD_TRY(read_vocab(hdr_->vocab_off, hdr_->vocab_bytes, "vocab", &vocab_));
-    RAD_TRY(read_vocab(hdr_->reserved[RAD_HDR_AUX_VOCAB_OFF],
-                       hdr_->reserved[RAD_HDR_AUX_VOCAB_BYTES], "second vocab", &aux_vocab_));
+    RAD_TRY(read_vocab(hdr_->aux_vocab_off, hdr_->aux_vocab_bytes, "second vocab", &aux_vocab_));
 
     return RAD_OK;
 }
@@ -1260,8 +1258,7 @@ static int pad_file(int fd, int64_t n) {
 
 /* Sections in header order, 8-aligned, then the blob at a 2 MiB boundary so the mapping can use
  * huge pages. Interns the header's own strings, so it is the last thing that may. */
-void RadWriter::layout(RadFileHeader* hp) {
-    int64_t off = (int64_t)sizeof(RadFileHeader);
+int64_t RadWriter::fill_header(RadFileHeader* hp, int64_t off) {
     auto place8 = [&](int64_t bytes) {
         off = align_up(off, 8);
         int64_t at = off;
@@ -1293,15 +1290,19 @@ void RadWriter::layout(RadFileHeader* hp) {
     h.vocab_off  = (uint64_t)place8((int64_t)vocab_blob_.size());
     h.vocab_bytes= have_vocab_ ? vocab_blob_.size() : 0;
     if (have_aux_vocab_) {
-        h.reserved[RAD_HDR_AUX_VOCAB_OFF]   = (uint64_t)place8((int64_t)aux_vocab_blob_.size());
-        h.reserved[RAD_HDR_AUX_VOCAB_BYTES] = aux_vocab_blob_.size();
+        h.aux_vocab_off   = (uint64_t)place8((int64_t)aux_vocab_blob_.size());
+        h.aux_vocab_bytes = aux_vocab_blob_.size();
     }
     h.prof_off   = (uint64_t)place8((int64_t)(prof_.size() * sizeof(RadFileProfile)));
     h.prof_count = prof_.size();
+    return off;
+}
 
-    h.data_off   = (uint64_t)align_up(off, RAD_ALIGN_POOL);
-    h.data_bytes = (uint64_t)blob_bytes_;
-    h.file_bytes = h.data_off + h.data_bytes;
+void RadWriter::layout(RadFileHeader* hp) {
+    const int64_t off = fill_header(hp, (int64_t)sizeof(RadFileHeader));
+    hp->data_off   = (uint64_t)align_up(off, RAD_ALIGN_POOL);
+    hp->data_bytes = (uint64_t)blob_bytes_;
+    hp->file_bytes = hp->data_off + hp->data_bytes;
 }
 
 int RadWriter::seal() {
@@ -1343,7 +1344,7 @@ int RadWriter::finish() {
     for (auto& e : dir_) e.offset += h.data_off;
     for (auto& p : planes_) p.offset += h.data_off;
     if (have_vocab_) rebase_vocab(vocab_blob_, h.vocab_off);
-    if (have_aux_vocab_) rebase_vocab(aux_vocab_blob_, h.reserved[RAD_HDR_AUX_VOCAB_OFF]);
+    if (have_aux_vocab_) rebase_vocab(aux_vocab_blob_, h.aux_vocab_off);
 
     int st = RAD_OK;
     int64_t at = 0;
@@ -1363,7 +1364,7 @@ int RadWriter::finish() {
     if (have_vocab_) emit(vocab_blob_.data(), (int64_t)vocab_blob_.size(), (int64_t)h.vocab_off);
     if (have_aux_vocab_)
         emit(aux_vocab_blob_.data(), (int64_t)aux_vocab_blob_.size(),
-             (int64_t)h.reserved[RAD_HDR_AUX_VOCAB_OFF]);
+             (int64_t)h.aux_vocab_off);
     emit(prof_.data(), (int64_t)(prof_.size() * sizeof(RadFileProfile)), (int64_t)h.prof_off);
     if (st < 0) { RAD_ERR("%s: %s", path_.c_str(), std::strerror(errno)); abort(); return st; }
 
@@ -1464,41 +1465,8 @@ int RadWriter::finish_append() {
     blob_bytes_ = align_up(blob_bytes_, RAD_ALIGN_UNIT);
     const int64_t blob_end = append_base_ + blob_bytes_;
 
-    int64_t off = blob_end;
-    auto place8 = [&](int64_t bytes) {
-        off = align_up(off, 8);
-        int64_t at = off;
-        off += bytes;
-        return at;
-    };
-
     RadFileHeader h{};
-    h.magic       = RAD_MAGIC;
-    h.version     = RAD_FORMAT_VER;
-    h.arch_id     = intern(arch_);
-    h.model_name  = intern(model_);
-    h.quant       = intern(quant_);
-    h.recipe      = intern(recipe_);
-    h.created_by  = intern(created_by_);
-
-    h.str_off    = (uint64_t)place8((int64_t)strblob_.size());
-    h.str_bytes  = strblob_.size();
-    h.meta_off   = (uint64_t)place8((int64_t)(meta_.size() * sizeof(RadFileKV)));
-    h.meta_count = meta_.size();
-    h.dir_off    = (uint64_t)place8((int64_t)(dir_.size() * sizeof(RadFileEntry)));
-    h.dir_count  = dir_.size();
-    h.plane_off  = (uint64_t)place8((int64_t)(planes_.size() * sizeof(RadFilePlane)));
-    h.plane_count= planes_.size();
-    h.enc_off    = (uint64_t)place8((int64_t)(encs_.size() * sizeof(RadEncoding)));
-    h.enc_count  = encs_.size();
-    h.vocab_off  = (uint64_t)place8((int64_t)vocab_blob_.size());
-    h.vocab_bytes= have_vocab_ ? vocab_blob_.size() : 0;
-    if (have_aux_vocab_) {
-        h.reserved[RAD_HDR_AUX_VOCAB_OFF]   = (uint64_t)place8((int64_t)aux_vocab_blob_.size());
-        h.reserved[RAD_HDR_AUX_VOCAB_BYTES] = aux_vocab_blob_.size();
-    }
-    h.prof_off   = (uint64_t)place8((int64_t)(prof_.size() * sizeof(RadFileProfile)));
-    h.prof_count = prof_.size();
+    const int64_t off = fill_header(&h, blob_end);
 
     /* The blob spans the old blob and the new weights, still pool-aligned at its start, with the
      * old tail's padding inside. */
@@ -1513,7 +1481,7 @@ int RadWriter::finish_append() {
             for (uint32_t k = 0; k < dir_[i].n_planes; ++k)
                 planes_[dir_[i].plane_first + k].offset += (uint64_t)append_base_;
     if (have_vocab_) rebase_vocab(vocab_blob_, h.vocab_off);
-    if (have_aux_vocab_) rebase_vocab(aux_vocab_blob_, h.reserved[RAD_HDR_AUX_VOCAB_OFF]);
+    if (have_aux_vocab_) rebase_vocab(aux_vocab_blob_, h.aux_vocab_off);
 
     int st = RAD_OK;
     auto put = [&](const void* p, int64_t bytes, uint64_t at) {
@@ -1527,7 +1495,7 @@ int RadWriter::finish_append() {
     if (have_vocab_) put(vocab_blob_.data(), (int64_t)vocab_blob_.size(), h.vocab_off);
     if (have_aux_vocab_)
         put(aux_vocab_blob_.data(), (int64_t)aux_vocab_blob_.size(),
-            h.reserved[RAD_HDR_AUX_VOCAB_OFF]);
+            h.aux_vocab_off);
     put(prof_.data(), (int64_t)(prof_.size() * sizeof(RadFileProfile)), h.prof_off);
     if (st >= 0 && ::ftruncate(fd_out_, (off_t)off) != 0) st = RAD_E_IO;
     /* Make everything durable before the new header names it. */

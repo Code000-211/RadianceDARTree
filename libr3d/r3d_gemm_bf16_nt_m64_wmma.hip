@@ -296,3 +296,7 @@ extern "C" int r3d_rad_gemm_nt_bf16_m64_wmma(const RadArgs* a, RadStream s)
                                      (long)(uintptr_t)r3d_wp(yt), (int)M, (int)N, (int)K, a_ld,
                                      y_ld, 1, 8, 0, 0, (long)(uintptr_t)s, 0);
 }
+
+/* The ragged bf16 GEMM row's entry: the m64 kernel, unchanged, at sk = 1. Nothing else
+ * differs from the wmma shim above. */
+extern "C" int r3d_rad_gemm_nt_bf16_m64(const RadArgs* a, RadStream s) { return r3d_rad_gemm_nt_bf16_m64_wmma(a, s); }

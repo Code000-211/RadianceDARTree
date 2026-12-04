@@ -51,6 +51,31 @@ static inline int rows_of_params(const RadTensor* t, int64_t M, Rows* out) {
 
 #define AVX_TRY(expr) do { const int _s = (expr); if (_s < 0) return _s; } while (0)
 
+static inline int vocab_rows(const RadArgs* a, const RadTensor* lg, const RadTensor* pr,
+                             int64_t* n_vocab_out, int64_t* M_out, Rows* R_out) {
+    const int64_t nv = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
+    if (nv <= 0) return RAD_E_SHAPE;
+    const int64_t M = numel(lg) / nv;
+    if (M <= 0) return RAD_E_SHAPE;
+    if (pr && R_out) AVX_TRY(rows_of_params(pr, M, R_out));
+    *n_vocab_out = nv;
+    *M_out = M;
+    return RAD_OK;
+}
+
+static inline int cand_rows(const RadArgs* a, const RadTensor* ci, const RadTensor* cv,
+                            const RadTensor* pr, int64_t* n_cand_out, int64_t* M_out,
+                            Rows* R_out) {
+    const int64_t nc = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
+    if (nc <= 0) return RAD_E_SHAPE;
+    const int64_t M = numel(ci) / nc;
+    if (M <= 0 || numel(cv) < M * nc) return RAD_E_SHAPE;
+    AVX_TRY(rows_of_params(pr, M, R_out));
+    *n_cand_out = nc;
+    *M_out = M;
+    return RAD_OK;
+}
+
 /* History window for the penalty and DRY stages, as in libref (ref_sample.cpp): `hist_off` and
  * `hist_len` address this row of the history plane, clamped to it, and `last_n` keeps the tail of
  * that span. last_n 0 disables the stage for the row; negative keeps the whole span (llama.cpp's
@@ -88,12 +113,9 @@ static inline bool hist_window(const RadSampleParams& sp, int32_t last_n, int64_
 AVX_KERNEL(sample_penalties) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
+    int64_t n_vocab, M;
     Rows R;
-    AVX_TRY(rows_of_params(pr, M, &R));
+    AVX_TRY(vocab_rows(a, lg, pr, &n_vocab, &M, &R));
     const int64_t hmax = numel(hist) / M;
     if (hmax <= 0) return RAD_E_SHAPE;
     const int64_t voff = p_int(a, "vocab_off", 0);
@@ -162,12 +184,9 @@ AVX_KERNEL(sample_dry) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2];
     const RadTensor* brk = rad_arg_in(a, 3);
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
+    int64_t n_vocab, M;
     Rows R;
-    AVX_TRY(rows_of_params(pr, M, &R));
+    AVX_TRY(vocab_rows(a, lg, pr, &n_vocab, &M, &R));
     const int64_t hmax = numel(hist) / M;
     if (hmax <= 0) return RAD_E_SHAPE;
     if (brk && numel(brk) < M * hmax) return RAD_E_SHAPE;
@@ -248,12 +267,9 @@ AVX_KERNEL(sample_ngram_ban) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2], *ng = &a->t[3];
     const RadTensor* wl = rad_arg_in(a, 4);
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
+    int64_t n_vocab, M;
     Rows R;
-    AVX_TRY(rows_of_params(pr, M, &R));
+    AVX_TRY(vocab_rows(a, lg, pr, &n_vocab, &M, &R));
     const int64_t hmax = numel(hist) / M;
     if (hmax <= 0) return RAD_E_SHAPE;
     if (numel(ng) < 2 * M) return RAD_E_SHAPE;
@@ -314,12 +330,9 @@ AVX_KERNEL(sample_ngram_ban) {
 AVX_KERNEL(sample_temp) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
+    int64_t n_vocab, M;
     Rows R;
-    AVX_TRY(rows_of_params(pr, M, &R));
+    AVX_TRY(vocab_rows(a, lg, pr, &n_vocab, &M, &R));
 
     AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
@@ -347,12 +360,9 @@ AVX_KERNEL(sample_temp) {
 AVX_KERNEL(sample_topk) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *ci = &a->t[2], *cv = &a->t[3];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
+    int64_t n_vocab, M;
     Rows R;
-    AVX_TRY(rows_of_params(pr, M, &R));
+    AVX_TRY(vocab_rows(a, lg, pr, &n_vocab, &M, &R));
     /* The candidate width is the buffer's (the deployment bound), not the request's top_k. */
     const int64_t n_cand = ci->rank >= 2 ? ci->shape[ci->rank - 1] : numel(ci) / M;
     if (n_cand <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
@@ -410,12 +420,9 @@ enum Narrow { NR_TOPP, NR_MINP, NR_TYPICAL, NR_XTC };
 static int narrow(const RadArgs* a, Narrow which) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *ci = &a->t[0], *cv = &a->t[1], *pr = &a->t[2];
-    const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
+    int64_t n_cand, M;
     Rows R;
-    AVX_TRY(rows_of_params(pr, M, &R));
+    AVX_TRY(cand_rows(a, ci, cv, pr, &n_cand, &M, &R));
 
     AVX_PARALLEL_FOR_IF(M >= 2)
     for (int64_t m = 0; m < M; ++m) {
@@ -550,12 +557,9 @@ AVX_KERNEL(sample_xtc)     { return narrow(a, NR_XTC); }
 AVX_KERNEL(sample_mask) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *bm = &a->t[2];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
+    int64_t n_vocab, M;
     Rows R;
-    AVX_TRY(rows_of_params(pr, M, &R));
+    AVX_TRY(vocab_rows(a, lg, pr, &n_vocab, &M, &R));
     const int64_t words = (n_vocab + 31) / 32;
     const int64_t mask_rows = numel(bm) / (words > 0 ? words : 1);
     if (mask_rows <= 0) return RAD_E_SHAPE;
@@ -605,12 +609,10 @@ AVX_KERNEL(sample_mask) {
 AVX_KERNEL(sample_pick) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const RadTensor *ci = &a->t[0], *cv = &a->t[1], *pr = &a->t[2], *tok = &a->t[3];
-    const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand || numel(tok) < M) return RAD_E_SHAPE;
+    int64_t n_cand, M;
     Rows R;
-    AVX_TRY(rows_of_params(pr, M, &R));
+    AVX_TRY(cand_rows(a, ci, cv, pr, &n_cand, &M, &R));
+    if (numel(tok) < M) return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(M >= 2)
     for (int64_t m = 0; m < M; ++m) {
@@ -656,10 +658,9 @@ AVX_KERNEL(sample_pick) {
 AVX_KERNEL(sample_argmax) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *tok = &a->t[2];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0 || numel(tok) < M) return RAD_E_SHAPE;
+    int64_t n_vocab, M;
+    AVX_TRY(vocab_rows(a, lg, nullptr, &n_vocab, &M, nullptr));
+    if (numel(tok) < M) return RAD_E_SHAPE;
 
     AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
@@ -689,14 +690,14 @@ AVX_KERNEL(sample_argmax) {
 AVX_KERNEL(sample_logprobs) {
     if (a->n_t < 3 || !a->t[0].data || !a->t[2].data) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *pr = &a->t[1], *st = &a->t[2];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
     const int64_t k = p_int(a, "k", 0);
     const int64_t voff = p_int(a, "vocab_off", 0);
-    if (n_vocab <= 0 || k <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    const int64_t w = 2 + 2 * k;
-    if (M <= 0 || numel(st) < M * w) return RAD_E_SHAPE;
+    if (k <= 0) return RAD_E_SHAPE;
+    int64_t n_vocab, M;
     Rows R;
+    AVX_TRY(vocab_rows(a, lg, nullptr, &n_vocab, &M, nullptr));
+    const int64_t w = 2 + 2 * k;
+    if (numel(st) < M * w) return RAD_E_SHAPE;
     if (pr->data) AVX_TRY(rows_of_params(pr, M, &R));
 
     AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
@@ -781,12 +782,9 @@ AVX_KERNEL(sample_logprobs) {
 AVX_KERNEL(sample_merge_topk) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const RadTensor *gt = &a->t[0], *pr = &a->t[1], *ci = &a->t[2], *cv = &a->t[3];
-    const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
+    int64_t n_cand, M;
     Rows R;
-    AVX_TRY(rows_of_params(pr, M, &R));
+    AVX_TRY(cand_rows(a, ci, cv, pr, &n_cand, &M, &R));
     if (gt->dtype != RAD_U32 && gt->dtype != RAD_I32) return RAD_E_DTYPE;
     const int64_t per_row = numel(gt) / M;
     const int64_t n_in = per_row / 2;
@@ -869,58 +867,71 @@ static inline float dot_r(const float* a, const float* b, int64_t n) {
     return s;
 }
 
-AVX_KERNEL(dflash_select) {
-    if (a->n_t < 7) return RAD_E_INVAL;
-    const RadTensor *cand = &a->t[0], *un = &a->t[1], *anc = &a->t[3];
-    const RadTensor *pred = &a->t[4], *succ = &a->t[5], *out = &a->t[6];
-    const RadTensor* hp = rad_arg_in(a, 2);
-    if (!cand->data || !un->data || !anc->data || !pred->data || !succ->data || !out->data)
+struct DflashCtx {
+    const RadTensor *cand, *un, *hp, *anc, *pred, *succ, *out;
+    int64_t M, steps, K, R, nv, astr, cs, us, os;
+};
+
+static int dflash_init(const RadArgs* a, int n_req, int64_t out_cols, DflashCtx* c) {
+    if (a->n_t < n_req) return RAD_E_INVAL;
+    c->cand = &a->t[0]; c->un = &a->t[1]; c->hp = rad_arg_in(a, 2);
+    c->anc = &a->t[3]; c->pred = &a->t[4]; c->succ = &a->t[5]; c->out = &a->t[6];
+    if (!c->cand->data || !c->un->data || !c->anc->data || !c->pred->data || !c->succ->data ||
+        !c->out->data)
         return RAD_E_INVAL;
+    c->steps = p_int(a, "steps", 0);
+    c->K = p_int(a, "top_k", 0);
+    c->M = c->steps > 0 && c->K > 0
+         ? band_rows(numel(c->cand) / (c->steps * c->K), p_int(a, "M", 0)) : 0;
+    c->R = p_int(a, "rank", c->pred->rank >= 2 ? c->pred->shape[c->pred->rank - 1] : 0);
+    c->nv = p_int(a, "n_vocab", c->pred->rank >= 2 ? c->pred->shape[c->pred->rank - 2] : 0);
+    c->astr = p_int(a, "anchor_stride", 1);
+    const int64_t oc = out_cols > 0 ? out_cols : c->steps;
+    if (c->M <= 0 || c->steps <= 0 || c->K <= 0 || c->R <= 0 || c->nv <= 0 || c->astr <= 0 ||
+        oc <= 0)
+        return RAD_E_SHAPE;
+    if (numel(c->un) < c->M * c->steps * c->K || numel(c->anc) < (c->M - 1) * c->astr + 1 ||
+        numel(c->out) < c->M * oc || numel(c->pred) < c->nv * c->R ||
+        numel(c->succ) < c->nv * c->R || (c->hp && numel(c->hp) < c->M * c->steps * c->R))
+        return RAD_E_SHAPE;
+    c->cs = laststride(c->cand); c->us = laststride(c->un); c->os = laststride(c->out);
+    return RAD_OK;
+}
 
-    const int64_t steps = p_int(a, "steps", 0);
-    const int64_t K     = p_int(a, "top_k", 0);
-    /* Rows come from `cand` ([M * steps, K]); the `M` parameter is the band (avx_common.h:
-     * band_rows). */
-    const int64_t M     = steps > 0 && K > 0
-                        ? band_rows(numel(cand) / (steps * K), p_int(a, "M", 0)) : 0;
-    const int64_t R     = p_int(a, "rank", pred->rank >= 2 ? pred->shape[pred->rank - 1] : 0);
-    const int64_t nv    = p_int(a, "n_vocab", pred->rank >= 2 ? pred->shape[pred->rank - 2] : 0);
-    const int64_t astr  = p_int(a, "anchor_stride", 1);
-    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0) return RAD_E_SHAPE;
-    if (numel(un) < M * steps * K) return RAD_E_SHAPE;
-    if (numel(anc) < (M - 1) * astr + 1 || numel(out) < M * steps) return RAD_E_SHAPE;
-    if (numel(pred) < nv * R || numel(succ) < nv * R) return RAD_E_SHAPE;
-    if (hp && numel(hp) < M * steps * R) return RAD_E_SHAPE;
+static inline void dflash_ax(const DflashCtx& c, int64_t pid, int64_t r,
+                             float* ax, float* rv, float* hv) {
+    const bool ok = pid >= 0 && pid < c.nv;
+    const float* pv = ok ? in_row(c.pred, rowoff(c.pred, pid, c.R), c.R, rv) : nullptr;
+    const float* hw = c.hp ? in_row(c.hp, rowoff(c.hp, r, c.R), c.R, hv) : nullptr;
+    for (int64_t i = 0; i < c.R; ++i) ax[i] = (ok ? pv[i] : 0.0f) * (c.hp ? hw[i] : 1.0f);
+}
 
-    const int64_t cs = laststride(cand), us = laststride(un), os = laststride(out);
+AVX_KERNEL(dflash_select) {
+    DflashCtx c;
+    AVX_TRY(dflash_init(a, 7, 0, &c));
 
-    AVX_PARALLEL_FOR_IF(M * steps * K * R >= AVX_PAR_MIN)
-    for (int64_t m = 0; m < M; ++m) {
-        float* ax = scratch_f32((size_t)R);
-        float* rv = scratch_f32_b((size_t)R);
-        float* hv = scratch_f32_c((size_t)R);
-        int64_t pid = ldi(anc, offlin(anc, m * astr));
-        for (int64_t l = 0; l < steps; ++l) {
-            const int64_t r  = m * steps + l;
-            const int64_t cb = rowoff(cand, r, K), ub = rowoff(un, r, K);
-            /* The candidate-independent factor, once per step. */
-            const bool ok = pid >= 0 && pid < nv;
-            const float* pv = ok ? in_row(pred, rowoff(pred, pid, R), R, rv) : nullptr;
-            const float* hw = hp ? in_row(hp, rowoff(hp, r, R), R, hv) : nullptr;
-            for (int64_t i = 0; i < R; ++i)
-                ax[i] = (ok ? pv[i] : 0.0f) * (hp ? hw[i] : 1.0f);
+    AVX_PARALLEL_FOR_IF(c.M * c.steps * c.K * c.R >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < c.M; ++m) {
+        float* ax = scratch_f32((size_t)c.R);
+        float* rv = scratch_f32_b((size_t)c.R);
+        float* hv = scratch_f32_c((size_t)c.R);
+        int64_t pid = ldi(c.anc, offlin(c.anc, m * c.astr));
+        for (int64_t l = 0; l < c.steps; ++l) {
+            const int64_t r  = m * c.steps + l;
+            const int64_t cb = rowoff(c.cand, r, c.K), ub = rowoff(c.un, r, c.K);
+            dflash_ax(c, pid, r, ax, rv, hv);
 
             int64_t best_c = 0;
             float   best_s = -INFINITY;
-            for (int64_t c = 0; c < K; ++c) {
-                const int64_t tok = ld_int_dt(cand->dtype, cand->data, cb + c * cs);
-                float sc = ldt(un, ub + c * us);
-                if (tok >= 0 && tok < nv)
-                    sc += dot_r(ax, in_row(succ, rowoff(succ, tok, R), R, rv), R);
-                if (sc > best_s) { best_s = sc; best_c = c; }
+            for (int64_t k = 0; k < c.K; ++k) {
+                const int64_t tok = ld_int_dt(c.cand->dtype, c.cand->data, cb + k * c.cs);
+                float sc = ldt(c.un, ub + k * c.us);
+                if (tok >= 0 && tok < c.nv)
+                    sc += dot_r(ax, in_row(c.succ, rowoff(c.succ, tok, c.R), c.R, rv), c.R);
+                if (sc > best_s) { best_s = sc; best_c = k; }
             }
-            pid = ld_int_dt(cand->dtype, cand->data, cb + best_c * cs);
-            st_int_dt(out->dtype, out->data, rowoff(out, m, steps) + l * os, pid);
+            pid = ld_int_dt(c.cand->dtype, c.cand->data, cb + best_c * c.cs);
+            st_int_dt(c.out->dtype, c.out->data, rowoff(c.out, m, c.steps) + l * c.os, pid);
         }
     }
     return RAD_OK;
@@ -1011,74 +1022,51 @@ AVX_KERNEL(dflash_markov_greedy_f32) { return markov_greedy(a, RAD_F32); }
  * parent + log_softmax(score / temp) over them; each round takes the largest untaken child, ties to
  * the one pushed first. Parallel over sequences. */
 AVX_KERNEL(dflash_tree) {
-    if (a->n_t < 8) return RAD_E_INVAL;
-    const RadTensor *cand = &a->t[0], *un = &a->t[1], *anc = &a->t[3];
-    const RadTensor *pred = &a->t[4], *succ = &a->t[5], *out = &a->t[6], *par = &a->t[7];
-    const RadTensor* hp = rad_arg_in(a, 2);
-    if (!cand->data || !un->data || !anc->data || !pred->data || !succ->data || !out->data ||
-        !par->data)
-        return RAD_E_INVAL;
-
-    const int64_t steps = p_int(a, "steps", 0);
-    const int64_t K     = p_int(a, "top_k", 0);
-    const int64_t M     = steps > 0 && K > 0
-                        ? band_rows(numel(cand) / (steps * K), p_int(a, "M", 0)) : 0;
-    const int64_t R     = p_int(a, "rank", pred->rank >= 2 ? pred->shape[pred->rank - 1] : 0);
-    const int64_t nv    = p_int(a, "n_vocab", pred->rank >= 2 ? pred->shape[pred->rank - 2] : 0);
-    const int64_t astr  = p_int(a, "anchor_stride", 1);
-    const int64_t N     = p_int(a, "nodes", steps);
-    const float   temp  = p_f32(a, "temp", 1.0f);
-    if (M <= 0 || steps <= 0 || K <= 0 || R <= 0 || nv <= 0 || astr <= 0 || N <= 0 ||
-        !(temp > 0.0f))
-        return RAD_E_SHAPE;
-    if (numel(un) < M * steps * K) return RAD_E_SHAPE;
-    if (numel(anc) < (M - 1) * astr + 1 || numel(out) < M * N || numel(par) < M * N)
-        return RAD_E_SHAPE;
-    if (numel(pred) < nv * R || numel(succ) < nv * R) return RAD_E_SHAPE;
-    if (hp && numel(hp) < M * steps * R) return RAD_E_SHAPE;
-
-    const int64_t cs = laststride(cand), us = laststride(un), os = laststride(out);
+    if (a->n_t < 8 || !a->t[7].data) return RAD_E_INVAL;
+    const int64_t N = p_int(a, "nodes", p_int(a, "steps", 0));
+    const float temp = p_f32(a, "temp", 1.0f);
+    DflashCtx c;
+    AVX_TRY(dflash_init(a, 8, N, &c));
+    const RadTensor* par = &a->t[7];
+    if (!(temp > 0.0f) || numel(par) < c.M * N) return RAD_E_SHAPE;
     const int64_t pps = laststride(par);
 
-    AVX_PARALLEL_FOR_IF(M * N * K * R >= AVX_PAR_MIN)
-    for (int64_t m = 0; m < M; ++m) {
+    AVX_PARALLEL_FOR_IF(c.M * N * c.K * c.R >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < c.M; ++m) {
         struct Node { int64_t l, tok, parent; float lp; };
         struct Kid  { float lp; int64_t parent, l, tok; bool taken; };
         std::vector<Node>  sel;
         std::vector<Kid>   front;
-        std::vector<float> ax((size_t)R), rv((size_t)R), hv((size_t)R), x((size_t)K);
-        sel.push_back({ -1, ldi(anc, offlin(anc, m * astr)), -1, 0.0f });
+        std::vector<float> ax((size_t)c.R), rv((size_t)c.R), hv((size_t)c.R), x((size_t)c.K);
+        sel.push_back({ -1, ldi(c.anc, offlin(c.anc, m * c.astr)), -1, 0.0f });
 
         auto expand = [&](int64_t n) {
             const Node nd = sel[(size_t)n];
             const int64_t l = nd.l + 1;
-            if (l >= steps) return;
-            const int64_t r  = m * steps + l;
-            const int64_t cb = rowoff(cand, r, K), ub = rowoff(un, r, K);
-            const bool ok = nd.tok >= 0 && nd.tok < nv;
-            const float* pv = ok ? in_row(pred, rowoff(pred, nd.tok, R), R, rv.data()) : nullptr;
-            const float* hw = hp ? in_row(hp, rowoff(hp, r, R), R, hv.data()) : nullptr;
-            for (int64_t i = 0; i < R; ++i)
-                ax[(size_t)i] = (ok ? pv[i] : 0.0f) * (hp ? hw[i] : 1.0f);
+            if (l >= c.steps) return;
+            const int64_t r  = m * c.steps + l;
+            const int64_t cb = rowoff(c.cand, r, c.K), ub = rowoff(c.un, r, c.K);
+            dflash_ax(c, nd.tok, r, ax.data(), rv.data(), hv.data());
             float mx = -INFINITY;
-            for (int64_t c = 0; c < K; ++c) {
-                const int64_t tok = ld_int_dt(cand->dtype, cand->data, cb + c * cs);
-                float sc = ldt(un, ub + c * us);
-                const bool valid = tok >= 0 && tok < nv;
+            for (int64_t k = 0; k < c.K; ++k) {
+                const int64_t tok = ld_int_dt(c.cand->dtype, c.cand->data, cb + k * c.cs);
+                float sc = ldt(c.un, ub + k * c.us);
+                const bool valid = tok >= 0 && tok < c.nv;
                 if (valid)
-                    sc += dot_r(ax.data(), in_row(succ, rowoff(succ, tok, R), R, rv.data()), R);
-                x[(size_t)c] = valid ? sc / temp : -INFINITY;
-                if (x[(size_t)c] > mx) mx = x[(size_t)c];
+                    sc += dot_r(ax.data(), in_row(c.succ, rowoff(c.succ, tok, c.R), c.R, rv.data()),
+                                c.R);
+                x[(size_t)k] = valid ? sc / temp : -INFINITY;
+                if (x[(size_t)k] > mx) mx = x[(size_t)k];
             }
             if (mx == -INFINITY) return;
             float sum = 0.0f;
-            for (int64_t c = 0; c < K; ++c)
-                if (x[(size_t)c] > -INFINITY) sum += std::exp(x[(size_t)c] - mx);
+            for (int64_t k = 0; k < c.K; ++k)
+                if (x[(size_t)k] > -INFINITY) sum += std::exp(x[(size_t)k] - mx);
             const float lse = mx + std::log(sum);
-            for (int64_t c = 0; c < K; ++c) {
-                if (!(x[(size_t)c] > -INFINITY)) continue;
-                front.push_back({ nd.lp + (x[(size_t)c] - lse), n, l,
-                                  ld_int_dt(cand->dtype, cand->data, cb + c * cs), false });
+            for (int64_t k = 0; k < c.K; ++k) {
+                if (!(x[(size_t)k] > -INFINITY)) continue;
+                front.push_back({ nd.lp + (x[(size_t)k] - lse), n, l,
+                                  ld_int_dt(c.cand->dtype, c.cand->data, cb + k * c.cs), false });
             }
         };
 
@@ -1089,7 +1077,7 @@ AVX_KERNEL(dflash_tree) {
                 if (!front[f].taken && (best < 0 || front[f].lp > front[(size_t)best].lp))
                     best = (int64_t)f;
             if (best < 0) {
-                sel.push_back({ steps, 0, (int64_t)sel.size() - 1, -INFINITY });
+                sel.push_back({ c.steps, 0, (int64_t)sel.size() - 1, -INFINITY });
             } else {
                 Kid& k = front[(size_t)best];
                 k.taken = true;
@@ -1097,7 +1085,7 @@ AVX_KERNEL(dflash_tree) {
                 if (j < N) expand((int64_t)sel.size() - 1);
             }
             const Node& nd = sel.back();
-            st_int_dt(out->dtype, out->data, rowoff(out, m, N) + (j - 1) * os, nd.tok);
+            st_int_dt(c.out->dtype, c.out->data, rowoff(c.out, m, N) + (j - 1) * c.os, nd.tok);
             st_int_dt(par->dtype, par->data, rowoff(par, m, N) + (j - 1) * pps, nd.parent);
         }
     }

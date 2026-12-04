@@ -282,9 +282,3 @@ extern "C" int r3d_moe_gemm_fp8_f32scale_run(const RadArgs* a, RadStream s, int 
 #undef R3D_MFS_LAUNCH
     return (int)hipGetLastError();
 }
-
-extern "C" int r3d_rad_moe_gemm_fp8_f32scale(const RadArgs* a, RadStream s)
-{
-    R3dMoeCfg c; r3d_cfg_moe(a, &c);   // the checker entry point's budget (128 default)
-    return r3d_moe_gemm_fp8_f32scale_run(a, s, c.vgpr, c.acc);
-}

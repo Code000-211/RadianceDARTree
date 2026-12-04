@@ -55,33 +55,10 @@ printf '\nUsing only the passage above, write three sentences about it.\n\nAnswe
 # backslash jq adds before every quote, and flattening newlines joins the question to the passage
 # ("...why it matters.Answer:"), which gets an immediate EOS.
 
-ask() {                       # ask <label> -> writes $work/<label>.txt, echoes its sha
-    jq -n --rawfile p "$work/p.txt" --argjson n "$N" \
-        '{model:"m", prompt:$p, max_tokens:$n, temperature:0, seed:1234, stream:false}' \
-        > "$work/req.json"
-    curl -sS --fail -X POST "http://$H:$P/v1/completions" \
-         -H 'Content-Type: application/json' --data @"$work/req.json" > "$work/$1.json"
-    jq -r '.choices[0].text' < "$work/$1.json" > "$work/$1.txt"
-    sha1sum < "$work/$1.txt" | cut -d' ' -f1
-}
-# ---- pushing a session out of host memory --------------------------------------------------------
-# A full host tier drops its least recently used entries, so the session is pushed out by a
-# prompt that shares no prefix with it and exceeds the arena's free room. The host tier must be
-# small enough for FILL sections to overflow it: --prefix-cache-mib 512 holds about 27K tokens on
-# Qwen3.8-Flash-Next, and the default FILL is about 30K.
-fill_arena() {
-    : > "$work/fill.txt"
-    i=0
-    while [ $i -lt "$FILL" ]; do
-        printf 'Ledger line %d: warehouse north, shelf eleven, a part number and a count that nobody will ask about. ' "$i" >> "$work/fill.txt"
-        i=$((i + 1))
-    done
-    printf '\nName the warehouse.\n\nAnswer: ' >> "$work/fill.txt"
-    jq -n --rawfile p "$work/fill.txt" '{model:"m", prompt:$p, max_tokens:4, temperature:0, stream:false}' \
-        > "$work/fill.json"
-    curl -sS --fail -X POST "http://$H:$P/v1/completions" -H 'Content-Type: application/json' \
-         --data @"$work/fill.json" > /dev/null
-}
+. "$(dirname "$0")/serve-common.sh"
+
+ask() { tier_ask "$work/p.txt" "$1"; }
+fill_arena() { tier_fill_arena; }
 snap() { curl -sS --fail "http://$H:$P/sessions" > "$work/s.json"; }
 q()    { jq -r "$1" < "$work/s.json"; }
 # Prompt tokens a lookup covered with recurrent state. A snapshot moving out and back only proves

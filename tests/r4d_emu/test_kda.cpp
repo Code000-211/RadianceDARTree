@@ -6,62 +6,38 @@
  * reductions sum in another order than libref's loops: f32 state within 2e-5 + 2e-5 |x|, bf16
  * output within one rounding step. */
 #include "rad_abi.h"
+#include "gen_plugin.h"
 #include "rad_plugin.h"
-#include "r4d_plugin.h"
+#include "emu_backend.h"
+#include "emu_test_util.h"
+#include "../plugin_loader.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <random>
 #include <string>
 #include <vector>
 
-static RadTensor tens(void* p, uint32_t dt, std::vector<int64_t> shape) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = dt;
-    t.rank = (uint32_t)shape.size();
-    int64_t st = 1;
-    for (int i = (int)shape.size() - 1; i >= 0; --i) {
-        t.shape[i] = shape[i];
-        t.stride[i] = st;
-        st *= shape[i];
-    }
-    return t;
-}
-static uint16_t f2b(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
+using emu_test::tens;
+static uint16_t f2b(float f) { return rad_f32_to_bf16(f); }
 
 /* libref's kda_update, through the plugin's own exports, or null. */
 static RadLaunchFn load_libref() {
     const char* home = std::getenv("RADIANCE_HOME");
     if (!home || !*home) return nullptr;
-    const std::string p = std::string(home) + "/kernels/libref.so";
-    void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!h) return nullptr;
-    auto open = (int (*)(void))dlsym(h, "rad_plugin_open"); /* as the loader does */
+    static KernelPlugin plug;
+    if (!plug.handle && !plug.open_named("libref", false)) return nullptr;
+    auto open = plug.sym<int (*)(void)>("rad_plugin_open"); /* as the loader does */
     if (open && open() < 0) return nullptr;
-    auto cnt = (int (*)(void))dlsym(h, "rad_kernel_count");
-    auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
-    if (!cnt || !at) return nullptr;
-    for (int i = 0; i < cnt(); ++i) {
-        const RadKernelInfo* k = at(i);
-        if (k && k->op && !std::strcmp(k->op, "kda_update")) return k->launch;
-    }
-    return nullptr;
+    const RadKernelInfo* k = plug.find_if([](const RadKernelInfo* r) {
+        return r->op && !std::strcmp(r->op, "kda_update");
+    });
+    return k ? k->launch : nullptr;
 }
 
-static float bf16_value(uint16_t b) {
-    const uint32_t u = (uint32_t)b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
+static float bf16_value(uint16_t b) { return rad_bf16_to_f32(b); }
 
 struct Case {
     const char* name;
@@ -184,7 +160,7 @@ int main() {
         std::vector<float> ref_state, state;
         ++checks;
         if (run(reference, ref_out, ref_state) != RAD_OK ||
-            run(r4d_rad_kda_update, out, state) != RAD_OK) {
+            run(gen_rad_kda_update, out, state) != RAD_OK) {
             std::printf("FAIL %s: refused\n", c.name);
             ++fails;
             continue;

@@ -33,6 +33,7 @@
  * have a known joint law.
  */
 #include "rad_test.h"
+#include "mtp_law_util.h"
 
 #include "rad_mtp_rrs.h"
 #include "rad_mtp_traversal.h"
@@ -48,63 +49,17 @@
 
 namespace {
 
-constexpr int V = 12;  /* the toy vocabulary: larger than the head's top 8, so the target has mass off Q's support */
+using rad_mtptest::V;
+using rad_mtptest::H;
+using rad_mtptest::Law;
+using rad_mtptest::child_hash;
+using rad_mtptest::sample_law;
+using rad_mtptest::make_draw;
 
-uint64_t H(uint64_t a) { return rad_mtp_rrs_mix(a); }
-
-/* The target's candidate plane at a prefix (ids and logits; some prefixes drop a token, as a
- * top-k / top-p would) and the head's shortlist (all V tokens, logits). The head is a noisy
- * version of the target, so acceptance is neither 0 nor 1. */
-struct Law {
-    int32_t pid[V];  float pval[V];  int pn = 0;      /* target candidates */
-    double  p[V];                                      /* the exact target law over tokens */
-    int32_t qid[8];  float qval[8];                    /* the head's shortlist */
-};
-
-double g_sharp = 1.0;   /* the laws' inverse temperature: a peaked target (T = 0.7 and a top-p) is the engine's regime */
+double g_sharp = 1.0;
 
 Law law_at(uint64_t prefix_hash, double head_noise) {
-    Law L;
-    float lt[V], lq[V];
-    for (int i = 0; i < V; ++i) {
-        lt[i] = (float)g_sharp * ((float)((H(prefix_hash * 131 + (uint64_t)i * 977 + 1) >> 40) % 3000) / 1000.0f - 1.5f);
-        const float nz = (float)((H(prefix_hash * 257 + (uint64_t)i * 331 + 7) >> 40) % 3000) / 1000.0f - 1.5f;
-        lq[i] = 0.75f * lt[i] + (float)(head_noise * g_sharp) * nz;
-    }
-    const uint64_t h = H(prefix_hash + 99);
-    const int drop = h % 3 == 0 ? (int)((h >> 8) % V) : -1;   /* a target token the filters removed */
-    double z = 0;
-    for (int i = 0; i < V; ++i) { L.p[i] = 0; if (i != drop) { L.pid[L.pn] = i; L.pval[L.pn++] = lt[i]; } }
-    for (int j = 0; j < L.pn; ++j) z += std::exp((double)L.pval[j]);
-    for (int j = 0; j < L.pn; ++j) L.p[L.pid[j]] = std::exp((double)L.pval[j]) / z;
-    /* the head reports its 8 best (descending, ties to the lower id): the rest of the vocabulary is
-     * off Q's support, where the target keeps its mass */
-    int ord[V];
-    for (int i = 0; i < V; ++i) ord[i] = i;
-    std::stable_sort(ord, ord + V, [&](int a, int b) { return lq[a] > lq[b]; });
-    for (int i = 0; i < 8; ++i) { L.qid[i] = ord[i]; L.qval[i] = lq[ord[i]]; }
-    return L;
-}
-
-uint64_t child_hash(uint64_t ph, int tok) { return H(ph * 1000003ull + (uint64_t)tok + 17); }
-
-/* A draw from the target law at the prefix: the ordinary pick. */
-int sample_law(const Law& L, uint64_t seed, uint64_t pos, uint64_t key) {
-    double u = rad_spechub_uniform(seed, pos, key);
-    int last = 0;
-    for (int i = 0; i < V; ++i) {
-        if (L.p[i] <= 0) continue;
-        last = i;
-        u -= L.p[i];
-        if (u < 0) return i;
-    }
-    return last;
-}
-
-RadMtpCoupleDraw make_draw(uint64_t seed, uint64_t base) {
-    RadMtpCoupleDraw d{};
-    d.seed = seed; d.base = base; d.seq = 1; d.card = 0; d.mode = 1;
-    return d;
+    return rad_mtptest::law_at(prefix_hash, head_noise, g_sharp);
 }
 
 /* The verify row of the real plugin code over one candidate plane and one bound state. */

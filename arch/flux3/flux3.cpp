@@ -52,6 +52,8 @@
  * Everything else, the VAE included (its GroupNorm reads the whole picture), runs on every rank.
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_block_text_enc.h>
+#include <arch/rad_dit_common.h>
 #include <arch/rad_linear.h>
 #include <arch/rad_vae2d.h>
 
@@ -100,13 +102,9 @@ enum { kText = 0, kRefs = 1, kImage = 2 };
 
 /* ================================================================== the model */
 struct TeLayer {
-    rad_weight w_n1 = 0, w_n2 = 0, w_qn = 0, w_kn = 0;
-    LinearQ  qkv{}, o{}, gate_up{}, down{};
-    QuantAct   q_h{}, q_attn{}, q_h2{};
-    GateQuant gq{};
-    rad_op     op_n1 = 0, op_qkr = 0, op_attn = 0, op_ar1 = 0, op_add1 = 0;
-    rad_op     op_n2 = 0, op_ar2 = 0, op_add2 = 0, op_tap = 0;
-    int        tap = -1;
+    QwenTeLayer base{};
+    rad_op op_tap = 0;
+    int    tap = -1;
 };
 
 /* A parallel block: the modulated LayerNorm (the previous block's gated sum added first), then
@@ -140,10 +138,10 @@ struct Model {
     std::string te_pre;
 
     /* ---- the language model and context_embedder */
-    rad_weight w_tok = 0, w_ctx = 0;
-    rad_op  op_embed = 0, op_iota = 0, op_ctx = 0, op_store_t = 0;
-    rad_buf b_tx = 0, b_tkv = 0, b_th2 = 0, b_tgu = 0, b_tidx = 0, b_taps = 0, b_ctx = 0;
-    ActQ  a_th{}, a_tattn{}, a_tffn{};
+    QwenTeBufs te_buf{};
+    rad_weight w_ctx = 0;
+    rad_op  op_iota = 0, op_ctx = 0, op_store_t = 0;
+    rad_buf b_tidx = 0, b_taps = 0, b_ctx = 0;
     std::vector<TeLayer> te;
 
     /* ---- the reference pictures: the encoder, the mode, 2 x 2 tokens, BatchNorm, the embedder */
@@ -200,15 +198,6 @@ struct Model {
 
 static Model g_model[MAX_SLOTS];
 
-/* A bf16 linear without a bias, read whole on every rank. */
-static rad_op dense(RadBuilder* b, Names& nm, const char* dn, const char* src, int64_t N, int64_t K,
-                    int64_t rows, rad_buf in, rad_buf out, rad_weight* w, int access, int group) {
-    *w = wcopy(b, nm.f("%s.weight", dn), nm.ckpt("%s.weight", src), RAD_BF16, { N, K }, access,
-               group);
-    if (!*w) return 0;
-    return gemm_op(b, rows, N, K, *w, in, out);
-}
-
 /* ================================================================== check_format */
 static int check_format(const RadModelMeta* meta) {
     const char* arch = rad_meta_gets(meta, "pipeline._class_name", "");
@@ -231,45 +220,23 @@ static int check_format(const RadModelMeta* meta) {
 static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     Geom& g = m.gt;
     Names& nm = m.nm;
-    const int64_t T = kMaxText;
-    const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim(), E = g.n_embd;
-    const char* pre = m.te_pre.c_str();
-
-    RAD_ARCH_TRY(map_copy(b, nm.f("te.token_embd.weight"), nm.ckpt("%s.embed_tokens.weight", pre)));
-    m.w_tok = decl_w(b, nm.f("te.token_embd.weight"), RAD_BF16, { g.n_vocab_all, E },
-                     RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
-    m.b_tx   = decl_b(b, nm.f("te.x"), RAD_BF16, { T, E });
-    m.a_th.x = decl_b(b, nm.f("te.h"), RAD_BF16, { T, E });
-    RAD_ARCH_TRY(m.a_th.declare_pair(b, nm, g, "te.h", E, T, m.i8, m.g8, "had_quant_act_i8g"));
-    m.b_tkv  = decl_b(b, nm.f("te.qkv"), RAD_BF16, { T, q_dim + 2 * kv_dim });
-    m.a_tattn.x = decl_b(b, nm.f("te.attn"), RAD_BF16, { T, q_dim });
-    RAD_ARCH_TRY(m.a_tattn.declare_pair(b, nm, g, "te.attn", q_dim, T, m.i8, m.g8,
-                                        "had_quant_act_i8g"));
-    m.b_th2  = decl_b(b, nm.f("te.h2"), RAD_BF16, { T, E });
-    m.b_tgu  = decl_b(b, nm.f("te.gate_up"), RAD_BF16, { T, 2 * g.n_ff });
-    m.a_tffn.x = decl_b(b, nm.f("te.ffn"), RAD_BF16, { T, g.n_ff });
-    RAD_ARCH_TRY(m.a_tffn.declare_pair(b, nm, g, "te.ffn", g.n_ff, T, m.i8, m.g8,
-                                       "gated_had_quant_i8g"));
+    const int64_t T = kMaxText, E = g.n_embd;
+    char sections[48];
+    qwen_te_mrope_sections(meta, sections);
+    QwenTeCfg cfg{};
+    cfg.ckpt_pre       = m.te_pre.c_str();
+    cfg.mrope_sections = sections;
+    cfg.max_tok        = T;
+    cfg.linear_max_tok = T;
+    cfg.use_cross_attn = true;
+    cfg.shard_tp       = true;
+    cfg.use_pair       = true;
+    cfg.i8             = m.i8;
+    cfg.g8             = m.g8;
+    RAD_ARCH_TRY(m.te_buf.declare(b, nm, g, cfg));
     m.b_taps = decl_b(b, nm.f("te.taps"), RAD_BF16, { T, kNTaps * E });
     m.b_tidx = decl_b(b, nm.f("te.rows"), RAD_I32, { T });
-
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", E),
-                                         RAD_INT("n_vocab", g.n_vocab_all), RAD_STR("dtype", "bf16"),
-                                         RAD_INT("vocab_offset", 0)),
-                              RAD_WEIGHTS(m.w_tok)),
-                    {}, { m.b_tx });
-    m.op_iota = rw(b, RAD_OP(b, "iota",
-                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("start", 0),
-                                        RAD_INT("step", 1)),
-                             RAD_NOWEIGHTS),
-                   {}, { m.b_tidx });
-    const std::vector<double> sec = meta_list(meta, "text_config.rope_scaling.mrope_section");
-    char sections[48];
-    if (sec.size() == 3)
-        std::snprintf(sections, sizeof sections, "%d %d %d", (int)sec[0], (int)sec[1], (int)sec[2]);
-    else
-        std::snprintf(sections, sizeof sections, "24 20 20");
+    m.op_iota = iota_op(b, T, 0, 1, m.b_tidx);
     const int n_run = kTaps[kNTaps - 1];
     if (g.n_layer < n_run) {
         fprintf(stderr, "radiance: flux3: the text encoder has %lld layers; its last tap is after "
@@ -280,94 +247,20 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     for (int l = 0; l < n_run; ++l) {
         TeLayer& L = m.te[(size_t)l];
         for (int t = 0; t < kNTaps; ++t) if (kTaps[t] == l + 1) L.tap = t;
-        const char* lp = nm.f("%s.layers.%d", pre, l);
-        L.w_n1 = wcopy(b, nm.f("te.blk.%d.attn_norm.weight", l),
-                       nm.ckpt("%s.input_layernorm.weight", lp), RAD_F32, { E }, RAD_ACCESS_PER_TOKEN, l);
-        L.w_n2 = wcopy(b, nm.f("te.blk.%d.ffn_norm.weight", l),
-                       nm.ckpt("%s.post_attention_layernorm.weight", lp), RAD_F32, { E },
-                       RAD_ACCESS_PER_TOKEN, l);
-        L.w_qn = wcopy(b, nm.f("te.blk.%d.q_norm.weight", l), nm.ckpt("%s.self_attn.q_norm.weight", lp),
-                       RAD_BF16, { g.head_dim }, RAD_ACCESS_PER_TOKEN, l);
-        L.w_kn = wcopy(b, nm.f("te.blk.%d.k_norm.weight", l), nm.ckpt("%s.self_attn.k_norm.weight", lp),
-                       RAD_BF16, { g.head_dim }, RAD_ACCESS_PER_TOKEN, l);
-        if (!L.w_n1 || !L.w_n2 || !L.w_qn || !L.w_kn) return RAD_E_INVAL;
-        L.op_n1 = rw(b, RAD_OP(b, "rmsnorm",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                          RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(L.w_n1)),
-                     { m.b_tx }, { m.a_th.x });
-        RAD_ARCH_TRY(L.q_h.declare(b, g, m.a_th, E));
-        RAD_ARCH_TRY(L.qkv.declare(b, nm, g, nm.f("te.blk.%d.attn_qkv", l), q_dim + 2 * kv_dim, E,
-                                   RAD_SHARD_ROW, grp_layer(l),
-                                   { nm.ckpt("%s.self_attn.q_proj.weight", lp),
-                                     nm.ckpt("%s.self_attn.k_proj.weight", lp),
-                                     nm.ckpt("%s.self_attn.v_proj.weight", lp) },
-                                   m.a_th, m.b_tkv, T, { q_dim, kv_dim, kv_dim }));
-        L.op_qkr = rw(b, RAD_OP(b, "qk_norm_rope",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", g.head_dim),
-                                           RAD_INT("n_head", g.n_head),
-                                           RAD_INT("n_head_kv", g.n_head_kv),
-                                           RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
-                                           RAD_STR("mode", "imrope"),
-                                           RAD_INT("rotary_dim", g.head_dim),
-                                           RAD_STR("sections", nm.f("%s", sections))),
-                                RAD_WEIGHTS(L.w_qn, L.w_kn)),
-                      { m.b_tkv }, { m.b_tkv });
-        /* The padding attends to the prompt only: its keys are the prompt's (valid_cu). */
-        L.op_attn = rw(b, RAD_OP(b, "attn_cross",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", g.head_dim),
-                                            RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
-                                            RAD_STR("dtype", "bf16"),
-                                            RAD_F64("scale", 1.0 / std::sqrt((double)g.head_dim))),
-                                 RAD_NOWEIGHTS),
-                       { m.b_tkv }, { m.a_tattn.x });
-        RAD_ARCH_TRY(L.q_attn.declare(b, g, m.a_tattn, q_dim));
-        RAD_ARCH_TRY(L.o.declare(b, nm, g, nm.f("te.blk.%d.attn_output", l), E, q_dim,
-                                 RAD_SHARD_COL, grp_layer(l),
-                                 { nm.ckpt("%s.self_attn.o_proj.weight", lp) }, m.a_tattn, m.b_th2,
-                                 T));
-        L.op_ar1 = decl_all_reduce_tp(b, g, m.b_th2, T);
-        L.op_add1 = add_op(b, T, E, m.b_tx, m.b_th2, m.b_tx);
-        L.op_n2 = rw(b, RAD_OP(b, "rmsnorm",
-                               RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                          RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(L.w_n2)),
-                     { m.b_tx }, { m.a_th.x });
-        RAD_ARCH_TRY(L.q_h2.declare(b, g, m.a_th, E));
-        RAD_ARCH_TRY(L.gate_up.declare(b, nm, g, nm.f("te.blk.%d.ffn_gate_up", l), 2 * g.n_ff, E,
-                                       RAD_SHARD_ROW, grp_layer(l),
-                                       { nm.ckpt("%s.mlp.gate_proj.weight", lp),
-                                         nm.ckpt("%s.mlp.up_proj.weight", lp) },
-                                       m.a_th, m.b_tgu, T, { g.n_ff, g.n_ff }));
-        RAD_ARCH_TRY(L.gq.declare(b, g, m.b_tgu, m.a_tffn, g.n_ff, "silu", T, true));
-        RAD_ARCH_TRY(L.down.declare(b, nm, g, nm.f("te.blk.%d.ffn_down", l), E, g.n_ff,
-                                    RAD_SHARD_COL, grp_layer(l),
-                                    { nm.ckpt("%s.mlp.down_proj.weight", lp) }, m.a_tffn, m.b_th2,
-                                    T));
-        L.op_ar2 = decl_all_reduce_tp(b, g, m.b_th2, T);
-        L.op_add2 = add_op(b, T, E, m.b_tx, m.b_th2, m.b_tx);
-        if (L.tap >= 0)
-            L.op_tap = rw(b, RAD_OP(b, "gather_rows",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                               RAD_STR("dtype", "bf16")),
-                                    RAD_NOWEIGHTS),
-                          { m.b_tx, m.b_tidx, m.b_taps }, { m.b_taps });
-        if (!L.op_n1 || !L.op_qkr || !L.op_attn || !L.op_add1 || !L.op_n2 || !L.op_add2 ||
-            (L.tap >= 0 && !L.op_tap))
-            return RAD_E_INVAL;
+        RAD_ARCH_TRY(L.base.declare(b, nm, g, m.te_buf, cfg, l));
+        if (L.tap >= 0) {
+            L.op_tap = rows_op(b, "gather_rows", T, E, { m.te_buf.b_tx, m.b_tidx, m.b_taps },
+                               { m.b_taps });
+            if (!L.op_tap) return RAD_E_INVAL;
+        }
     }
     /* ---- context_embedder over the stacked taps, into every lane's store */
     const int64_t D = m.gd.n_embd;
     m.b_ctx = decl_b(b, nm.f("ctx.out"), RAD_BF16, { T, D });
-    m.op_ctx = dense(b, nm, "ctx", "transformer.context_embedder", D, kNTaps * E, T, m.b_taps,
-                     m.b_ctx, &m.w_ctx, RAD_ACCESS_PER_REQUEST, kGrpCtx);
-    m.op_store_t = rw(b, RAD_OP(b, "lane_store",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
-                                           RAD_INT("stride", 2 * cond_rows(m.max_refs)),
-                                           RAD_STR("dtype", "bf16")),
-                                RAD_NOWEIGHTS),
-                      { m.b_ctx, m.b_store }, { m.b_store });
-    return m.op_embed && m.op_iota && m.op_ctx && m.op_store_t ? RAD_OK : RAD_E_INVAL;
+    m.op_ctx = dit_dense(b, nm, "ctx", "transformer.context_embedder", D, kNTaps * E, T, m.b_taps,
+                         m.b_ctx, &m.w_ctx, RAD_ACCESS_PER_REQUEST, kGrpCtx);
+    m.op_store_t = dit_lane_store(b, T, D, 2 * cond_rows(m.max_refs), "bf16", m.b_ctx, m.b_store);
+    return m.te_buf.op_embed && m.op_iota && m.op_ctx && m.op_store_t ? RAD_OK : RAD_E_INVAL;
 }
 
 /* FLUX.2's VAE encoder for the reference pictures (and a repainted picture), its mode, the 2 x 2
@@ -384,9 +277,7 @@ static int declare_encoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                     ? ref_tokens_max() * 256 : m.max_img * 256;
     /* The mid-block attends over the 8x grid: four of the pass's 16x tokens a 16x token. */
     m.b_ecu = decl_b(b, nm.f("venc.cu"), RAD_I32, { 2 });
-    m.op_ecu = rw(b, RAD_OP(b, "cu_repeat", RAD_PARAMS(RAD_RANGE("M", 1, 2), RAD_INT("mult", 4)),
-                            RAD_NOWEIGHTS),
-                  {}, { m.b_ecu });
+    m.op_ecu = dit_cu_repeat(b, 4, m.b_ecu);
     if (!m.op_ecu) return RAD_E_INVAL;
     std::vector<double> ch = meta_list(meta, "vae.block_out_channels");
     if (ch.empty()) ch = { 128, 256, 512, 512 };
@@ -432,17 +323,8 @@ static int declare_encoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                             RAD_STR("dtype", "bf16")),
                                  RAD_NOWEIGHTS),
                        { m.enc_q.buf }, { m.b_emode });
-    m.op_enc_zero = rw(b, RAD_OP(b, "fill",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, tok), RAD_INT("n", 4 * zc),
-                                            RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
-                                 RAD_NOWEIGHTS),
-                       {}, { m.b_epack });
-    m.op_enc_s2d = rw(b, RAD_OP(b, "s2d_avg_add",
-                                RAD_PARAMS(RAD_RANGE("M", 1, tok), RAD_INT("cin", zc),
-                                           RAD_INT("cout", 4 * zc), RAD_INT("ft", 1),
-                                           RAD_STR("dtype", "bf16")),
-                                RAD_NOWEIGHTS),
-                      { m.b_emode, m.b_epack }, { m.b_epack });
+    m.op_enc_zero = dit_fill(b, tok, 4 * zc, 0.0, m.b_epack);
+    m.op_enc_s2d = dit_s2d_pack(b, tok, zc, 4 * zc, m.b_emode, m.b_epack);
     m.w_bnm = wcopy(b, nm.f("vae.bn.mean"), nm.ckpt("vae.bn.running_mean"), RAD_BF16, { 4 * zc },
                     RAD_ACCESS_PER_REQUEST, kGrpVaeEnc);
     m.w_bnv = wcopy(b, nm.f("vae.bn.var"), nm.ckpt("vae.bn.running_var"), RAD_BF16, { 4 * zc },
@@ -456,28 +338,12 @@ static int declare_encoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                      { m.b_epack }, { m.b_elat });
     /* A reference's tokens through its embedder into the store after the text; a repainted
      * picture's into its lanes with the mask. */
-    m.op_xc = dense(b, nm, "dit.x_cond", "transformer.x_embedders.image_cond", m.gd.n_embd, 4 * zc,
-                    tok, m.b_elat, m.b_eemb, &m.w_xc, RAD_ACCESS_PER_REQUEST, kGrpDit);
-    m.op_store_r = rw(b, RAD_OP(b, "lane_store",
-                                RAD_PARAMS(RAD_RANGE("M", 1, tok), RAD_INT("n", m.gd.n_embd),
-                                           RAD_INT("stride", 2 * cond_rows(m.max_refs)),
-                                           RAD_STR("dtype", "bf16")),
-                                RAD_NOWEIGHTS),
-                      { m.b_eemb, m.b_store }, { m.b_store });
-    m.op_lstore_lat = rw(b, RAD_OP(b, "lane_store",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, m.max_img),
-                                              RAD_INT("n", 4 * zc),
-                                              RAD_INT("stride", m.max_img),
-                                              RAD_STR("dtype", "bf16")),
-                                   RAD_NOWEIGHTS),
-                         { m.b_elat, m.b_inp }, { m.b_inp });
-    m.op_lstore_mask = rw(b, RAD_OP(b, "lane_store",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, m.max_img),
-                                               RAD_INT("n", 1),
-                                               RAD_INT("stride", m.max_img),
-                                               RAD_STR("dtype", "f32")),
-                                    RAD_NOWEIGHTS),
-                          { m.b_mask }, { m.b_mask });
+    m.op_xc = dit_dense(b, nm, "dit.x_cond", "transformer.x_embedders.image_cond", m.gd.n_embd,
+                        4 * zc, tok, m.b_elat, m.b_eemb, &m.w_xc, RAD_ACCESS_PER_REQUEST, kGrpDit);
+    m.op_store_r = dit_lane_store(b, tok, m.gd.n_embd, 2 * cond_rows(m.max_refs), "bf16",
+                                  m.b_eemb, m.b_store);
+    m.op_lstore_lat = dit_lane_store(b, m.max_img, 4 * zc, m.max_img, "bf16", m.b_elat, m.b_inp);
+    m.op_lstore_mask = dit_lane_store(b, m.max_img, 1, m.max_img, "f32", 0, m.b_mask);
     return m.op_enc_mode && m.op_enc_zero && m.op_enc_s2d && m.w_bnm && m.w_bnv && m.op_enc_bn &&
                    m.op_xc && m.op_store_r && m.op_lstore_lat && m.op_lstore_mask
                ? RAD_OK : RAD_E_INVAL;
@@ -541,13 +407,7 @@ static int declare_block(RadBuilder* b, Model& m, Block& B, const char* pre, con
                                        RAD_STR("sections", sections)),
                             RAD_WEIGHTS(B.w_qn, B.w_kn)),
                   { m.b_qkv }, { m.b_qkv });
-    B.op_attn = rw(b, RAD_OP(b, "attn_dense",
-                             RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", hd),
-                                        RAD_INT("gqa", 1), RAD_INT("causal", 0),
-                                        RAD_STR("dtype", "bf16"),
-                                        RAD_F64("scale", 1.0 / std::sqrt((double)hd))),
-                             RAD_NOWEIGHTS),
-                   { m.b_qkv }, { m.a_attn.x });
+    B.op_attn = dit_attn_dense(b, "attn_dense", rows, hd, 1, 0, { m.b_qkv }, m.a_attn.x);
     RAD_ARCH_TRY(B.q_attn.declare(b, g, m.a_attn, qd));
     RAD_ARCH_TRY(B.o.declare(b, nm, g, nm.f("%s.attn_output", dn), D, qd, RAD_SHARD_COL,
                              grp_layer(grp), { nm.ckpt("%s.attn.to_out.0.weight", pre) }, m.a_attn,
@@ -593,31 +453,24 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                   {}, { out });
     };
     m.op_tp = tstep(m.b_tp);
-    auto fill = [&](double v) {
-        return rw(b, RAD_OP(b, "fill",
-                            RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", te / 2),
-                                       RAD_STR("dtype", "bf16"), RAD_F64("value", v)),
-                            RAD_NOWEIGHTS),
-                  {}, { m.b_tp });
-    };
-    m.op_one = fill(1.0);
-    m.op_zero = fill(0.0);
-    m.op_t1 = dense(b, nm, "dit.t1", "transformer.timestep_embedder.linear_1", D, te, 2 * S,
-                    m.b_tp, m.b_e1, &m.w_t1, RAD_ACCESS_PER_TOKEN, gx);
+    m.op_one = dit_fill(b, S, te / 2, 1.0, m.b_tp);
+    m.op_zero = dit_fill(b, S, te / 2, 0.0, m.b_tp);
+    m.op_t1 = dit_dense(b, nm, "dit.t1", "transformer.timestep_embedder.linear_1", D, te, 2 * S,
+                        m.b_tp, m.b_e1, &m.w_t1, RAD_ACCESS_PER_TOKEN, gx);
     m.op_ts = unary(b, "silu", 2 * S, D, m.b_e1, m.b_e1s);
-    m.op_t2 = dense(b, nm, "dit.t2", "transformer.timestep_embedder.linear_2", D, D, 2 * S, m.b_e1s,
-                    m.b_temb, &m.w_t2, RAD_ACCESS_PER_TOKEN, gx);
+    m.op_t2 = dit_dense(b, nm, "dit.t2", "transformer.timestep_embedder.linear_2", D, D, 2 * S,
+                        m.b_e1s, m.b_temb, &m.w_t2, RAD_ACCESS_PER_TOKEN, gx);
     if (m.flow_map) {
         m.b_tpt = decl_b(b, nm.f("dit.tp_tgt"), RAD_BF16, { S, te });
         m.b_tt1 = decl_b(b, nm.f("dit.tt1"), RAD_BF16, { S, D });
         m.b_tt1s = decl_b(b, nm.f("dit.tt1s"), RAD_BF16, { S, D });
         m.b_ttgt = decl_b(b, nm.f("dit.t_tgt"), RAD_BF16, { S, D });
         m.op_tpt = tstep(m.b_tpt);
-        m.op_tt1 = dense(b, nm, "dit.tt1", "transformer.target_timestep_embedder.linear_1", D, te,
-                         S, m.b_tpt, m.b_tt1, &m.w_tt1, RAD_ACCESS_PER_TOKEN, gx);
+        m.op_tt1 = dit_dense(b, nm, "dit.tt1", "transformer.target_timestep_embedder.linear_1",
+                             D, te, S, m.b_tpt, m.b_tt1, &m.w_tt1, RAD_ACCESS_PER_TOKEN, gx);
         m.op_tts = unary(b, "silu", S, D, m.b_tt1, m.b_tt1s);
-        m.op_tt2 = dense(b, nm, "dit.tt2", "transformer.target_timestep_embedder.linear_2", D, D,
-                         S, m.b_tt1s, m.b_ttgt, &m.w_tt2, RAD_ACCESS_PER_TOKEN, gx);
+        m.op_tt2 = dit_dense(b, nm, "dit.tt2", "transformer.target_timestep_embedder.linear_2",
+                             D, D, S, m.b_tt1s, m.b_ttgt, &m.w_tt2, RAD_ACCESS_PER_TOKEN, gx);
         /* Issued on each half of the same buffers. */
         m.op_addt = add_op(b, S, D, m.b_temb, m.b_ttgt, m.b_temb);
         if (!m.op_tpt || !m.op_tt1 || !m.op_tts || !m.op_tt2 || !m.op_addt) return RAD_E_INVAL;
@@ -633,28 +486,24 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
      * 3 e + k (the joint blocks find a row's segment by mode_cu) */
     static const char* kModeName[3] = { "txt", "image_cond", "image" };
     m.b_idx3 = decl_b(b, nm.f("dit.idx3"), RAD_I32, { S });
-    m.op_iota3 = rw(b, RAD_OP(b, "iota",
-                              RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("start", 0), RAD_INT("step", 3)),
-                              RAD_NOWEIGHTS),
-                    {}, { m.b_idx3 });
+    m.op_iota3 = iota_op(b, S, 0, 3, m.b_idx3);
     m.b_single = decl_b(b, nm.f("dit.mod_single"), RAD_BF16, { 3 * S, 3 * D });
     for (int k = 0; k < 3; ++k) {
         const rad_buf act = k == kImage ? m.b_aimg : m.b_azero;
         m.b_early[k] = decl_b(b, nm.f("dit.mod_early.%d", k), RAD_BF16, { S, 3 * D });
         m.b_smod[k]  = decl_b(b, nm.f("dit.mod_s.%d", k), RAD_BF16, { S, 3 * D });
-        m.op_early[k] = dense(b, nm, nm.f("dit.early.%s", kModeName[k]),
-                              nm.ckpt("transformer.early_stream_modulations.%s.linear", kModeName[k]),
-                              3 * D, D, S, act, m.b_early[k], &m.w_early[k], RAD_ACCESS_PER_TOKEN, gx);
-        m.op_single[k] = dense(b, nm, nm.f("dit.single.%s", kModeName[k]),
-                               nm.ckpt("transformer.single_stream_modulations.%s.linear",
-                                       kModeName[k]),
-                               3 * D, D, S, act, m.b_smod[k], &m.w_single[k], RAD_ACCESS_PER_TOKEN,
-                               gx);
-        m.op_ilv[k] = rw(b, RAD_OP(b, "scatter_rows",
-                                   RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", 3 * D),
-                                              RAD_STR("dtype", "bf16")),
-                                   RAD_NOWEIGHTS),
-                         { m.b_smod[k], m.b_idx3, m.b_single }, { m.b_single });
+        m.op_early[k] = dit_dense(b, nm, nm.ckpt("dit.early.%s", kModeName[k]),
+                                  nm.ckpt("transformer.early_stream_modulations.%s.linear",
+                                          kModeName[k]),
+                                  3 * D, D, S, act, m.b_early[k], &m.w_early[k],
+                                  RAD_ACCESS_PER_TOKEN, gx);
+        m.op_single[k] = dit_dense(b, nm, nm.ckpt("dit.single.%s", kModeName[k]),
+                                   nm.ckpt("transformer.single_stream_modulations.%s.linear",
+                                           kModeName[k]),
+                                   3 * D, D, S, act, m.b_smod[k], &m.w_single[k],
+                                   RAD_ACCESS_PER_TOKEN, gx);
+        m.op_ilv[k] = rows_op(b, "scatter_rows", S, 3 * D, { m.b_smod[k], m.b_idx3, m.b_single },
+                              { m.b_single });
         if (!m.op_early[k] || !m.op_single[k] || !m.op_ilv[k]) return RAD_E_INVAL;
     }
     /* The output layer's (scale, shift) from silu(image temb), reordered to (shift, scale). */
@@ -664,11 +513,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         m.w_fmod = decl_w(b, nm.f("dit.norm_out.weight"), RAD_BF16, { 2 * D, D },
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(gx));
         m.b_fmod = decl_b(b, nm.f("dit.mod_out"), RAD_BF16, { S, 2 * D });
-        m.op_fmod = rw(b, RAD_OP(b, "gemm_nt",
-                                 RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("N", 2 * D),
-                                            RAD_INT("K", D), RAD_STR("dtype", "bf16")),
-                                 RAD_WEIGHTS(m.w_fmod)),
-                       { m.b_aimg }, { m.b_fmod });
+        m.op_fmod = gemm_op(b, S, 2 * D, D, m.w_fmod, m.b_aimg, m.b_fmod);
         if (!m.w_fmod || !m.op_fmod) return RAD_E_INVAL;
     }
 
@@ -677,25 +522,11 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_lat = decl_b(b, nm.f("dit.lat"), RAD_BF16, { NI, C });
     m.b_xc  = decl_b(b, nm.f("dit.xc"), RAD_BF16, { T, D });
     m.b_h   = decl_b(b, nm.f("dit.h"), RAD_BF16, { T, D });
-    m.op_randn = rw(b, RAD_OP(b, "randn_lanes",
-                              RAD_PARAMS(RAD_RANGE("M", 1, NI), RAD_INT("n", C),
-                                         RAD_INT("stride", m.max_img),
-                                         RAD_STR("dtype", "bf16")),
-                              RAD_NOWEIGHTS),
-                    { m.b_state }, { m.b_state });
-    m.op_lgather = rw(b, RAD_OP(b, "lane_gather",
-                                RAD_PARAMS(RAD_RANGE("M", 1, NI), RAD_INT("n", C),
-                                           RAD_INT("stride", m.max_img),
-                                           RAD_STR("dtype", "bf16")),
-                                RAD_NOWEIGHTS),
-                      { m.b_state }, { m.b_lat });
-    m.op_xi = dense(b, nm, "dit.x_img", "transformer.x_embedders.image", D, C, NI, m.b_lat, m.b_xc,
-                    &m.w_xi, RAD_ACCESS_PER_TOKEN, gx);
-    m.op_gtxt = rw(b, RAD_OP(b, "gather_rows",
-                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_NOWEIGHTS),
-                   { m.b_store }, { m.b_xc });
+    m.op_randn   = dit_randn_lanes(b, NI, C, m.max_img, m.b_state);
+    m.op_lgather = dit_lane_gather(b, NI, C, m.max_img, m.b_state, m.b_lat);
+    m.op_xi = dit_dense(b, nm, "dit.x_img", "transformer.x_embedders.image", D, C, NI, m.b_lat,
+                        m.b_xc, &m.w_xi, RAD_ACCESS_PER_TOKEN, gx);
+    m.op_gtxt = rows_op(b, "gather_rows", T, D, { m.b_store }, { m.b_xc });
     if (!m.op_randn || !m.op_lgather || !m.op_xi || !m.op_gtxt) return RAD_E_INVAL;
 
     /* ---- the blocks' buffers */
@@ -742,16 +573,9 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     }
     /* The early stacks' last sums gated in where each mode's rows lie in the mode-major order,
      * then the rows joined. */
-    m.op_g2 = rw(b, RAD_OP(b, "gate_add",
-                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
-                                      RAD_STR("dtype", "bf16"), RAD_STR("act", "none")),
-                           RAD_NOWEIGHTS),
-                 { m.b_sum, m.b_early[0], m.b_early[1], m.b_early[2], m.b_xc }, { m.b_xc });
-    m.op_join = rw(b, RAD_OP(b, "scatter_rows",
-                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_NOWEIGHTS),
-                   { m.b_xc, m.b_h }, { m.b_h });
+    m.op_g2 = dit_gate_add(b, T, D, "none",
+                           { m.b_sum, m.b_early[0], m.b_early[1], m.b_early[2], m.b_xc }, m.b_xc);
+    m.op_join = rows_op(b, "scatter_rows", T, D, { m.b_xc, m.b_h }, { m.b_h });
     m.single.resize((size_t)ns);
     for (int64_t i = 0; i < ns; ++i)
         RAD_ARCH_TRY(declare_block(b, m, m.single[(size_t)i],
@@ -759,36 +583,23 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                    nm.f("dit.single.%d", (int)i), grp++, T, i > 0, sections,
                                    m.b_single));
     /* The joint stack's last sum gated in. */
-    m.op_g3 = rw(b, RAD_OP(b, "gate_add",
-                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D),
-                                      RAD_STR("dtype", "bf16"), RAD_STR("act", "none")),
-                           RAD_NOWEIGHTS),
-                 { m.b_sum, m.b_single, m.b_h }, { m.b_h });
+    m.op_g3 = dit_gate_add(b, T, D, "none", { m.b_sum, m.b_single, m.b_h }, m.b_h);
     if (!m.op_g3) return RAD_E_INVAL;
 
     /* ---- the output: the image rows, the final adaptive LayerNorm, proj_out, the step */
     m.b_hi = decl_b(b, nm.f("dit.h_img"), RAD_BF16, { NI, D });
     m.b_fz = decl_b(b, nm.f("dit.fz"), RAD_BF16, { NI, D });
     m.b_v  = decl_b(b, nm.f("dit.v"), RAD_BF16, { NI, C });
-    m.op_gimg = rw(b, RAD_OP(b, "gather_rows",
-                             RAD_PARAMS(RAD_RANGE("M", 1, NI), RAD_INT("n", D),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_NOWEIGHTS),
-                   { m.b_h }, { m.b_hi });
+    m.op_gimg = rows_op(b, "gather_rows", NI, D, { m.b_h }, { m.b_hi });
     m.op_nout = rw(b, RAD_OP(b, "rms_mod",
                              RAD_PARAMS(RAD_RANGE("M", 1, NI), RAD_INT("n", D), RAD_F64("eps", g.eps),
                                         RAD_INT("gated", 0), RAD_STR("dtype", "bf16"),
                                         RAD_STR("norm", "layer")),
                              RAD_NOWEIGHTS),
                    { m.b_fmod, m.b_hi }, { m.b_hi, m.b_fz });
-    m.op_pout = dense(b, nm, "dit.proj_out", "transformer.proj_out", C, D, NI, m.b_fz, m.b_v,
-                      &m.w_pout, RAD_ACCESS_PER_TOKEN, gx);
-    m.op_euler = rw(b, RAD_OP(b, "flow_euler",
-                              RAD_PARAMS(RAD_RANGE("M", 1, NI), RAD_INT("n", C),
-                                         RAD_INT("stride", m.max_img),
-                                         RAD_STR("dtype", "bf16")),
-                              RAD_NOWEIGHTS),
-                    { m.b_v, m.b_inp, m.b_mask, m.b_state, m.b_prev }, { m.b_state, m.b_prev });
+    m.op_pout = dit_dense(b, nm, "dit.proj_out", "transformer.proj_out", C, D, NI, m.b_fz, m.b_v,
+                          &m.w_pout, RAD_ACCESS_PER_TOKEN, gx);
+    m.op_euler = dit_flow_euler(b, NI, C, m.max_img, m.b_v, m.b_state, m.b_prev, m.b_inp, m.b_mask);
     return m.op_g2 && m.op_join && m.op_gimg && m.op_nout && m.op_pout && m.op_euler
                ? RAD_OK : RAD_E_INVAL;
 }
@@ -822,20 +633,9 @@ static int declare_decoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                        RAD_F64("eps", m.bn_eps), RAD_STR("dtype", "bf16")),
                             RAD_WEIGHTS(m.w_bnm, m.w_bnv)),
                   { m.b_state, m.b_prev }, { m.b_dl });
-    m.op_dzero = rw(b, RAD_OP(b, "fill",
-                              RAD_PARAMS(RAD_RANGE("M", 1, 4 * NT), RAD_INT("n", zc),
-                                         RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
-                              RAD_NOWEIGHTS),
-                    {}, { m.b_decin });
-    m.op_unpack = rw(b, RAD_OP(b, "d2s_add",
-                               RAD_PARAMS(RAD_RANGE("M", 1, 4 * NT), RAD_INT("cin", 4 * zc),
-                                          RAD_INT("cout", zc), RAD_INT("ft", 1),
-                                          RAD_STR("dtype", "bf16")),
-                               RAD_NOWEIGHTS),
-                     { m.b_dl, m.b_decin }, { m.b_decin });
-    m.op_cu4 = rw(b, RAD_OP(b, "cu_repeat", RAD_PARAMS(RAD_RANGE("M", 1, 2), RAD_INT("mult", 4)),
-                            RAD_NOWEIGHTS),
-                  {}, { m.b_cu4 });
+    m.op_dzero  = dit_fill(b, 4 * NT, zc, 0.0, m.b_decin);
+    m.op_unpack = dit_d2s_unpack(b, 4 * NT, 4 * zc, zc, m.b_dl, m.b_decin);
+    m.op_cu4    = dit_cu_repeat(b, 4, m.b_cu4);
     if (!m.op_dbn || !m.op_dzero || !m.op_unpack || !m.op_cu4) return RAD_E_INVAL;
     const std::vector<double> rch(ch.rbegin(), ch.rend());
     VImg x{ m.b_decin, zc, 0 };
@@ -860,11 +660,7 @@ static int declare_decoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     RAD_ARCH_TRY(v.attn_reads(m.b_cu4));
     const int64_t px = m.max_img * 256;
     m.b_img = decl_b(b, nm.f("image_out"), RAD_U8, { px * 3 }, RAD_BUF_PERSIST);
-    m.op_rgb = rw(b, RAD_OP(b, "to_rgba8",
-                            RAD_PARAMS(RAD_RANGE("M", 1, px), RAD_INT("n", 3),
-                                       RAD_STR("dtype", "bf16")),
-                            RAD_NOWEIGHTS),
-                  { m.dec_out.buf }, { m.b_img });
+    m.op_rgb = dit_to_rgba8(b, px, 3, m.dec_out.buf, m.b_img);
     return m.op_rgb ? RAD_OK : RAD_E_INVAL;
 }
 
@@ -911,19 +707,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     m.C = rad_meta_geti(meta, "transformer.in_channels", 128);
     {
-        LinearQ& probe = m.qkv0;
-        RAD_ARCH_TRY(probe.probe(b, nm, gd, "dit.single.0.attn_qkv",
-                                 { "transformer.single_transformer_blocks.0.attn.to_q.weight",
-                                   "transformer.single_transformer_blocks.0.attn.to_k.weight",
-                                   "transformer.single_transformer_blocks.0.attn.to_v.weight" }));
-        RadEncoding e{};
-        const bool known = weight_enc(b, nm.f("dit.single.0.attn_qkv.weight"), &e);
-        const bool plain = known && rad_enc_is(&e, "plain");
+        bool plain = false;
+        RAD_ARCH_TRY(dit_probe_quant(b, nm, gd, m.qkv0, "dit.single.0.attn_qkv",
+                                     { "transformer.single_transformer_blocks.0.attn.to_q.weight",
+                                       "transformer.single_transformer_blocks.0.attn.to_k.weight",
+                                       "transformer.single_transformer_blocks.0.attn.to_v.weight" },
+                                     &plain, &m.i8, &m.g8));
         gd.w_bf16 = m.gt.w_bf16 = plain;
-        /* Or rotated int8 (IQ8R): the activations then carry int8 codes at the weights' scale
-         * group in place of the E4M3 pair (ActQ::declare_pair). */
-        m.i8 = known && (linear_is_w8h(e) || linear_is_wnh(e));
-        if (m.i8) m.g8 = linear_w8h_group(e);
     }
 
     const int64_t lane_rows = m.lanes * m.max_img;
@@ -985,15 +775,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.default_width = side * 16;
         d.default_height = side * 16;
         d.default_steps = m.flow_map ? 16 : 50;
-        d.shift = rad_meta_getf(meta, "scheduler.shift", 6.93);
-        d.dyn_shift = (int32_t)rad_meta_geti(meta, "scheduler.use_dynamic_shifting", 0);
-        d.shift_exp = std::strcmp(rad_meta_gets(meta, "scheduler.time_shift_type", "exponential"),
-                                  "exponential") == 0;
-        d.base_shift = rad_meta_getf(meta, "scheduler.base_shift", 0.5);
-        d.max_shift = rad_meta_getf(meta, "scheduler.max_shift", 1.15);
-        d.base_seq = rad_meta_geti(meta, "scheduler.base_image_seq_len", 256);
-        d.max_seq = rad_meta_geti(meta, "scheduler.max_image_seq_len", 4096);
-        d.shift_terminal = rad_meta_getf(meta, "scheduler.shift_terminal", 0.0);
+        dit_fill_scheduler(d, meta, 6.93, 0, 0.5, 1.15, 256, 4096);
         d.default_cfg = m.flow_map ? 1.0 : 3.5;
         d.default_negative = "";
         d.max_lanes = m.lanes;
@@ -1019,33 +801,15 @@ static void step_te(RadCtx* c, const RadBatch* batch, const Model& m) {
     const Geom& g = m.gt;
     const RadGenBatch* G = batch->gen_b;
     const int64_t T = batch->n_tok, E = g.n_embd;
-    const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
-    RAD_ISSUE_N(c, m.op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok),
-                brows(m.b_tx, T));
+    m.te_buf.step_embed(c, batch->token_ids, T);
     RAD_ISSUE_N(c, m.op_iota, T, brows(m.b_tidx, T));
     const RadOperand pos = praw2(batch->rope_pos, RAD_I32, 3, T);
     const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, 2);
     const RadOperand cuk = praw(G->valid_cu, RAD_I32, 2);
     for (const TeLayer& L : m.te) {
-        RAD_ISSUE_N(c, L.op_n1, T, brows(m.b_tx, T), RAD_W(L.w_n1), brows(m.a_th.x, T));
-        L.q_h.step(c, T);
-        L.qkv.step(c, m.a_th, m.b_tkv, T);
-        RAD_ISSUE_N(c, L.op_qkr, T, brows(m.b_tkv, T), pos, RAD_W(L.w_qn), RAD_W(L.w_kn));
-        RAD_ISSUE_N(c, L.op_attn, T, bcol(m.b_tkv, 0, q_dim, T), bcol(m.b_tkv, q_dim, kv_dim, T),
-                    bcol(m.b_tkv, q_dim + kv_dim, kv_dim, T), cu, cuk, brows(m.a_tattn.x, T));
-        L.q_attn.step(c, T);
-        L.o.step(c, m.a_tattn, m.b_th2, T);
-        if (L.op_ar1) RAD_ISSUE_N(c, L.op_ar1, T * E, brows(m.b_th2, T), RAD_NONE);
-        RAD_ISSUE_N(c, L.op_add1, T, brows(m.b_tx, T), brows(m.b_th2, T), brows(m.b_tx, T));
-        RAD_ISSUE_N(c, L.op_n2, T, brows(m.b_tx, T), RAD_W(L.w_n2), brows(m.a_th.x, T));
-        L.q_h2.step(c, T);
-        L.gate_up.step(c, m.a_th, m.b_tgu, T);
-        L.gq.step(c, m.b_tgu, T);
-        L.down.step(c, m.a_tffn, m.b_th2, T);
-        if (L.op_ar2) RAD_ISSUE_N(c, L.op_ar2, T * E, brows(m.b_th2, T), RAD_NONE);
-        RAD_ISSUE_N(c, L.op_add2, T, brows(m.b_tx, T), brows(m.b_th2, T), brows(m.b_tx, T));
+        L.base.step(c, g, m.te_buf, T, pos, cu, &cuk);
         if (L.tap >= 0)
-            RAD_ISSUE_N(c, L.op_tap, T, brows(m.b_tx, T), brows(m.b_tidx, T),
+            RAD_ISSUE_N(c, L.op_tap, T, brows(m.te_buf.b_tx, T), brows(m.b_tidx, T),
                         bcol(m.b_taps, L.tap * E, E, T));
     }
 }
@@ -1173,9 +937,8 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_fmod, S, brows(m.b_aimg, S), RAD_W(m.w_fmod), brows(m.b_fmod, S));
 
     /* ---- the rows, mode-major in `xc`: the store's text and pictures, the image's latents */
-    RAD_ISSUE_N(c, m.op_randn, NI, praw(G->flags, RAD_I32, S), praw(G->seed, RAD_U32, 2 * S),
-                lanes, icu, brows(m.b_state, LR));
-    RAD_ISSUE_N(c, m.op_lgather, NI, brows(m.b_state, LR), lanes, icu, brows(m.b_lat, NI));
+    dit_issue_randn_gather(c, m.op_randn, m.op_lgather, NI, S, G, lanes, icu, m.b_state, LR,
+                           m.b_lat);
     RAD_ISSUE_N(c, m.op_xi, NI, brows(m.b_lat, NI), RAD_W(m.w_xi),
                 brow_slice(m.b_xc, nt + nr, NI, D));
     if (nt + nr > 0)
@@ -1209,11 +972,8 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_nout, NI, RAD_NONE, RAD_NONE, brows(m.b_fmod, S), RAD_NONE, icu,
                 brows(m.b_hi, NI), brows(m.b_fz, NI));
     RAD_ISSUE_N(c, m.op_pout, NI, brows(m.b_fz, NI), RAD_W(m.w_pout), brows(m.b_v, NI));
-    RAD_ISSUE_N(c, m.op_euler, NI, brows(m.b_v, NI), praw(G->sigma, RAD_F32, S),
-                praw(G->sigma_next, RAD_F32, S), praw(G->cfg, RAD_F32, S),
-                praw(G->pair, RAD_I32, S), lanes, praw(G->flags, RAD_I32, S),
-                praw(G->seed, RAD_U32, 2 * S), icu, brows(m.b_inp, LR), brows(m.b_mask, LR),
-                brows(m.b_state, LR), brows(m.b_prev, LR));
+    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.b_v, m.b_state, m.b_prev, LR,
+                         m.b_inp, m.b_mask);
 }
 
 static void step_decode(RadCtx* c, const RadBatch* batch, const Model& m) {
@@ -1235,16 +995,10 @@ static void step_decode(RadCtx* c, const RadBatch* batch, const Model& m) {
 
 static void step(RadCtx* c, const RadBatch* batch) {
     const Model& m = g_model[rad_slot(c)];
-    if (!batch->gen || !batch->gen_b) {
-        rad_step_fail(c, "flux3 is an image generator and runs generator passes only");
-        return;
-    }
-    switch (batch->gen) {
-    case RAD_GEN_PASS_COND:    step_cond(c, batch, m); return;
-    case RAD_GEN_PASS_DENOISE: step_denoise(c, batch, m); return;
-    case RAD_GEN_PASS_DECODE:  step_decode(c, batch, m); return;
-    default: rad_step_fail(c, "flux3: a generator pass of a kind this plugin does not know");
-    }
+    dit_step_dispatch(c, batch, "flux3",
+                      [&]() { step_cond(c, batch, m); },
+                      [&]() { step_denoise(c, batch, m); },
+                      [&]() { step_decode(c, batch, m); });
 }
 
 /* ================================================================== the probe */
@@ -1260,14 +1014,13 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 }  /* namespace FLUX3_NS */
 
 #ifndef RAD_ARCH_NO_EXPORTS
-/* One more level of expansion so `#NS` sees the expanded namespace. */
-#define FLUX3_PROBE_X(NS)        RAD_ARCH_PROBE(NS)
-#define FLUX3_PLUGIN_X(NS, ...)  RAD_ARCH_PLUGIN(NS, __VA_ARGS__)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
-FLUX3_PROBE_X(FLUX3_NS)
-FLUX3_PLUGIN_X(FLUX3_NS, FLUX3_ID, "", "0.1.0",
-               "FLUX.3 [klein] and its base: Qwen3-VL-4B's stacked layers, a 5.6B three-mode "
-               "diffusion transformer over the text, up to ten reference pictures and the image, "
-               "and FLUX.2's VAE; bf16 or block-fp8 linears")
+RAD_ARCH_PROBE(flux3)
+RAD_ARCH_PLUGIN_CLAIMS(flux3, "0.1.0",
+                       "FLUX.3 [klein] and its base: Qwen3-VL-4B's stacked layers, a 5.6B three-mode "
+                       "diffusion transformer over the text, up to ten reference pictures and the image, "
+                       "and FLUX.2's VAE; bf16 or block-fp8 linears",
+                       { "flux3",          "", 0, 0 },
+                       { "flux3distilled", "", 0, 0 })
 #endif

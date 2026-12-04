@@ -13,15 +13,8 @@
  * `w_scale`) or odd (`w_odd` / `w_odd_scale`) weight tables (r3d_moe_tab.h). K is a multiple of
  * 128; the N tail clamps.
  */
-#include <hip/hip_runtime.h>
-
-#include "r3d.h"
-#include "r3d_args.h"
-#include "r3d_common.h"
-#include "r3d_codecs.h"
-#include "r3d_launch.h"
+#include "r3d_moe_gemm_common.h"
 #include "r3d_fp8_dequant.h"
-#include "r3d_moe_tab.h"
 
 namespace {
 
@@ -79,26 +72,8 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_kernel(
     const uint32_t n0 = (uint32_t)blockIdx.x * kNBlock;
     const uint32_t r1 = (r0 + 16 < (uint32_t)T) ? r0 + 16 : (uint32_t)T;
 
-    // The block's rows' source rows of `a` (the gather, or the row itself under a_order
-    // "sorted"). -1 marks a dropped slot.
-    if (tid < 16) {
-        const uint32_t i = r0 + tid;
-        const int32_t f = (i < (uint32_t)T) ? sorted[i] : -1;
-        s_tok[tid] = (f < 0) ? -1 : (a_sorted ? (int32_t)i : f / top_k);
-    }
-    // The runs in [r0, r1): each a contiguous set of rows for one expert. The block walks them.
-    if (tid == 0) {
-        int nruns = 0, i = (int)r0;
-        while (i < (int)r1) {
-            int32_t ee = -1;
-            for (int32_t x = 0; x < n_expert; ++x) if (off[x] <= i && i < off[x + 1]) ee = x;
-            const int re = (ee < 0) ? (int)r1 : (int)(off[ee + 1] < r1 ? off[ee + 1] : r1);
-            s_rs[nruns] = i; s_re[nruns] = re; s_e[nruns] = ee;
-            ++nruns; i = re;
-        }
-        s_nruns = nruns;
-    }
-    group_barrier();
+    r3d_moe::setup_runs(sorted, off, r0, r1, tid, 16, T, n_expert, top_k, a_sorted,
+                        s_tok, &s_nruns, s_rs, s_re, s_e);
     const int nruns = s_nruns;
 
     const uint32_t nc = n0 + wv * 16 + r;   // this wave's output column
@@ -167,26 +142,12 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void moe_mx_kernel(
                 group_barrier();
                 // Fold the g32-group's scales: the weight E8M0 (per 32) and the activation f32 (per 128).
                 const float sw = e8m0_to_f32((uint32_t)wsb[(size_t)wn * ws_ld + b * 4 + g32]);
-#pragma unroll
-                for (int g = 0; g < 8; ++g) {
-                    const int row = (int)(g * 2 + (lane >> 4));
-                    const int src = (rs <= (int)(r0 + row) && (int)(r0 + row) < re) ? s_tok[row]
-                                                                                     : s_tok[rs - (int)r0];
-                    const float sa = a_scale[(size_t)(src < 0 ? 0 : src) * as_ld + b];
-                    acc[g] += blk[g] * sa * sw;
-                }
+                r3d_moe::fold_scales(acc, blk, a_scale, sw, s_tok, r0, rs, re, as_ld, b, lane);
             }
         }
 
         }
-        // Store only the run's rows, as bf16.
-#pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            const int row = (int)(g * 2 + (lane >> 4));
-            const int m = (int)(r0 + row);
-            if (rs <= m && m < re && nc < (uint32_t)N)
-                y[(size_t)m * y_ld + nc] = f32_to_bf16(acc[g]);
-        }
+        r3d_moe::store_run(y, acc, r0, rs, re, nc, N, y_ld, lane);
     }
 }
 

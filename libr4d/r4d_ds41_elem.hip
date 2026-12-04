@@ -1345,156 +1345,23 @@ __device__ __forceinline__ unsigned long long ds_wave_max_u64(unsigned long long
     return b;
 }
 
-template <int OWN, int SCORE>
-__global__ __launch_bounds__(128) void router_scored_kernel(const float* logits, long lp,
-                                                            const float* bias, long bp, int32_t* ids,
-                                                            long ip, float* weights, long wp,
-                                                            long m, int ne, int k, int norm,
-                                                            float factor) {
-    const int lane = threadIdx.x & 31;
-    const long r = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (r >= m) return;
-    float p[OWN], bv[OWN];  // every load first (a clamped index past ne, its value dropped)
-#pragma unroll
-    for (int i = 0; i < OWN; ++i) {
-        const int e = lane + 32 * i, ec = e < ne ? e : 0;
-        const float x = logits[r * lp + ec];
-        bv[i] = bias[(long)ec * bp];
-        p[i] = e < ne ? x : 0.0f;
-    }
-    if (SCORE == kSoftmax) {
-        float mx = -INFINITY;
-#pragma unroll
-        for (int i = 0; i < OWN; ++i)
-            if (lane + 32 * i < ne) mx = fmaxf(mx, p[i]);
-        mx = r4d_wave_max(mx);
-#pragma unroll
-        for (int i = 0; i < OWN; ++i) p[i] = lane + 32 * i < ne ? ds_exp(p[i] - mx) : 0.0f;
-        float den = 0.0f;
-#pragma unroll
-        for (int i = 0; i < OWN; ++i)
-            for (int l = 0; l < 32; ++l)
-                if (32 * i + l < ne)
-                    den += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(p[i]), l));
-#pragma unroll
-        for (int i = 0; i < OWN; ++i) p[i] = p[i] / den;
-    } else if (SCORE == kSigmoid) {
-        float t[OWN];
-#pragma unroll
-        for (int i = 0; i < OWN; ++i) t[i] = -p[i];
-        ds_exp_n(t);
-#pragma unroll
-        for (int i = 0; i < OWN; ++i) p[i] = 1.0f / (1.0f + t[i]);
-    } else {
-        float t[OWN];
-#pragma unroll
-        for (int i = 0; i < OWN; ++i) t[i] = p[i];
-        ds_exp_n(t);
-        ds_log1p_n(t);
-#pragma unroll
-        for (int i = 0; i < OWN; ++i) p[i] = sqrtf(p[i] > 20.0f ? p[i] : t[i]);
-    }
-    unsigned long long key[OWN];
-#pragma unroll
-    for (int i = 0; i < OWN; ++i) {
-        const int e = lane + 32 * i;
-        key[i] = e < ne ? ds_rank_key(p[i] + bv[i], e) : 0ull;
-    }
-    unsigned long long below = ~0ull, mine = 0;
-    for (int j = 0; j < k; ++j) {
-        unsigned long long best = 0;
-#pragma unroll
-        for (int i = 0; i < OWN; ++i) {
-            const unsigned long long c = key[i] < below ? key[i] : 0ull;
-            best = c > best ? c : best;
-        }
-        best = ds_wave_max_u64(best);
-        if (lane == j) mine = best;
-        below = best;
-    }
-    const int e = mine ? (int)~(uint32_t)mine : 0;
-    float chosen = 0;
-#pragma unroll
-    for (int i = 0; i < OWN; ++i) {
-        const float v = __shfl(p[i], e & 31, 32);
-        if ((e >> 5) == i) chosen = v;
-    }
-    float total = 0;
-    for (int j = 0; j < k; ++j)
-        total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
-    const float mult = norm ? factor / (total + 1e-20f) : factor;
-    if (lane < k) {
-        ids[r * ip + lane] = e;
-        weights[r * wp + lane] = chosen * mult;
-    }
-}
-
-template <int SCORE>
-int router_emit(RadStream stream, const RadTensor& lg, const RadTensor& bias, const RadTensor& ids,
-                const RadTensor& w, int ne, int k, int norm, float factor) {
-    const long m = lg.shape[0];
-    const dim3 grid((unsigned)((m + 3) / 4));
-#define ROUTER(OWN)                                                                                \
-    return R4D_EMIT(stream, (router_scored_kernel<OWN, SCORE>), grid, dim3(128), 0,                \
-                    (const float*)lg.data, (long)lg.stride[0], (const float*)bias.data,            \
-                    (long)bias.stride[0], (int32_t*)ids.data, (long)ids.stride[0],                 \
-                    (float*)w.data, (long)w.stride[0], m, ne, k, norm, factor)
-    if (ne <= 128) ROUTER(4);
-    if (ne <= 256) ROUTER(8);
-    if (ne <= 384) ROUTER(12);
-    ROUTER(16);
-#undef ROUTER
-}
-
-int router_scored_body(const RadArgs* a, RadStream stream) {
-    if (!a || a->n_t < 4) return RAD_E_INVAL;
-    const char* sc = r4d_gets(a, "score");
-    if (!sc) return R4D_NO(RAD_E_UNSUPPORTED);
-    int score;
-    if (!std::strcmp(sc, "sigmoid")) score = kSigmoid;
-    else if (!std::strcmp(sc, "sqrtsoftplus")) score = kSqrtSoftplus;
-    else if (!std::strcmp(sc, "softmax")) score = kSoftmax;
-    else return R4D_NO(RAD_E_UNSUPPORTED);
-    const RadTensor &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
-    const long ne = (long)r4d_geti_or(a, "n_expert", 0), k = (long)r4d_geti_or(a, "top_k", 0);
-    const float factor = (float)r4d_getf(a, "route_scale", 0);
-    const int norm = r4d_geti_or(a, "norm", 0) != 0 ? 1 : 0;
-    if (ne < 1 || ne > 512 || k < 1 || k > 32 || k > ne || !std::isfinite(factor) || factor <= 0 ||
-        !lg.data || !bias.data || !ids.data || !w.data || lg.rank != 2 || lg.shape[0] < 1 ||
-        lg.shape[1] != ne || bias.rank != 1 || bias.shape[0] != ne || ids.rank != 2 ||
-        w.rank != 2 || ids.shape[0] != lg.shape[0] || w.shape[0] != lg.shape[0] ||
-        ids.shape[1] != k || w.shape[1] != k)
-        return R4D_NO(RAD_E_SHAPE);
-    if (lg.dtype != RAD_F32 || bias.dtype != RAD_F32 || ids.dtype != RAD_I32 || w.dtype != RAD_F32)
-        return R4D_NO(RAD_E_DTYPE);
-    if (lg.stride[1] != 1 || ids.stride[1] != 1 || w.stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
-    switch (score) {
-        case kSigmoid:
-            return router_emit<kSigmoid>(stream, lg, bias, ids, w, (int)ne, (int)k, norm, factor);
-        case kSqrtSoftplus:
-            return router_emit<kSqrtSoftplus>(stream, lg, bias, ids, w, (int)ne, (int)k, norm,
-                                              factor);
-        default:
-            return router_emit<kSoftmax>(stream, lg, bias, ids, w, (int)ne, (int)k, norm, factor);
-    }
-}
-
-/* ==================================================================== router_scored_topk_vl
- * router_scored_topk (above) with HF's per-row bias swap: a row whose `mask` is nonzero selects by
- * bias_vl, others by bias. The kernel and its rounding are the same; only the loaded bias plane
- * changes per row, so the ranks and weights stay libref's. */
-
-template <int OWN, int SCORE>
-__global__ __launch_bounds__(128) void router_scored_vl_kernel(
+template <int OWN, int SCORE, bool VariableLen = false>
+__global__ __launch_bounds__(128) void router_scored_kernel(
     const float* logits, long lp, const float* bias, long bp, const float* bias_vl, long bpv,
     const int32_t* mask, long mp, int32_t* ids, long ip, float* weights, long wp, long m, int ne,
     int k, int norm, float factor) {
     const int lane = threadIdx.x & 31;
     const long r = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= m) return;
-    const float* bsel = mask[r * mp] != 0 ? bias_vl : bias;
-    const long bs = mask[r * mp] != 0 ? bpv : bp;
-    float p[OWN], bv[OWN];
+    const float* bsel = bias;
+    long bs = bp;
+    if constexpr (VariableLen) {
+        if (mask[r * mp] != 0) {
+            bsel = bias_vl;
+            bs = bpv;
+        }
+    }
+    float p[OWN], bv[OWN];  // every load first (a clamped index past ne, its value dropped)
 #pragma unroll
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i, ec = e < ne ? e : 0;
@@ -1569,23 +1436,70 @@ __global__ __launch_bounds__(128) void router_scored_vl_kernel(
     }
 }
 
-template <int SCORE>
-int router_vl_emit(RadStream stream, const RadTensor& lg, const RadTensor& bias,
-                   const RadTensor& vl, const RadTensor& mask, const RadTensor& ids,
-                   const RadTensor& w, int ne, int k, int norm, float factor) {
+template <int SCORE, bool VariableLen = false>
+int router_emit(RadStream stream, const RadTensor& lg, const RadTensor& bias,
+                const float* bias_vl, long bpv, const int32_t* mask, long mp,
+                const RadTensor& ids, const RadTensor& w, int ne, int k, int norm, float factor) {
     const long m = lg.shape[0];
     const dim3 grid((unsigned)((m + 3) / 4));
 #define ROUTER(OWN)                                                                                \
-    return R4D_EMIT(stream, (router_scored_vl_kernel<OWN, SCORE>), grid, dim3(128), 0,             \
+    return R4D_EMIT(stream, (router_scored_kernel<OWN, SCORE, VariableLen>), grid, dim3(128), 0,   \
                     (const float*)lg.data, (long)lg.stride[0], (const float*)bias.data,            \
-                    (long)bias.stride[0], (const float*)vl.data, (long)vl.stride[0],               \
-                    (const int32_t*)mask.data, (long)mask.stride[0], (int32_t*)ids.data,           \
+                    (long)bias.stride[0], bias_vl, bpv, mask, mp, (int32_t*)ids.data,              \
                     (long)ids.stride[0], (float*)w.data, (long)w.stride[0], m, ne, k, norm, factor)
     if (ne <= 128) ROUTER(4);
     if (ne <= 256) ROUTER(8);
     if (ne <= 384) ROUTER(12);
     ROUTER(16);
 #undef ROUTER
+}
+
+int router_scored_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 4) return RAD_E_INVAL;
+    const char* sc = r4d_gets(a, "score");
+    if (!sc) return R4D_NO(RAD_E_UNSUPPORTED);
+    int score;
+    if (!std::strcmp(sc, "sigmoid")) score = kSigmoid;
+    else if (!std::strcmp(sc, "sqrtsoftplus")) score = kSqrtSoftplus;
+    else if (!std::strcmp(sc, "softmax")) score = kSoftmax;
+    else return R4D_NO(RAD_E_UNSUPPORTED);
+    const RadTensor &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
+    const long ne = (long)r4d_geti_or(a, "n_expert", 0), k = (long)r4d_geti_or(a, "top_k", 0);
+    const float factor = (float)r4d_getf(a, "route_scale", 0);
+    const int norm = r4d_geti_or(a, "norm", 0) != 0 ? 1 : 0;
+    if (ne < 1 || ne > 512 || k < 1 || k > 32 || k > ne || !std::isfinite(factor) || factor <= 0 ||
+        !lg.data || !bias.data || !ids.data || !w.data || lg.rank != 2 || lg.shape[0] < 1 ||
+        lg.shape[1] != ne || bias.rank != 1 || bias.shape[0] != ne || ids.rank != 2 ||
+        w.rank != 2 || ids.shape[0] != lg.shape[0] || w.shape[0] != lg.shape[0] ||
+        ids.shape[1] != k || w.shape[1] != k)
+        return R4D_NO(RAD_E_SHAPE);
+    if (lg.dtype != RAD_F32 || bias.dtype != RAD_F32 || ids.dtype != RAD_I32 || w.dtype != RAD_F32)
+        return R4D_NO(RAD_E_DTYPE);
+    if (lg.stride[1] != 1 || ids.stride[1] != 1 || w.stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
+    switch (score) {
+        case kSigmoid:
+            return router_emit<kSigmoid>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w, (int)ne,
+                                         (int)k, norm, factor);
+        case kSqrtSoftplus:
+            return router_emit<kSqrtSoftplus>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w,
+                                              (int)ne, (int)k, norm, factor);
+        default:
+            return router_emit<kSoftmax>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w, (int)ne,
+                                         (int)k, norm, factor);
+    }
+}
+
+/* ==================================================================== router_scored_topk_vl
+ * router_scored_topk (above) with HF's per-row bias swap: a row whose `mask` is nonzero selects by
+ * bias_vl, others by bias. Shares router_scored_kernel<OWN, SCORE, true>. */
+
+template <int SCORE>
+int router_vl_emit(RadStream stream, const RadTensor& lg, const RadTensor& bias,
+                   const RadTensor& vl, const RadTensor& mask, const RadTensor& ids,
+                   const RadTensor& w, int ne, int k, int norm, float factor) {
+    return router_emit<SCORE, true>(stream, lg, bias, (const float*)vl.data, (long)vl.stride[0],
+                                    (const int32_t*)mask.data, (long)mask.stride[0], ids, w, ne, k,
+                                    norm, factor);
 }
 
 int router_scored_vl_body(const RadArgs* a, RadStream stream) {

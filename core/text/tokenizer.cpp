@@ -1,11 +1,13 @@
 #include "text/tokenizer.h"
 #include "text/tokenizer_bpe.h"
+#include "text/tokenizer_util.h"
 #include "util/simd.h"
 #include "text/tokenizer_grapheme.h"
 #include "text/tokenizer_nfc.h"
 #include "text/tokenizer_regex.h"
 #include "text/tokenizer_ucd.h"
 #include "text/unicode_norm.h"
+#include "text/utf8_unicode.h"
 #include "llama/src/unicode.h"
 
 #include <algorithm>
@@ -29,42 +31,12 @@ namespace rad {
  * (docs/IMPLEMENTATION.md). */
 namespace {
 
-struct ByteLevelAlphabet {
-    std::string to_utf8[256];                         /* byte -> its 1-2 byte UTF-8 spelling */
-    std::unordered_map<std::string, uint8_t> from;    /* and back */
-    uint32_t cpt_of[256];
-    int16_t  byte_of_cpt[0x144];                      /* codepoint -> byte, or -1 */
-
-    ByteLevelAlphabet() {
-        bool taken[256] = { false };
-        for (int16_t& b : byte_of_cpt) b = -1;
-        auto give = [&](int b, uint32_t cpt) {
-            to_utf8[b] = unicode_cpt_to_utf8(cpt);
-            cpt_of[b]  = cpt;
-            from[to_utf8[b]] = (uint8_t)b;
-            byte_of_cpt[cpt] = (int16_t)b;
-            taken[b] = true;
-        };
-        for (int b = 0x21; b <= 0x7E; ++b) give(b, (uint32_t)b);   /* '!' .. '~'  */
-        for (int b = 0xA1; b <= 0xAC; ++b) give(b, (uint32_t)b);   /* U+00A1..AC  */
-        for (int b = 0xAE; b <= 0xFF; ++b) give(b, (uint32_t)b);   /* U+00AE..FF  */
-        uint32_t n = 0;
-        for (int b = 0; b < 256; ++b) if (!taken[b]) give(b, 256 + n++);
-    }
-};
-
-const ByteLevelAlphabet& alphabet() {
-    static const ByteLevelAlphabet a;
-    return a;
-}
-
-std::string byte_encode(std::string_view raw) {
-    const ByteLevelAlphabet& a = alphabet();
-    std::string out;
-    out.reserve(raw.size() * 2);
-    for (unsigned char c : raw) out += a.to_utf8[c];
-    return out;
-}
+using tokutil::ByteLevelAlphabet;
+using tokutil::alphabet;
+using tokutil::byte_encode;
+using tokutil::k_metaspace;
+using tokutil::replace_all;
+using tokutil::apply_metaspace;
 
 /* Inverse. An unmapped codepoint passes through as its own UTF-8, as a user-defined token spelt
  * in real text needs; the mapped set is closed, so the two cannot be confused. */
@@ -115,23 +87,6 @@ bool byte_decode_strict(const std::string& enc, std::string* out) {
         *out += (char)a.byte_of_cpt[c];
     }
     return true;
-}
-
-constexpr const char* k_metaspace = "\xe2\x96\x81";   /* U+2581 LOWER ONE EIGHTH BLOCK */
-
-void replace_all(std::string& s, std::string_view from, std::string_view to) {
-    if (from.empty()) return;
-    std::string out;
-    out.reserve(s.size());
-    size_t i = 0;
-    for (;;) {
-        size_t j = s.find(from, i);
-        if (j == std::string::npos) { out.append(s, i, std::string::npos); break; }
-        out.append(s, i, j - i);
-        out.append(to);
-        i = j + from.size();
-    }
-    s.swap(out);
 }
 
 /* The GPT-2 pattern HuggingFace's ByteLevel pre-tokeniser carries inside itself when
@@ -1191,34 +1146,6 @@ void apply_bytelevel(Pieces& p, const TokEncoder::Step& st, bool defer, EncodeSc
  * every segment. Either prepends only to a word that does not already start with the replacement
  * once its spaces are replaced: a space, or the replacement itself, which a normaliser before this
  * step (mmBERT's and Gemma's Replace " " -> U+2581) has already written. */
-void apply_metaspace(std::vector<std::string>& words, const VocabStep& s, bool at_start) {
-    const std::string rep = s.arg0.empty() ? std::string(k_metaspace) : s.arg0;
-    const int64_t prepend = s.iarg;            /* 0 never, 1 first, 2 always */
-    const bool    split   = (s.flags & 1) != 0;
-
-    for (size_t i = 0; i < words.size(); ++i) {
-        std::string& w = words[i];
-        if (prepend == 2 || (prepend == 1 && i == 0 && at_start)) {
-            if (w.empty() || (w.compare(0, 1, " ") != 0 && w.compare(0, rep.size(), rep) != 0))
-                w.insert(0, " ");
-        }
-        replace_all(w, " ", rep);
-    }
-    if (!split) return;
-    std::vector<std::string> out;
-    for (const std::string& w : words) {
-        size_t i = 0;
-        while (i < w.size()) {
-            size_t j = w.find(rep, i + (w.compare(i, rep.size(), rep) == 0 ? rep.size() : 0));
-            if (j == std::string::npos) { out.push_back(w.substr(i)); break; }
-            out.push_back(w.substr(i, j - i));
-            i = j;
-        }
-        if (w.empty()) out.push_back(w);
-    }
-    words.swap(out);
-}
-
 /* --- models ------------------------------------------------------------------------------ */
 
 /* Word -> ids within one encode() call. Prose and code repeat words heavily, so most words are
@@ -2049,6 +1976,29 @@ std::string Detokenizer::flush() {
     /* The held space was a suffix on the last token, which HuggingFace's BPEDecoder drops. */
     if (hold_space_ && !out.empty() && out.back() == ' ') out.pop_back();
     return utf8_sanitize(out);
+}
+
+/* ================================================================== UTF-8 unicode helpers
+ *
+ * Thin quarantine over vendor/llama/src/unicode.h for callers outside core/text/ (text/utf8_unicode.h).
+ */
+std::string utf8_trim_unicode(std::string_view s) {
+    auto is_ws = [](uint32_t cp) {
+        return unicode_cpt_flags_from_cpt(cp).is_whitespace || (cp >= 0x1c && cp <= 0x1f);
+    };
+    const std::vector<uint32_t> cps = unicode_cpts_from_utf8(std::string(s));
+    size_t a = 0, b = cps.size();
+    while (a < b && is_ws(cps[a])) ++a;
+    while (b > a && is_ws(cps[b - 1])) --b;
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = a; i < b; ++i) out += unicode_cpt_to_utf8(cps[i]);
+    return out;
+}
+
+bool utf8_is_single_letter(std::string_view s) {
+    const std::vector<uint32_t> cps = unicode_cpts_from_utf8(std::string(s));
+    return cps.size() == 1 && unicode_cpt_flags_from_cpt(cps[0]).is_letter;
 }
 
 }  /* namespace rad */

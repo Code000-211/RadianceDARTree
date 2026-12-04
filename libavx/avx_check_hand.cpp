@@ -29,6 +29,15 @@
 
 namespace {
 
+/* Deterministic pseudo-random fill in [-sigma, sigma]: element i under seed s. */
+std::function<float(int64_t)> hfill(uint64_t s, float sigma = 1.0f) {
+    return [s, sigma](int64_t i) {
+        uint64_t x = s * 0x9E3779B97F4A7C15ull + (uint64_t)i;
+        x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
+        return ((float)(x % 2001) / 1000.0f - 1.0f) * sigma;
+    };
+}
+
 struct Hand {
     struct Buf {
         uint32_t dt = RAD_F32;
@@ -113,6 +122,40 @@ struct Hand {
         std::vector<int64_t> st = dense_strides(shape, &n);
         return view(dt, std::move(shape), std::move(st), n, fill, out);
     }
+    Hand& df(uint32_t dt, std::vector<int64_t> shape, uint64_t seed, bool out = false) {
+        return dense(dt, std::move(shape), hfill(seed), out);
+    }
+    Hand& df(uint32_t dt, std::vector<int64_t> shape, uint64_t seed, float sigma,
+             bool out = false) {
+        return dense(dt, std::move(shape), hfill(seed, sigma), out);
+    }
+    Hand& vf(uint32_t dt, std::vector<int64_t> shape, std::vector<int64_t> stride, int64_t span,
+             uint64_t seed, bool out = false) {
+        return view(dt, std::move(shape), std::move(stride), span, hfill(seed), out);
+    }
+    Hand& vp(uint32_t dt, int64_t r, int64_t c, int64_t pitch, uint64_t seed, bool out = false) {
+        return vf(dt, { r, c }, { pitch, 1 }, r * pitch, seed, out);
+    }
+    Hand& vp(uint32_t dt, int64_t r, int64_t c, int64_t pitch, uint64_t seed, float sigma,
+             bool out = false) {
+        return view(dt, { r, c }, { pitch, 1 }, r * pitch, hfill(seed, sigma), out);
+    }
+    Hand& fc(uint32_t dt, std::vector<int64_t> shape, float val, bool out = false) {
+        return dense(dt, std::move(shape), [val](int64_t) { return val; }, out);
+    }
+    Hand& z(uint32_t dt, std::vector<int64_t> shape, bool out = true) {
+        return fc(dt, std::move(shape), 0.0f, out);
+    }
+    Hand& joined(uint32_t dt, std::vector<int64_t> shape, const std::vector<uint8_t>& b) {
+        const int64_t span = (int64_t)b.size() * 8 / rad_dtype_bits(dt);
+        return bytes(dt, shape, { shape.size() > 1 ? shape[1] : 1, 1 }, span, b, false);
+    }
+    Hand& with_oracle(int opd, std::vector<float> vals, double otol) {
+        oracle_opd = opd;
+        oracle = std::move(vals);
+        oracle_tol = otol;
+        return *this;
+    }
     /* A dense operand holding `src`'s bytes verbatim. */
     Hand& raw(uint32_t dt, std::vector<int64_t> shape, const void* src, bool out = false) {
         int64_t n = 0;
@@ -134,10 +177,12 @@ struct Hand {
         bufs[(size_t)buf_of[(size_t)opd]].out = true;
         return *this;
     }
-    Hand& none() {
-        ta.push_back(RadTensor{});
-        tb.push_back(RadTensor{});
-        buf_of.push_back(-1);
+    Hand& none(int count = 1) {
+        for (int i = 0; i < count; ++i) {
+            ta.push_back(RadTensor{});
+            tb.push_back(RadTensor{});
+            buf_of.push_back(-1);
+        }
         return *this;
     }
     Hand& pi(const char* k, long long v) {
@@ -353,13 +398,11 @@ struct Hand {
     }
 };
 
-/* Deterministic pseudo-random fill in [-sigma, sigma]: element i under seed s. */
-std::function<float(int64_t)> hfill(uint64_t s, float sigma = 1.0f) {
-    return [s, sigma](int64_t i) {
-        uint64_t x = s * 0x9E3779B97F4A7C15ull + (uint64_t)i;
-        x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
-        return ((float)(x % 2001) / 1000.0f - 1.0f) * sigma;
-    };
+Hand& add(std::vector<Hand>& hs, const char* name, const char* op, double tol) {
+    return hs.emplace_back(name, op, tol);
+}
+Hand& add(std::vector<Hand>& hs, const std::string& name, const char* op, double tol) {
+    return hs.emplace_back(name.c_str(), op, tol);
 }
 
 /* ================================================================== operand shapes */
@@ -368,16 +411,12 @@ void shape_cases(std::vector<Hand>& hs) {
     /* ---- attention: two sequences through the uniform long-query form, no cu_seqlens ------- */
     {
         const int64_t S = 2, QL = 32, KVH = 1, G = 2, HD = 16, BS = 16, NB = 6;
-        Hand h("n_seq=2 q_len=32 no cu_seqlens", "attn_paged", 1e-4);
-        h.dense(RAD_F32, { S * QL, KVH * G, HD }, hfill(1))
-         .dense(RAD_F32, { NB, KVH, BS, 2 * HD }, hfill(2))
-         .dense(RAD_I32, { S, 3 }, [](int64_t i) { return (float)((i * 5) % 6); })
-         .idx({ 40, 36 })
-         .none().none().none()
-         .dense(RAD_F32, { S * QL, KVH * G, HD }, hfill(3), true)
-         .pi("q_len", QL).pi("head_dim", HD).pi("gqa", G).pi("block_size", BS).pi("causal", 1)
-         .pi("window", 0).ps("q_dtype", "f32").ps("kv_dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, "n_seq=2 q_len=32 no cu_seqlens", "attn_paged", 1e-4)
+            .df(RAD_F32, { S * QL, KVH * G, HD }, 1).df(RAD_F32, { NB, KVH, BS, 2 * HD }, 2)
+            .dense(RAD_I32, { S, 3 }, [](int64_t i) { return (float)((i * 5) % 6); })
+            .idx({ 40, 36 }).none(3).df(RAD_F32, { S * QL, KVH * G, HD }, 3, true).pi("q_len", QL)
+            .pi("head_dim", HD).pi("gqa", G).pi("block_size", BS).pi("causal", 1).pi("window", 0)
+            .ps("q_dtype", "f32").ps("kv_dtype", "f32");
     }
     /* ---- attn_paged_rel (Inkling 2): a ragged prefill with cu_seqlens, the keys past the
      * extent (contexts of 40 against an extent of 24), GQA 3 over 2 KV heads at head_dim 16. The
@@ -385,54 +424,36 @@ void shape_cases(std::vector<Hand>& hs) {
     for (int window : { 0, 16 }) {
         const int64_t S = 2, T = 8, KVH = 2, G = 3, NH = KVH * G, HD = 16, BS = 16, NB = 6;
         const int64_t DR = 4, EXT = 24, MB = 3;
-        Hand h(window ? "attn_paged_rel ragged, window 16" : "attn_paged_rel ragged, window 0",
-               "attn_paged_rel", 1e-4);
-        h.dense(RAD_F32, { T, NH, HD }, hfill(31))
-         .dense(RAD_F32, { NB, KVH, BS, 2 * HD }, hfill(32))
-         .dense(RAD_I32, { S, MB }, [](int64_t i) { return (float)((i * 5) % 6); })
-         .idx({ 40, 20 })
-         .none().none()
-         .dense(RAD_I32, { S + 1 }, [](int64_t i) { return i == 0 ? 0.0f : i == 1 ? 3.0f : 8.0f; })
-         .dense(RAD_F32, { T, NH, DR }, hfill(33))
-         .dense(RAD_F32, { DR, EXT }, hfill(34))
-         .dense(RAD_F32, { T, NH }, hfill(35))
-         .dense(RAD_F32, { T, NH, HD }, hfill(36), true)
-         .pi("q_len", 5).pi("head_dim", HD).pi("gqa", G).pi("block_size", BS).pi("causal", 1)
-         .pi("window", window).pi("d_rel", DR).pi("extent", EXT)
-         .ps("q_dtype", "f32").ps("kv_dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, window ? "attn_paged_rel ragged, window 16" : "attn_paged_rel ragged, window 0",
+               "attn_paged_rel", 1e-4).df(RAD_F32, { T, NH, HD }, 31)
+            .df(RAD_F32, { NB, KVH, BS, 2 * HD }, 32)
+            .dense(RAD_I32, { S, MB }, [](int64_t i) { return (float)((i * 5) % 6); })
+            .idx({ 40, 20 }).none(2)
+            .dense(RAD_I32, { S + 1 }, [](int64_t i) { return i == 0 ? 0.0f : i == 1 ? 3.0f : 8.0f; })
+            .df(RAD_F32, { T, NH, DR }, 33).df(RAD_F32, { DR, EXT }, 34).df(RAD_F32, { T, NH }, 35)
+            .df(RAD_F32, { T, NH, HD }, 36, true).pi("q_len", 5).pi("head_dim", HD).pi("gqa", G)
+            .pi("block_size", BS).pi("causal", 1).pi("window", window).pi("d_rel", DR)
+            .pi("extent", EXT).ps("q_dtype", "f32").ps("kv_dtype", "f32");
     }
     /* ---- attention and the KV write over column slices of a fused [q|k|v] projection ------- */
     {
         const int64_t T = 5, NH = 2, KVH = 1, HD = 16, W = (NH + 2 * KVH) * HD, BS = 4, NB = 4;
-        Hand h("k, v are rank-2 column slices, row stride 64", "kv_store", 1e-6);
-        h.view(RAD_F32, { T, KVH * HD }, { W, 1 }, T * W, hfill(4))            /* k at column 0 */
-         .view(RAD_F32, { T, KVH * HD }, { W, 1 }, T * W, hfill(5))
-         .idx({ 3, 0, 9, 14, 6 })
-         .dense(RAD_F32, { NB, KVH, BS, 2 * HD }, hfill(6), true)
-         .pi("M", T).pi("head_dim", HD).pi("n_head_kv", KVH).pi("block_size", BS)
-         .ps("kv_dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, "k, v are rank-2 column slices, row stride 64", "kv_store", 1e-6)
+            .vp(RAD_F32, T, KVH * HD, W, 4).vp(RAD_F32, T, KVH * HD, W, 5).idx({ 3, 0, 9, 14, 6 })
+            .df(RAD_F32, { NB, KVH, BS, 2 * HD }, 6, true).pi("M", T).pi("head_dim", HD)
+            .pi("n_head_kv", KVH).pi("block_size", BS).ps("kv_dtype", "f32");
 
-        Hand g("q and out are rank-2 column slices", "attn_paged", 1e-4);
-        g.view(RAD_F32, { T, NH * HD }, { W, 1 }, T * W, hfill(7))
-         .dense(RAD_F32, { NB, KVH, BS, 2 * HD }, hfill(8))
-         .dense(RAD_I32, { T, 2 }, [](int64_t i) { return (float)(i % NB); })
-         .idx({ 3, 5, 7, 2, 8 })
-         .none().none().none()
-         .view(RAD_F32, { T, NH * HD }, { W, 1 }, T * W, hfill(9), true)
-         .pi("q_len", 1).pi("head_dim", HD).pi("gqa", NH / KVH).pi("block_size", BS)
-         .pi("causal", 1).pi("window", 0).ps("q_dtype", "f32").ps("kv_dtype", "f32");
-        hs.push_back(std::move(g));
+        add(hs, "q and out are rank-2 column slices", "attn_paged", 1e-4)
+            .vp(RAD_F32, T, NH * HD, W, 7).df(RAD_F32, { NB, KVH, BS, 2 * HD }, 8)
+            .dense(RAD_I32, { T, 2 }, [](int64_t i) { return (float)(i % NB); })
+            .idx({ 3, 5, 7, 2, 8 }).none(3).vp(RAD_F32, T, NH * HD, W, 9, true).pi("q_len", 1)
+            .pi("head_dim", HD).pi("gqa", NH / KVH).pi("block_size", BS).pi("causal", 1)
+            .pi("window", 0).ps("q_dtype", "f32").ps("kv_dtype", "f32");
 
-        Hand d("q, k, v, out are rank-2 column slices", "attn_dense", 1e-4);
-        d.view(RAD_F32, { T, HD }, { W, 1 }, T * W, hfill(10))
-         .view(RAD_F32, { T, HD }, { W, 1 }, T * W, hfill(11))
-         .view(RAD_F32, { T, HD }, { W, 1 }, T * W, hfill(12))
-         .idx({ 0, 2, 5 })
-         .view(RAD_F32, { T, HD }, { W, 1 }, T * W, hfill(13), true)
-         .pi("M", T).pi("head_dim", HD).pi("gqa", 1).pi("causal", 1).ps("dtype", "f32");
-        hs.push_back(std::move(d));
+        add(hs, "q, k, v, out are rank-2 column slices", "attn_dense", 1e-4)
+            .vp(RAD_F32, T, HD, W, 10).vp(RAD_F32, T, HD, W, 11)
+            .vp(RAD_F32, T, HD, W, 12).idx({ 0, 2, 5 }).vp(RAD_F32, T, HD, W, 13, true).pi("M", T)
+            .pi("head_dim", HD).pi("gqa", 1).pi("causal", 1).ps("dtype", "f32");
     }
     /* ---- attn_dense_ref: a target-to-reference bias, and a reference kept to itself -------- */
     {
@@ -441,249 +462,153 @@ void shape_cases(std::vector<Hand>& hs) {
          * sequence 1's bias is negative infinity, so its reference rows see only each other. */
         const int64_t T = 24, NH = 4, KVH = 2, HD = 64;
         for (const float bias : { 1.5f, -2.0f }) {
-            Hand h(bias > 0 ? "bias +1.5 on sequence 0, sequence 1 isolated"
+            add(hs, bias > 0 ? "bias +1.5 on sequence 0, sequence 1 isolated"
                             : "bias -2 on sequence 0, sequence 1 isolated",
-                   "attn_dense_ref", 1e-4);
-            h.dense(RAD_F32, { T, NH, HD }, hfill(40))
-             .dense(RAD_F32, { T, KVH, HD }, hfill(41))
-             .dense(RAD_F32, { T, KVH, HD }, hfill(42))
-             .idx({ 0, 11, 24 })
-             .dense(RAD_F32, { T, NH, HD }, hfill(43), true)
-             .idx({ 0, 3, 7, 11, 14, 19, 24 })
-             .dense(RAD_F32, { 2 }, [bias](int64_t i) { return i == 0 ? bias : -INFINITY; })
-             .pi("M", T).pi("head_dim", HD).pi("gqa", NH / KVH).pi("causal", 0)
-             .ps("dtype", "f32");
-            hs.push_back(std::move(h));
+                   "attn_dense_ref", 1e-4).df(RAD_F32, { T, NH, HD }, 40)
+                .df(RAD_F32, { T, KVH, HD }, 41).df(RAD_F32, { T, KVH, HD }, 42).idx({ 0, 11, 24 })
+                .df(RAD_F32, { T, NH, HD }, 43, true).idx({ 0, 3, 7, 11, 14, 19, 24 })
+                .dense(RAD_F32, { 2 }, [bias](int64_t i) { return i == 0 ? bias : -INFINITY; })
+                .pi("M", T).pi("head_dim", HD).pi("gqa", NH / KVH).pi("causal", 0)
+                .ps("dtype", "f32");
         }
     }
     /* ---- the GDN decode convolution read past offset zero ---------------------------------- */
     {
         const int64_t S = 2, QL = 3, HG = 2, H = 2, K = 16, V = 16, WID = 4;
         const int64_t CD = 2 * HG * K + H * V, SL = WID - 2 + QL;
-        Hand h("num_accepted 2 and 3", "gdn_conv_update", 2e-5);
-        h.dense(RAD_F32, { S * QL, CD }, hfill(14))
-         .dense(RAD_F32, { CD, WID }, hfill(15, 0.5f))
-         .none()
-         .dense(RAD_F32, { 3, CD, SL }, hfill(16), true)
-         .idx({ 2, 0 })
-         .idx({ 2, 3 })
-         .idx({ 0, QL, 2 * QL })
-         .dense(RAD_F32, { S * QL, HG, K }, hfill(17), true)
-         .dense(RAD_F32, { S * QL, HG, K }, hfill(18), true)
-         .dense(RAD_F32, { S * QL, H, V }, hfill(19), true)
-         .pi("q_len", QL).pi("head_k", K).pi("head_v", V).pi("conv_width", WID)
-         .pi("max_query_len", QL);
-        hs.push_back(std::move(h));
+        add(hs, "num_accepted 2 and 3", "gdn_conv_update", 2e-5).df(RAD_F32, { S * QL, CD }, 14)
+            .df(RAD_F32, { CD, WID }, 15, 0.5f).none().df(RAD_F32, { 3, CD, SL }, 16, true)
+            .idx({ 2, 0 }).idx({ 2, 3 }).idx({ 0, QL, 2 * QL })
+            .df(RAD_F32, { S * QL, HG, K }, 17, true).df(RAD_F32, { S * QL, HG, K }, 18, true)
+            .df(RAD_F32, { S * QL, H, V }, 19, true).pi("q_len", QL).pi("head_k", K).pi("head_v", V)
+            .pi("conv_width", WID).pi("max_query_len", QL);
 
         /* The same step over a channel-contiguous state, [slot][t][c] viewed as [slot][c][t],
          * which takes libavx's row-move path instead of the element loop. */
-        Hand m("num_accepted 2 and 3, channel-contiguous state", "gdn_conv_update", 2e-5);
-        m.dense(RAD_F32, { S * QL, CD }, hfill(14))
-         .dense(RAD_F32, { CD, WID }, hfill(15, 0.5f))
-         .none()
-         .view(RAD_F32, { 3, CD, SL }, { SL * CD, 1, CD }, 3 * SL * CD, hfill(16), true)
-         .idx({ 2, 0 })
-         .idx({ 2, 3 })
-         .idx({ 0, QL, 2 * QL })
-         .dense(RAD_F32, { S * QL, HG, K }, hfill(17), true)
-         .dense(RAD_F32, { S * QL, HG, K }, hfill(18), true)
-         .dense(RAD_F32, { S * QL, H, V }, hfill(19), true)
-         .pi("q_len", QL).pi("head_k", K).pi("head_v", V).pi("conv_width", WID)
-         .pi("max_query_len", QL);
-        hs.push_back(std::move(m));
+        add(hs, "num_accepted 2 and 3, channel-contiguous state", "gdn_conv_update", 2e-5)
+            .df(RAD_F32, { S * QL, CD }, 14).df(RAD_F32, { CD, WID }, 15, 0.5f).none()
+            .vf(RAD_F32, { 3, CD, SL }, { SL * CD, 1, CD }, 3 * SL * CD, 16, true)
+            .idx({ 2, 0 }).idx({ 2, 3 }).idx({ 0, QL, 2 * QL })
+            .df(RAD_F32, { S * QL, HG, K }, 17, true).df(RAD_F32, { S * QL, HG, K }, 18, true)
+            .df(RAD_F32, { S * QL, H, V }, 19, true).pi("q_len", QL).pi("head_k", K).pi("head_v", V)
+            .pi("conv_width", WID).pi("max_query_len", QL);
     }
     /* ---- head widths that do not divide the 1024-channel panel ------------------------------- */
     {
         const int64_t S = 2, QL = 2, HG = 4, H = 8, K = 96, V = 96, WID = 4;
         const int64_t CD = 2 * HG * K + H * V, SL = WID - 2 + QL;
-        Hand h("head_k = head_v = 96, conv_dim 1536", "gdn_conv_update", 2e-5);
-        h.dense(RAD_F32, { S * QL, CD }, hfill(20))
-         .dense(RAD_F32, { CD, WID }, hfill(21, 0.5f))
-         .none()
-         .dense(RAD_F32, { 2, CD, SL }, hfill(22), true)
-         .idx({ 1, 0 })
-         .idx({ 1, 2 })
-         .idx({ 0, QL, 2 * QL })
-         .dense(RAD_F32, { S * QL, HG, K }, hfill(23), true)
-         .dense(RAD_F32, { S * QL, HG, K }, hfill(24), true)
-         .dense(RAD_F32, { S * QL, H, V }, hfill(25), true)
-         .pi("q_len", QL).pi("head_k", K).pi("head_v", V).pi("conv_width", WID)
-         .pi("max_query_len", QL);
-        hs.push_back(std::move(h));
+        add(hs, "head_k = head_v = 96, conv_dim 1536", "gdn_conv_update", 2e-5)
+            .df(RAD_F32, { S * QL, CD }, 20).df(RAD_F32, { CD, WID }, 21, 0.5f).none()
+            .df(RAD_F32, { 2, CD, SL }, 22, true).idx({ 1, 0 }).idx({ 1, 2 }).idx({ 0, QL, 2 * QL })
+            .df(RAD_F32, { S * QL, HG, K }, 23, true).df(RAD_F32, { S * QL, HG, K }, 24, true)
+            .df(RAD_F32, { S * QL, H, V }, 25, true).pi("q_len", QL).pi("head_k", K).pi("head_v", V)
+            .pi("conv_width", WID).pi("max_query_len", QL);
 
         const int64_t M = 6;
-        Hand p("head_k = head_v = 96, conv_dim 1536", "gdn_conv_prep", 2e-5);
-        p.dense(RAD_F32, { M, CD + 2 * H }, hfill(26))
-         .dense(RAD_F32, { CD, WID }, hfill(27, 0.5f))
-         .none()
-         .dense(RAD_F32, { H }, hfill(28, 0.5f))
-         .dense(RAD_F32, { H }, hfill(29, 0.5f))
-         .dense(RAD_F32, { 2, CD, WID - 1 }, hfill(30), true)
-         .idx({ 0, 4, M })
-         .none().none()
-         .idx({ 1, 0 })
-         .idx({ 1, 0 })
-         .dense(RAD_F32, { M, HG, K }, hfill(31), true)
-         .dense(RAD_F32, { M, HG, K }, hfill(32), true)
-         .dense(RAD_F32, { M, H, V }, hfill(33), true)
-         .dense(RAD_F32, { M, H }, hfill(34), true)
-         .dense(RAD_F32, { M, H }, hfill(35), true)
-         .pi("M", M).pi("head_k", K).pi("head_v", V).pi("chunk", 4).pi("conv_width", WID)
-         .pf("l2_eps", 1e-6).pf("softplus_thr", 20.0);
-        hs.push_back(std::move(p));
+        add(hs, "head_k = head_v = 96, conv_dim 1536", "gdn_conv_prep", 2e-5)
+            .df(RAD_F32, { M, CD + 2 * H }, 26).df(RAD_F32, { CD, WID }, 27, 0.5f).none()
+            .df(RAD_F32, { H }, 28, 0.5f).df(RAD_F32, { H }, 29, 0.5f)
+            .df(RAD_F32, { 2, CD, WID - 1 }, 30, true).idx({ 0, 4, M }).none(2).idx({ 1, 0 })
+            .idx({ 1, 0 }).df(RAD_F32, { M, HG, K }, 31, true).df(RAD_F32, { M, HG, K }, 32, true)
+            .df(RAD_F32, { M, H, V }, 33, true).df(RAD_F32, { M, H }, 34, true)
+            .df(RAD_F32, { M, H }, 35, true).pi("M", M).pi("head_k", K).pi("head_v", V)
+            .pi("chunk", 4).pi("conv_width", WID).pf("l2_eps", 1e-6).pf("softplus_thr", 20.0);
     }
     /* ---- the PLE ops at their band's upper bound, and a verify over two sequences ------------ */
     {
         const int64_t T = 5, N = 32, HC = 2, BAND = 64;
-        Hand g("M = 64 over 5 rows", "ple_gate", 1e-5);
-        g.dense(RAD_F32, { T, HC * N }, hfill(36))
-         .dense(RAD_F32, { T, HC * N }, hfill(37))
-         .dense(RAD_F32, { T, N }, hfill(38))
-         .dense(RAD_F32, { HC * N }, hfill(39, 0.2f))
-         .dense(RAD_F32, { HC * N }, hfill(40, 0.2f))
-         .dense(RAD_F32, { HC * N }, hfill(41, 0.2f))
-         .dense(RAD_F32, { T, HC * N }, hfill(42), true)
-         .dense(RAD_F32, { T, HC * N }, hfill(43), true)
-         .pi("M", BAND).pi("n", N).pi("hc", HC).pf("eps", 1e-6).ps("dtype", "f32")
-         .pf("wadd", 1.0);
-        hs.push_back(std::move(g));
+        add(hs, "M = 64 over 5 rows", "ple_gate", 1e-5).df(RAD_F32, { T, HC * N }, 36)
+            .df(RAD_F32, { T, HC * N }, 37).df(RAD_F32, { T, N }, 38)
+            .df(RAD_F32, { HC * N }, 39, 0.2f).df(RAD_F32, { HC * N }, 40, 0.2f)
+            .df(RAD_F32, { HC * N }, 41, 0.2f).df(RAD_F32, { T, HC * N }, 42, true)
+            .df(RAD_F32, { T, HC * N }, 43, true).pi("M", BAND).pi("n", N).pi("hc", HC)
+            .pf("eps", 1e-6).ps("dtype", "f32").pf("wadd", 1.0);
 
         /* Two sequences, verifies of 3 and 2, reading at offsets 1 and 2 of a window deep enough
          * for both: hist 6 (width 4, dilation 2) plus a verify's n - 1. */
         const int64_t WIDTH = 4, DIL = 2, HIST = (WIDTH - 1) * DIL, SL = HIST + 2;
-        Hand c("M = 64 over 5 rows, verifies of 3 and 2", "ple_conv", 1e-5);
-        c.dense(RAD_F32, { T, N }, hfill(44))
-         .dense(RAD_F32, { N, WIDTH }, hfill(45, 0.5f))
-         .dense(RAD_F32, { 2, N, SL }, hfill(46), true)
-         .idx({ 0, 3, 5 })
-         .dense(RAD_F32, { T, N }, hfill(47))
-         .idx({ 1, 0 })
-         .idx({ 7, 9 })
-         .idx({ 2, 3 })
-         .dense(RAD_F32, { T, N }, hfill(48), true)
-         .pi("M", BAND).pi("n", N).pi("width", WIDTH).pi("dilation", DIL).ps("dtype", "f32");
-        hs.push_back(std::move(c));
+        add(hs, "M = 64 over 5 rows, verifies of 3 and 2", "ple_conv", 1e-5)
+            .df(RAD_F32, { T, N }, 44).df(RAD_F32, { N, WIDTH }, 45, 0.5f)
+            .df(RAD_F32, { 2, N, SL }, 46, true).idx({ 0, 3, 5 }).df(RAD_F32, { T, N }, 47)
+            .idx({ 1, 0 }).idx({ 7, 9 }).idx({ 2, 3 }).df(RAD_F32, { T, N }, 48, true).pi("M", BAND)
+            .pi("n", N).pi("width", WIDTH).pi("dilation", DIL).ps("dtype", "f32");
 
         /* LFM2's form of the same window: width 3, undilated, no residual, no activation. */
         const int64_t CW = 3, CHIST = CW - 1, CSL = CHIST + 2;
-        Hand k("M = 64 over 5 rows, verifies of 3 and 2", "causal_conv1d", 1e-5);
-        k.dense(RAD_F32, { T, N }, hfill(55))
-         .dense(RAD_F32, { N, CW }, hfill(56, 0.5f))
-         .dense(RAD_F32, { 2, N, CSL }, hfill(57), true)
-         .idx({ 0, 3, 5 })
-         .idx({ 1, 0 })
-         .idx({ 7, 9 })
-         .idx({ 2, 3 })
-         .dense(RAD_F32, { T, N }, hfill(58), true)
-         .pi("M", BAND).pi("n", N).pi("width", CW).ps("dtype", "f32");
-        hs.push_back(std::move(k));
+        add(hs, "M = 64 over 5 rows, verifies of 3 and 2", "causal_conv1d", 1e-5)
+            .df(RAD_F32, { T, N }, 55).df(RAD_F32, { N, CW }, 56, 0.5f)
+            .df(RAD_F32, { 2, N, CSL }, 57, true).idx({ 0, 3, 5 }).idx({ 1, 0 }).idx({ 7, 9 })
+            .idx({ 2, 3 }).df(RAD_F32, { T, N }, 58, true).pi("M", BAND).pi("n", N).pi("width", CW)
+            .ps("dtype", "f32");
 
         /* Inkling 2's short convolution with its residual and dynamic taps: the same window as
          * the causal case, with 4 heads of 8 channels each (dyn is [T, heads * k]). */
         const int64_t SH = 4, SK = 4, SSL = SK - 1 + 2;
-        Hand sc("M = 64 over 5 rows, verifies of 3 and 2, dynamic taps", "sconv_res", 1e-5);
-        sc.dense(RAD_F32, { T, N }, hfill(64))
-          .dense(RAD_F32, { N, SK }, hfill(65, 0.5f))
-          .dense(RAD_F32, { 2, N, SSL }, hfill(66), true)
-          .idx({ 0, 3, 5 })
-          .dense(RAD_F32, { T, SH * SK }, hfill(67, 0.5f))
-          .idx({ 1, 0 })
-          .idx({ 7, 9 })
-          .idx({ 2, 3 })
-          .dense(RAD_F32, { T, N }, hfill(68), true)
-          .pi("M", BAND).pi("n", N).pi("width", SK).pi("heads", SH).ps("dtype", "f32");
-        hs.push_back(std::move(sc));
+        add(hs, "M = 64 over 5 rows, verifies of 3 and 2, dynamic taps", "sconv_res", 1e-5)
+            .df(RAD_F32, { T, N }, 64).df(RAD_F32, { N, SK }, 65, 0.5f)
+            .df(RAD_F32, { 2, N, SSL }, 66, true).idx({ 0, 3, 5 })
+            .df(RAD_F32, { T, SH * SK }, 67, 0.5f).idx({ 1, 0 }).idx({ 7, 9 }).idx({ 2, 3 })
+            .df(RAD_F32, { T, N }, 68, true).pi("M", BAND).pi("n", N).pi("width", SK)
+            .pi("heads", SH).ps("dtype", "f32");
 
         /* The antialiased resample upscaling a 4 x 4 table (drawn grids never exceed the table),
          * one row downscaling it, and a 1 x 1 grid. */
         static const int32_t kAaCrd[4][6] = { { 0, 6, 3, 1, 0, 5 }, { 0, 8, 4, 2, 0, 1 },
                                               { 7, 7, 7, 2, 1, 7 }, { 9, 9, 9, 3, 1, 9 } };
-        Hand ga("a 4 x 4 table onto 7 x 9, 2 x 3 and 1 x 1 grids", "grid_embed_aa", 1e-6);
-        ga.dense(RAD_F32, { 6, N }, hfill(59), true)
-          .dense(RAD_F32, { 16, N }, hfill(60))
-          .dense(RAD_I32, { 4, 6 }, [](int64_t i) { return (float)kAaCrd[i / 6][i % 6]; })
-          .pi("M", 6).pi("n", N).pi("side", 4).ps("dtype", "f32");
-        hs.push_back(std::move(ga));
+        add(hs, "a 4 x 4 table onto 7 x 9, 2 x 3 and 1 x 1 grids", "grid_embed_aa", 1e-6)
+            .df(RAD_F32, { 6, N }, 59, true).df(RAD_F32, { 16, N }, 60)
+            .dense(RAD_I32, { 4, 6 }, [](int64_t i) { return (float)kAaCrd[i / 6][i % 6]; })
+            .pi("M", 6).pi("n", N).pi("side", 4).ps("dtype", "f32");
 
         /* RADIO's cropped resample: two prefix rows (row -1, the column naming which), three of a
          * 3 x 5 grid upsampling the 4 x 4 table and one of a 2 x 2 grid shrinking it. */
         static const int32_t kCpeCrd[4][6] = { { -1, -1, 0, 2, 1, 0 }, { 0, 2, 0, 4, 3, 1 },
                                                { 3, 3, 3, 3, 3, 2 }, { 5, 5, 5, 5, 5, 2 } };
-        Hand gc("prefix rows and a 4 x 4 table onto 3 x 5 and 2 x 2 grids", "grid_embed_cpe", 1e-6);
-        gc.dense(RAD_F32, { 6, N }, hfill(61), true)
-          .dense(RAD_F32, { 16, N }, hfill(62))
-          .dense(RAD_I32, { 4, 6 }, [](int64_t i) { return (float)kCpeCrd[i / 6][i % 6]; })
-          .dense(RAD_F32, { 3, N }, hfill(63))
-          .pi("M", 6).pi("n", N).pi("side", 4).pi("n_prefix", 3).ps("dtype", "f32");
-        hs.push_back(std::move(gc));
+        add(hs, "prefix rows and a 4 x 4 table onto 3 x 5 and 2 x 2 grids", "grid_embed_cpe", 1e-6)
+            .df(RAD_F32, { 6, N }, 61, true).df(RAD_F32, { 16, N }, 62)
+            .dense(RAD_I32, { 4, 6 }, [](int64_t i) { return (float)kCpeCrd[i / 6][i % 6]; })
+            .df(RAD_F32, { 3, N }, 63).pi("M", 6).pi("n", N).pi("side", 4).pi("n_prefix", 3)
+            .ps("dtype", "f32");
 
         /* Inkling 2's per-axis resample: the same rows as RADIO's case, each axis onto its own
          * extent (3 rows of 5 grow the 4 x 4 table unequally), so the two ops differ here. */
-        Hand gh("prefix rows and a 4 x 4 table onto 3 x 5 and 2 x 2 grids, per axis",
-                "grid_embed_hw", 1e-6);
-        gh.dense(RAD_F32, { 6, N }, hfill(61), true)
-          .dense(RAD_F32, { 16, N }, hfill(62))
-          .dense(RAD_I32, { 4, 6 }, [](int64_t i) { return (float)kCpeCrd[i / 6][i % 6]; })
-          .dense(RAD_F32, { 3, N }, hfill(63))
-          .pi("M", 6).pi("n", N).pi("side", 4).pi("n_prefix", 3).ps("dtype", "f32");
-        hs.push_back(std::move(gh));
+        add(hs, "prefix rows and a 4 x 4 table onto 3 x 5 and 2 x 2 grids, per axis",
+                "grid_embed_hw", 1e-6).df(RAD_F32, { 6, N }, 61, true).df(RAD_F32, { 16, N }, 62)
+            .dense(RAD_I32, { 4, 6 }, [](int64_t i) { return (float)kCpeCrd[i / 6][i % 6]; })
+            .df(RAD_F32, { 3, N }, 63).pi("M", 6).pi("n", N).pi("side", 4).pi("n_prefix", 3)
+            .ps("dtype", "f32");
 
         /* Muse's zero-padded resample: a 4 x 4 table onto rows of an 8 x 8 grid, whose top row
          * and right column reach taps off the table (zero-weight) and blend the rest. */
         static const int32_t kPadCrd[4][6] = { { 0, 7, 1, 4, 7, 3 }, { 0, 7, 3, 2, 0, 7 },
                                                { 8, 8, 8, 8, 8, 8 }, { 8, 8, 8, 8, 8, 8 } };
-        Hand gp("a 4 x 4 table onto an 8 x 8 grid, off-table taps weighted zero", "grid_embed_pad",
-                1e-6);
-        gp.dense(RAD_F32, { 6, N }, hfill(64), true)
-          .dense(RAD_F32, { 16, N }, hfill(65))
-          .dense(RAD_I32, { 4, 6 }, [](int64_t i) { return (float)kPadCrd[i / 6][i % 6]; })
-          .pi("M", 6).pi("n", N).pi("side", 4).ps("dtype", "f32");
-        hs.push_back(std::move(gp));
+        add(hs, "a 4 x 4 table onto an 8 x 8 grid, off-table taps weighted zero", "grid_embed_pad",
+                1e-6).df(RAD_F32, { 6, N }, 64, true).df(RAD_F32, { 16, N }, 65)
+            .dense(RAD_I32, { 4, 6 }, [](int64_t i) { return (float)kPadCrd[i / 6][i % 6]; })
+            .pi("M", 6).pi("n", N).pi("side", 4).ps("dtype", "f32");
 
         /* posemb_resample: the position table resampled to a grid as a table of its own. A 4 x 4
          * table onto 3 x 5 (both axes shrink and grow), a non-square 3 x 4 table onto a single
          * cell, and a 4 x 4 table onto 2 x 7 (the coordinates clamp at both edges of the wide
          * one). */
-        {
-            Hand pr("a 4 x 4 table onto a 3 x 5 grid", "posemb_resample", 1e-6);
-            pr.dense(RAD_F32, { 16, N }, hfill(66))
-              .dense(RAD_F32, { 15, N }, hfill(67), true)
-              .pi("S_h", 4).pi("S_w", 4).pi("T_h", 3).pi("T_w", 5).pi("n", N).ps("dtype", "f32");
-            hs.push_back(std::move(pr));
-        }
-        {
-            Hand pr("a 3 x 4 table onto a single cell", "posemb_resample", 1e-6);
-            pr.dense(RAD_F32, { 12, N }, hfill(68))
-              .dense(RAD_F32, { 1, N }, hfill(69), true)
-              .pi("S_h", 3).pi("S_w", 4).pi("T_h", 1).pi("T_w", 1).pi("n", N).ps("dtype", "f32");
-            hs.push_back(std::move(pr));
-        }
-        {
-            Hand pr("a 4 x 4 table onto a 2 x 7 grid", "posemb_resample", 1e-6);
-            pr.dense(RAD_F32, { 16, N }, hfill(70))
-              .dense(RAD_F32, { 14, N }, hfill(71), true)
-              .pi("S_h", 4).pi("S_w", 4).pi("T_h", 2).pi("T_w", 7).pi("n", N).ps("dtype", "f32");
-            hs.push_back(std::move(pr));
-        }
+        add(hs, "a 4 x 4 table onto a 3 x 5 grid", "posemb_resample", 1e-6)
+            .df(RAD_F32, { 16, N }, 66).df(RAD_F32, { 15, N }, 67, true).pi("S_h", 4)
+            .pi("S_w", 4).pi("T_h", 3).pi("T_w", 5).pi("n", N).ps("dtype", "f32");
+        add(hs, "a 3 x 4 table onto a single cell", "posemb_resample", 1e-6)
+            .df(RAD_F32, { 12, N }, 68).df(RAD_F32, { 1, N }, 69, true).pi("S_h", 3)
+            .pi("S_w", 4).pi("T_h", 1).pi("T_w", 1).pi("n", N).ps("dtype", "f32");
+        add(hs, "a 4 x 4 table onto a 2 x 7 grid", "posemb_resample", 1e-6)
+            .df(RAD_F32, { 16, N }, 70).df(RAD_F32, { 14, N }, 71, true).pi("S_h", 4)
+            .pi("S_w", 4).pi("T_h", 2).pi("T_w", 7).pi("n", N).ps("dtype", "f32");
 
         /* Muse's window permutation: a 12 x 10 segment and an 8 x 8 one, window 8 (the first
          * segment's right and bottom windows are ragged). */
         constexpr int64_t WP = 12 * 10 + 8 * 8;
-        Hand gw("12 x 10 and 8 x 8 segments, window 8", "window_order", 0.0);
-        gw.dense(RAD_I32, { 4, WP }, [=](int64_t i) {
-                   const int64_t p = i % WP, cplx = i / WP;
-                   const int seg = p < 120 ? 0 : 1, base = seg ? 120 : 0;
-                   const int gh = seg ? 8 : 12, gw_ = seg ? 8 : 10;
-                   const int q = (int)(p - base), r = q / gw_, c = q % gw_;
-                   return (float)(cplx == 0 ? r : cplx == 1 ? c : cplx == 2 ? gh : gw_);
-               })
-          .dense(RAD_I32, { 3 }, [](int64_t i) { return i == 0 ? 0.0f : i == 1 ? 120.0f : 184.0f; })
-          .dense(RAD_I32, { WP }, [](int64_t) { return 0.0f; }, true)
-          .dense(RAD_I32, { WP }, [](int64_t) { return 0.0f; }, true)
-          .dense(RAD_I32, { 2, WP }, [](int64_t) { return 0.0f; }, true)
-          .dense(RAD_I32, { WP + 1 }, [](int64_t) { return 0.0f; }, true)
-          .pi("M", WP).pi("window", 8);
-        hs.push_back(std::move(gw));
+        add(hs, "12 x 10 and 8 x 8 segments, window 8", "window_order", 0.0)
+            .dense(RAD_I32, { 4, WP }, [=](int64_t i) { const int64_t p = i % WP, cplx = i / WP; const int seg = p < 120 ? 0 : 1, base = seg ? 120 : 0; const int gh = seg ? 8 : 12, gw_ = seg ? 8 : 10; const int q = (int)(p - base), r = q / gw_, c = q % gw_; return (float)(cplx == 0 ? r : cplx == 1 ? c : cplx == 2 ? gh : gw_); })
+            .dense(RAD_I32, { 3 }, [](int64_t i) { return i == 0 ? 0.0f : i == 1 ? 120.0f : 184.0f; })
+            .z(RAD_I32, { WP }).z(RAD_I32, { WP }).z(RAD_I32, { 2, WP }).z(RAD_I32, { WP + 1 })
+            .pi("M", WP).pi("window", 8);
 
         /* LiLiCorr's candidates over two ranks' sample_logprobs rows: a merge that interleaves the
          * ranks, an equal value on both (the lower id first), a rank with an unfilled slot. Rows
@@ -698,78 +623,43 @@ void shape_cases(std::vector<Hand>& hs) {
                 { { -1.0f, 12.0f, 100, -1.0f, 101, -1.25f, 102, -2.0f, 103, -2.5f },
                   { 3.0f, 1.5f, 200, 3.0f, 201, -4.0f, 202, -5.0f, 203, -6.0f } },
             };
-            Hand lc("two ranks merged, a tie and an unfilled slot", "lili_cand", 2e-5);
-            lc.dense(RAD_F32, { M, W * (2 + 2 * K) },
-                     [](int64_t i) { return (&kSt[0][0][0])[i]; })
-              .dense(RAD_F32, { M, NW }, hfill(71))
-              .dense(RAD_F32, { 5 }, hfill(72))
-              .dense(RAD_F32, { 5 }, hfill(73))
-              .dense(RAD_F32, { NW, 5 }, hfill(74))
-              .dense(RAD_F32, { NW }, hfill(75))
-              .dense(RAD_F32, { 3, NW }, hfill(76))
-              .dense(RAD_F32, { K, NW }, hfill(77))
-              .dense(RAD_I32, { M, K }, [](int64_t) { return 0.0f; }, true)
-              .dense(RAD_F32, { M * K, NW }, [](int64_t) { return 0.0f; }, true)
-              .dense(RAD_F32, { M * K, NW }, [](int64_t) { return 0.0f; }, true)
-              .pi("M", M).pi("k", K).pi("world", W).pi("steps", 3).pi("n", NW).ps("dtype", "f32")
-              .pf("eps", 1e-5);
-            hs.push_back(std::move(lc));
+            add(hs, "two ranks merged, a tie and an unfilled slot", "lili_cand", 2e-5)
+                .dense(RAD_F32, { M, W * (2 + 2 * K) }, [](int64_t i) { return (&kSt[0][0][0])[i]; })
+                .df(RAD_F32, { M, NW }, 71).df(RAD_F32, { 5 }, 72).df(RAD_F32, { 5 }, 73)
+                .df(RAD_F32, { NW, 5 }, 74).df(RAD_F32, { NW }, 75).df(RAD_F32, { 3, NW }, 76)
+                .df(RAD_F32, { K, NW }, 77).z(RAD_I32, { M, K }).z(RAD_F32, { M * K, NW })
+                .z(RAD_F32, { M * K, NW }).pi("M", M)
+                .pi("k", K).pi("world", W).pi("steps", 3).pi("n", NW).ps("dtype", "f32")
+                .pf("eps", 1e-5);
         }
 
-        Hand n("M = 64 over 5 rows, verifies of 3 and 2", "ngram_ids", 0.0);
-        n.idx({ 11, 12, 13, 21, 22 })
-         .dense(RAD_I32, { 2, 2 + 2 }, [](int64_t i) { return (float)(100 + i); }, true)
-         .idx({ 0, 3, 5 })
-         .dense(RAD_I64, { 3 }, [](int64_t i) { return (float)(1000003 + 7919 * i); })
-         .dense(RAD_I64, { 4 }, [](int64_t i) { return (float)(97 + 2 * i); })
-         .dense(RAD_I64, { 4 }, [](int64_t i) { return (float)(1000 * i); })
-         .idx({ 1, 0 })
-         .idx({ 7, 9 })
-         .idx({ 2, 3 })
-         .dense(RAD_I32, { T, 4 }, [](int64_t) { return -1.0f; }, true)
-         .pi("M", BAND).pi("heads", 4).pi("ngram", 3).pi("eos", 5);
-        hs.push_back(std::move(n));
+        add(hs, "M = 64 over 5 rows, verifies of 3 and 2", "ngram_ids", 0.0)
+            .idx({ 11, 12, 13, 21, 22 })
+            .dense(RAD_I32, { 2, 2 + 2 }, [](int64_t i) { return (float)(100 + i); }, true)
+            .idx({ 0, 3, 5 })
+            .dense(RAD_I64, { 3 }, [](int64_t i) { return (float)(1000003 + 7919 * i); })
+            .dense(RAD_I64, { 4 }, [](int64_t i) { return (float)(97 + 2 * i); })
+            .dense(RAD_I64, { 4 }, [](int64_t i) { return (float)(1000 * i); }).idx({ 1, 0 })
+            .idx({ 7, 9 }).idx({ 2, 3 }).fc(RAD_I32, { T, 4 }, -1.0f, true).pi("M", BAND)
+            .pi("heads", 4).pi("ngram", 3).pi("eos", 5);
     }
     /* GLM's two-copy speculative state, including a nonempty previous replay window. */
     for (const char* mode : { "prefill", "verify" })
         for (int accepted : { 1, 2, 3 })
             for (int cold : { 0, 1 }) {
                 constexpr int64_t D = 128;
-                Hand h("KDA anchor accepted-prefix replay", "kda_update", 0.01);
-                h.dense(RAD_BF16, { 2, 1, D }, hfill(201, 0.25f))
-                    .dense(RAD_BF16, { 2, 1, D }, hfill(202, 0.25f))
-                    .dense(RAD_BF16, { 2, 1, D }, hfill(203, 0.25f))
-                    .dense(RAD_BF16, { 2, 1, D }, hfill(204, 0.25f))
-                    .dense(RAD_BF16, { 2, 1 }, hfill(205, 0.25f))
-                    .dense(RAD_F32, { 1 }, [](int64_t) { return 0.0f; })
-                    .dense(RAD_F32, { D }, [](int64_t) { return -1.0f; })
-                    .dense(
-                        RAD_F32, { 2, 1, D, D },
-                        [](int64_t i) {
-                            if (i < D * D) return 0.125f;
-                            i -= D * D;
-                            if (!i) return 3.0f;
-                            if (i > 3 * 385) return 0.0f;
-                            const int at = (int)((i - 1) % 385);
-                            return at < 128 ? 0.01f : at < 256 ? 0.125f : at < 384 ? 0.75f : 0.5f;
-                        },
-                        true)
+                add(hs, "KDA anchor accepted-prefix replay", "kda_update", 0.01)
+                    .df(RAD_BF16, { 2, 1, D }, 201, 0.25f).df(RAD_BF16, { 2, 1, D }, 202, 0.25f)
+                    .df(RAD_BF16, { 2, 1, D }, 203, 0.25f).df(RAD_BF16, { 2, 1, D }, 204, 0.25f)
+                    .df(RAD_BF16, { 2, 1 }, 205, 0.25f).z(RAD_F32, { 1 }, false)
+                    .fc(RAD_F32, { D }, -1.0f)
+                    .dense( RAD_F32, { 2, 1, D, D }, [](int64_t i) { if (i < D * D) return 0.125f; i -= D * D; if (!i) return 3.0f; if (i > 3 * 385) return 0.0f; const int at = (int)((i - 1) % 385); return at < 128 ? 0.01f : at < 256 ? 0.125f : at < 384 ? 0.75f : 0.5f; }, true)
                     .dense(RAD_I32, { 1, 6 }, [](int64_t i) { return i < 3 ? 0.0f : 1.0f; })
-                    .idx({ 0, 2 })
-                    .idx({ accepted })
-                    .idx({ cold ? 0 : 1 })
-                    .dense(RAD_BF16, { 2, 1, D }, hfill(206), true)
-                    .pi("M", 2)
-                    .pi("heads", 1)
-                    .pi("head_k", D)
-                    .pi("head_v", D)
-                    .pf("lower_bound", -5)
-                    .pf("scale", 1.0 / std::sqrt(128.0))
-                    .pf("l2_eps", 1e-6)
-                    .ps("mode", mode)
-                    .ps("dtype", "bf16")
+                    .idx({ 0, 2 }).idx({ accepted }).idx({ cold ? 0 : 1 })
+                    .df(RAD_BF16, { 2, 1, D }, 206, true).pi("M", 2).pi("heads", 1).pi("head_k", D)
+                    .pi("head_v", D).pf("lower_bound", -5).pf("scale", 1.0 / std::sqrt(128.0))
+                    .pf("l2_eps", 1e-6).ps("mode", mode).ps("dtype", "bf16")
                     .ps("state_form", "anchor");
-                hs.push_back(std::move(h));
             }
     /* Nemotron-H's Mamba-2 under the same two-copy state: a scratch holding three records of
      * 1 + head_dim + d_state floats (decay, u, B) behind the count. */
@@ -777,189 +667,84 @@ void shape_cases(std::vector<Hand>& hs) {
         for (int accepted : { 1, 2, 3 })
             for (int cold : { 0, 1 }) {
                 constexpr int64_t P = 16, N = 32, R = 1 + P + N;
-                Hand h("SSD anchor accepted-prefix replay", "ssd_update", 0.01);
-                h.dense(RAD_BF16, { 2, 1, P }, hfill(221, 0.25f))
-                    .dense(RAD_BF16, { 2, 1, N }, hfill(222, 0.25f))
-                    .dense(RAD_BF16, { 2, 1, N }, hfill(223, 0.25f))
-                    .dense(RAD_BF16, { 2, 1 }, hfill(224, 0.25f))
-                    .dense(RAD_F32, { 1 }, [](int64_t) { return 0.0f; })
-                    .dense(RAD_F32, { 1 }, [](int64_t) { return -1.0f; })
-                    .dense(RAD_F32, { 1 }, [](int64_t) { return 0.5f; })
-                    .dense(
-                        RAD_F32, { 2, 1, P, N },
-                        [](int64_t i) {
-                            if (i < P * N) return 0.125f;
-                            i -= P * N;
-                            if (!i) return 3.0f;
-                            if (i > 3 * R) return 0.0f;
-                            const int64_t at = (i - 1) % R;
-                            return at == 0 ? 0.75f : at <= P ? 0.01f : 0.125f;
-                        },
-                        true)
+                add(hs, "SSD anchor accepted-prefix replay", "ssd_update", 0.01)
+                    .df(RAD_BF16, { 2, 1, P }, 221, 0.25f).df(RAD_BF16, { 2, 1, N }, 222, 0.25f)
+                    .df(RAD_BF16, { 2, 1, N }, 223, 0.25f).df(RAD_BF16, { 2, 1 }, 224, 0.25f)
+                    .z(RAD_F32, { 1 }, false).fc(RAD_F32, { 1 }, -1.0f).fc(RAD_F32, { 1 }, 0.5f)
+                    .dense( RAD_F32, { 2, 1, P, N }, [](int64_t i) { if (i < P * N) return 0.125f; i -= P * N; if (!i) return 3.0f; if (i > 3 * R) return 0.0f; const int64_t at = (i - 1) % R; return at == 0 ? 0.75f : at <= P ? 0.01f : 0.125f; }, true)
                     .dense(RAD_I32, { 1, 6 }, [](int64_t i) { return i < 3 ? 0.0f : 1.0f; })
-                    .idx({ 0, 2 })
-                    .idx({ accepted })
-                    .idx({ cold ? 0 : 1 })
-                    .dense(RAD_BF16, { 2, 1, P }, hfill(225), true)
-                    .pi("M", 2)
-                    .pi("heads", 1)
-                    .pi("head_dim", P)
-                    .pi("d_state", N)
-                    .pi("groups", 1)
-                    .ps("mode", mode)
-                    .ps("dtype", "bf16")
-                    .ps("state_form", "anchor");
-                hs.push_back(std::move(h));
+                    .idx({ 0, 2 }).idx({ accepted }).idx({ cold ? 0 : 1 })
+                    .df(RAD_BF16, { 2, 1, P }, 225, true).pi("M", 2).pi("heads", 1)
+                    .pi("head_dim", P).pi("d_state", N).pi("groups", 1).ps("mode", mode)
+                    .ps("dtype", "bf16").ps("state_form", "anchor");
             }
     for (const char* mode : { "absorb", "expand" }) {
         const bool absorb = !std::strcmp(mode, "absorb");
         const int64_t in = absorb ? 17 : 31, out = absorb ? 31 : 17;
-        Hand h("MLA flattened linear inputs and outputs", "mla_project", 0.01);
-        h.view(RAD_BF16, { 3, 2 * in }, { 2 * in + 7, 1 }, 3 * (2 * in + 7), hfill(215, 0.25f))
-            .dense(RAD_BF16, { 68, 31 }, hfill(216, 0.25f))
-            .view(RAD_BF16, { 3, 2 * out }, { 2 * out + 9, 1 }, 3 * (2 * out + 9), hfill(217), true)
-            .pi("M", 3)
-            .pi("heads", 2)
-            .pi("head_dim", 17)
-            .pi("latent_dim", 31)
-            .ps("mode", mode)
+        add(hs, "MLA flattened linear inputs and outputs", "mla_project", 0.01)
+            .vp(RAD_BF16, 3, 2 * in, 2 * in + 7, 215, 0.25f).df(RAD_BF16, { 68, 31 }, 216, 0.25f)
+            .vp(RAD_BF16, 3, 2 * out, 2 * out + 9, 217, true)
+            .pi("M", 3).pi("heads", 2).pi("head_dim", 17).pi("latent_dim", 31).ps("mode", mode)
             .ps("dtype", "bf16");
-        hs.push_back(std::move(h));
     }
-    {
-        Hand h("MoE preserves F32 probabilities with BF16 experts", "moe_gather", 1e-5);
-        h.dense(RAD_BF16, { 2, 1 }, [](int64_t i) { return i ? -1024.0f : 1024.0f; })
-            .dense(RAD_F32, { 1, 2 }, [](int64_t i) { return i ? 1.0f : 1.0f + 1.0f / 8192; })
-            .idx({ 0, 1 })
-            .none()
-            .none()
-            .dense(
-                RAD_BF16, { 1, 1 }, [](int64_t) { return 0.0f; }, true)
-            .pi("M", 1)
-            .pi("n", 1)
-            .pi("top_k", 2)
-            .ps("dtype", "bf16");
-        hs.push_back(std::move(h));
-    }
+    add(hs, "MoE preserves F32 probabilities with BF16 experts", "moe_gather", 1e-5)
+        .dense(RAD_BF16, { 2, 1 }, [](int64_t i) { return i ? -1024.0f : 1024.0f; })
+        .dense(RAD_F32, { 1, 2 }, [](int64_t i) { return i ? 1.0f : 1.0f + 1.0f / 8192; })
+        .idx({ 0, 1 }).none(2).z( RAD_BF16, { 1, 1 })
+        .pi("M", 1).pi("n", 1).pi("top_k", 2).ps("dtype", "bf16");
     /* Packed index pages share code and scale storage, including pitched cache pages. */
     {
-        Hand h("DSA pool writes pitched managed pages", "dsa_pool", 0.001);
-        h.dense(RAD_BF16, { 28, 256 }, hfill(211, 0.25f))
-            .dense(RAD_F32, { 4, 128 }, hfill(212, 0.125f))
-            .dense(
-                RAD_F8E4M3, { 7, 128 }, [](int64_t) { return 0.0f; }, true)
-            .dense(
-                RAD_F32, { 7, 1 }, [](int64_t) { return 0.0f; }, true)
-            .idx({ 4, -1, 2, 99, 1, 0, 3 })
-            .view(
-                RAD_U8, { 5, 1, 4, 34 }, { 160, 136, 34, 1 }, 5 * 160,
-                [](int64_t) { return 165.0f; }, true)
-            .pi("M", 7)
-            .pi("n", 128)
-            .pi("ratio", 4)
-            .ps("dtype", "bf16");
-        hs.push_back(std::move(h));
-        Hand s("DSA scorer reads embedded scales", "dsa_score", 1e-5);
-        s.dense(RAD_F8E4M3, { 64, 128 }, hfill(213, 0.25f))
-            .dense(RAD_F32, { 64, 1 }, [](int64_t) { return 0.5f; })
-            .dense(RAD_F32, { 2, 32 }, hfill(214))
-            .view(RAD_U8, { 5, 1, 4, 34 }, { 160, 136, 34, 1 }, 5 * 160,
-                  [](int64_t i) {
-                      const int d = (int)(i % 160);
-                      if (d < 128) return (float)(48 + i % 9);
-                      // Little-endian F32 scale 0.5; all padding stays poisoned.
-                      return d == 128 || d == 129 ? 0.0f
-                             : d == 130           ? 0.0f
-                             : d == 131           ? 63.0f
-                                                  : 165.0f;
-                  })
+        add(hs, "DSA pool writes pitched managed pages", "dsa_pool", 0.001)
+            .df(RAD_BF16, { 28, 256 }, 211, 0.25f).df(RAD_F32, { 4, 128 }, 212, 0.125f)
+            .z( RAD_F8E4M3, { 7, 128 }).z( RAD_F32, { 7, 1 }).idx({ 4, -1, 2, 99, 1, 0, 3 })
+            .view( RAD_U8, { 5, 1, 4, 34 }, { 160, 136, 34, 1 }, 5 * 160, [](int64_t) { return 165.0f; }, true)
+            .pi("M", 7).pi("n", 128).pi("ratio", 4).ps("dtype", "bf16");
+        add(hs, "DSA scorer reads embedded scales", "dsa_score", 1e-5)
+            .df(RAD_F8E4M3, { 64, 128 }, 213, 0.25f).fc(RAD_F32, { 64, 1 }, 0.5f)
+            .df(RAD_F32, { 2, 32 }, 214)
+            .view(RAD_U8, { 5, 1, 4, 34 }, { 160, 136, 34, 1 }, 5 * 160, [](int64_t i) { const int d = (int)(i % 160); if (d < 128) return (float)(48 + i % 9);  return d == 128 || d == 129 ? 0.0f : d == 130           ? 0.0f : d == 131           ? 63.0f : 165.0f; })
             .none()
-            .dense(RAD_I32, { 1, 4 },
-                   [](int64_t i) {
-                       return (float)(i == 1 ? -1 : i == 3 ? 99 : i);
-                   })
-            .idx({ 0, 2 })
-            .idx({ 4 })
-            .dense(
-                RAD_F32, { 2, 4 }, [](int64_t) { return 0.0f; }, true)
-            .pi("M", 2)
-            .pi("n", 128)
-            .pi("heads", 32)
-            .pi("blocks", 4)
-            .pi("seqs", 1)
-            .ps("dtype", "fp8_e4m3");
-        hs.push_back(std::move(s));
+            .dense(RAD_I32, { 1, 4 }, [](int64_t i) { return (float)(i == 1 ? -1 : i == 3 ? 99 : i); })
+            .idx({ 0, 2 }).idx({ 4 }).z( RAD_F32, { 2, 4 }).pi("M", 2).pi("n", 128).pi("heads", 32)
+            .pi("blocks", 4).pi("seqs", 1).ps("dtype", "fp8_e4m3");
         /* `row_part` scores one run of the step's rows from query operands that span the step,
          * and writes the bounds rebased to the run's first row. Six rows in runs of two over two
          * sequences ending at row 5: run 1 straddles the sequences, run 2 ends past the step. */
         for (int part : { 1, 2 }) {
-            Hand r(part == 1 ? "DSA scorer row_part: a run across two sequences"
+            add(hs, part == 1 ? "DSA scorer row_part: a run across two sequences"
                              : "DSA scorer row_part: a run past the step's last row",
-                   "dsa_score", 1e-5);
-            r.dense(RAD_F8E4M3, { 6 * 32, 128 }, hfill(215, 0.25f))
-                .dense(RAD_F32, { 6 * 32, 1 }, hfill(216))
-                .dense(RAD_F32, { 6, 32 }, hfill(217))
-                .dense(RAD_F8E4M3, { 6, 128 }, hfill(218, 0.25f))
+                   "dsa_score", 1e-5).df(RAD_F8E4M3, { 6 * 32, 128 }, 215, 0.25f)
+                .df(RAD_F32, { 6 * 32, 1 }, 216).df(RAD_F32, { 6, 32 }, 217)
+                .df(RAD_F8E4M3, { 6, 128 }, 218, 0.25f)
                 .dense(RAD_F32, { 6 }, [](int64_t i) { return 0.25f + 0.125f * (float)i; })
-                .dense(RAD_I32, { 2, 4 },
-                       [](int64_t i) { return (float)(i == 3 ? -1 : i < 4 ? i : 7 - i); })
-                .idx({ 0, 3, 5 })
-                .idx({ 3, 4 })
-                .dense(
-                    RAD_F32, { 2, 4 }, [](int64_t) { return 0.0f; }, true)
-                .idx({ 0, 0, 0 }, true)
-                .expect(9, { -2 * part, 3 - 2 * part, 5 - 2 * part })
-                .pi("M", 2)
-                .pi("n", 128)
-                .pi("heads", 32)
-                .pi("blocks", 4)
-                .pi("seqs", 2)
-                .ps("dtype", "fp8_e4m3")
-                .pi("row_part", part);
-            hs.push_back(std::move(r));
+                .dense(RAD_I32, { 2, 4 }, [](int64_t i) { return (float)(i == 3 ? -1 : i < 4 ? i : 7 - i); })
+                .idx({ 0, 3, 5 }).idx({ 3, 4 }).z( RAD_F32, { 2, 4 })
+                .idx({ 0, 0, 0 }, true).expect(9, { -2 * part, 3 - 2 * part, 5 - 2 * part })
+                .pi("M", 2).pi("n", 128).pi("heads", 32).pi("blocks", 4).pi("seqs", 2)
+                .ps("dtype", "fp8_e4m3").pi("row_part", part);
         }
         /* Rebased bounds without a run to rebase them to are refused. */
-        Hand u("DSA scorer refuses cu_part without row_part", "dsa_score", 1e-5);
-        u.dense(RAD_F8E4M3, { 2 * 32, 128 }, hfill(219, 0.25f))
-            .dense(RAD_F32, { 2 * 32, 1 }, hfill(220))
-            .dense(RAD_F32, { 2, 32 }, hfill(221))
-            .dense(RAD_F8E4M3, { 3, 128 }, hfill(222, 0.25f))
-            .dense(RAD_F32, { 3 }, [](int64_t) { return 0.5f; })
-            .dense(RAD_I32, { 1, 3 }, [](int64_t i) { return (float)i; })
-            .idx({ 0, 2 })
-            .idx({ 3 })
-            .dense(
-                RAD_F32, { 2, 3 }, [](int64_t) { return 0.0f; }, true)
-            .idx({ 0, 0 }, true)
-            .refuses(RAD_E_INVAL)
-            .pi("M", 2)
-            .pi("n", 128)
-            .pi("heads", 32)
-            .pi("blocks", 3)
-            .pi("seqs", 1)
-            .ps("dtype", "fp8_e4m3");
-        hs.push_back(std::move(u));
+        add(hs, "DSA scorer refuses cu_part without row_part", "dsa_score", 1e-5)
+            .df(RAD_F8E4M3, { 2 * 32, 128 }, 219, 0.25f).df(RAD_F32, { 2 * 32, 1 }, 220)
+            .df(RAD_F32, { 2, 32 }, 221).df(RAD_F8E4M3, { 3, 128 }, 222, 0.25f)
+            .fc(RAD_F32, { 3 }, 0.5f)
+            .dense(RAD_I32, { 1, 3 }, [](int64_t i) { return (float)i; }).idx({ 0, 2 }).idx({ 3 })
+            .z( RAD_F32, { 2, 3 }).idx({ 0, 0 }, true)
+            .refuses(RAD_E_INVAL).pi("M", 2).pi("n", 128).pi("heads", 32).pi("blocks", 3)
+            .pi("seqs", 1).ps("dtype", "fp8_e4m3");
     }
     /* ---- packed weight codes at odd element offsets ------------------------------------------ */
     {
         const int64_t M = 2, N = 4, K = 33;
-        Hand h("W4 weight, K = 33: odd rows start mid-byte", "gemm_nt_q", 1e-5);
-        h.dense(RAD_F32, { M, K }, hfill(49))
-         .none()
-         .dense(RAD_I4, { N, K }, hfill(50, 2.0f))
-         .dense(RAD_F32, { N, 1 }, [](int64_t i) { return 0.5f + 0.25f * (float)i; })
-         .dense(RAD_F32, { M, N }, hfill(51), true)
-         .pi("M", M).pi("N", N).pi("K", K).ps("dtype", "w4a16");
-        hs.push_back(std::move(h));
+        add(hs, "W4 weight, K = 33: odd rows start mid-byte", "gemm_nt_q", 1e-5)
+            .df(RAD_F32, { M, K }, 49).none().df(RAD_I4, { N, K }, 50, 2.0f)
+            .dense(RAD_F32, { N, 1 }, [](int64_t i) { return 0.5f + 0.25f * (float)i; })
+            .df(RAD_F32, { M, N }, 51, true).pi("M", M).pi("N", N).pi("K", K).ps("dtype", "w4a16");
 
-        Hand w("W2 weight, K = 33", "gemm_nt_q", 1e-5);
-        w.dense(RAD_F32, { M, K }, hfill(52))
-         .none()
-         .dense(RAD_I2, { N, K }, hfill(53, 2.0f))
-         .dense(RAD_F32, { N, 1 }, [](int64_t i) { return 1.0f + (float)i; })
-         .dense(RAD_F32, { M, N }, hfill(54), true)
-         .pi("M", M).pi("N", N).pi("K", K).ps("dtype", "w2a16");
-        hs.push_back(std::move(w));
+        add(hs, "W2 weight, K = 33", "gemm_nt_q", 1e-5).df(RAD_F32, { M, K }, 52).none()
+            .df(RAD_I2, { N, K }, 53, 2.0f)
+            .dense(RAD_F32, { N, 1 }, [](int64_t i) { return 1.0f + (float)i; })
+            .df(RAD_F32, { M, N }, 54, true).pi("M", M).pi("N", N).pi("K", K).ps("dtype", "w2a16");
     }
     /* ---- integer stores past the range, and exponents of -inf and NaN ------------------------ */
     {
@@ -972,22 +757,18 @@ void shape_cases(std::vector<Hand>& hs) {
             Hand h((std::string("f32 -> ") + to + " past the range").c_str(), "cast", 0.0);
             const uint32_t dt = rad_dtype_parse(to);
             h.dense(RAD_F32, { 1, len }, [&big, n](int64_t i) { return big[i % n]; })
-             .dense(dt, { 1, len }, [](int64_t) { return 0.0f; }, true)
-             .pi("M", 1).pi("n", len).ps("from", "f32").ps("to", to);
+             .z(dt, { 1, len }).pi("M", 1).pi("n", len).ps("from", "f32").ps("to", to);
             hs.push_back(std::move(h));
         }
         /* 48 wide, whole vectors at every level, so the vector exp's handling of -inf is what
          * gets tested (a scalar tail's NaN would mask it). */
         Hand s("rows of -inf: one fully masked, one partly", "softmax", 1e-6);
         const int64_t w = 48;
-        s.dense(RAD_F32, { 3, w }, [w](int64_t i) {
-                const int64_t r = i / w, c = i % w;
+        s.dense(RAD_F32, { 3, w }, [w](int64_t i) { const int64_t r = i / w, c = i % w;
                 if (r == 0) return -INFINITY;
                 if (r == 1 && c % 3 == 0) return -INFINITY;
                 return (float)(c % 7) * 0.5f - 1.0f;
-            })
-         .dense(RAD_F32, { 3, w }, [](int64_t) { return 0.0f; }, true)
-         .pi("M", 3).pi("n", w).ps("dtype", "f32");
+            }).z(RAD_F32, { 3, w }).pi("M", 3).pi("n", w).ps("dtype", "f32");
         hs.push_back(std::move(s));
     }
 
@@ -1001,15 +782,12 @@ void shape_cases(std::vector<Hand>& hs) {
         Hand h(with_hp ? "unit codebooks, hp present, ids outside the vocab"
                        : "unit codebooks, hp absent (a plane of ones)", "dflash_select", 0.0);
         h.dense(RAD_I32, { M * L, K }, [](int64_t i) { return (float)((i * 7 + 3) % 53 - 1); })
-         .dense(RAD_F32, { M * L, K }, hfill(31, 0.5f));
-        if (with_hp) h.dense(RAD_BF16, { M * L, R }, hfill(32));
+         .df(RAD_F32, { M * L, K }, 31, 0.5f);
+        if (with_hp) h.df(RAD_BF16, { M * L, R }, 32);
         else         h.none();
-        h.idx({ 5, 60, 17 })
-         .dense(RAD_BF16, { NV, R }, hfill(33))
-         .dense(RAD_BF16, { NV, R }, hfill(34))
-         .dense(RAD_I32, { M, L }, [](int64_t) { return 0.0f; }, true)
-         .pi("M", M).pi("steps", L).pi("top_k", K).pi("rank", R).pi("n_vocab", NV)
-         .pi("anchor_stride", 1).ps("dtype", "bf16");
+        h.idx({ 5, 60, 17 }).df(RAD_BF16, { NV, R }, 33).df(RAD_BF16, { NV, R }, 34)
+         .z(RAD_I32, { M, L }).pi("M", M).pi("steps", L)
+         .pi("top_k", K).pi("rank", R).pi("n_vocab", NV).pi("anchor_stride", 1).ps("dtype", "bf16");
         hs.push_back(std::move(h));
     }
 
@@ -1018,63 +796,40 @@ void shape_cases(std::vector<Hand>& hs) {
      * spelling of sigmoid. */
     {
         const int64_t M = 4, n = 200;
-        Hand r("no residual, no out_bf16, ragged group", "rmsnorm_quant_fp8", 4e-3);
-        r.dense(RAD_BF16, { M, n }, hfill(41))
-         .none()
-         .dense(RAD_BF16, { n }, hfill(42, 0.1f))
-         .dense(RAD_F8E4M3, { M, n }, [](int64_t) { return 0.0f; }, true)
-         .dense(RAD_F32, { M, 4 }, [](int64_t) { return 0.0f; }, true)
-         .pi("M", M).pi("n", n).pf("eps", 1e-6).pi("group", 64).ps("dtype", "bf16")
-         .pf("wadd", 1.0);
-        hs.push_back(std::move(r));
+        add(hs, "no residual, no out_bf16, ragged group", "rmsnorm_quant_fp8", 4e-3)
+            .df(RAD_BF16, { M, n }, 41).none().df(RAD_BF16, { n }, 42, 0.1f).z(RAD_F8E4M3, { M, n })
+            .z(RAD_F32, { M, 4 }).pi("M", M).pi("n", n)
+            .pf("eps", 1e-6).pi("group", 64).ps("dtype", "bf16").pf("wadd", 1.0);
 
-        Hand g("mode 1, no out_bf16", "gated_quant_fp8", 6e-3);
-        g.dense(RAD_BF16, { M, 2 * n }, hfill(43))
-         .dense(RAD_F8E4M3, { M, n }, [](int64_t) { return 0.0f; }, true)
-         .dense(RAD_F32, { M, 4 }, [](int64_t) { return 0.0f; }, true)
-         .pi("M", M).pi("n", n).pi("group", 64).ps("dtype", "bf16").pi("mode", 1);
-        hs.push_back(std::move(g));
+        add(hs, "mode 1, no out_bf16", "gated_quant_fp8", 6e-3).df(RAD_BF16, { M, 2 * n }, 43)
+            .z(RAD_F8E4M3, { M, n }).z(RAD_F32, { M, 4 }).pi("M", M).pi("n", n).pi("group", 64)
+            .ps("dtype", "bf16").pi("mode", 1);
 
         /* Int8 codes, as the shared expert's gate writes them for its int8 down projection
          * (quant_act_i8g's codes), with the bf16 product beside them. */
-        Hand gi("silu into int8 codes, with out_bf16", "gated_quant_fp8", 1e-2);
-        gi.dense(RAD_BF16, { M, 2 * 256 }, hfill(44, 3.0f))
-          .dense(RAD_I8, { M, 256 }, [](int64_t) { return 0.0f; }, true)
-          .dense(RAD_F32, { M, 2 }, [](int64_t) { return 0.0f; }, true)
-          .dense(RAD_BF16, { M, 256 }, [](int64_t) { return 0.0f; }, true)
-          .pi("M", M).pi("n", 256).pi("group", 128).ps("dtype", "bf16").ps("act", "silu");
-        hs.push_back(std::move(gi));
+        add(hs, "silu into int8 codes, with out_bf16", "gated_quant_fp8", 1e-2)
+            .df(RAD_BF16, { M, 2 * 256 }, 44, 3.0f).z(RAD_I8, { M, 256 }).z(RAD_F32, { M, 2 })
+            .z(RAD_BF16, { M, 256 }).pi("M", M).pi("n", 256)
+            .pi("group", 128).ps("dtype", "bf16").ps("act", "silu");
     }
 
     /* ---- scale_rows without its optional residual (the table always passes `add`) ---------- */
-    {
-        Hand h("no add, act sigmoid", "scale_rows", 1e-6);
-        h.dense(RAD_F32, { 4, 70 }, hfill(72))
-         .dense(RAD_F32, { 4 }, hfill(73, 2.0f))
-         .none()
-         .dense(RAD_F32, { 4, 70 }, [](int64_t) { return 0.0f; }, true)
-         .pi("M", 4).pi("n", 70).ps("act", "sigmoid").ps("dtype", "f32");
-        hs.push_back(std::move(h));
-    }
+    add(hs, "no add, act sigmoid", "scale_rows", 1e-6).df(RAD_F32, { 4, 70 }, 72)
+        .df(RAD_F32, { 4 }, 73, 2.0f).none().z(RAD_F32, { 4, 70 }).pi("M", 4).pi("n", 70)
+        .ps("act", "sigmoid").ps("dtype", "f32");
 
     /* ---- scatter_rows: a negative index writes nothing, and unnamed rows are kept ----------- */
     {
         const int64_t n = 70;
-        Hand s("idx with -1 over a 12-row pool", "scatter_rows", 0.0);
-        s.dense(RAD_F32, { 4, n }, hfill(51))
-         .idx({ 5, -1, 0, 9 })
-         .dense(RAD_F32, { 12, n }, hfill(52), true)
-         .pi("M", 4).pi("n", n).ps("dtype", "f32");
-        hs.push_back(std::move(s));
+        add(hs, "idx with -1 over a 12-row pool", "scatter_rows", 0.0).df(RAD_F32, { 4, n }, 51)
+            .idx({ 5, -1, 0, 9 }).df(RAD_F32, { 12, n }, 52, true).pi("M", 4).pi("n", n)
+            .ps("dtype", "f32");
 
         /* W4 rows of 33 codes: odd source rows start mid-byte. The output's row pitch is even,
          * so no byte holds two rows' codes. */
-        Hand g("W4 rows of 33, odd source rows start mid-byte", "gather_rows", 0.0);
-        g.dense(RAD_I4, { 5, 33 }, hfill(53, 7.0f))
-         .idx({ 3, -1, 0, 1 })
-         .view(RAD_I4, { 4, 33 }, { 34, 1 }, 4 * 34, hfill(54, 7.0f), true)
-         .pi("M", 4).pi("n", 33).ps("dtype", "i4");
-        hs.push_back(std::move(g));
+        add(hs, "W4 rows of 33, odd source rows start mid-byte", "gather_rows", 0.0)
+            .df(RAD_I4, { 5, 33 }, 53, 7.0f).idx({ 3, -1, 0, 1 })
+            .vp(RAD_I4, 4, 33, 34, 54, 7.0f, true).pi("M", 4).pi("n", 33).ps("dtype", "i4");
     }
 }
 
@@ -1102,13 +857,9 @@ void mla_latent_cases(std::vector<Hand>& hs) {
             const std::string name = "i8 MLA analytical D" + std::to_string(d) + " qhalf " +
                                      std::to_string(part);
             Hand h(name.c_str(), "mla_attn", 1e-5);
-            h.dense(RAD_F32, { 1, 1, d }, [=](int64_t c) {
-                 return part >= 0 && c == part * (d / 2) ? 1.0f : 0.0f;
-             })
-             .raw(RAD_I8, { 1, 1, 4, row }, cache.data())
-             .dense(RAD_I32, { 1, 1 }, [](int64_t) { return 0.0f; })
-             .idx({ 2 })
-             .dense(RAD_F32, { 1, 1, d }, [](int64_t) { return -1.0f; }, true)
+            h.dense(RAD_F32, { 1, 1, d }, [=](int64_t c) { return part >= 0 && c == part * (d / 2) ? 1.0f : 0.0f;
+             }).raw(RAD_I8, { 1, 1, 4, row }, cache.data()).z(RAD_I32, { 1, 1 }, false).idx({ 2 })
+             .fc(RAD_F32, { 1, 1, d }, -1.0f, true)
              .pi("M", 32).pi("latent_dim", d).pi("heads", 1).pi("blocks", 1).pi("block_size", 4)
              .pf("scale", 1).ps("dtype", "f32").ps("kv_dtype", "i8");
             h.oracle_opd = 4;
@@ -1146,26 +897,15 @@ void mla_latent_cases(std::vector<Hand>& hs) {
                 const std::string name = "i8 MLA " + std::to_string(sh.rows) + "x" +
                     std::to_string(sh.heads) + (dt == RAD_F32 ? " f32" : " bf16") +
                     (padded ? " padded byte pitches" : " tight 516-byte rows");
-                Hand h(name.c_str(), "mla_attn", dt == RAD_F32 ? 1e-5 : 0.01);
-                h.view(dt, { sh.rows, sh.heads, d }, { qr, qh, 1 }, sh.rows * qr,
-                       [](int64_t i) { return (float)((int)(i % 31) - 15) / 64.0f; })
-                 .bytes(RAD_I8, { pages, 1, bs, d + 4 }, { page, bs * row, row, 1 },
-                        pages * page, std::move(cache), false)
-                 .dense(RAD_I32, { sh.rows, blocks }, [](int64_t i) {
-                     const int64_t r = i / blocks;
-                     if (r % 5 == 2) return i % blocks == 0 ? -1.0f : 99.0f;
-                     return (float)((i % blocks + 2 + r) % pages);
-                 })
-                 .dense(RAD_I32, { sh.rows }, [](int64_t r) {
-                     const int lengths[] = { 5, 0, 12, 3, 4, 7, 1, 15, -1 };
-                     return (float)lengths[r % 9];
-                 })
-                 .view(dt, { sh.rows, sh.heads, d }, { orow, oh, 1 }, sh.rows * orow,
-                       [](int64_t) { return -0.25f; }, true)
-                 .pi("M", 2048).pi("latent_dim", d).pi("heads", sh.heads).pi("blocks", blocks)
-                 .pi("block_size", bs).pf("scale", 0.0625)
-                 .ps("dtype", dt == RAD_F32 ? "f32" : "bf16").ps("kv_dtype", "i8");
-                hs.push_back(std::move(h));
+                add(hs, name.c_str(), "mla_attn", dt == RAD_F32 ? 1e-5 : 0.01)
+                    .view(dt, { sh.rows, sh.heads, d }, { qr, qh, 1 }, sh.rows * qr, [](int64_t i) { return (float)((int)(i % 31) - 15) / 64.0f; })
+                    .bytes(RAD_I8, { pages, 1, bs, d + 4 }, { page, bs * row, row, 1 }, pages * page, std::move(cache), false)
+                    .dense(RAD_I32, { sh.rows, blocks }, [](int64_t i) { const int64_t r = i / blocks; if (r % 5 == 2) return i % blocks == 0 ? -1.0f : 99.0f; return (float)((i % blocks + 2 + r) % pages); })
+                    .dense(RAD_I32, { sh.rows }, [](int64_t r) { const int lengths[] = { 5, 0, 12, 3, 4, 7, 1, 15, -1 }; return (float)lengths[r % 9]; })
+                    .view(dt, { sh.rows, sh.heads, d }, { orow, oh, 1 }, sh.rows * orow, [](int64_t) { return -0.25f; }, true)
+                    .pi("M", 2048).pi("latent_dim", d).pi("heads", sh.heads).pi("blocks", blocks)
+                    .pi("block_size", bs).pf("scale", 0.0625)
+                    .ps("dtype", dt == RAD_F32 ? "f32" : "bf16").ps("kv_dtype", "i8");
             }
 
     // Both libraries must reject malformed i8 layouts without writing any output.
@@ -1174,23 +914,17 @@ void mla_latent_cases(std::vector<Hand>& hs) {
         const int64_t token = bad == 3 ? width - 1 : width;
         const int64_t page = bad == 4 ? 4 * token - 1 : 4 * token;
         const std::string name = "i8 MLA refused layout " + std::to_string(bad);
-        Hand h(name.c_str(), "mla_attn", 0);
-        h.dense(RAD_F32, { 1, 1, d }, [](int64_t) { return 0.0f; })
-         .bytes(RAD_I8, { 1, 1, 4, width }, { page, page, token, bad == 2 ? 2 : 1 },
-                64, std::vector<uint8_t>(64, 0), false)
-         .dense(RAD_I32, { 1, 1 }, [](int64_t) { return 0.0f; })
-         .idx({ 1 })
-         .dense(RAD_F32, { 1, 1, d }, [](int64_t) { return -71.0f; }, true)
-         .pi("M", 1).pi("latent_dim", d).pi("heads", 1).pi("blocks", 1).pi("block_size", 4)
-         .pf("scale", 1).ps("dtype", "f32").ps("kv_dtype", "i8")
-         .refuses(bad < 2 ? RAD_E_SHAPE : RAD_E_STRIDE);
-        hs.push_back(std::move(h));
+        add(hs, name.c_str(), "mla_attn", 0).z(RAD_F32, { 1, 1, d }, false)
+            .bytes(RAD_I8, { 1, 1, 4, width }, { page, page, token, bad == 2 ? 2 : 1 }, 64, std::vector<uint8_t>(64, 0), false)
+            .z(RAD_I32, { 1, 1 }, false).idx({ 1 })
+            .fc(RAD_F32, { 1, 1, d }, -71.0f, true).pi("M", 1)
+            .pi("latent_dim", d).pi("heads", 1).pi("blocks", 1).pi("block_size", 4).pf("scale", 1)
+            .ps("dtype", "f32").ps("kv_dtype", "i8").refuses(bad < 2 ? RAD_E_SHAPE : RAD_E_STRIDE);
     }
 }
 
 /* ================================================================== bit patterns and formats */
 void format_cases(std::vector<Hand>& hs) {
-    const auto zero = [](int64_t) { return 0.0f; };
 
     /* ---- logit_rerank: ties, and candidates outside this rank's rows ----------------------- *
      * Head rows 3 and 7 hold the same values, so global ids 13 and 17 score exactly the same and
@@ -1202,19 +936,13 @@ void format_cases(std::vector<Hand>& hs) {
                                             { 29, 10, 13, 17, 22, 11 },
                                             { -1, -1, 30, 5, 17, 13 } };
         const auto hw = hfill(70);
-        Hand h("tied ids, pads below, past and at -1", "logit_rerank", 1e-5);
-        h.dense(RAD_F32, { M, K }, hfill(71))
-         .dense(RAD_F32, { NV, K }, [hw, K](int64_t i) {
-                const int64_t r = i / K;
-                return hw((r == 7 ? 3 : r) * K + i % K);
-            })
-         .dense(RAD_I32, { M, R }, [](int64_t i) { return (float)kIds[i / 6][i % 6]; })
-         .dense(RAD_I32, { M, R }, [](int64_t) { return 7.0f; }, true)
-         .dense(RAD_F32, { M, R }, zero, true)
-         .dense(RAD_F32, { M, R, 2 }, zero, true)
-         .pi("M", M).pi("R", R).pi("n_vocab", NV).pi("n_embd", K).pi("vocab_off", VOFF)
-         .ps("dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, "tied ids, pads below, past and at -1", "logit_rerank", 1e-5)
+            .df(RAD_F32, { M, K }, 71)
+            .dense(RAD_F32, { NV, K }, [hw, K](int64_t i) { const int64_t r = i / K; return hw((r == 7 ? 3 : r) * K + i % K); })
+            .dense(RAD_I32, { M, R }, [](int64_t i) { return (float)kIds[i / 6][i % 6]; })
+            .fc(RAD_I32, { M, R }, 7.0f, true).z(RAD_F32, { M, R }).z(RAD_F32, { M, R, 2 })
+            .pi("M", M).pi("R", R).pi("n_vocab", NV).pi("n_embd", K).pi("vocab_off", VOFF)
+            .ps("dtype", "f32");
     }
 
     /* ---- sample_merge_topk: two ranks' runs of (u32 id, f32 logit) words -------------------- *
@@ -1246,17 +974,11 @@ void format_cases(std::vector<Hand>& hs) {
         sp[1].top_k = 2;
         sp[2].flags = RAD_SP_GREEDY;
         const int64_t b = (int64_t)B;
-        Hand h("ties across ranks, ids past 2^24, holes, top_k 2, greedy", "sample_merge_topk",
-               0.0);
-        h.raw(RAD_U32, { M, W * PER * 2 }, words.data())
-         .raw(RAD_F32, { M, (int64_t)(sizeof(RadSampleParams) / 4) }, sp)
-         .dense(RAD_I32, { M, NC }, [](int64_t) { return 7.0f; }, true)
-         .dense(RAD_F32, { M, NC }, zero, true)
-         .pi("M", M).pi("n_cand", NC)
-         .expect(2, { b + 3, b + 5, 7, b + 4, b + 1, -1,
-                      100, b + 7, -1, -1, -1, -1,
-                      -1, -1, -1, -1, -1, -1 });
-        hs.push_back(std::move(h));
+        add(hs, "ties across ranks, ids past 2^24, holes, top_k 2, greedy", "sample_merge_topk",
+               0.0).raw(RAD_U32, { M, W * PER * 2 }, words.data())
+            .raw(RAD_F32, { M, (int64_t)(sizeof(RadSampleParams) / 4) }, sp)
+            .fc(RAD_I32, { M, NC }, 7.0f, true).z(RAD_F32, { M, NC }).pi("M", M).pi("n_cand", NC)
+            .expect(2, { b + 3, b + 5, 7, b + 4, b + 1, -1, 100, b + 7, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 });
     }
 
     /* ---- the int8 cache: each key's codes against its own K and V scales -------------------- *
@@ -1268,9 +990,8 @@ void format_cases(std::vector<Hand>& hs) {
         Hand h(ql == 1 ? "int8 cache, a scale of K and of V per key, decode"
                        : "int8 cache, a scale of K and of V per key, verify of 5", "attn_paged",
                2e-2);
-        h.dense(RAD_BF16, { S * ql, KVH * G, HD }, hfill(80))
-         .dense(RAD_I8, { NB, KVH, BS, ROW }, [=](int64_t i) {
-             const int64_t r = i / ROW, c = i % ROW;
+        h.df(RAD_BF16, { S * ql, KVH * G, HD }, 80)
+         .dense(RAD_I8, { NB, KVH, BS, ROW }, [=](int64_t i) { const int64_t r = i / ROW, c = i % ROW;
              if (c < 2 * HD) return (float)((int)((i * 37 + r * 11) % 255) - 127);
              /* the f16's low byte 0, its high byte: 0x2C00 = 2^-4, 0x2E00 = 1.5 * 2^-4,
               * 0x2D00 = 1.25 * 2^-4, K's and V's from different residues */
@@ -1279,9 +1000,7 @@ void format_cases(std::vector<Hand>& hs) {
              return (c & 1) ? (float)hi[(r + half) % 3] : 0.0f;
          })
          .dense(RAD_I32, { S, 2 }, [](int64_t i) { return (float)((i * 3 + 2) % 4); })
-         .idx({ 20, 9 })
-         .none().none().none()
-         .dense(RAD_BF16, { S * ql, KVH * G, HD }, zero, true)
+         .idx({ 20, 9 }).none(3).z(RAD_BF16, { S * ql, KVH * G, HD })
          .pi("q_len", ql).pi("head_dim", HD).pi("gqa", G).pi("block_size", BS).pi("causal", 1)
          .pi("window", 0).ps("q_dtype", "bf16").ps("kv_dtype", "i8").pf("scale", 0.125);
         hs.push_back(std::move(h));
@@ -1297,50 +1016,32 @@ void format_cases(std::vector<Hand>& hs) {
     for (int64_t ql : { 1, 5 }) {
         const int64_t S = 2, KVH = 2, G = 2, HD = 64, BS = 16, NB = 4;
         const int64_t CB = six ? HD * 3 / 2 : HD, ROW = CB + 4;
-        Hand h(six ? (ql == 1 ? "rotated int6 cache, a scale of K and of V per key, decode"
+        add(hs, six ? (ql == 1 ? "rotated int6 cache, a scale of K and of V per key, decode"
                               : "rotated int6 cache, a scale of K and of V per key, verify of 5")
                    : (ql == 1 ? "rotated int4 cache, a scale of K and of V per key, decode"
                               : "rotated int4 cache, a scale of K and of V per key, verify of 5"),
-               "attn_paged", 2e-2);
-        h.dense(RAD_BF16, { S * ql, KVH * G, HD }, hfill(81))
-         .dense(six ? RAD_I6R : RAD_I4R, { NB, KVH, BS, ROW }, [=](int64_t i) {
-             const int64_t r = i / ROW, c = i % ROW;
-             if (c < CB) return (float)((i * 37 + r * 11) % 256);
-             /* f16 scales about 1/16 (i4r) and 1/64 (i6r): the levels span about +-0.5 */
-             static const int hi4[3] = { 0x2C, 0x2E, 0x2D }, hi6[3] = { 0x24, 0x26, 0x25 };
-             const int half = (int)((c - CB) / 2);
-             return (c & 1) ? (float)(six ? hi6 : hi4)[(r + half) % 3] : 0.0f;
-         })
-         .dense(RAD_I32, { S, 2 }, [](int64_t i) { return (float)((i * 3 + 2) % 4); })
-         .idx({ 20, 9 })
-         .none().none().none()
-         .dense(RAD_BF16, { S * ql, KVH * G, HD }, zero, true)
-         .pi("q_len", ql).pi("head_dim", HD).pi("gqa", G).pi("block_size", BS).pi("causal", 1)
-         .pi("window", 0).ps("q_dtype", "bf16").ps("kv_dtype", six ? "i6r" : "i4r")
-         .pf("scale", 0.125);
-        hs.push_back(std::move(h));
+               "attn_paged", 2e-2).df(RAD_BF16, { S * ql, KVH * G, HD }, 81)
+            .dense(six ? RAD_I6R : RAD_I4R, { NB, KVH, BS, ROW }, [=](int64_t i) { const int64_t r = i / ROW, c = i % ROW; if (c < CB) return (float)((i * 37 + r * 11) % 256);  static const int hi4[3] = { 0x2C, 0x2E, 0x2D }, hi6[3] = { 0x24, 0x26, 0x25 }; const int half = (int)((c - CB) / 2); return (c & 1) ? (float)(six ? hi6 : hi4)[(r + half) % 3] : 0.0f; })
+            .dense(RAD_I32, { S, 2 }, [](int64_t i) { return (float)((i * 3 + 2) % 4); })
+            .idx({ 20, 9 }).none(3).z(RAD_BF16, { S * ql, KVH * G, HD }).pi("q_len", ql)
+            .pi("head_dim", HD).pi("gqa", G).pi("block_size", BS).pi("causal", 1).pi("window", 0)
+            .ps("q_dtype", "bf16").ps("kv_dtype", six ? "i6r" : "i4r").pf("scale", 0.125);
     }
     /* The store: both libraries call the one quantiser (abi/rad_kv_i4r.h), so the bytes agree
      * exactly; k carries a few large channels, the case the rotation is for. */
     for (int six = 0; six < 2; ++six)
     for (int64_t hd : { 64, 256 }) {
         const int64_t M = 5, KVH = 2, BS = 4, NB = 3, ROW = (six ? hd * 3 / 2 : hd) + 4;
-        Hand h(six ? (hd == 64 ? "rotated int6 cache store, head_dim 64, outlier channels"
+        add(hs, six ? (hd == 64 ? "rotated int6 cache store, head_dim 64, outlier channels"
                                : "rotated int6 cache store, head_dim 256, outlier channels")
                    : (hd == 64 ? "rotated int4 cache store, head_dim 64, outlier channels"
                                : "rotated int4 cache store, head_dim 256, outlier channels"),
-               "kv_store", 0.0);
-        h.dense(RAD_BF16, { M, KVH, hd }, [=](int64_t i) {
-             const int64_t d = i % hd;
-             const float base = (float)((int)((i * 29 + 7) % 23) - 11) * 0.125f;
-             return (d == 3 || d == hd / 2 + 1) ? base * 24.0f + 9.0f : base;
-         })
-         .dense(RAD_BF16, { M, KVH, hd }, hfill(82))
-         .idx({ 0, 5, 6, 11, -1 })
-         .dense(six ? RAD_I6R : RAD_I4R, { NB, KVH, BS, ROW }, [](int64_t i) { return (float)(i % 251); }, true)
-         .pi("M", M).pi("head_dim", hd).pi("n_head_kv", KVH).pi("block_size", BS)
-         .ps("kv_dtype", six ? "i6r" : "i4r");
-        hs.push_back(std::move(h));
+               "kv_store", 0.0)
+            .dense(RAD_BF16, { M, KVH, hd }, [=](int64_t i) { const int64_t d = i % hd; const float base = (float)((int)((i * 29 + 7) % 23) - 11) * 0.125f; return (d == 3 || d == hd / 2 + 1) ? base * 24.0f + 9.0f : base; })
+            .df(RAD_BF16, { M, KVH, hd }, 82).idx({ 0, 5, 6, 11, -1 })
+            .dense(six ? RAD_I6R : RAD_I4R, { NB, KVH, BS, ROW }, [](int64_t i) { return (float)(i % 251); }, true)
+            .pi("M", M).pi("head_dim", hd).pi("n_head_kv", KVH).pi("block_size", BS)
+            .ps("kv_dtype", six ? "i6r" : "i4r");
     }
 
     /* ---- OCP-MXFP4 weights: e2m1 codes, one e8m0 exponent per 32 of K ----------------------- *
@@ -1348,17 +1049,13 @@ void format_cases(std::vector<Hand>& hs) {
      * block, so output column 5 is NaN in every row on both sides. */
     {
         const int64_t M = 3, N = 48, K = 256;
-        Hand h("mxfp4a8, e8m0 scales with one 0xFF (NaN)", "gemm_nt_q", 8e-3);
-        h.dense(RAD_F8E4M3, { M, K }, hfill(90, 4.0f))
-         .dense(RAD_F32, { M, K / 128 }, [](int64_t i) { return 0.01f * (float)(1 + i); })
-         .dense(RAD_FP4E2M1, { N, K }, hfill(91, 2.5f))
-         .dense(RAD_U8, { N, K / 32 }, [](int64_t i) {
-                return i == 5 * 8 + 3 ? 255.0f : (float)(122 + i % 9);
-            })
-         .dense(RAD_BF16, { M, N }, zero, true)
-         .none().none()
-         .pi("M", M).pi("N", N).pi("K", K).pi("group", 32).ps("dtype", "mxfp4a8");
-        hs.push_back(std::move(h));
+        add(hs, "mxfp4a8, e8m0 scales with one 0xFF (NaN)", "gemm_nt_q", 8e-3)
+            .df(RAD_F8E4M3, { M, K }, 90, 4.0f)
+            .dense(RAD_F32, { M, K / 128 }, [](int64_t i) { return 0.01f * (float)(1 + i); })
+            .df(RAD_FP4E2M1, { N, K }, 91, 2.5f)
+            .dense(RAD_U8, { N, K / 32 }, [](int64_t i) { return i == 5 * 8 + 3 ? 255.0f : (float)(122 + i % 9); })
+            .z(RAD_BF16, { M, N }).none(2).pi("M", M).pi("N", N).pi("K", K).pi("group", 32)
+            .ps("dtype", "mxfp4a8");
     }
 
     /* ---- The same with exponents no fold of a scale into the codes can take: 253 and 254 in the
@@ -1367,18 +1064,13 @@ void format_cases(std::vector<Hand>& hs) {
      * activation scale keeps every output finite. -------------------------------------------- */
     {
         const int64_t M = 3, N = 144, K = 256;
-        Hand h("mxfp4a8, e8m0 scales of 1, 253 and 254", "gemm_nt_q", 8e-3);
-        h.dense(RAD_F8E4M3, { M, K }, hfill(96, 4.0f))
-         .dense(RAD_F32, { M, K / 128 }, [](int64_t i) { return 1e-4f * (float)(1 + i % 3); })
-         .dense(RAD_FP4E2M1, { N, K }, hfill(97, 2.5f))
-         .dense(RAD_U8, { N, K / 32 }, [](int64_t i) {
-                return i == 7 * 8 + 2 ? 253.0f : i == 30 * 8 ? 254.0f : i == 60 * 8 + 5 ? 1.0f
-                                                                  : (float)(122 + i % 9);
-            })
-         .dense(RAD_BF16, { M, N }, zero, true)
-         .none().none()
-         .pi("M", M).pi("N", N).pi("K", K).pi("group", 32).ps("dtype", "mxfp4a8");
-        hs.push_back(std::move(h));
+        add(hs, "mxfp4a8, e8m0 scales of 1, 253 and 254", "gemm_nt_q", 8e-3)
+            .df(RAD_F8E4M3, { M, K }, 96, 4.0f)
+            .dense(RAD_F32, { M, K / 128 }, [](int64_t i) { return 1e-4f * (float)(1 + i % 3); })
+            .df(RAD_FP4E2M1, { N, K }, 97, 2.5f)
+            .dense(RAD_U8, { N, K / 32 }, [](int64_t i) { return i == 7 * 8 + 2 ? 253.0f : i == 30 * 8 ? 254.0f : i == 60 * 8 + 5 ? 1.0f : (float)(122 + i % 9); })
+            .z(RAD_BF16, { M, N }).none(2).pi("M", M).pi("N", N).pi("K", K).pi("group", 32)
+            .ps("dtype", "mxfp4a8");
     }
 
     /* ---- ParoQuant's multi-part GEMM: weight rows [0, pb1), [pb1, pb2), [pb2, N) each meet their
@@ -1392,9 +1084,8 @@ void format_cases(std::vector<Hand>& hs) {
          .dense(RAD_F32, { M, P * K / 128 }, [](int64_t i) { return 0.01f + 0.002f * (float)i; })
          .dense(RAD_FP4E2M1, { N, K }, hfill(94 + (uint64_t)three, 2.5f))
          .dense(RAD_U8, { N, K / 32 }, [](int64_t i) { return (float)(122 + i % 9); })
-         .dense(RAD_BF16, { M, N }, zero, true)
-         .none().none()
-         .pi("M", M).pi("N", N).pi("K", K).pi("group", 32).ps("dtype", "mxfp4a8");
+         .z(RAD_BF16, { M, N })
+         .none(2).pi("M", M).pi("N", N).pi("K", K).pi("group", 32).ps("dtype", "mxfp4a8");
         if (three) h.pi("pb1", 32).pi("pb2", 64);
         else       h.pi("pb1", 48);
         hs.push_back(std::move(h));
@@ -1405,15 +1096,13 @@ void format_cases(std::vector<Hand>& hs) {
      * ---------------------------------------------------------------------------------------- */
     {
         const int64_t M = 3, N = 48, K = 256;
-        Hand h("activation scale per 64 against a per-channel weight", "gemm_nt_q", 8e-3);
-        h.dense(RAD_F8E4M3, { M, K }, hfill(110, 4.0f))
-         .dense(RAD_F32, { M, K / 64 }, [](int64_t i) { return 0.01f + 0.004f * (float)i; })
-         .dense(RAD_F8E4M3, { N, K }, hfill(111, 4.0f))
-         .dense(RAD_BF16, { N, 1 }, [](int64_t i) { return 0.02f + 0.001f * (float)i; })
-         .dense(RAD_BF16, { M, N }, zero, true)
-         .none().none()
-         .pi("M", M).pi("N", N).pi("K", K).pi("group", K).ps("dtype", "fp8a8");
-        hs.push_back(std::move(h));
+        add(hs, "activation scale per 64 against a per-channel weight", "gemm_nt_q", 8e-3)
+            .df(RAD_F8E4M3, { M, K }, 110, 4.0f)
+            .dense(RAD_F32, { M, K / 64 }, [](int64_t i) { return 0.01f + 0.004f * (float)i; })
+            .df(RAD_F8E4M3, { N, K }, 111, 4.0f)
+            .dense(RAD_BF16, { N, 1 }, [](int64_t i) { return 0.02f + 0.001f * (float)i; })
+            .z(RAD_BF16, { M, N }).none(2).pi("M", M).pi("N", N).pi("K", K)
+            .pi("group", K).ps("dtype", "fp8a8");
     }
 
     /* ---- the grouped GEMM over 4-bit experts, and over a finer activation grid --------------- *
@@ -1436,25 +1125,20 @@ void format_cases(std::vector<Hand>& hs) {
             const uint32_t sdt = form == 0 ? RAD_F16 : form == 1 ? RAD_F8E4M3 : RAD_BF16;
             const int64_t sk = form == 0 ? K / 128 : form == 1 ? K / 32 : 1;
             const int64_t ag = fine ? 64 : 128;
-            Hand h(form == 0 ? "int4 experts, f16 scales per 128"
+            add(hs, form == 0 ? "int4 experts, f16 scales per 128"
                    : form == 1 ? "e2m1 experts, E4M3 scales per 32"
                                : "activation scale per 64 against per-channel experts",
-                   "moe_gemm_q", 8e-3);
-            h.dense(RAD_F8E4M3, { M, K }, hfill(100 + (uint64_t)form, 4.0f))
-             .dense(RAD_F32, { M, K / ag }, [](int64_t i) { return 0.01f + 0.003f * (float)i; })
-             .dense(wdt, { NE / 2, N, K }, hfill(103 + (uint64_t)form, 2.5f))
-             .dense(sdt, { NE / 2, N, sk },
-                    [](int64_t i) { return 0.05f + 0.01f * (float)(i % 7); })
-             .idx(sorted)
-             .idx(off)
-             .dense(wdt, { NE / 2, N, K }, hfill(106 + (uint64_t)form, 2.5f))
-             .dense(sdt, { NE / 2, N, sk },
-                    [](int64_t i) { return 0.04f + 0.01f * (float)(i % 5); })
-             .dense(RAD_BF16, { T, N }, zero, true)
-             .pi("M", M).pi("N", N).pi("K", K).pi("n_expert", NE).pi("top_k", TOPK)
-             .pi("group", ag).ps("a_order", "token")
-             .ps("dtype", form == 0 ? "w4a8" : "fp8a8");
-            hs.push_back(std::move(h));
+                   "moe_gemm_q", 8e-3)
+                .dense(RAD_F8E4M3, { M, K }, hfill(100 + (uint64_t)form, 4.0f))
+                .dense(RAD_F32, { M, K / ag }, [](int64_t i) { return 0.01f + 0.003f * (float)i; })
+                .dense(wdt, { NE / 2, N, K }, hfill(103 + (uint64_t)form, 2.5f))
+                .dense(sdt, { NE / 2, N, sk }, [](int64_t i) { return 0.05f + 0.01f * (float)(i % 7); })
+                .idx(sorted).idx(off)
+                .dense(wdt, { NE / 2, N, K }, hfill(106 + (uint64_t)form, 2.5f))
+                .dense(sdt, { NE / 2, N, sk }, [](int64_t i) { return 0.04f + 0.01f * (float)(i % 5); })
+                .z(RAD_BF16, { T, N }).pi("M", M).pi("N", N).pi("K", K)
+                .pi("n_expert", NE).pi("top_k", TOPK).pi("group", ag).ps("a_order", "token")
+                .ps("dtype", form == 0 ? "w4a8" : "fp8a8");
         }
     }
 }
@@ -1505,27 +1189,22 @@ Hand anchor_case(const AnLayout& L, const char* name, int64_t ql0, int64_t ql1,
     };
     const int64_t K = L.K, V = L.V;
     Hand h(name, "gdn_recurrent_update", 2e-5);
-    h.dense(RAD_F32, { T, 1, K }, hfill(121))
-     .dense(RAD_F32, { T, 1, K }, hfill(122))
-     .dense(RAD_F32, { T, H, V }, hfill(123))
-     .dense(RAD_F32, { T, H }, hfill(124))
-     .dense(RAD_F32, { T, H }, hfill(125))
+    h.df(RAD_F32, { T, 1, K }, 121).df(RAD_F32, { T, 1, K }, 122).df(RAD_F32, { T, H, V }, 123)
+     .df(RAD_F32, { T, H }, 124).df(RAD_F32, { T, H }, 125)
      .dense(RAD_F32, { H }, [](int64_t i) { return -1.5f + 0.5f * (float)i; })
      .dense(RAD_F32, { H }, [](int64_t i) { return -0.75f + 0.25f * (float)i; })
      .dense(RAD_F32, { SLOTS, H, V, K }, state_fill, true)
      .dense(RAD_I32, { N, 6 }, [](int64_t i) { return (float)kIdx[i / 6][i % 6]; })
-     .idx(std::move(nacc))
-     .idx({ 0, ql0, ql0 + ql1, ql0 + ql1, T })
-     .dense(RAD_F32, { T, H, V }, hfill(126))
+     .idx(std::move(nacc)).idx({ 0, ql0, ql0 + ql1, ql0 + ql1, T }).df(RAD_F32, { T, H, V }, 126)
      .dense(RAD_F32, { V }, [](int64_t i) { return 1.0f + 0.01f * (float)(i % 7); })
-     .dense(RAD_F32, { T, H, V }, [](int64_t) { return 0.0f; }, true)
+     .z(RAD_F32, { T, H, V })
      .pi("q_len", std::max(ql0, ql1)).pi("head_k", K).pi("head_v", V).pi("n_head_v", H)
      .pf("scale", 0.125).pf("eps", 1e-6).pf("l2_eps", 1e-6).pf("softplus_thr", 20.0)
      .ps("act", "silu").ps("state_form", "anchor");
     /* The tree form: no fused quantiser, then the step's parents. */
     if (!parents.empty()) {
         h.op = "gdn_recurrent_update_tree";
-        h.none().none().idx(std::move(parents));
+        h.none(2).idx(std::move(parents));
     }
     return h;
 }
@@ -1544,8 +1223,7 @@ void anchor_cases(std::vector<Hand>& hs) {
     hs.push_back(anchor_case(small, "16 x 16, an 8-token step is refused", 8, 3, { 1, 3, 2, 1 })
                      .refuses(RAD_E_SHAPE));
     hs.push_back(anchor_case(small, "16 x 16, 8 accepted tokens are refused", 7, 3,
-                             { 8, 3, 2, 1 })
-                     .refuses(RAD_E_SHAPE));
+                             { 8, 3, 2, 1 }).refuses(RAD_E_SHAPE));
     /* Over a tree verify: two roots from the committed state, a branch, a causal row (-2), an
      * out-of-range parent read as the row before, and the padded and empty sequences as above. */
     hs.push_back(anchor_case(big, "tree: 64 x 64, two roots, a branch", 2, 3, { 2, 3, 2, 1 },
@@ -1565,73 +1243,42 @@ void gdn_tree_cases(std::vector<Hand>& hs) {
     const std::vector<int64_t> parents = { -1, 0, 0, 2, -1, -2, -1 };
     const int64_t S = 2, T = 7, HG = 1, H = 2, K = 32, V = 32, WID = 4;
     const int64_t CD = 2 * HG * K + H * V, SL = WID - 2 + 4;
-    {
-        Hand h("tree: rows 4 and 3, num_accepted 2 and 3", "gdn_conv_update_tree", 2e-5);
-        h.dense(RAD_F32, { T, CD }, hfill(150))
-         .dense(RAD_F32, { CD, WID }, hfill(151, 0.5f))
-         .dense(RAD_F32, { CD }, hfill(152, 0.2f))
-         .dense(RAD_F32, { 3, CD, SL }, hfill(153), true)
-         .idx({ 2, 0 })
-         .idx({ 2, 3 })
-         .idx({ 0, 4, T })
-         .dense(RAD_F32, { T, HG, K }, hfill(154), true)
-         .dense(RAD_F32, { T, HG, K }, hfill(155), true)
-         .dense(RAD_F32, { T, H, V }, hfill(156), true)
-         .idx(parents)
-         .pi("q_len", 4).pi("head_k", K).pi("head_v", V).pi("conv_width", WID)
-         .pi("max_query_len", 4);
-        hs.push_back(std::move(h));
-    }
+    add(hs, "tree: rows 4 and 3, num_accepted 2 and 3", "gdn_conv_update_tree", 2e-5)
+        .df(RAD_F32, { T, CD }, 150).df(RAD_F32, { CD, WID }, 151, 0.5f)
+        .df(RAD_F32, { CD }, 152, 0.2f).df(RAD_F32, { 3, CD, SL }, 153, true).idx({ 2, 0 })
+        .idx({ 2, 3 }).idx({ 0, 4, T }).df(RAD_F32, { T, HG, K }, 154, true)
+        .df(RAD_F32, { T, HG, K }, 155, true).df(RAD_F32, { T, H, V }, 156, true).idx(parents)
+        .pi("q_len", 4).pi("head_k", K).pi("head_v", V).pi("conv_width", WID)
+        .pi("max_query_len", 4);
     /* The per-candidate state: each row writes its own slot, the step starts from the slot
      * num_accepted names. */
-    {
-        Hand h("tree: per_candidate, rows 4 and 3", "gdn_recurrent_update_tree", 2e-5);
-        h.dense(RAD_F32, { T, HG, K }, hfill(160))
-         .dense(RAD_F32, { T, HG, K }, hfill(161))
-         .dense(RAD_F32, { T, H, V }, hfill(162))
-         .dense(RAD_F32, { T, H }, hfill(163))
-         .dense(RAD_F32, { T, H }, hfill(164))
-         .dense(RAD_F32, { H }, [](int64_t i) { return -1.5f + 0.5f * (float)i; })
-         .dense(RAD_F32, { H }, [](int64_t i) { return -0.75f + 0.25f * (float)i; })
-         .dense(RAD_F32, { 8, H, V, K }, hfill(165, 0.1f), true)
-         .dense(RAD_I32, { S, 4 }, [](int64_t i) { return (float)i; })
-         .idx({ 2, 1 })
-         .idx({ 0, 4, T })
-         .dense(RAD_F32, { T, H, V }, hfill(166))
-         .dense(RAD_F32, { V }, [](int64_t i) { return 1.0f + 0.01f * (float)(i % 7); })
-         .dense(RAD_F32, { T, H, V }, [](int64_t) { return 0.0f; }, true)
-         .none().none()
-         .idx(parents)
-         .pi("q_len", 4).pi("head_k", K).pi("head_v", V).pi("n_head_v", H)
-         .pf("scale", 0.125).pf("eps", 1e-6).pf("l2_eps", 1e-6).pf("softplus_thr", 20.0)
-         .ps("act", "silu").ps("state_form", "per_candidate");
-        hs.push_back(std::move(h));
-    }
-    {
-        Hand h("tree: per_candidate, rows 4 and 3", "gdn_conv_recurrent_update_tree", 2e-5);
-        h.dense(RAD_F32, { T, CD }, hfill(170))
-         .dense(RAD_F32, { CD, WID }, hfill(171, 0.5f))
-         .none()
-         .dense(RAD_F32, { 3, CD, SL }, hfill(172), true)
-         .idx({ 2, 0 })
-         .dense(RAD_F32, { T, H }, hfill(173))
-         .dense(RAD_F32, { T, H }, hfill(174))
-         .dense(RAD_F32, { H }, [](int64_t i) { return -1.5f + 0.5f * (float)i; })
-         .dense(RAD_F32, { H }, [](int64_t i) { return -0.75f + 0.25f * (float)i; })
-         .dense(RAD_F32, { 8, H, V, K }, hfill(175, 0.1f), true)
-         .dense(RAD_I32, { S, 4 }, [](int64_t i) { return (float)i; })
-         .idx({ 2, 3 })
-         .idx({ 0, 4, T })
-         .dense(RAD_F32, { T, H, V }, hfill(176))
-         .dense(RAD_F32, { V }, [](int64_t i) { return 1.0f + 0.01f * (float)(i % 7); })
-         .dense(RAD_F32, { T, H, V }, [](int64_t) { return 0.0f; }, true)
-         .none().none()
-         .idx(parents)
-         .pi("q_len", 4).pi("head_k", K).pi("head_v", V).pi("conv_width", WID)
-         .pi("n_head_v", H).pf("scale", 0.125).pf("eps", 1e-6).pf("l2_eps", 1e-6)
-         .pf("softplus_thr", 20.0).ps("act", "silu").ps("state_form", "per_candidate");
-        hs.push_back(std::move(h));
-    }
+    add(hs, "tree: per_candidate, rows 4 and 3", "gdn_recurrent_update_tree", 2e-5)
+        .df(RAD_F32, { T, HG, K }, 160).df(RAD_F32, { T, HG, K }, 161)
+        .df(RAD_F32, { T, H, V }, 162).df(RAD_F32, { T, H }, 163).df(RAD_F32, { T, H }, 164)
+        .dense(RAD_F32, { H }, [](int64_t i) { return -1.5f + 0.5f * (float)i; })
+        .dense(RAD_F32, { H }, [](int64_t i) { return -0.75f + 0.25f * (float)i; })
+        .df(RAD_F32, { 8, H, V, K }, 165, 0.1f, true)
+        .dense(RAD_I32, { S, 4 }, [](int64_t i) { return (float)i; }).idx({ 2, 1 })
+        .idx({ 0, 4, T }).df(RAD_F32, { T, H, V }, 166)
+        .dense(RAD_F32, { V }, [](int64_t i) { return 1.0f + 0.01f * (float)(i % 7); })
+        .z(RAD_F32, { T, H, V }).none(2).idx(parents)
+        .pi("q_len", 4).pi("head_k", K).pi("head_v", V).pi("n_head_v", H).pf("scale", 0.125)
+        .pf("eps", 1e-6).pf("l2_eps", 1e-6).pf("softplus_thr", 20.0).ps("act", "silu")
+        .ps("state_form", "per_candidate");
+    add(hs, "tree: per_candidate, rows 4 and 3", "gdn_conv_recurrent_update_tree", 2e-5)
+        .df(RAD_F32, { T, CD }, 170).df(RAD_F32, { CD, WID }, 171, 0.5f).none()
+        .df(RAD_F32, { 3, CD, SL }, 172, true).idx({ 2, 0 }).df(RAD_F32, { T, H }, 173)
+        .df(RAD_F32, { T, H }, 174)
+        .dense(RAD_F32, { H }, [](int64_t i) { return -1.5f + 0.5f * (float)i; })
+        .dense(RAD_F32, { H }, [](int64_t i) { return -0.75f + 0.25f * (float)i; })
+        .df(RAD_F32, { 8, H, V, K }, 175, 0.1f, true)
+        .dense(RAD_I32, { S, 4 }, [](int64_t i) { return (float)i; }).idx({ 2, 3 })
+        .idx({ 0, 4, T }).df(RAD_F32, { T, H, V }, 176)
+        .dense(RAD_F32, { V }, [](int64_t i) { return 1.0f + 0.01f * (float)(i % 7); })
+        .z(RAD_F32, { T, H, V }).none(2).idx(parents)
+        .pi("q_len", 4).pi("head_k", K).pi("head_v", V).pi("conv_width", WID).pi("n_head_v", H)
+        .pf("scale", 0.125).pf("eps", 1e-6).pf("l2_eps", 1e-6).pf("softplus_thr", 20.0)
+        .ps("act", "silu").ps("state_form", "per_candidate");
 }
 
 /* The anchor form's contract, on the library alone: with an f32 state the replay repeats the
@@ -1774,12 +1421,11 @@ void planes_gather_cases(std::vector<Hand>& hs) {
         ids[3] = -1;
         Hand hd((std::string("embed_lookup_planes: ") + f.name).c_str(), "embed_lookup_planes",
                 0.0);
-        hd.idx(ids)
-          .raw(f.cdt, { V, f.E }, codes.data())
+        hd.idx(ids).raw(f.cdt, { V, f.E }, codes.data())
           .dense(RAD_F16, { V, f.E / f.G }, [](int64_t i) { return 0.00048828125f * (float)((i * 7) % 23 + 1) * ((i & 1) ? -1.0f : 1.0f); });
         if (f.tab) hd.dense(RAD_F32, { 16 }, [](int64_t i) { return kNl[i]; });
         else       hd.none();
-        hd.dense(RAD_BF16, { M, f.E }, [](int64_t) { return 0.0f; }, true)
+        hd.z(RAD_BF16, { M, f.E })
           .pi("M", M).pi("n_embd", f.E).pi("n_vocab", V).pi("group", f.G).ps("dtype", "bf16")
           .pi("vocab_offset", f.voff).pf("mult", f.mult);
         hs.push_back(std::move(hd));
@@ -1796,11 +1442,9 @@ void packed_cases(std::vector<Hand>& hs) {
     const int64_t n = (int64_t)(sizeof kV / sizeof kV[0]);
     for (const char* to : { "fp4_e2m1", "i4", "i2" }) {
         const uint32_t dt = rad_dtype_parse(to);
-        Hand h((std::string("f32 -> ") + to + ": ties, saturation, NaN").c_str(), "cast", 0.0);
-        h.dense(RAD_F32, { 1, n }, [](int64_t i) { return kV[i]; })
-         .dense(dt, { 1, n }, [](int64_t) { return 0.0f; }, true)
-         .pi("M", 1).pi("n", n).ps("from", "f32").ps("to", to);
-        hs.push_back(std::move(h));
+        add(hs, (std::string("f32 -> ") + to + ": ties, saturation, NaN").c_str(), "cast", 0.0)
+            .dense(RAD_F32, { 1, n }, [](int64_t i) { return kV[i]; })
+            .z(dt, { 1, n }).pi("M", 1).pi("n", n).ps("from", "f32").ps("to", to);
     }
 }
 
@@ -2378,34 +2022,22 @@ void gen_cases(std::vector<Hand>& hs) {
         const double norm_tol = dt == RAD_F32 ? 1e-5 : 6e-3;
 
         /* ---- gather_rows2: both sources, and rows past either ------------------------------ */
-        {
-            Hand h(("a and b rows, past both ends" + sfx).c_str(), "gather_rows2", 0.0);
-            h.dense(dt, { 5, 67 }, hfill(201))
-             .dense(dt, { 3, 67 }, hfill(202))
-             .idx({ 0, -1, 4, -3, 5, -4, 2 })
-             .dense(dt, { 7, 67 }, hfill(203), true)
-             .pi("M", 7).pi("n", 67).ps("dtype", dn);
-            hs.push_back(std::move(h));
-        }
+        add(hs, ("a and b rows, past both ends" + sfx).c_str(), "gather_rows2", 0.0)
+            .df(dt, { 5, 67 }, 201).df(dt, { 3, 67 }, 202).idx({ 0, -1, 4, -3, 5, -4, 2 })
+            .df(dt, { 7, 67 }, 203, true).pi("M", 7).pi("n", 67).ps("dtype", dn);
 
         /* ---- the DiT's norms: three entries (one empty), the modulation at a 4D pitch ------ */
         {
             const int64_t R = 11, D = 160, W = 4 * D;
-            Hand h(("three entries, one empty, s at a 4D pitch" + sfx).c_str(), "ln_mod", norm_tol);
-            h.dense(dt, { R, D }, hfill(210, 2.0f))
-             .view(dt, { 3, D }, { W, 1 }, 3 * W, hfill(211, 0.5f))
-             .idx({ 0, 4, 4, R })
-             .dense(dt, { R, D }, zero, true)
-             .pi("M", R).pi("n", D).pf("eps", 1e-6).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("three entries, one empty, s at a 4D pitch" + sfx).c_str(), "ln_mod", norm_tol)
+                .df(dt, { R, D }, 210, 2.0f).vp(dt, 3, D, W, 211, 0.5f)
+                .idx({ 0, 4, 4, R }).z(dt, { R, D }).pi("M", R).pi("n", D)
+                .pf("eps", 1e-6).ps("dtype", dn);
 
-            Hand g(("three entries, one empty, g at a 4D pitch" + sfx).c_str(), "gate_add", 0.0);
-            g.dense(dt, { R, D }, hfill(212))
-             .view(dt, { 3, D }, { W, 1 }, 3 * W, hfill(213))
-             .idx({ 0, 4, 4, R })
-             .dense(dt, { R, D }, hfill(214), true)
-             .pi("M", R).pi("n", D).ps("dtype", dn);
-            hs.push_back(std::move(g));
+            add(hs, ("three entries, one empty, g at a 4D pitch" + sfx).c_str(), "gate_add", 0.0)
+                .df(dt, { R, D }, 212).vp(dt, 3, D, W, 213)
+                .idx({ 0, 4, 4, R }).df(dt, { R, D }, 214, true).pi("M", R).pi("n", D)
+                .ps("dtype", dn);
         }
 
         /* ---- the sampler's state: seeds, flags, pairs and lanes ----------------------------- */
@@ -2413,53 +2045,36 @@ void gen_cases(std::vector<Hand>& hs) {
             /* Three entries over lanes 2, 0 and 3 of four ten-row lanes, two of them first steps,
              * seven channels so a Philox block of four straddles rows. */
             static const uint32_t kSeeds[6] = { 0x9e3779b9u, 1u, 7u, 0u, 0xdeadbeefu, 0x80000001u };
-            Hand h(("two first steps of three, n 7" + sfx).c_str(), "randn_lanes", 0.0);
-            h.idx({ 1, 0, 5 })
-             .raw(RAD_U32, { 6 }, kSeeds)
-             .idx({ 2, 0, 3 })
-             .idx({ 0, 4, 6, 13 })
-             .dense(dt, { 40, 7 }, hfill(220), true)
-             .pi("M", 13).pi("n", 7).pi("stride", 10).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("two first steps of three, n 7" + sfx).c_str(), "randn_lanes", 0.0)
+                .idx({ 1, 0, 5 }).raw(RAD_U32, { 6 }, kSeeds).idx({ 2, 0, 3 }).idx({ 0, 4, 6, 13 })
+                .df(dt, { 40, 7 }, 220, true).pi("M", 13).pi("n", 7).pi("stride", 10)
+                .ps("dtype", dn);
         }
         for (const int64_t n : { 64, 37 }) {
             /* Entry 0 guided against entry 1 (a negative conditioning: pair -2, its lane left as it
              * is), with a preview and a repaint; entry 2 unguided with a repaint; entry 3
              * unguided, neither. */
             static const uint32_t kSeeds[8] = { 3u, 0u, 4u, 0u, 5u, 9u, 0xfffffffeu, 2u };
-            Hand h(("guided, parked, repainted, previewed, n " + std::to_string(n) + sfx).c_str(),
-                   "flow_euler", 0.0);
-            h.dense(dt, { 17, n }, hfill(221))
-             .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.8f - 0.1f * (float)i; })
-             .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.55f - 0.1f * (float)i; })
-             .dense(RAD_F32, { 4 }, [](int64_t) { return 3.5f; })
-             .idx({ 1, -2, -1, -1 })
-             .idx({ 0, 1, 2, 3 })
-             .idx({ 6, 0, 2, 0 })
-             .raw(RAD_U32, { 8 }, kSeeds)
-             .idx({ 0, 5, 10, 13, 17 })
-             .dense(dt, { 24, n }, hfill(222))
-             .dense(RAD_F32, { 24 }, [](int64_t i) { return 0.25f * (float)(i % 5); })
-             .dense(dt, { 24, n }, hfill(223), true)
-             .dense(dt, { 24, n }, hfill(224), true)
-             .pi("M", 17).pi("n", n).pi("stride", 6).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("guided, parked, repainted, previewed, n " + std::to_string(n) + sfx).c_str(),
+                   "flow_euler", 0.0).df(dt, { 17, n }, 221)
+                .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.8f - 0.1f * (float)i; })
+                .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.55f - 0.1f * (float)i; })
+                .fc(RAD_F32, { 4 }, 3.5f).idx({ 1, -2, -1, -1 })
+                .idx({ 0, 1, 2, 3 }).idx({ 6, 0, 2, 0 }).raw(RAD_U32, { 8 }, kSeeds)
+                .idx({ 0, 5, 10, 13, 17 }).df(dt, { 24, n }, 222)
+                .dense(RAD_F32, { 24 }, [](int64_t i) { return 0.25f * (float)(i % 5); })
+                .df(dt, { 24, n }, 223, true).df(dt, { 24, n }, 224, true).pi("M", 17).pi("n", n)
+                .pi("stride", 6).ps("dtype", dn);
         }
         {
             /* The k-diffusion input: entry 0 a first step guided against entry 1 (pair -2, which
              * only its positive entry writes), entry 2 a later step, unguided, in lane 3. */
             static const uint32_t kSeeds[6] = { 11u, 0u, 0u, 0u, 0xfeedbeefu, 3u };
-            Hand h(("first, parked, later, n 4" + sfx).c_str(), "kd_input", 0.0);
-            h.dense(RAD_F32, { 3 }, [](int64_t i) { return 14.6f - 6.0f * (float)i; })
-             .idx({ 1, -2, -1 })
-             .idx({ 0, 1, 3 })
-             .idx({ 1, 0, 0 })
-             .raw(RAD_U32, { 6 }, kSeeds)
-             .idx({ 0, 5, 10, 13 })
-             .dense(RAD_F32, { 24, 4 }, hfill(227), true)
-             .dense(dt, { 13, 4 }, zero, true)
-             .pi("M", 13).pi("n", 4).pi("stride", 6).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("first, parked, later, n 4" + sfx).c_str(), "kd_input", 0.0)
+                .dense(RAD_F32, { 3 }, [](int64_t i) { return 14.6f - 6.0f * (float)i; })
+                .idx({ 1, -2, -1 }).idx({ 0, 1, 3 }).idx({ 1, 0, 0 }).raw(RAD_U32, { 6 }, kSeeds)
+                .idx({ 0, 5, 10, 13 }).df(RAD_F32, { 24, 4 }, 227, true)
+                .z(dt, { 13, 4 }).pi("M", 13).pi("n", 4).pi("stride", 6).ps("dtype", dn);
         }
         for (const char* pred : { "eps", "v" }) {
             /* Every sampler: entry 0 Euler guided against entry 1 with a preview, entry 2 Euler
@@ -2472,102 +2087,71 @@ void gen_cases(std::vector<Hand>& hs) {
             static const float kS[7]  = { 6.0f, 6.0f, 3.5f, 1.25f, 9.0f, 0.4f, 0.3f };
             static const float kSn[7] = { 4.5f, 4.5f, 2.0f, 0.7f, 6.5f, 0.0f, 0.0f };
             static const float kSp[7] = { 0.0f, 0.0f, 5.0f, 2.0f, 0.0f, 0.9f, 0.6f };
-            h.dense(dt, { 21, 5 }, hfill(228))
-             .dense(RAD_F32, { 7 }, [](int64_t i) { return kS[i]; })
+            h.df(dt, { 21, 5 }, 228).dense(RAD_F32, { 7 }, [](int64_t i) { return kS[i]; })
              .dense(RAD_F32, { 7 }, [](int64_t i) { return kSn[i]; })
              .dense(RAD_F32, { 7 }, [](int64_t i) { return kSp[i]; })
-             .dense(RAD_F32, { 7 }, [](int64_t) { return 6.5f; })
-             .idx({ 1, -2, -1, -1, -1, -1, -1 })
-             .idx({ 0, 1, 2, 3, 4, 5, 6 })
-             .idx({ 4, 0, 0, 0, 1, 0, 0 })
-             .raw(RAD_U32, { 14 }, kSeeds)
-             .idx({ 0, 0, 1, 2, 2, 1, 2 })
-             .idx({ 0, 0, 7, 4, 0, 20, 21 })
-             .idx({ 0, 3, 6, 9, 12, 15, 18, 21 })
-             .dense(RAD_F32, { 28, 5 }, hfill(229, 3.0f), true)
-             .dense(RAD_F32, { 28, 5 }, hfill(230), true)
-             .dense(RAD_F32, { 28, 5 }, zero, true)
-             .pi("M", 21).pi("n", 5).pi("stride", 4).ps("pred", pred).ps("dtype", dn);
+             .fc(RAD_F32, { 7 }, 6.5f).idx({ 1, -2, -1, -1, -1, -1, -1 })
+             .idx({ 0, 1, 2, 3, 4, 5, 6 }).idx({ 4, 0, 0, 0, 1, 0, 0 }).raw(RAD_U32, { 14 }, kSeeds)
+             .idx({ 0, 0, 1, 2, 2, 1, 2 }).idx({ 0, 0, 7, 4, 0, 20, 21 })
+             .idx({ 0, 3, 6, 9, 12, 15, 18, 21 }).df(RAD_F32, { 28, 5 }, 229, 3.0f, true)
+             .df(RAD_F32, { 28, 5 }, 230, true).z(RAD_F32, { 28, 5 }).pi("M", 21)
+             .pi("n", 5).pi("stride", 4).ps("pred", pred).ps("dtype", dn);
             hs.push_back(std::move(h));
         }
-        {
-            Hand h(("a mask column into three lanes" + sfx).c_str(), "lane_store", 0.0);
-            h.dense(dt, { 9, 1 }, hfill(225))
-             .idx({ 3, 0, 1 })
-             .dense(dt, { 40, 1 }, hfill(226), true)
-             .pi("M", 9).pi("n", 1).pi("stride", 10).ps("dtype", dn);
-            hs.push_back(std::move(h));
-        }
+        add(hs, ("a mask column into three lanes" + sfx).c_str(), "lane_store", 0.0)
+            .df(dt, { 9, 1 }, 225).idx({ 3, 0, 1 }).df(dt, { 40, 1 }, 226, true).pi("M", 9)
+            .pi("n", 1).pi("stride", 10).ps("dtype", dn);
 
         /* ---- the decoder ------------------------------------------------------------------ */
         {
             /* Pixels past [-1, 1], NaN, and ties at the byte (0 maps to 127.5). */
             static const float kPx[12] = { -2.0f, -1.0f, -0.999f, 0.0f, 0.5f, 1.0f, 1.5f, NAN,
                                            0.25f, -0.25f, 0.998f, -INFINITY };
-            Hand h(("clamps, NaN and ties" + sfx).c_str(), "to_rgba8", 0.0);
-            h.dense(dt, { 3, 4 }, [](int64_t i) { return kPx[i]; })
-             .dense(RAD_U8, { 3, 4 }, zero, true)
-             .pi("M", 3).pi("n", 4).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("clamps, NaN and ties" + sfx).c_str(), "to_rgba8", 0.0)
+                .dense(dt, { 3, 4 }, [](int64_t i) { return kPx[i]; })
+                .z(RAD_U8, { 3, 4 }).pi("M", 3).pi("n", 4).ps("dtype", dn);
         }
         for (const int64_t cout : { 52, 4 }) {
             /* Output rows five elements apart from the next (one band a row), and a 1 x 1 layer
              * over input rows three apart (patches, not the input read in place). */
             const int64_t H = 6, Wd = 7, cin = 20, yr = Wd * cout + 5, xr = Wd * cin + 3;
-            Hand h(("3 x 3, output rows at a wider pitch, cout " + std::to_string(cout) + sfx)
-                       .c_str(), "conv2d_nhwc", norm_tol);
-            h.dense(dt, { H, Wd * cin }, hfill(230))
-             .dense(dt, { cout, cin, 3, 3 }, hfill(231, 0.1f))
-             .dense(dt, { cout }, hfill(232, 0.1f))
-             .view(dt, { H, Wd * cout }, { yr, 1 }, H * yr, hfill(233), true)
-             .pi("M", H * Wd).pi("cin", cin).pi("cout", cout).pi("k", 3).pi("stride", 1)
-             .ps("pad", "same").pi("up", 1).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("3 x 3, output rows at a wider pitch, cout " + std::to_string(cout) + sfx)
+                       .c_str(), "conv2d_nhwc", norm_tol).df(dt, { H, Wd * cin }, 230)
+                .df(dt, { cout, cin, 3, 3 }, 231, 0.1f).df(dt, { cout }, 232, 0.1f)
+                .vp(dt, H, Wd * cout, yr, 233, true).pi("M", H * Wd)
+                .pi("cin", cin).pi("cout", cout).pi("k", 3).pi("stride", 1).ps("pad", "same")
+                .pi("up", 1).ps("dtype", dn);
 
-            Hand g(("1 x 1, input rows at a wider pitch, cout " + std::to_string(cout) + sfx)
-                       .c_str(), "conv2d_nhwc", norm_tol);
-            g.view(dt, { H, Wd * cin }, { xr, 1 }, H * xr, hfill(234))
-             .dense(dt, { cout, cin, 1, 1 }, hfill(235, 0.2f))
-             .dense(dt, { cout }, hfill(236, 0.1f))
-             .dense(dt, { H, Wd * cout }, zero, true)
-             .pi("M", H * Wd).pi("cin", cin).pi("cout", cout).pi("k", 1).pi("stride", 1)
-             .ps("pad", "same").pi("up", 1).ps("dtype", dn);
-            hs.push_back(std::move(g));
+            add(hs, ("1 x 1, input rows at a wider pitch, cout " + std::to_string(cout) + sfx)
+                       .c_str(), "conv2d_nhwc", norm_tol).vp(dt, H, Wd * cin, xr, 234)
+                .df(dt, { cout, cin, 1, 1 }, 235, 0.2f).df(dt, { cout }, 236, 0.1f)
+                .z(dt, { H, Wd * cout }).pi("M", H * Wd).pi("cin", cin)
+                .pi("cout", cout).pi("k", 1).pi("stride", 1).ps("pad", "same").pi("up", 1)
+                .ps("dtype", dn);
         }
         {
             /* An odd 13-column picture downsampled by the stride-2 `down` form, and upsampled. */
             const int64_t cin = 12, cout = 52;
-            Hand h(("stride 2 down to 13 x 13" + sfx).c_str(), "conv2d_nhwc", norm_tol);
-            h.dense(dt, { 26, 26 * cin }, hfill(237))
-             .dense(dt, { cout, cin, 3, 3 }, hfill(238, 0.1f))
-             .dense(dt, { cout }, hfill(239, 0.1f))
-             .dense(dt, { 13, 13 * cout }, zero, true)
-             .pi("M", 169).pi("cin", cin).pi("cout", cout).pi("k", 3).pi("stride", 2)
-             .ps("pad", "down").pi("up", 1).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("stride 2 down to 13 x 13" + sfx).c_str(), "conv2d_nhwc", norm_tol)
+                .df(dt, { 26, 26 * cin }, 237).df(dt, { cout, cin, 3, 3 }, 238, 0.1f)
+                .df(dt, { cout }, 239, 0.1f).z(dt, { 13, 13 * cout }).pi("M", 169)
+                .pi("cin", cin).pi("cout", cout).pi("k", 3).pi("stride", 2).ps("pad", "down")
+                .pi("up", 1).ps("dtype", dn);
 
-            Hand g(("upsampled 13 x 13 to 26 x 26" + sfx).c_str(), "conv2d_nhwc", norm_tol);
-            g.dense(dt, { 13, 13 * cin }, hfill(240))
-             .dense(dt, { cout, cin, 3, 3 }, hfill(241, 0.1f))
-             .dense(dt, { cout }, hfill(242, 0.1f))
-             .dense(dt, { 26, 26 * cout }, zero, true)
-             .pi("M", 676).pi("cin", cin).pi("cout", cout).pi("k", 3).pi("stride", 1)
-             .ps("pad", "same").pi("up", 2).ps("dtype", dn);
-            hs.push_back(std::move(g));
+            add(hs, ("upsampled 13 x 13 to 26 x 26" + sfx).c_str(), "conv2d_nhwc", norm_tol)
+                .df(dt, { 13, 13 * cin }, 240).df(dt, { cout, cin, 3, 3 }, 241, 0.1f)
+                .df(dt, { cout }, 242, 0.1f).z(dt, { 26, 26 * cout }).pi("M", 676)
+                .pi("cin", cin).pi("cout", cout).pi("k", 3).pi("stride", 1).ps("pad", "same")
+                .pi("up", 2).ps("dtype", dn);
         }
         for (const int64_t ft : { 1, 2 }) {
-            Hand h(("576 -> 288 pattern, ft " + std::to_string(ft) + sfx).c_str(), "d2s_add", 0.0);
-            h.dense(dt, { 3, 5 * 48 }, hfill(243))
-             .dense(dt, { 6, 10 * 24 }, hfill(244), true)
-             .pi("M", 60).pi("cin", 48).pi("cout", 24).pi("ft", ft).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("576 -> 288 pattern, ft " + std::to_string(ft) + sfx).c_str(), "d2s_add", 0.0)
+                .df(dt, { 3, 5 * 48 }, 243).df(dt, { 6, 10 * 24 }, 244, true).pi("M", 60)
+                .pi("cin", 48).pi("cout", 24).pi("ft", ft).ps("dtype", dn);
 
-            Hand g(("96 -> 192 pattern, ft " + std::to_string(ft) + sfx).c_str(), "s2d_avg_add",
-                   0.0);
-            g.dense(dt, { 6, 10 * 12 }, hfill(245))
-             .dense(dt, { 3, 5 * 24 }, hfill(246), true)
-             .pi("M", 15).pi("cin", 12).pi("cout", 24).pi("ft", ft).ps("dtype", dn);
-            hs.push_back(std::move(g));
+            add(hs, ("96 -> 192 pattern, ft " + std::to_string(ft) + sfx).c_str(), "s2d_avg_add",
+                   0.0).df(dt, { 6, 10 * 12 }, 245).df(dt, { 3, 5 * 24 }, 246, true).pi("M", 15)
+                .pi("cin", 12).pi("cout", 24).pi("ft", ft).ps("dtype", dn);
         }
 
         /* ---- the rotaries over three position components ---------------------------------- */
@@ -2577,27 +2161,19 @@ void gen_cases(std::vector<Hand>& hs) {
                 const int64_t c = i / M, m = i % M;
                 return (float)(c == 0 ? 3 : c == 1 ? m / 3 : m % 3);
             };
-            Hand h(("the DiT's 8 12 12 adjacent pairs over (frame, row, column)" + sfx).c_str(),
-                   "qk_norm_rope", norm_tol);
-            h.dense(dt, { M, W }, hfill(247), true)
-             .dense(RAD_I32, { 3, M }, pos)
-             .dense(dt, { hd }, hfill(248, 0.1f))
-             .dense(dt, { hd }, hfill(249, 0.1f))
-             .pi("M", M).pi("head_dim", hd).pi("n_head", nh).pi("n_head_kv", nkv)
-             .pf("theta", 10000.0).pf("eps", 1e-6).ps("mode", "gptj_blocks")
-             .pi("rotary_dim", hd).ps("sections", "8 12 12");
-            hs.push_back(std::move(h));
+            add(hs, ("the DiT's 8 12 12 adjacent pairs over (frame, row, column)" + sfx).c_str(),
+                   "qk_norm_rope", norm_tol).df(dt, { M, W }, 247, true)
+                .dense(RAD_I32, { 3, M }, pos).df(dt, { hd }, 248, 0.1f).df(dt, { hd }, 249, 0.1f)
+                .pi("M", M).pi("head_dim", hd).pi("n_head", nh).pi("n_head_kv", nkv)
+                .pf("theta", 10000.0).pf("eps", 1e-6).ps("mode", "gptj_blocks").pi("rotary_dim", hd)
+                .ps("sections", "8 12 12");
 
-            Hand g(("Qwen3-VL's interleaved M-RoPE over three components" + sfx).c_str(),
-                   "qk_norm_rope", norm_tol);
-            g.dense(dt, { M, W }, hfill(250), true)
-             .dense(RAD_I32, { 3, M }, pos)
-             .dense(dt, { hd }, hfill(251, 0.1f))
-             .dense(dt, { hd }, hfill(252, 0.1f))
-             .pi("M", M).pi("head_dim", hd).pi("n_head", nh).pi("n_head_kv", nkv)
-             .pf("theta", 5e6).pf("eps", 1e-6).ps("mode", "imrope").pi("rotary_dim", hd)
-             .ps("sections", "12 10 10");
-            hs.push_back(std::move(g));
+            add(hs, ("Qwen3-VL's interleaved M-RoPE over three components" + sfx).c_str(),
+                   "qk_norm_rope", norm_tol).df(dt, { M, W }, 250, true)
+                .dense(RAD_I32, { 3, M }, pos).df(dt, { hd }, 251, 0.1f).df(dt, { hd }, 252, 0.1f)
+                .pi("M", M).pi("head_dim", hd).pi("n_head", nh).pi("n_head_kv", nkv)
+                .pf("theta", 5e6).pf("eps", 1e-6).ps("mode", "imrope").pi("rotary_dim", hd)
+                .ps("sections", "12 10 10");
         }
 
         /* ---- attention over entries of different prefixes ---------------------------------- *
@@ -2615,26 +2191,19 @@ void gen_cases(std::vector<Hand>& hs) {
                                   "hd %lld%s%s%s", (long long)hd, i8 ? ", i8" : "",
                                   causal ? ", causal" : "", sfx.c_str());
                     Hand h(nm, "attn_prefix_self", dt == RAD_F32 ? 1e-4 : 2e-2);
-                    h.view(dt, { T, qh * hd }, { W, 1 }, T * W, hfill(260))
-                     .view(dt, { T, kvh * hd }, { W, 1 }, T * W, hfill(261))
-                     .view(dt, { T, kvh * hd }, { W, 1 }, T * W, hfill(262))
-                     .dense(dt, { NB, kvh, BS, 2 * hd }, hfill(263))
-                     .dense(RAD_I32, { 2, 4 }, [](int64_t i) {
-                         static const int32_t kBt[8] = { 0, -1, 2, 3, 4, 5, 1, -1 };
+                    h.vp(dt, T, qh * hd, W, 260).vp(dt, T, kvh * hd, W, 261)
+                     .vp(dt, T, kvh * hd, W, 262).df(dt, { NB, kvh, BS, 2 * hd }, 263)
+                     .dense(RAD_I32, { 2, 4 }, [](int64_t i) { static const int32_t kBt[8] = { 0, -1, 2, 3, 4, 5, 1, -1 };
                          return (float)kBt[i];
-                     })
-                     .idx({ 50, 20 })
-                     .idx({ 0, 37, T })
-                     .none().none();
+                     }).idx({ 50, 20 }).idx({ 0, 37, T }).none(2);
                     if (i8) {
-                        h.dense(RAD_I8, { T, kvh * hd }, [](int64_t i) {
-                             return (float)((int)((i * 37) % 255) - 127);
+                        h.dense(RAD_I8, { T, kvh * hd }, [](int64_t i) { return (float)((int)((i * 37) % 255) - 127);
                          })
                          .dense(RAD_F32, { T, kvh }, [](int64_t i) {
                              return 0.004f + 0.0005f * (float)(i % 7);
                          });
                     } else {
-                        h.none().none();
+                        h.none(2);
                     }
                     h.view(dt, { T, qh * hd }, { W, 1 }, T * W, zero, true)
                      .pi("q_len", T).pi("head_dim", hd).pi("gqa", gqa).pi("block_size", BS)
@@ -2647,28 +2216,23 @@ void gen_cases(std::vector<Hand>& hs) {
         for (const bool pv8 : { false, true })
         for (const bool i8 : { false, true })
             for (const int causal : { 0, 1 }) {
-                const int64_t T = 45, kvh = 2, gqa = 1, qh = 2, hd = 64;
-                const int64_t W = (qh + 2 * kvh) * hd;
+                const int64_t T = 45, kvh = 2, gqa = 1, qh = 2, hd = 64, W = (qh + 2 * kvh) * hd;
                 char nm[128];
                 std::snprintf(nm, sizeof nm, "no prefix, 2 entries%s%s%s%s", i8 ? ", i8" : "",
                               pv8 ? ", fp8 P.V" : "", causal ? ", causal" : "", sfx.c_str());
                 Hand h(nm, "attn_prefix_self", dt == RAD_F32 ? 1e-4 : 2e-2);
-                h.view(dt, { T, qh * hd }, { W, 1 }, T * W, hfill(280))
-                 .view(dt, { T, kvh * hd }, { W, 1 }, T * W, hfill(281));
-                if (pv8) h.dense(RAD_F8E4M3, { T, kvh * hd }, hfill(282, 64.0f));
-                else     h.view(dt, { T, kvh * hd }, { W, 1 }, T * W, hfill(282));
-                h.none().none().none()
-                 .idx({ 0, 37, T })
-                 .none().none();
+                h.vp(dt, T, qh * hd, W, 280).vp(dt, T, kvh * hd, W, 281);
+                if (pv8) h.df(RAD_F8E4M3, { T, kvh * hd }, 282, 64.0f);
+                else     h.vp(dt, T, kvh * hd, W, 282);
+                h.none(3).idx({ 0, 37, T }).none(2);
                 if (i8) {
-                    h.dense(RAD_I8, { T, kvh * hd }, [](int64_t i) {
-                         return (float)((int)((i * 41) % 255) - 127);
+                    h.dense(RAD_I8, { T, kvh * hd }, [](int64_t i) { return (float)((int)((i * 41) % 255) - 127);
                      })
                      .dense(RAD_F32, { T, kvh }, [](int64_t i) {
                          return 0.004f + 0.0005f * (float)(i % 5);
                      });
                 } else {
-                    h.none().none();
+                    h.none(2);
                 }
                 h.view(dt, { T, qh * hd }, { W, 1 }, T * W, zero, true);
                 if (pv8) h.dense(RAD_F32, { kvh * hd }, [](int64_t i) {
@@ -2685,39 +2249,26 @@ void gen_cases(std::vector<Hand>& hs) {
             /* One segment of a longer sequence: cu is its two bounding offsets, rows [5, 30), and
              * the rows outside it stay as they were. */
             const int64_t T = 30, kvh = 1, hd = 64, BS = 16;
-            Hand h(("a segment at rows 5..30, causal" + sfx).c_str(), "attn_prefix_self",
-                   dt == RAD_F32 ? 1e-4 : 2e-2);
-            h.dense(dt, { T, kvh * hd }, hfill(264))
-             .dense(dt, { T, kvh * hd }, hfill(265))
-             .dense(dt, { T, kvh * hd }, hfill(266))
-             .dense(dt, { 3, kvh, BS, 2 * hd }, hfill(267))
-             .dense(RAD_I32, { 1, 3 }, [](int64_t i) { return (float)(2 - i); })
-             .idx({ 40 })
-             .idx({ 5, T })
-             .none().none().none().none()
-             .dense(dt, { T, kvh * hd }, hfill(268), true)
-             .pi("q_len", T).pi("head_dim", hd).pi("gqa", 1).pi("block_size", BS)
-             .pi("causal", 1).ps("q_dtype", dn).ps("kv_dtype", dn).pf("scale", 0.125);
-            hs.push_back(std::move(h));
+            add(hs, ("a segment at rows 5..30, causal" + sfx).c_str(), "attn_prefix_self",
+                   dt == RAD_F32 ? 1e-4 : 2e-2).df(dt, { T, kvh * hd }, 264)
+                .df(dt, { T, kvh * hd }, 265).df(dt, { T, kvh * hd }, 266)
+                .df(dt, { 3, kvh, BS, 2 * hd }, 267)
+                .dense(RAD_I32, { 1, 3 }, [](int64_t i) { return (float)(2 - i); }).idx({ 40 })
+                .idx({ 5, T }).none(4).df(dt, { T, kvh * hd }, 268, true).pi("q_len", T)
+                .pi("head_dim", hd).pi("gqa", 1).pi("block_size", BS).pi("causal", 1)
+                .ps("q_dtype", dn).ps("kv_dtype", dn).pf("scale", 0.125);
         }
     }
 
     /* ---- scatter_add_rows: a repeated destination adds in index order ----------------------- */
     {
-        Hand h("a destination three times, one skip", "scatter_add_rows", 0.0);
-        h.dense(RAD_BF16, { 5, 67 }, hfill(280))
-         .idx({ 2, -1, 2, 0, 2 })
-         .dense(RAD_BF16, { 4, 67 }, hfill(281), true)
-         .pi("M", 5).pi("n", 67).ps("dtype", "bf16");
-        hs.push_back(std::move(h));
+        add(hs, "a destination three times, one skip", "scatter_add_rows", 0.0)
+            .df(RAD_BF16, { 5, 67 }, 280).idx({ 2, -1, 2, 0, 2 }).df(RAD_BF16, { 4, 67 }, 281, true)
+            .pi("M", 5).pi("n", 67).ps("dtype", "bf16");
 
-        Hand r("an index past x's rows is refused", "scatter_add_rows", 0.0);
-        r.dense(RAD_F32, { 2, 67 }, hfill(282))
-         .idx({ 1, 7 })
-         .dense(RAD_F32, { 4, 67 }, hfill(283), true)
-         .pi("M", 2).pi("n", 67).ps("dtype", "f32")
-         .refuses(RAD_E_INVAL);
-        hs.push_back(std::move(r));
+        add(hs, "an index past x's rows is refused", "scatter_add_rows", 0.0)
+            .df(RAD_F32, { 2, 67 }, 282).idx({ 1, 7 }).df(RAD_F32, { 4, 67 }, 283, true).pi("M", 2)
+            .pi("n", 67).ps("dtype", "f32").refuses(RAD_E_INVAL);
     }
 }
 
@@ -2747,118 +2298,80 @@ void wan_cases(std::vector<Hand>& hs) {
         const std::vector<float> k = { 0.82f, u.first ? 0.0f : 0.61f, 0.27f, -0.13f, 0.44f,
                                        0.93f, 0.11f, 0.052f };
         Hand h(u.name, "flow_unipc_step", 0.0);
-        h.view(u.dt, { M, n }, { 2 * n, 1 }, M * 2 * n, hfill(500))
+        h.vp(u.dt, M, n, 2 * n, 500)
          .dense(RAD_F32, { 8 }, [k](int64_t i) { return k[(size_t)i]; })
-         .view(RAD_F32, { M, 3 * n }, { 3 * n + 5, 1 }, M * (3 * n + 5), hfill(501), true)
-         .view(RAD_F32, { M, n }, { n + 3, 1 }, M * (n + 3), hfill(502), true);
-        if (u.cfg) h.view(u.dt, { M, n }, { n + 9, 1 }, M * (n + 9), hfill(503))
-                    .dense(RAD_F32, { 1 }, [](int64_t) { return 4.5f; });
-        else h.none().none();
+         .vp(RAD_F32, M, 3 * n, 3 * n + 5, 501, true).vp(RAD_F32, M, n, n + 3, 502, true);
+        if (u.cfg) h.vp(u.dt, M, n, n + 9, 503).fc(RAD_F32, { 1 }, 4.5f);
+        else h.none(2);
         h.pi("M", M).pi("n", n).ps("dtype", u.dt == RAD_F32 ? "f32" : "bf16");
         hs.push_back(std::move(h));
     }
     /* ---- timestep_embed_f64: unscaled sigmas near 1000, t as [M, 1], a padded pitch --------- */
     {
         const int64_t M = 4, n = 320;
-        Hand h("t [4, 1] near 1000, pitch 328", "timestep_embed_f64", 0.0);
-        h.dense(RAD_F32, { M, 1 }, [](int64_t i) { return 999.0f - 37.25f * (float)i; })
-         .view(RAD_F32, { M, n }, { n + 8, 1 }, M * (n + 8), hfill(504), true)
-         .pi("M", M).pi("n", n).pf("max_period", 10000.0).ps("dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, "t [4, 1] near 1000, pitch 328", "timestep_embed_f64", 0.0)
+            .dense(RAD_F32, { M, 1 }, [](int64_t i) { return 999.0f - 37.25f * (float)i; })
+            .vp(RAD_F32, M, n, n + 8, 504, true).pi("M", M)
+            .pi("n", n).pf("max_period", 10000.0).ps("dtype", "f32");
     }
     /* ---- the rotary table and the unpatch over a 3 x 2 x 3 latent (pixels 3 x 4 x 6) -------- */
-    {
-        Hand h("grid 3 x 4 x 6, pitch 136", "wan_rope_table", 0.0);
-        h.idx({ 3, 4, 6 })
-         .view(RAD_F32, { 18, 128 }, { 136, 1 }, 18 * 136, hfill(505), true)
-         .pi("M", 18).ps("dtype", "f32");
-        hs.push_back(std::move(h));
-    }
+    add(hs, "grid 3 x 4 x 6, pitch 136", "wan_rope_table", 0.0).idx({ 3, 4, 6 })
+        .vp(RAD_F32, 18, 128, 136, 505, true).pi("M", 18).ps("dtype", "f32");
     for (const uint32_t dt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
         const char* dn = dt == RAD_F32 ? "f32" : "bf16";
         const int64_t C = 5;
-        Hand h((std::string("grid 2 x 4 x 6, padded pitches, ") + dn).c_str(), "wan_unpatch", 0.0);
-        h.view(dt, { 12, 4 * C }, { 4 * C + 3, 1 }, 12 * (4 * C + 3), hfill(506))
-         .idx({ 2, 4, 6 })
-         .view(RAD_F32, { 48, C }, { C + 3, 1 }, 48 * (C + 3), hfill(507), true)
-         .pi("M", 12).pi("n", C).ps("dtype", dn);
-        hs.push_back(std::move(h));
+        add(hs, (std::string("grid 2 x 4 x 6, padded pitches, ") + dn).c_str(), "wan_unpatch", 0.0)
+            .vp(dt, 12, 4 * C, 4 * C + 3, 506).idx({ 2, 4, 6 }).vp(RAD_F32, 48, C, C + 3, 507, true)
+            .pi("M", 12).pi("n", C).ps("dtype", dn);
 
         /* q and k as column slices of a fused [q | k | v] row. */
         const int64_t M = 6, heads = 2, W = heads * 128;
-        Hand r((std::string("q, k column slices of [q|k|v], ") + dn).c_str(), "wan_rope", 0.0);
-        r.view(dt, { M, W }, { 3 * W, 1 }, M * 3 * W, hfill(508), true)
-         .view(dt, { M, W }, { 3 * W, 1 }, M * 3 * W, hfill(509), true)
-         .dense(RAD_F32, { M, 128 }, [](int64_t i) {
-             const int64_t row = i / 128, pair = (i % 128) / 2;
-             const double angle = 0.31 * (double)row * (double)(pair + 1);
-             return (float)((i & 1) ? std::sin(angle) : std::cos(angle));
-         })
-         .pi("M", M).pi("heads", heads).ps("dtype", dn);
-        hs.push_back(std::move(r));
+        add(hs, (std::string("q, k column slices of [q|k|v], ") + dn).c_str(), "wan_rope", 0.0)
+            .vp(dt, M, W, 3 * W, 508, true).vp(dt, M, W, 3 * W, 509, true)
+            .dense(RAD_F32, { M, 128 }, [](int64_t i) { const int64_t row = i / 128, pair = (i % 128) / 2; const double angle = 0.31 * (double)row * (double)(pair + 1); return (float)((i & 1) ? std::sin(angle) : std::cos(angle)); })
+            .pi("M", M).pi("heads", heads).ps("dtype", dn);
     }
     /* ---- the modulated norm and the gated residual with the time rows split at a row -------- */
     {
         const int64_t M = 7, n = 645;
-        Hand h("block group 3, time rows split at 3, bf16", "wan_mod_norm", 6e-3);
-        h.view(RAD_F32, { M, n }, { n + 4, 1 }, M * (n + 4), hfill(510, 2.0f))
-         .dense(RAD_F32, { 2, 6 * n }, hfill(511, 0.3f))
-         .dense(RAD_F32, { 1, 6, n }, hfill(512, 0.3f))
-         .idx({ 3 })
-         .dense(RAD_BF16, { M, n }, hfill(513), true)
-         .pi("M", M).pi("n", n).pi("group", 3).pf("eps", 1e-6).pi("round_norm", 1)
-         .ps("dtype", "bf16");
-        hs.push_back(std::move(h));
+        add(hs, "block group 3, time rows split at 3, bf16", "wan_mod_norm", 6e-3)
+            .vp(RAD_F32, M, n, n + 4, 510, 2.0f)
+            .df(RAD_F32, { 2, 6 * n }, 511, 0.3f).df(RAD_F32, { 1, 6, n }, 512, 0.3f).idx({ 3 })
+            .df(RAD_BF16, { M, n }, 513, true).pi("M", M).pi("n", n).pi("group", 3).pf("eps", 1e-6)
+            .pi("round_norm", 1).ps("dtype", "bf16");
 
-        Hand g("head, time rows split at 5, f32", "wan_mod_norm", 1e-5);
-        g.dense(RAD_F32, { M, n }, hfill(514, 2.0f))
-         .dense(RAD_F32, { 2, n }, hfill(515, 0.3f))
-         .dense(RAD_F32, { 1, 2, n }, hfill(516, 0.3f))
-         .idx({ 5 })
-         .dense(RAD_F32, { M, n }, hfill(517), true)
-         .pi("M", M).pi("n", n).pi("group", -1).pf("eps", 1e-6).ps("dtype", "f32");
-        hs.push_back(std::move(g));
+        add(hs, "head, time rows split at 5, f32", "wan_mod_norm", 1e-5)
+            .df(RAD_F32, { M, n }, 514, 2.0f).df(RAD_F32, { 2, n }, 515, 0.3f)
+            .df(RAD_F32, { 1, 2, n }, 516, 0.3f).idx({ 5 }).df(RAD_F32, { M, n }, 517, true)
+            .pi("M", M).pi("n", n).pi("group", -1).pf("eps", 1e-6).ps("dtype", "f32");
 
-        Hand r("gate 5, time rows split at 4", "wan_gated_add", 0.0);
-        r.view(RAD_F32, { M, n }, { n + 4, 1 }, M * (n + 4), hfill(518), true)
-         .view(RAD_BF16, { M, n }, { n + 2, 1 }, M * (n + 2), hfill(519))
-         .dense(RAD_F32, { 2, 6 * n }, hfill(520, 0.3f))
-         .dense(RAD_F32, { 1, 6, n }, hfill(521, 0.3f))
-         .idx({ 4 })
-         .pi("M", M).pi("n", n).pi("gate", 5).ps("dtype", "f32");
-        hs.push_back(std::move(r));
+        add(hs, "gate 5, time rows split at 4", "wan_gated_add", 0.0)
+            .vp(RAD_F32, M, n, n + 4, 518, true).vp(RAD_BF16, M, n, n + 2, 519)
+            .df(RAD_F32, { 2, 6 * n }, 520, 0.3f).df(RAD_F32, { 1, 6, n }, 521, 0.3f).idx({ 4 })
+            .pi("M", M).pi("n", n).pi("gate", 5).ps("dtype", "f32");
     }
     /* ---- attn_umt5: three packed sequences of 100, 3 and 127 tokens, q, k and v column
      * slices of a fused projection, a padded output pitch ------------------------------------ */
     {
         const int64_t T = 230, heads = 2, W = heads * 64;
-        Hand h("sequences 100, 3, 127, fused q|k|v", "attn_umt5", 2e-2);
-        h.view(RAD_BF16, { T, W }, { 3 * W, 1 }, T * 3 * W, hfill(522))
-         .view(RAD_BF16, { T, W }, { 3 * W, 1 }, T * 3 * W, hfill(523))
-         .view(RAD_BF16, { T, W }, { 3 * W, 1 }, T * 3 * W, hfill(524))
-         .idx({ 0, 100, 103, T })
-         .dense(RAD_BF16, { 32, heads }, hfill(525, 2.0f))
-         .view(RAD_BF16, { T, W }, { W + 64, 1 }, T * (W + 64), hfill(526), true)
-         .pi("M", T).pi("heads", heads).ps("dtype", "bf16");
-        hs.push_back(std::move(h));
+        add(hs, "sequences 100, 3, 127, fused q|k|v", "attn_umt5", 2e-2)
+            .vp(RAD_BF16, T, W, 3 * W, 522).vp(RAD_BF16, T, W, 3 * W, 523)
+            .vp(RAD_BF16, T, W, 3 * W, 524).idx({ 0, 100, 103, T })
+            .df(RAD_BF16, { 32, heads }, 525, 2.0f).vp(RAD_BF16, T, W, W + 64, 526, true).pi("M", T)
+            .pi("heads", heads).ps("dtype", "bf16");
     }
     /* ---- the VAE: expand over a 2 x 3 x 4 grid, history over a plane of 3 and 20 channels ---- */
     {
-        Hand h("grid 2 x 3 x 4, st 2 s 2 drop 1, cin 8 cout 4", "wan_vae_expand", 0.0);
-        h.view(RAD_BF16, { 24, 8 }, { 11, 1 }, 24 * 11, hfill(527))
-         .idx({ 2, 3, 4 })
-         .dense(RAD_BF16, { 144, 4 }, hfill(528), true)
-         .pi("M", 24).pi("cin", 8).pi("cout", 4).pi("st", 2).pi("s", 2).pi("drop", 1)
-         .pi("temporal", 0).ps("dtype", "bf16");
-        hs.push_back(std::move(h));
+        add(hs, "grid 2 x 3 x 4, st 2 s 2 drop 1, cin 8 cout 4", "wan_vae_expand", 0.0)
+            .vp(RAD_BF16, 24, 8, 11, 527).idx({ 2, 3, 4 })
+            .df(RAD_BF16, { 144, 4 }, 528, true).pi("M", 24).pi("cin", 8).pi("cout", 4).pi("st", 2)
+            .pi("s", 2).pi("drop", 1).pi("temporal", 0).ps("dtype", "bf16");
 
-        Hand t("grid 2 x 3 x 4, temporal, cin 16 cout 8", "wan_vae_expand", 0.0);
-        t.view(RAD_BF16, { 24, 16 }, { 19, 1 }, 24 * 19, hfill(529))
-         .idx({ 2, 3, 4 })
-         .view(RAD_BF16, { 48, 8 }, { 10, 1 }, 48 * 10, hfill(530), true)
-         .pi("M", 24).pi("cin", 16).pi("cout", 8).pi("st", 2).pi("s", 1).pi("drop", 0)
-         .pi("temporal", 1).ps("dtype", "bf16");
-        hs.push_back(std::move(t));
+        add(hs, "grid 2 x 3 x 4, temporal, cin 16 cout 8", "wan_vae_expand", 0.0)
+            .vp(RAD_BF16, 24, 16, 19, 529).idx({ 2, 3, 4 })
+            .vp(RAD_BF16, 48, 8, 10, 530, true).pi("M", 24)
+            .pi("cin", 16).pi("cout", 8).pi("st", 2).pi("s", 1).pi("drop", 0).pi("temporal", 1)
+            .ps("dtype", "bf16");
     }
     struct Hist { const char* name; int64_t frames; int temporal, reset; };
     for (const Hist& v : { Hist{ "plane 3, two frames, temporal", 2, 1, 0 },
@@ -2867,12 +2380,10 @@ void wan_cases(std::vector<Hand>& hs) {
                            Hist{ "plane 3, one frame, temporal, reset", 1, 1, 1 } }) {
         const int64_t P = 3, C = 20, rows = v.frames * P;
         const int64_t orows = v.temporal ? rows : rows + 2 * P, ocols = v.temporal ? 3 * C : C;
-        Hand h(v.name, "wan_vae_history", 0.0);
-        h.view(RAD_BF16, { rows, C }, { C + 4, 1 }, rows * (C + 4), hfill(531))
-         .view(RAD_BF16, { 2 * P, C }, { C + 2, 1 }, 2 * P * (C + 2), hfill(532), true)
-         .view(RAD_BF16, { orows, ocols }, { ocols + 4, 1 }, orows * (ocols + 4), hfill(533), true)
-         .pi("M", rows).pi("temporal", v.temporal).pi("reset", v.reset).ps("dtype", "bf16");
-        hs.push_back(std::move(h));
+        add(hs, v.name, "wan_vae_history", 0.0).vp(RAD_BF16, rows, C, C + 4, 531)
+            .vp(RAD_BF16, 2 * P, C, C + 2, 532, true)
+            .vp(RAD_BF16, orows, ocols, ocols + 4, 533, true)
+            .pi("M", rows).pi("temporal", v.temporal).pi("reset", v.reset).ps("dtype", "bf16");
     }
 }
 
@@ -2887,16 +2398,12 @@ void video_cases(std::vector<Hand>& hs) {
         {
             const int64_t M = 9, hd = 128, nh = 2, nkv = 2, W = (nh + 2 * nkv) * hd;
             const auto pos = [](int64_t i) { return 0.37f * (float)(i % 32) - 2.5f; };
-            Hand h(("the DiT's axial 16 16 16 over 96 of 128, f32 positions" + sfx).c_str(),
-                   "qk_norm_rope", norm_tol);
-            h.dense(dt, { M, W }, hfill(400), true)
-             .view(RAD_F32, { 3, M }, { 32, 1 }, 96, pos)
-             .dense(dt, { hd }, hfill(401, 0.1f))
-             .dense(dt, { hd }, hfill(402, 0.1f))
-             .pi("M", M).pi("head_dim", hd).pi("n_head", nh).pi("n_head_kv", nkv)
-             .pf("theta", 10000.0).pf("eps", 1e-5).ps("mode", "axial").pi("rotary_dim", 96)
-             .ps("sections", "16 16 16");
-            hs.push_back(std::move(h));
+            add(hs, ("the DiT's axial 16 16 16 over 96 of 128, f32 positions" + sfx).c_str(),
+                   "qk_norm_rope", norm_tol).df(dt, { M, W }, 400, true)
+                .view(RAD_F32, { 3, M }, { 32, 1 }, 96, pos).df(dt, { hd }, 401, 0.1f)
+                .df(dt, { hd }, 402, 0.1f).pi("M", M).pi("head_dim", hd).pi("n_head", nh)
+                .pi("n_head_kv", nkv).pf("theta", 10000.0).pf("eps", 1e-5).ps("mode", "axial")
+                .pi("rotary_dim", 96).ps("sections", "16 16 16");
 
             /* The decoder's: no gains, positions 2 pi (2 (c + 0.5) / n - 1), theta 100. */
             const int64_t hv = 64, Wv = 3 * 4 * hv;
@@ -2905,23 +2412,17 @@ void video_cases(std::vector<Hand>& hs) {
                 const int64_t n = c == 0 ? 3 : 4, k = c == 0 ? m % 3 : c == 1 ? (m / 4) % 4 : m % 4;
                 return 6.2831855f * (2.0f * (((float)k + 0.5f) / (float)n) - 1.0f);
             };
-            Hand g(("the decoder's axial 8 8 8 over 48 of 64, no gains" + sfx).c_str(),
-                   "qk_norm_rope", norm_tol);
-            g.dense(dt, { M, Wv }, hfill(403), true)
-             .view(RAD_F32, { 3, M }, { 32, 1 }, 96, vpos)
-             .none().none()
-             .pi("M", M).pi("head_dim", hv).pi("n_head", 4).pi("n_head_kv", 4)
-             .pf("theta", 100.0).pf("eps", 1e-5).ps("mode", "axial").pi("rotary_dim", 48)
-             .ps("sections", "8 8 8");
-            hs.push_back(std::move(g));
+            add(hs, ("the decoder's axial 8 8 8 over 48 of 64, no gains" + sfx).c_str(),
+                   "qk_norm_rope", norm_tol).df(dt, { M, Wv }, 403, true)
+                .view(RAD_F32, { 3, M }, { 32, 1 }, 96, vpos).none(2).pi("M", M).pi("head_dim", hv)
+                .pi("n_head", 4).pi("n_head_kv", 4).pf("theta", 100.0).pf("eps", 1e-5)
+                .ps("mode", "axial").pi("rotary_dim", 48).ps("sections", "8 8 8");
 
-            Hand r(("rope over fractional f32 positions, scale 2" + sfx).c_str(), "rope",
-                   norm_tol);
-            r.dense(dt, { M, 4 * 64 }, hfill(404), true)
-             .dense(RAD_F32, { M }, [](int64_t i) { return 0.73f * (float)i - 1.1f; })
-             .pi("M", M).pi("head_dim", 64).pi("n_head", 2).pi("n_head_kv", 1)
-             .pf("theta", 10000.0).pf("scale", 2.0).ps("mode", "neox");
-            hs.push_back(std::move(r));
+            add(hs, ("rope over fractional f32 positions, scale 2" + sfx).c_str(), "rope",
+                   norm_tol).df(dt, { M, 4 * 64 }, 404, true)
+                .dense(RAD_F32, { M }, [](int64_t i) { return 0.73f * (float)i - 1.1f; }).pi("M", M)
+                .pi("head_dim", 64).pi("n_head", 2).pi("n_head_kv", 1).pf("theta", 10000.0)
+                .pf("scale", 2.0).ps("mode", "neox");
         }
 
         /* ---- the DiT's norm: three entries (one empty), [shift | scale] at a 6n pitch ------- */
@@ -2931,76 +2432,53 @@ void video_cases(std::vector<Hand>& hs) {
                 Hand h((std::string(gated ? "gated" : "ungated") + ", three entries, s at a 6n "
                         "pitch" + sfx).c_str(), "rms_mod", norm_tol);
                 if (gated) {
-                    h.dense(dt, { R, D }, hfill(410))
-                     .view(dt, { 3, D }, { W6, 1 }, 3 * W6, hfill(411, 0.5f));
+                    h.df(dt, { R, D }, 410).vp(dt, 3, D, W6, 411, 0.5f);
                 } else {
-                    h.none().none();
+                    h.none(2);
                 }
-                h.view(dt, { 3, 2 * D }, { W6, 1 }, 3 * W6, hfill(412, 0.5f))
+                h.vp(dt, 3, 2 * D, W6, 412, 0.5f)
                  .dense(dt, { D }, [](int64_t i) { return 0.8f + 0.003f * (float)i; })
-                 .idx({ 0, 4, 4, R })
-                 .dense(dt, { R, D }, hfill(413, 2.0f), true)
-                 .dense(dt, { R, D }, zero, true)
-                 .pi("M", R).pi("n", D).pf("eps", 1e-5).pi("gated", gated ? 1 : 0)
-                 .ps("dtype", dn);
+                 .idx({ 0, 4, 4, R }).df(dt, { R, D }, 413, 2.0f, true)
+                 .z(dt, { R, D }).pi("M", R).pi("n", D).pf("eps", 1e-5)
+                 .pi("gated", gated ? 1 : 0).ps("dtype", dn);
                 hs.push_back(std::move(h));
             }
         }
 
         /* ---- the sampler: a bf16 velocity into an f32 state ------------------------------- */
-        {
-            Hand h(("bf16 velocity, f32 state, rows at a wider pitch" + sfx).c_str(),
-                   "flow_x0_step", 0.0);
-            h.dense(dt, { 7, 96 }, hfill(420, 2.0f))
-             .dense(RAD_F32, { 1 }, [](int64_t) { return 0.3046875f; })
-             .dense(RAD_F32, { 1 }, [](int64_t) { return 0.6953125f; })
-             .dense(RAD_F32, { 1 }, [](int64_t) { return 0.4413f; })
-             .view(RAD_F32, { 7, 96 }, { 101, 1 }, 7 * 101, hfill(421), true)
-             .pi("M", 7).pi("n", 96).ps("dtype", dn);
-            hs.push_back(std::move(h));
-        }
+        add(hs, ("bf16 velocity, f32 state, rows at a wider pitch" + sfx).c_str(),
+               "flow_x0_step", 0.0).df(dt, { 7, 96 }, 420, 2.0f).fc(RAD_F32, { 1 }, 0.3046875f)
+            .fc(RAD_F32, { 1 }, 0.6953125f).fc(RAD_F32, { 1 }, 0.4413f)
+            .vp(RAD_F32, 7, 96, 101, 421, true).pi("M", 7).pi("n", 96).ps("dtype", dn);
 
         /* ---- flow_res_multistep: a bf16 velocity, the f32 state and previous estimate both
          *      INOUT at wider pitches; order 2 reads the previous estimate, order 1 is Euler ---- */
         for (float order : { 2.0f, 1.0f }) {
-            Hand h((std::string(order >= 1.5f ? "two-estimate" : "Euler limit") +
+            add(hs, (std::string(order >= 1.5f ? "two-estimate" : "Euler limit") +
                     ", bf16 velocity, f32 state and history" + sfx).c_str(),
-                   "flow_res_multistep", 0.0);
-            h.dense(dt, { 7, 96 }, hfill(422, 2.0f))
-             .view(RAD_F32, { 7, 96 }, { 99, 1 }, 7 * 99, hfill(423), true)   /* x0, INOUT */
-             .dense(RAD_F32, { 1 }, [](int64_t) { return 0.5625f; })           /* sigma */
-             .dense(RAD_F32, { 1 }, [](int64_t) { return 0.625f; })            /* r */
-             .dense(RAD_F32, { 1 }, [](int64_t) { return 0.24f; })             /* hb1 */
-             .dense(RAD_F32, { 1 }, [](int64_t) { return -0.005f; })           /* hb2 */
-             .dense(RAD_F32, { 1 }, [order](int64_t) { return order; })        /* order */
-             .view(RAD_F32, { 7, 96 }, { 101, 1 }, 7 * 101, hfill(424), true)  /* x, INOUT */
-             .pi("M", 7).pi("n", 96).ps("dtype", dn);
-            hs.push_back(std::move(h));
+                   "flow_res_multistep", 0.0).df(dt, { 7, 96 }, 422, 2.0f)
+                .vp(RAD_F32, 7, 96, 99, 423, true).fc(RAD_F32, { 1 }, 0.5625f)
+                .fc(RAD_F32, { 1 }, 0.625f).fc(RAD_F32, { 1 }, 0.24f).fc(RAD_F32, { 1 }, -0.005f)
+                .dense(RAD_F32, { 1 }, [order](int64_t) { return order; })
+                .vp(RAD_F32, 7, 96, 101, 424, true).pi("M", 7).pi("n", 96).ps("dtype", dn);
         }
 
         /* ---- the decoder's geometry: 3 frames of 6 x 9 latents, tiles of 4 over 1 ------------ *
          * Rows split 6 -> starts 0, 2 (overlap 2); columns 9 -> 0, 2, 5 (overlaps 2, 1). */
         {
-            Hand h(("2 x 3 x 2 patches of 2 x 2 x 2, rows past the voxels" + sfx).c_str(),
-                   "patch_unfold", 0.0);
-            h.dense(RAD_F32, { 12, 5 * 8 }, hfill(430, 3.0f))
-             .idx({ 2, 3, 2 })
-             .dense(dt, { 100, 5 }, hfill(431), true)
-             .pi("M", 100).pi("C", 5).pi("pt", 2).pi("ph", 2).pi("pw", 2)
-             .ps("mul", "0.5 1.25 -2 0.3 1.7").ps("add", "0.1 -0.2 0.3 0 2.5").ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("2 x 3 x 2 patches of 2 x 2 x 2, rows past the voxels" + sfx).c_str(),
+                   "patch_unfold", 0.0).df(RAD_F32, { 12, 5 * 8 }, 430, 3.0f).idx({ 2, 3, 2 })
+                .df(dt, { 100, 5 }, 431, true).pi("M", 100).pi("C", 5).pi("pt", 2).pi("ph", 2)
+                .pi("pw", 2).ps("mul", "0.5 1.25 -2 0.3 1.7").ps("add", "0.1 -0.2 0.3 0 2.5")
+                .ps("dtype", dn);
 
             /* Two register rows and two zero rows a tile. */
             const int64_t n = 37, period = 52, tiles = 6;
-            Hand g(("6 x 9 in tiles of 4 over 1, registers and zero rows" + sfx).c_str(),
-                   "vtile_gather", 0.0);
-            g.dense(dt, { 3 * 6 * 9, n }, hfill(432))
-             .dense(dt, { 2, n }, hfill(433))
-             .idx({ 3, 6, 9 })
-             .dense(dt, { tiles * period, n }, hfill(434), true)
-             .pi("M", tiles * period).pi("n", n).pi("tile", 4).pi("overlap", 1).pi("frames", 3)
-             .pi("period", period).pi("n_reg", 2).ps("dtype", dn);
-            hs.push_back(std::move(g));
+            add(hs, ("6 x 9 in tiles of 4 over 1, registers and zero rows" + sfx).c_str(),
+                   "vtile_gather", 0.0).df(dt, { 3 * 6 * 9, n }, 432).df(dt, { 2, n }, 433)
+                .idx({ 3, 6, 9 }).df(dt, { tiles * period, n }, 434, true).pi("M", tiles * period)
+                .pi("n", n).pi("tile", 4).pi("overlap", 1).pi("frames", 3).pi("period", period)
+                .pi("n_reg", 2).ps("dtype", dn);
 
             /* The decoded tiles at scale 2, two clip frames a latent one: skip 1, keep 3, blend 1;
              * each tile's 48 token rows, then 4 rows the stitch does not read. */
@@ -3011,28 +2489,22 @@ void video_cases(std::vector<Hand>& hs) {
             const int64_t npx = 12 * 18;
             for (const Chunk& ch : kChunks) {
                 const int64_t fout = 3 + (ch.last ? 1 : 0);
-                Hand s((std::string(ch.what) + ", 6 x 9 in tiles of 4 over 1" + sfx).c_str(),
-                       "vtile_stitch", 0.0);
-                s.dense(dt, { tiles * period, 3 * 2 * 2 * 2 }, hfill(435, 2.0f))
-                 .idx({ 3, 6, 9, ch.first, ch.last })
-                 .dense(RAD_BF16, { npx, 3 }, hfill(436, 2.0f), true)
-                 .dense(RAD_U8, { fout * npx, 3 }, zero, true)
-                 .pi("M", fout * npx).pi("tile", 4).pi("overlap", 1).pi("scale", 2).pi("pt", 2)
-                 .pi("skip", 1).pi("keep", 3).pi("blend", 1).pi("period", period)
-                 .ps("mean", "0.485 0.456 0.406").ps("std", "0.229 0.224 0.225");
-                hs.push_back(std::move(s));
+                add(hs, (std::string(ch.what) + ", 6 x 9 in tiles of 4 over 1" + sfx).c_str(),
+                       "vtile_stitch", 0.0).df(dt, { tiles * period, 3 * 2 * 2 * 2 }, 435, 2.0f)
+                    .idx({ 3, 6, 9, ch.first, ch.last }).df(RAD_BF16, { npx, 3 }, 436, 2.0f, true)
+                    .z(RAD_U8, { fout * npx, 3 }).pi("M", fout * npx).pi("tile", 4)
+                    .pi("overlap", 1).pi("scale", 2).pi("pt", 2).pi("skip", 1).pi("keep", 3)
+                    .pi("blend", 1).pi("period", period).ps("mean", "0.485 0.456 0.406")
+                    .ps("std", "0.229 0.224 0.225");
             }
         }
     }
 
     /* ---- positions into a [3, 40] view of a [3, 64] plane ---------------------------------- */
-    {
-        Hand h("two periods of 2 x 3 x 4 and its registers, rows 64 apart", "grid_pos3", 0.0);
-        h.view(RAD_F32, { 3, 40 }, { 64, 1 }, 192, [](int64_t) { return -7.0f; }, true)
-         .pi("M", 40).pi("T", 2).pi("H", 3).pi("W", 4).pi("period", 27)
-         .pf("scale", 6.283185307179586);
-        hs.push_back(std::move(h));
-    }
+    add(hs, "two periods of 2 x 3 x 4 and its registers, rows 64 apart", "grid_pos3", 0.0)
+        .view(RAD_F32, { 3, 40 }, { 64, 1 }, 192, [](int64_t) { return -7.0f; }, true)
+        .pi("M", 40).pi("T", 2).pi("H", 3).pi("W", 4).pi("period", 27)
+        .pf("scale", 6.283185307179586);
 }
 
 /* ================================================================== the latent upscaler */
@@ -3055,41 +2527,24 @@ void upscaler_cases(std::vector<Hand>& hs) {
         /* ---- conv3d_ndhwc ------------------------------------------------------------------ */
         {
             const int64_t T = 2, H = 3, W = 4, R = T * H * W, ci = 7, co = 11;
-            Hand h(("2 x 3 x 4, x at a pitch, the residual in place, f32 bias" + sfx).c_str(),
-                   "conv3d_ndhwc", tol);
-            h.view(dt, { R, ci }, { ci + 3, 1 }, R * (ci + 3), hfill(450))
-             .dense(dt, { co, ci, 3, 3, 3 }, hfill(451, 0.3f))
-             .dense(RAD_F32, { co }, hfill(452, 0.5f))
-             .idx({ T, H, W })
-             .dense(dt, { R, co }, hfill(453), true)
-             .alias(4)
-             .pi("M", R).pi("cin", ci).pi("cout", co).pi("k", 3).pi("kt", 3).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("2 x 3 x 4, x at a pitch, the residual in place, f32 bias" + sfx).c_str(),
+                   "conv3d_ndhwc", tol).vp(dt, R, ci, ci + 3, 450)
+                .df(dt, { co, ci, 3, 3, 3 }, 451, 0.3f).df(RAD_F32, { co }, 452, 0.5f)
+                .idx({ T, H, W }).df(dt, { R, co }, 453, true).alias(4).pi("M", R).pi("cin", ci)
+                .pi("cout", co).pi("k", 3).pi("kt", 3).ps("dtype", dn);
 
             /* A temporal-only kernel over six frames of 2 x 3, two output rows past the volume. */
             const int64_t R2 = 6 * 2 * 3, ci2 = 9, co2 = 50;
-            Hand g(("6 x 2 x 3 at kernel 5 x 1 x 1, rows past the volume" + sfx).c_str(),
-                   "conv3d_ndhwc", tol);
-            g.dense(dt, { R2, ci2 }, hfill(454))
-             .dense(dt, { co2, ci2, 5, 1, 1 }, hfill(455, 0.3f))
-             .dense(dt, { co2 }, hfill(456, 0.5f))
-             .idx({ 6, 2, 3 })
-             .none()
-             .dense(dt, { R2 + 2, co2 }, hfill(457), true)
-             .pi("M", R2 + 2).pi("cin", ci2).pi("cout", co2).pi("k", 1).pi("kt", 5)
-             .ps("dtype", dn);
-            hs.push_back(std::move(g));
+            add(hs, ("6 x 2 x 3 at kernel 5 x 1 x 1, rows past the volume" + sfx).c_str(),
+                   "conv3d_ndhwc", tol).df(dt, { R2, ci2 }, 454)
+                .df(dt, { co2, ci2, 5, 1, 1 }, 455, 0.3f).df(dt, { co2 }, 456, 0.5f)
+                .idx({ 6, 2, 3 }).none().df(dt, { R2 + 2, co2 }, 457, true).pi("M", R2 + 2)
+                .pi("cin", ci2).pi("cout", co2).pi("k", 1).pi("kt", 5).ps("dtype", dn);
 
-            Hand e(("an even kernel is refused" + sfx).c_str(), "conv3d_ndhwc", tol);
-            e.dense(dt, { R, ci }, hfill(458))
-             .dense(dt, { co, ci, 3, 2, 2 }, hfill(459))
-             .dense(dt, { co }, hfill(459))
-             .idx({ T, H, W })
-             .none()
-             .dense(dt, { R, co }, zero, true)
-             .pi("M", R).pi("cin", ci).pi("cout", co).pi("k", 2).pi("kt", 3).ps("dtype", dn)
-             .refuses(RAD_E_SHAPE);
-            hs.push_back(std::move(e));
+            add(hs, ("an even kernel is refused" + sfx).c_str(), "conv3d_ndhwc", tol)
+                .df(dt, { R, ci }, 458).df(dt, { co, ci, 3, 2, 2 }, 459).df(dt, { co }, 459)
+                .idx({ T, H, W }).none().z(dt, { R, co }).pi("M", R).pi("cin", ci)
+                .pi("cout", co).pi("k", 2).pi("kt", 3).ps("dtype", dn).refuses(RAD_E_SHAPE);
 
             /* The video encoder's convolution forms. The generated cases never stride, reflect
              * or pad one side only, so the downsample, a res block reflecting on every edge and
@@ -3098,44 +2553,28 @@ void upscaler_cases(std::vector<Hand>& hs) {
                 /* (3 + 2 - 3) / 2 + 1 = 2 frames, (4 + 1 - 3) / 2 + 1 = 2 rows and
                  * (5 + 1 - 3) / 2 + 1 = 2 columns: the pad below and right only, both strides,
                  * and a column of reflected taps. */
-                Hand h(("3 x 4 x 5 causal, stride 2 down reflect" + sfx).c_str(),
-                       "conv3d_ndhwc", tol);
-                h.dense(dt, { 3 * 4 * 5, ci }, hfill(960))
-                 .dense(dt, { co, ci, 3, 3, 3 }, hfill(961, 0.3f))
-                 .dense(dt, { co }, hfill(962, 0.5f))
-                 .idx({ 3, 4, 5 })
-                 .none()
-                 .dense(dt, { 8, co }, hfill(963), true)
-                 .pi("M", 8).pi("cin", ci).pi("cout", co).pi("k", 3).pi("kt", 3).ps("dtype", dn)
-                 .pi("stride", 2).pi("stride_t", 2).pi("causal", 1).ps("pad", "down")
-                 .pi("reflect", 1);
-                hs.push_back(std::move(h));
+                add(hs, ("3 x 4 x 5 causal, stride 2 down reflect" + sfx).c_str(),
+                       "conv3d_ndhwc", tol).df(dt, { 3 * 4 * 5, ci }, 960)
+                    .df(dt, { co, ci, 3, 3, 3 }, 961, 0.3f).df(dt, { co }, 962, 0.5f)
+                    .idx({ 3, 4, 5 }).none().df(dt, { 8, co }, 963, true).pi("M", 8).pi("cin", ci)
+                    .pi("cout", co).pi("k", 3).pi("kt", 3).ps("dtype", dn).pi("stride", 2)
+                    .pi("stride_t", 2).pi("causal", 1).ps("pad", "down").pi("reflect", 1);
 
-                Hand g(("2 x 2 x 3 causal reflect, a mirror on every edge" + sfx).c_str(),
-                       "conv3d_ndhwc", tol);
-                g.dense(dt, { 12, ci }, hfill(964))
-                 .dense(dt, { co, ci, 3, 3, 3 }, hfill(965, 0.3f))
-                 .dense(dt, { co }, hfill(966, 0.5f))
-                 .idx({ 2, 2, 3 })
-                 .none()
-                 .dense(dt, { 12, co }, hfill(967), true)
-                 .pi("M", 12).pi("cin", ci).pi("cout", co).pi("k", 3).pi("kt", 3).ps("dtype", dn)
-                 .pi("causal", 1).pi("reflect", 1);
-                hs.push_back(std::move(g));
+                add(hs, ("2 x 2 x 3 causal reflect, a mirror on every edge" + sfx).c_str(),
+                       "conv3d_ndhwc", tol).df(dt, { 12, ci }, 964)
+                    .df(dt, { co, ci, 3, 3, 3 }, 965, 0.3f).df(dt, { co }, 966, 0.5f)
+                    .idx({ 2, 2, 3 }).none().df(dt, { 12, co }, 967, true).pi("M", 12).pi("cin", ci)
+                    .pi("cout", co).pi("k", 3).pi("kt", 3).ps("dtype", dn).pi("causal", 1)
+                    .pi("reflect", 1);
 
                 /* One frame in, one out: the causal pad's zero frames stand for the taps the
                  * reference drops, and the residual is y itself. */
-                Hand q(("one frame, causal reflect, residual in place" + sfx).c_str(),
-                       "conv3d_ndhwc", tol);
-                q.dense(dt, { 4, ci }, hfill(968))
-                 .dense(dt, { co, ci, 3, 3, 3 }, hfill(969, 0.3f))
-                 .dense(dt, { co }, hfill(970, 0.5f))
-                 .idx({ 1, 2, 2 })
-                 .dense(dt, { 4, co }, hfill(971), true)
-                 .alias(4)
-                 .pi("M", 4).pi("cin", ci).pi("cout", co).pi("k", 3).pi("kt", 3).ps("dtype", dn)
-                 .pi("causal", 1).pi("reflect", 1);
-                hs.push_back(std::move(q));
+                add(hs, ("one frame, causal reflect, residual in place" + sfx).c_str(),
+                       "conv3d_ndhwc", tol).df(dt, { 4, ci }, 968)
+                    .df(dt, { co, ci, 3, 3, 3 }, 969, 0.3f).df(dt, { co }, 970, 0.5f)
+                    .idx({ 1, 2, 2 }).df(dt, { 4, co }, 971, true).alias(4).pi("M", 4).pi("cin", ci)
+                    .pi("cout", co).pi("k", 3).pi("kt", 3).ps("dtype", dn).pi("causal", 1)
+                    .pi("reflect", 1);
 
                 /* The refusals, with libref's error codes: a 5-wide kernel with a stride, a pad
                  * neither `same` nor `down`, a reflect pad on an axis of 1, y short of the strided
@@ -3144,12 +2583,9 @@ void upscaler_cases(std::vector<Hand>& hs) {
                                          int k, const char* pad, int stride, int causal,
                                          int reflect, int64_t yrows) {
                     Hand z((std::string(what) + sfx).c_str(), "conv3d_ndhwc", tol);
-                    z.dense(dt, { 12, ci }, hfill(972))
-                     .dense(dt, { co, ci, (uint32_t)k, (uint32_t)k, (uint32_t)k }, hfill(973))
-                     .dense(dt, { co }, hfill(974))
-                     .idx(g3)
-                     .none()
-                     .dense(dt, { yrows, co }, zero, true)
+                    z.df(dt, { 12, ci }, 972)
+                     .df(dt, { co, ci, (uint32_t)k, (uint32_t)k, (uint32_t)k }, 973)
+                     .df(dt, { co }, 974).idx(g3).none().z(dt, { yrows, co })
                      .pi("M", yrows).pi("cin", ci).pi("cout", co).pi("k", k).pi("kt", k)
                      .ps("dtype", dn);
                     if (stride != 1) z.pi("stride", stride);
@@ -3174,44 +2610,29 @@ void upscaler_cases(std::vector<Hand>& hs) {
         {
             const int64_t R = 200, n = 48, G = 6;
             const auto offset = [](int64_t i) { return 2.5f + 3.0f * hfill(460)(i); };
-            Hand h(("200 rows in 6 groups, y = x at a pitch, unmodulated" + sfx).c_str(),
-                   "group_norm", tol);
-            h.view(dt, { R, n }, { n + 5, 1 }, R * (n + 5), offset)
-             .dense(dt, { n }, hfill(461))
-             .dense(dt, { n }, hfill(462))
-             .none()
-             .dense(RAD_F32, { G * (2 + 3 * 1024) }, zero, true)
-             .alias(0)
-             .pi("M", R).pi("n", n).pi("groups", G).pf("eps", 1e-5).ps("act", "none")
-             .ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("200 rows in 6 groups, y = x at a pitch, unmodulated" + sfx).c_str(),
+                   "group_norm", tol).view(dt, { R, n }, { n + 5, 1 }, R * (n + 5), offset)
+                .df(dt, { n }, 461).df(dt, { n }, 462).none()
+                .z(RAD_F32, { G * (2 + 3 * 1024) }).alias(0).pi("M", R).pi("n", n)
+                .pi("groups", G).pf("eps", 1e-5).ps("act", "none").ps("dtype", dn);
 
             const int64_t R2 = 150, n2 = 96, G2 = 32;
-            Hand g(("150 rows in 32 groups of 3, a modulation row of the other dtype, silu" +
-                    sfx).c_str(), "group_norm", tol);
-            g.dense(dt, { R2, n2 }, hfill(463, 2.0f))
-             .dense(dt, { n2 }, hfill(464))
-             .dense(dt, { n2 }, hfill(465))
-             .dense(other, { 2 * n2 }, hfill(466, 0.5f))
-             .dense(RAD_F32, { G2 * (2 + 3 * 1024) }, zero, true)
-             .dense(dt, { R2, n2 }, zero, true)
-             .pi("M", R2).pi("n", n2).pi("groups", G2).pf("eps", 1e-5).ps("act", "silu")
-             .ps("dtype", dn);
-            hs.push_back(std::move(g));
+            add(hs, ("150 rows in 32 groups of 3, a modulation row of the other dtype, silu" +
+                    sfx).c_str(), "group_norm", tol).df(dt, { R2, n2 }, 463, 2.0f)
+                .df(dt, { n2 }, 464).df(dt, { n2 }, 465).df(other, { 2 * n2 }, 466, 0.5f)
+                .z(RAD_F32, { G2 * (2 + 3 * 1024) })
+                .z(dt, { R2, n2 }).pi("M", R2).pi("n", n2).pi("groups", G2)
+                .pf("eps", 1e-5).ps("act", "silu").ps("dtype", dn);
         }
 
         /* ---- tconv_dw: seven frames of 2 x 3, x at a pitch, rows past the volume ------------ */
         {
             const int64_t R = 7 * 2 * 3, n = 37;
-            Hand h(("7 x 2 x 3 at k 5, x at a pitch, rows past the volume" + sfx).c_str(),
-                   "tconv_dw", 0.0);
-            h.view(dt, { R, n }, { n + 3, 1 }, R * (n + 3), hfill(470))
-             .dense(dt, { n, 1, 5, 1, 1 }, hfill(471, 0.5f))
-             .dense(RAD_F32, { n }, hfill(472, 0.5f))
-             .idx({ 7, 2, 3 })
-             .dense(dt, { R + 2, n }, hfill(473), true)
-             .pi("M", R + 2).pi("n", n).pi("k", 5).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("7 x 2 x 3 at k 5, x at a pitch, rows past the volume" + sfx).c_str(),
+                   "tconv_dw", 0.0).vp(dt, R, n, n + 3, 470)
+                .df(dt, { n, 1, 5, 1, 1 }, 471, 0.5f).df(RAD_F32, { n }, 472, 0.5f).idx({ 7, 2, 3 })
+                .df(dt, { R + 2, n }, 473, true).pi("M", R + 2).pi("n", n).pi("k", 5)
+                .ps("dtype", dn);
         }
 
         /* ---- resize_bilinear: up and down at once, H3's ratios, shrinking ------------------- */
@@ -3223,37 +2644,27 @@ void upscaler_cases(std::vector<Hand>& hs) {
                                       { 3, 6, 7, 4, 2, 20, "6 x 7 to 4 x 2" } };
             for (const Rs& v : kRs) {
                 const int64_t rin = v.T * v.h * v.w, rout = v.T * v.H * v.W;
-                Hand h((std::string(v.what) + ", x at a pitch, rows past" + sfx).c_str(),
-                       "resize_bilinear", 0.0);
-                h.view(dt, { rin, v.n }, { v.n + 2, 1 }, rin * (v.n + 2), hfill(480 + v.h))
-                 .idx({ v.T, v.h, v.w, v.H, v.W })
-                 .dense(dt, { rout + 3, v.n }, hfill(481), true)
-                 .pi("M", rout + 3).pi("n", v.n).ps("dtype", dn);
-                hs.push_back(std::move(h));
+                add(hs, (std::string(v.what) + ", x at a pitch, rows past" + sfx).c_str(),
+                       "resize_bilinear", 0.0).vp(dt, rin, v.n, v.n + 2, 480 + v.h)
+                    .idx({ v.T, v.h, v.w, v.H, v.W }).df(dt, { rout + 3, v.n }, 481, true)
+                    .pi("M", rout + 3).pi("n", v.n).ps("dtype", dn);
             }
         }
 
         /* ---- patch_fold: 2 x 3 x 2 patches of 2 x 2 x 2, x at a pitch, rows past ------------ */
-        {
-            Hand h(("2 x 3 x 2 patches of 2 x 2 x 2, x at a pitch, rows past" + sfx).c_str(),
-                   "patch_fold", 0.0);
-            h.view(dt, { 96, 5 }, { 8, 1 }, 96 * 8, hfill(490, 3.0f))
-             .idx({ 2, 3, 2 })
-             .dense(RAD_F32, { 14, 40 }, hfill(491), true)
-             .pi("M", 14).pi("C", 5).pi("pt", 2).pi("ph", 2).pi("pw", 2)
-             .ps("mul", "0.5 1.25 -2 0.3 1.7").ps("add", "0.1 -0.2 0.3 0 2.5").ps("dtype", dn);
-            hs.push_back(std::move(h));
-        }
+        add(hs, ("2 x 3 x 2 patches of 2 x 2 x 2, x at a pitch, rows past" + sfx).c_str(),
+               "patch_fold", 0.0).vp(dt, 96, 5, 8, 490, 3.0f)
+            .idx({ 2, 3, 2 }).df(RAD_F32, { 14, 40 }, 491, true).pi("M", 14).pi("C", 5)
+            .pi("pt", 2).pi("ph", 2).pi("pw", 2).ps("mul", "0.5 1.25 -2 0.3 1.7")
+            .ps("add", "0.1 -0.2 0.3 0 2.5").ps("dtype", dn);
     }
 
     /* ---- flow_renoise: the video's 96 and the soundtrack's 32, rows at a wider pitch --------- */
     for (const int64_t n : { 96, 32 }) {
-        Hand h(("n " + std::to_string(n) + ", rows at a wider pitch").c_str(), "flow_renoise", 0.0);
-        h.dense(RAD_F32, { 1 }, [](int64_t) { return 0.37f; })
-         .idx({ 12345, 81 })
-         .view(RAD_F32, { 7, n }, { n + 5, 1 }, 7 * (n + 5), hfill(495, 2.0f), true)
-         .pi("M", 7).pi("n", n).pi("stream", 1).ps("dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, ("n " + std::to_string(n) + ", rows at a wider pitch").c_str(), "flow_renoise", 0.0)
+            .fc(RAD_F32, { 1 }, 0.37f).idx({ 12345, 81 })
+            .vp(RAD_F32, 7, n, n + 5, 495, 2.0f, true).pi("M", 7)
+            .pi("n", n).pi("stream", 1).ps("dtype", "f32");
     }
 }
 
@@ -3312,12 +2723,10 @@ void vsa_cases(std::vector<Hand>& hs) {
                 for (const bool coarse : { true, false }) {
                     Hand h((std::string(coarse ? "q, k, v at a pitch, coarse" : "q, k at a pitch, "
                                         "no coarse") + sfx).c_str(), "vsa_select", sel_tol);
-                    h.view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(500))
-                     .view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(501));
-                    if (coarse) h.view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(502, 2.0f));
+                    h.vp(dt, R, NH * HD, W, 500).vp(dt, R, NH * HD, W, 501);
+                    if (coarse) h.vp(dt, R, NH * HD, W, 502, 2.0f);
                     else        h.none();
-                    h.idx({ 0, 13, 27, R })
-                     .dense(RAD_I32, { RAD_VGEOM_N }, geom)
+                    h.idx({ 0, 13, 27, R }).dense(RAD_I32, { RAD_VGEOM_N }, geom)
                      .dense(RAD_I32, { NH, N + 2, k + 2 }, sentinel, true);
                     if (coarse) h.dense(dt, { NH, N + 1, HD }, sentinel, true);
                     else        h.none();
@@ -3330,18 +2739,14 @@ void vsa_cases(std::vector<Hand>& hs) {
                     Hand a((std::string(coarse ? "q, k, v, gate at a pitch, coarse, out at its "
                                         "own" : "q, k, v at a pitch, out at its own") + sfx +
                             ", a drawn selection").c_str(), "attn_vsa", att_tol);
-                    a.view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(504))
-                     .view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(505))
-                     .view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(506, 2.0f))
-                     .idx({ 0, 13, 27, R })
-                     .dense(RAD_I32, { RAD_VGEOM_N }, geom)
-                     .dense(RAD_I32, { NH, N + 1, k + 1 },
-                            [sv](int64_t i) { return sv[(size_t)i]; });
+                    a.vp(dt, R, NH * HD, W, 504).vp(dt, R, NH * HD, W, 505)
+                     .vp(dt, R, NH * HD, W, 506, 2.0f)
+                     .idx({ 0, 13, 27, R }).dense(RAD_I32, { RAD_VGEOM_N }, geom)
+                     .dense(RAD_I32, { NH, N + 1, k + 1 }, [sv](int64_t i) { return sv[(size_t)i]; });
                     if (coarse) {
-                        a.dense(dt, { NH, N + 1, HD }, hfill(507, 0.5f))
-                         .view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(508));
+                        a.df(dt, { NH, N + 1, HD }, 507, 0.5f).vp(dt, R, NH * HD, W, 508);
                     } else {
-                        a.none().none();
+                        a.none(2);
                     }
                     a.view(dt, { R, NH * HD }, { WO, 1 }, R * WO, sentinel, true)
                      .pi("M", R).pi("head_dim", HD).pi("tile_t", g.tt).pi("tile_h", g.tt)
@@ -3349,51 +2754,32 @@ void vsa_cases(std::vector<Hand>& hs) {
                     hs.push_back(std::move(a));
                     if (!coarse) continue;
                     /* The int8 score form: k's codes and per-(row, head) scales beside it. */
-                    Hand q8((std::string("int8 scores, coarse") + sfx + ", a drawn selection").c_str(),
-                            "attn_vsa", att_tol);
-                    q8.view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(504))
-                      .view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(505))
-                      .view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(506, 2.0f))
-                      .idx({ 0, 13, 27, R })
-                      .dense(RAD_I32, { RAD_VGEOM_N }, geom)
-                      .dense(RAD_I32, { NH, N + 1, k + 1 },
-                             [sv](int64_t i) { return sv[(size_t)i]; })
-                      .dense(dt, { NH, N + 1, HD }, hfill(507, 0.5f))
-                      .view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(508))
-                      .view(dt, { R, NH * HD }, { WO, 1 }, R * WO, sentinel, true)
-                      .dense(RAD_I8, { R, NH * HD }, [](int64_t i) {
-                          return (float)((int)((i * 53) % 255) - 127);
-                      })
-                      .dense(RAD_F32, { R, NH }, [](int64_t i) { return 0.004f + 0.0005f * (float)(i % 9); })
-                      .pi("M", R).pi("head_dim", HD).pi("tile_t", g.tt).pi("tile_h", g.tt)
-                      .pi("tile_w", g.tt).pi("patch", 2).pf("sparsity", sp).ps("qk", "i8");
-                    hs.push_back(std::move(q8));
+                    add(hs, (std::string("int8 scores, coarse") + sfx + ", a drawn selection").c_str(),
+                            "attn_vsa", att_tol).vp(dt, R, NH * HD, W, 504)
+                        .vp(dt, R, NH * HD, W, 505).vp(dt, R, NH * HD, W, 506, 2.0f)
+                        .idx({ 0, 13, 27, R }).dense(RAD_I32, { RAD_VGEOM_N }, geom)
+                        .dense(RAD_I32, { NH, N + 1, k + 1 }, [sv](int64_t i) { return sv[(size_t)i]; })
+                        .df(dt, { NH, N + 1, HD }, 507, 0.5f).vp(dt, R, NH * HD, W, 508)
+                        .view(dt, { R, NH * HD }, { WO, 1 }, R * WO, sentinel, true)
+                        .dense(RAD_I8, { R, NH * HD }, [](int64_t i) { return (float)((int)((i * 53) % 255) - 127); })
+                        .dense(RAD_F32, { R, NH }, [](int64_t i) { return 0.004f + 0.0005f * (float)(i % 9); })
+                        .pi("M", R).pi("head_dim", HD).pi("tile_t", g.tt).pi("tile_h", g.tt)
+                        .pi("tile_w", g.tt).pi("patch", 2).pf("sparsity", sp).ps("qk", "i8");
                     /* The same with the fp8 P.V form: E4M3 values and a scale per column. */
-                    Hand p8((std::string("int8 scores, fp8 P.V, coarse") + sfx +
-                             ", a drawn selection").c_str(), "attn_vsa", att_tol);
-                    p8.view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(504))
-                      .view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(505))
-                      .dense(RAD_F8E4M3, { R, NH * HD }, hfill(506, 64.0f))
-                      .idx({ 0, 13, 27, R })
-                      .dense(RAD_I32, { RAD_VGEOM_N }, geom)
-                      .dense(RAD_I32, { NH, N + 1, k + 1 },
-                             [sv](int64_t i) { return sv[(size_t)i]; })
-                      .dense(dt, { NH, N + 1, HD }, hfill(507, 0.5f))
-                      .view(dt, { R, NH * HD }, { W, 1 }, R * W, hfill(508))
-                      .view(dt, { R, NH * HD }, { WO, 1 }, R * WO, sentinel, true)
-                      .dense(RAD_I8, { R, NH * HD }, [](int64_t i) {
-                          return (float)((int)((i * 53) % 255) - 127);
-                      })
-                      .dense(RAD_F32, { R, NH }, [](int64_t i) {
-                          return 0.004f + 0.0005f * (float)(i % 9);
-                      })
-                      .dense(RAD_F32, { NH * HD }, [](int64_t i) {
-                          return 0.01f + 0.001f * (float)(i % 13);
-                      })
-                      .pi("M", R).pi("head_dim", HD).pi("tile_t", g.tt).pi("tile_h", g.tt)
-                      .pi("tile_w", g.tt).pi("patch", 2).pf("sparsity", sp).ps("qk", "i8")
-                      .ps("pv", "fp8");
-                    hs.push_back(std::move(p8));
+                    add(hs, (std::string("int8 scores, fp8 P.V, coarse") + sfx +
+                             ", a drawn selection").c_str(), "attn_vsa", att_tol)
+                        .vp(dt, R, NH * HD, W, 504).vp(dt, R, NH * HD, W, 505)
+                        .df(RAD_F8E4M3, { R, NH * HD }, 506, 64.0f).idx({ 0, 13, 27, R })
+                        .dense(RAD_I32, { RAD_VGEOM_N }, geom)
+                        .dense(RAD_I32, { NH, N + 1, k + 1 }, [sv](int64_t i) { return sv[(size_t)i]; })
+                        .df(dt, { NH, N + 1, HD }, 507, 0.5f).vp(dt, R, NH * HD, W, 508)
+                        .view(dt, { R, NH * HD }, { WO, 1 }, R * WO, sentinel, true)
+                        .dense(RAD_I8, { R, NH * HD }, [](int64_t i) { return (float)((int)((i * 53) % 255) - 127); })
+                        .dense(RAD_F32, { R, NH }, [](int64_t i) { return 0.004f + 0.0005f * (float)(i % 9); })
+                        .dense(RAD_F32, { NH * HD }, [](int64_t i) { return 0.01f + 0.001f * (float)(i % 13); })
+                        .pi("M", R).pi("head_dim", HD).pi("tile_t", g.tt).pi("tile_h", g.tt)
+                        .pi("tile_w", g.tt).pi("patch", 2).pf("sparsity", sp).ps("qk", "i8")
+                        .ps("pv", "fp8");
                 }
             }
     }
@@ -3413,35 +2799,25 @@ void vsa_cases(std::vector<Hand>& hs) {
         const std::vector<float> sel = b.rc == RAD_E_INVAL
                                      ? sv : vsa_selection(NH, N, k, 2, N, k, 509, -9.0f);
         Hand a((std::string("refused: ") + b.what).c_str(), "attn_vsa", 2e-2);
-        a.dense(RAD_BF16, { R, NH * HD }, hfill(510))
-         .dense(RAD_BF16, { R, NH * HD }, hfill(511))
-         .dense(RAD_BF16, { R, NH * HD }, hfill(512))
-         .idx({ 0, 13, 27, R })
-         .dense(RAD_I32, { RAD_VGEOM_N },
-                [fr, geom](int64_t i) { return i == RAD_VGEOM_LAT_FRAMES ? fr : geom(i); })
+        a.df(RAD_BF16, { R, NH * HD }, 510).df(RAD_BF16, { R, NH * HD }, 511)
+         .df(RAD_BF16, { R, NH * HD }, 512).idx({ 0, 13, 27, R })
+         .dense(RAD_I32, { RAD_VGEOM_N }, [fr, geom](int64_t i) { return i == RAD_VGEOM_LAT_FRAMES ? fr : geom(i); })
          .dense(RAD_I32, { NH, N, k }, [sel](int64_t i) { return sel[(size_t)i]; })
-         .dense(RAD_BF16, { NH, N, HD }, hfill(513));
-        if (b.gate) a.dense(RAD_BF16, { R, NH * HD }, hfill(514));
+         .df(RAD_BF16, { NH, N, HD }, 513);
+        if (b.gate) a.df(RAD_BF16, { R, NH * HD }, 514);
         else        a.none();
         a.dense(RAD_BF16, { R, NH * HD }, sentinel, true)
          .pi("M", R).pi("head_dim", HD).pi("tile_t", 4).pi("tile_h", 4).pi("tile_w", 4)
          .pi("patch", 2).pf("sparsity", 0.8).refuses(b.rc);
         hs.push_back(std::move(a));
     }
-    {
-        Hand s("refused: a grid of 5 frames short of the last segment", "vsa_select", 6e-3);
-        s.dense(RAD_BF16, { R, NH * HD }, hfill(515))
-         .dense(RAD_BF16, { R, NH * HD }, hfill(516))
-         .none()
-         .idx({ 0, 13, 27, R })
-         .dense(RAD_I32, { RAD_VGEOM_N },
-                [geom](int64_t i) { return i == RAD_VGEOM_LAT_FRAMES ? 5.0f : geom(i); })
-         .dense(RAD_I32, { NH, N, k }, sentinel, true)
-         .none()
-         .pi("M", R).pi("head_dim", HD).pi("tile_t", 4).pi("tile_h", 4).pi("tile_w", 4)
-         .pi("patch", 2).pf("sparsity", 0.8).refuses(RAD_E_SHAPE);
-        hs.push_back(std::move(s));
-    }
+    add(hs, "refused: a grid of 5 frames short of the last segment", "vsa_select", 6e-3)
+        .df(RAD_BF16, { R, NH * HD }, 515).df(RAD_BF16, { R, NH * HD }, 516).none()
+        .idx({ 0, 13, 27, R })
+        .dense(RAD_I32, { RAD_VGEOM_N }, [geom](int64_t i) { return i == RAD_VGEOM_LAT_FRAMES ? 5.0f : geom(i); })
+        .dense(RAD_I32, { NH, N, k }, sentinel, true).none().pi("M", R).pi("head_dim", HD)
+        .pi("tile_t", 4).pi("tile_h", 4).pi("tile_w", 4).pi("patch", 2).pf("sparsity", 0.8)
+        .refuses(RAD_E_SHAPE);
 }
 
 /* ================================================================== the QSA indexer and DFlash2
@@ -3456,43 +2832,27 @@ void qsa_cases(std::vector<Hand>& hs) {
     /* ---- qsa_score ----------------------------------------------------------------------- */
     {
         const int64_t n = 128, H = 4, S = 3, M = 12, P = 200, W = 64, live = 50, pitch = 80;
-        Hand h("cu from 2, unheld rows, -1 pages, a dead sequence, a padded plane, rank-5 keys",
-               "qsa_score", 6e-3);
-        h.dense(RAD_BF16, { M, H * n }, hfill(201))
-         .dense(RAD_BF16, { P, 2, 4, 1, 16 }, hfill(202))
-         .dense(RAD_I32, { S, W }, [=](int64_t i) {
-             return (i / W == 2 || i % 7 == 3) ? -1.0f : (float)((i * 37 + 11) % P);
-         })
-         .idx({ 2, 5, 6, 10 })
-         .idx({ 37, 50, 17 })
-         .view(RAD_F32, { M, live }, { pitch, 1 }, M * pitch, sent, true)
-         .pi("M", M).pi("n", n).pi("heads", H).pi("blocks", W).pi("seqs", S).ps("dtype", "bf16");
-        hs.push_back(std::move(h));
+        add(hs, "cu from 2, unheld rows, -1 pages, a dead sequence, a padded plane, rank-5 keys",
+               "qsa_score", 6e-3).df(RAD_BF16, { M, H * n }, 201)
+            .df(RAD_BF16, { P, 2, 4, 1, 16 }, 202)
+            .dense(RAD_I32, { S, W }, [=](int64_t i) { return (i / W == 2 || i % 7 == 3) ? -1.0f : (float)((i * 37 + 11) % P); })
+            .idx({ 2, 5, 6, 10 }).idx({ 37, 50, 17 })
+            .view(RAD_F32, { M, live }, { pitch, 1 }, M * pitch, sent, true).pi("M", M).pi("n", n)
+            .pi("heads", H).pi("blocks", W).pi("seqs", S).ps("dtype", "bf16");
     }
     {
         const int64_t n = 40, H = 2, M = 19, P = 70;
-        Hand h("19 rows of one sequence (three tiles), n 40, q a column slice", "qsa_score", 1e-5);
-        h.view(RAD_F32, { M, H * n }, { (H + 1) * n, 1 }, M * (H + 1) * n, hfill(203))
-         .dense(RAD_F32, { P, n }, hfill(204))
-         .dense(RAD_I32, { 1, P }, [=](int64_t i) { return (float)((i * 23 + 5) % P); })
-         .idx({ 0, M })
-         .idx({ P })
-         .dense(RAD_F32, { M, P }, sent, true)
-         .pi("M", M).pi("n", n).pi("heads", H).pi("blocks", P).pi("seqs", 1).ps("dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, "19 rows of one sequence (three tiles), n 40, q a column slice", "qsa_score", 1e-5)
+            .vp(RAD_F32, M, H * n, (H + 1) * n, 203).df(RAD_F32, { P, n }, 204)
+            .dense(RAD_I32, { 1, P }, [=](int64_t i) { return (float)((i * 23 + 5) % P); })
+            .idx({ 0, M }).idx({ P }).dense(RAD_F32, { M, P }, sent, true).pi("M", M).pi("n", n)
+            .pi("heads", H).pi("blocks", P).pi("seqs", 1).ps("dtype", "f32");
     }
-    {
-        Hand h("a page id past the key store is refused before any write", "qsa_score", 0.0);
-        h.dense(RAD_F32, { 2, 32 }, hfill(205))
-         .dense(RAD_F32, { 8, 16 }, hfill(206))
-         .dense(RAD_I32, { 1, 4 }, [](int64_t i) { return i == 3 ? 8.0f : (float)i; })
-         .idx({ 0, 2 })
-         .idx({ 4 })
-         .dense(RAD_F32, { 2, 4 }, sent, true)
-         .pi("M", 2).pi("n", 16).pi("heads", 2).pi("blocks", 4).pi("seqs", 1).ps("dtype", "f32")
-         .refuses(RAD_E_INVAL);
-        hs.push_back(std::move(h));
-    }
+    add(hs, "a page id past the key store is refused before any write", "qsa_score", 0.0)
+        .df(RAD_F32, { 2, 32 }, 205).df(RAD_F32, { 8, 16 }, 206)
+        .dense(RAD_I32, { 1, 4 }, [](int64_t i) { return i == 3 ? 8.0f : (float)i; })
+        .idx({ 0, 2 }).idx({ 4 }).dense(RAD_F32, { 2, 4 }, sent, true).pi("M", 2).pi("n", 16)
+        .pi("heads", 2).pi("blocks", 4).pi("seqs", 1).ps("dtype", "f32").refuses(RAD_E_INVAL);
 
     /* ---- qsa_select ---------------------------------------------------------------------- */
     {
@@ -3567,46 +2927,25 @@ void qsa_cases(std::vector<Hand>& hs) {
             const int32_t part = (pos[(size_t)m] + 1) % ratio != 0 ? bt[(size_t)(m * nb + n)] : -1;
             if (part >= 0) row[out++] = part;
         }
-        Hand h("libr4d's eight few-live rows, against the rule", "qsa_select", 0.0);
-        h.raw(RAD_F32, { M, nb }, sc.data())
-         .raw(RAD_I32, { S, nb }, bt.data())
-         .raw(RAD_I32, { S }, nc.data())
-         .raw(RAD_I32, { M }, pos.data())
-         .raw(RAD_I32, { S + 1 }, cuh.data())
-         .dense(RAD_I32, { M, topk + 1 }, sent, true)
-         .dense(RAD_I32, { M }, sent, true)
-         .dense(RAD_I32, { M }, sent, true)
-         .pi("M", M).pi("blocks", nb).pi("topk", topk).pi("ratio", ratio).pi("seqs", S)
-         .expect(5, std::move(want));
-        hs.push_back(std::move(h));
+        add(hs, "libr4d's eight few-live rows, against the rule", "qsa_select", 0.0)
+            .raw(RAD_F32, { M, nb }, sc.data()).raw(RAD_I32, { S, nb }, bt.data())
+            .raw(RAD_I32, { S }, nc.data()).raw(RAD_I32, { M }, pos.data())
+            .raw(RAD_I32, { S + 1 }, cuh.data()).dense(RAD_I32, { M, topk + 1 }, sent, true)
+            .dense(RAD_I32, { M }, sent, true).dense(RAD_I32, { M }, sent, true).pi("M", M)
+            .pi("blocks", nb).pi("topk", topk).pi("ratio", ratio).pi("seqs", S)
+            .expect(5, std::move(want));
     }
     {
         /* Rows 0 and 5 are in no span and read sequence 0. Scores repeat 1.0 (ties at the
          * threshold), and carry NaN and -inf (dead), +inf and -0 (live). */
         const int64_t S = 2, M = 6, live = 40, pitch = 56, W = 48, topk = 8, ratio = 4;
-        Hand h("cu from 1, unheld rows, a column slice, ties, NaN, inf and -0", "qsa_select", 0.0);
-        h.view(RAD_F32, { M, live }, { pitch, 1 }, M * pitch, [=](int64_t i) {
-             switch ((i % pitch + i / pitch) % 9) {
-                 case 0: case 1: case 7: return 1.0f;
-                 case 2: return NAN;
-                 case 3: return INFINITY;
-                 case 4: return -0.0f;
-                 case 5: return -INFINITY;
-                 case 6: return -1.5f;
-                 default: return 0.25f * (float)(i % 5);
-             }
-         })
-         .dense(RAD_I32, { S, W }, [](int64_t i) {
-             return i % 11 == 4 ? -1.0f : (float)((i * 13 + 3) % 500);
-         })
-         .idx({ 40, 25 })
-         .idx({ 160, 98, 99, 161, 40, 7 })
-         .idx({ 1, 3, 5 })
-         .dense(RAD_I32, { M, topk + 1 }, sent, true)
-         .dense(RAD_I32, { M }, sent, true)
-         .dense(RAD_I32, { M }, sent, true)
-         .pi("M", M).pi("blocks", W).pi("topk", topk).pi("ratio", ratio).pi("seqs", S);
-        hs.push_back(std::move(h));
+        add(hs, "cu from 1, unheld rows, a column slice, ties, NaN, inf and -0", "qsa_select", 0.0)
+            .view(RAD_F32, { M, live }, { pitch, 1 }, M * pitch, [=](int64_t i) { switch ((i % pitch + i / pitch) % 9) { case 0: case 1: case 7: return 1.0f; case 2: return NAN; case 3: return INFINITY; case 4: return -0.0f; case 5: return -INFINITY; case 6: return -1.5f; default: return 0.25f * (float)(i % 5); } })
+            .dense(RAD_I32, { S, W }, [](int64_t i) { return i % 11 == 4 ? -1.0f : (float)((i * 13 + 3) % 500); })
+            .idx({ 40, 25 }).idx({ 160, 98, 99, 161, 40, 7 }).idx({ 1, 3, 5 })
+            .dense(RAD_I32, { M, topk + 1 }, sent, true).dense(RAD_I32, { M }, sent, true)
+            .dense(RAD_I32, { M }, sent, true).pi("M", M).pi("blocks", W).pi("topk", topk)
+            .pi("ratio", ratio).pi("seqs", S);
     }
     {
         /* Row 0: three keys above a threshold 1997 blocks share. Row 1: the same history to a
@@ -3614,22 +2953,14 @@ void qsa_cases(std::vector<Hand>& hs) {
          * and the rest scoring zero, so the threshold is the smallest live key, in the bin dead
          * keys share. */
         const int64_t nb = 2000, M = 3, topk = 100, ratio = 4;
-        Hand h("2000 blocks: 1997-way ties, a partial page, live zeros beside dead keys",
-               "qsa_select", 0.0);
-        h.dense(RAD_F32, { M, nb }, [=](int64_t i) {
-             const int64_t m = i / nb, b = i % nb;
-             if (m == 2) return b % 2 ? -INFINITY : -1.0f;
-             return (b == 17 || b == 900 || b == 1999) ? 3.0f + (float)b : 0.5f;
-         })
-         .dense(RAD_I32, { 1, nb }, [](int64_t i) { return (float)(3 * i + 1); })
-         .idx({ nb })
-         .idx({ 4 * nb + 3, 4001, 4 * nb + 3 })
-         .idx({ 0, M })
-         .dense(RAD_I32, { M, topk + 1 }, sent, true)
-         .dense(RAD_I32, { M }, sent, true)
-         .dense(RAD_I32, { M }, sent, true)
-         .pi("M", M).pi("blocks", nb).pi("topk", topk).pi("ratio", ratio).pi("seqs", 1);
-        hs.push_back(std::move(h));
+        add(hs, "2000 blocks: 1997-way ties, a partial page, live zeros beside dead keys",
+               "qsa_select", 0.0)
+            .dense(RAD_F32, { M, nb }, [=](int64_t i) { const int64_t m = i / nb, b = i % nb; if (m == 2) return b % 2 ? -INFINITY : -1.0f; return (b == 17 || b == 900 || b == 1999) ? 3.0f + (float)b : 0.5f; })
+            .dense(RAD_I32, { 1, nb }, [](int64_t i) { return (float)(3 * i + 1); }).idx({ nb })
+            .idx({ 4 * nb + 3, 4001, 4 * nb + 3 }).idx({ 0, M })
+            .dense(RAD_I32, { M, topk + 1 }, sent, true).dense(RAD_I32, { M }, sent, true)
+            .dense(RAD_I32, { M }, sent, true).pi("M", M).pi("blocks", nb).pi("topk", topk)
+            .pi("ratio", ratio).pi("seqs", 1);
     }
     {
         /* The signed order, against the rule: row 0 ranks 2 over the tie of -0 and +0 (NaN dead,
@@ -3638,76 +2969,37 @@ void qsa_cases(std::vector<Hand>& hs) {
         static const float v[2][8] = {
             { -3.0f, -1.0f, -0.0f, 2.0f, -1.0f, 0.0f, NAN, -1e31f },
             { -5.0f, -2e30f, -7.0f, -6.0f, -INFINITY, -9.0f, -1e30f, -8.0f } };
-        Hand h("signed: negative scores, -0 tying +0, NaN and -inf dead", "qsa_select", 0.0);
-        h.dense(RAD_F32, { 2, 8 }, [](int64_t i) { return v[i / 8][i % 8]; })
-         .dense(RAD_I32, { 2, 8 }, [](int64_t i) { return (float)(100 + 10 * (i / 8) + i % 8); })
-         .idx({ 8, 8 })
-         .idx({ 31, 31 })
-         .idx({ 0, 1, 2 })
-         .dense(RAD_I32, { 2, 4 }, sent, true)
-         .dense(RAD_I32, { 2 }, sent, true)
-         .dense(RAD_I32, { 2 }, sent, true)
-         .pi("M", 2).pi("blocks", 8).pi("topk", 3).pi("ratio", 4).pi("seqs", 2).pi("signed", 1)
-         .expect(5, { 103, 102, 105, -1, 110, 113, 112, -1 });
-        hs.push_back(std::move(h));
+        add(hs, "signed: negative scores, -0 tying +0, NaN and -inf dead", "qsa_select", 0.0)
+            .dense(RAD_F32, { 2, 8 }, [](int64_t i) { return v[i / 8][i % 8]; })
+            .dense(RAD_I32, { 2, 8 }, [](int64_t i) { return (float)(100 + 10 * (i / 8) + i % 8); })
+            .idx({ 8, 8 }).idx({ 31, 31 }).idx({ 0, 1, 2 }).dense(RAD_I32, { 2, 4 }, sent, true)
+            .dense(RAD_I32, { 2 }, sent, true).dense(RAD_I32, { 2 }, sent, true).pi("M", 2)
+            .pi("blocks", 8).pi("topk", 3).pi("ratio", 4).pi("seqs", 2).pi("signed", 1)
+            .expect(5, { 103, 102, 105, -1, 110, 113, 112, -1 });
     }
     {
         /* The column-slice case's scores, shifted to straddle zero, under the signed order. */
         const int64_t S = 2, M = 6, live = 40, pitch = 56, W = 48, topk = 8, ratio = 4;
-        Hand h("signed: cu from 1, unheld rows, a column slice, ties across zero", "qsa_select",
-               0.0);
-        h.view(RAD_F32, { M, live }, { pitch, 1 }, M * pitch, [=](int64_t i) {
-             switch ((i % pitch + i / pitch) % 9) {
-                 case 0: case 1: case 7: return -1.0f;
-                 case 2: return NAN;
-                 case 3: return INFINITY;
-                 case 4: return -0.0f;
-                 case 5: return -INFINITY;
-                 case 6: return -1.5f;
-                 default: return 0.25f * (float)(i % 5) - 0.5f;
-             }
-         })
-         .dense(RAD_I32, { S, W }, [](int64_t i) {
-             return i % 11 == 4 ? -1.0f : (float)((i * 13 + 3) % 500);
-         })
-         .idx({ 40, 25 })
-         .idx({ 160, 98, 99, 161, 40, 7 })
-         .idx({ 1, 3, 5 })
-         .dense(RAD_I32, { M, topk + 1 }, sent, true)
-         .dense(RAD_I32, { M }, sent, true)
-         .dense(RAD_I32, { M }, sent, true)
-         .pi("M", M).pi("blocks", W).pi("topk", topk).pi("ratio", ratio).pi("seqs", S)
-         .pi("signed", 1);
-        hs.push_back(std::move(h));
+        add(hs, "signed: cu from 1, unheld rows, a column slice, ties across zero", "qsa_select",
+               0.0)
+            .view(RAD_F32, { M, live }, { pitch, 1 }, M * pitch, [=](int64_t i) { switch ((i % pitch + i / pitch) % 9) { case 0: case 1: case 7: return -1.0f; case 2: return NAN; case 3: return INFINITY; case 4: return -0.0f; case 5: return -INFINITY; case 6: return -1.5f; default: return 0.25f * (float)(i % 5) - 0.5f; } })
+            .dense(RAD_I32, { S, W }, [](int64_t i) { return i % 11 == 4 ? -1.0f : (float)((i * 13 + 3) % 500); })
+            .idx({ 40, 25 }).idx({ 160, 98, 99, 161, 40, 7 }).idx({ 1, 3, 5 })
+            .dense(RAD_I32, { M, topk + 1 }, sent, true).dense(RAD_I32, { M }, sent, true)
+            .dense(RAD_I32, { M }, sent, true).pi("M", M).pi("blocks", W).pi("topk", topk)
+            .pi("ratio", ratio).pi("seqs", S).pi("signed", 1);
     }
-    {
-        Hand h("a `signed` other than 0 or 1 is refused before any write", "qsa_select", 0.0);
-        h.dense(RAD_F32, { 1, 4 }, hfill(208))
-         .dense(RAD_I32, { 1, 4 }, [](int64_t i) { return (float)i; })
-         .idx({ 4 })
-         .idx({ 15 })
-         .idx({ 0, 1 })
-         .dense(RAD_I32, { 1, 3 }, sent, true)
-         .dense(RAD_I32, { 1 }, sent, true)
-         .dense(RAD_I32, { 1 }, sent, true)
-         .pi("M", 1).pi("blocks", 4).pi("topk", 2).pi("ratio", 4).pi("seqs", 1).pi("signed", 2)
-         .refuses(RAD_E_INVAL);
-        hs.push_back(std::move(h));
-    }
-    {
-        Hand h("a negative block count is refused before any write", "qsa_select", 0.0);
-        h.dense(RAD_F32, { 1, 4 }, hfill(207))
-         .dense(RAD_I32, { 1, 4 }, [](int64_t i) { return (float)i; })
-         .idx({ -1 })
-         .idx({ 9 })
-         .idx({ 0, 1 })
-         .dense(RAD_I32, { 1, 3 }, sent, true)
-         .dense(RAD_I32, { 1 }, sent, true)
-         .dense(RAD_I32, { 1 }, sent, true)
-         .pi("M", 1).pi("blocks", 4).pi("topk", 2).pi("ratio", 4).pi("seqs", 1)
-         .refuses(RAD_E_INVAL);
-        hs.push_back(std::move(h));
-    }
+    add(hs, "a `signed` other than 0 or 1 is refused before any write", "qsa_select", 0.0)
+        .df(RAD_F32, { 1, 4 }, 208).dense(RAD_I32, { 1, 4 }, [](int64_t i) { return (float)i; })
+        .idx({ 4 }).idx({ 15 }).idx({ 0, 1 }).dense(RAD_I32, { 1, 3 }, sent, true)
+        .dense(RAD_I32, { 1 }, sent, true).dense(RAD_I32, { 1 }, sent, true).pi("M", 1)
+        .pi("blocks", 4).pi("topk", 2).pi("ratio", 4).pi("seqs", 1).pi("signed", 2)
+        .refuses(RAD_E_INVAL);
+    add(hs, "a negative block count is refused before any write", "qsa_select", 0.0)
+        .df(RAD_F32, { 1, 4 }, 207).dense(RAD_I32, { 1, 4 }, [](int64_t i) { return (float)i; })
+        .idx({ -1 }).idx({ 9 }).idx({ 0, 1 }).dense(RAD_I32, { 1, 3 }, sent, true)
+        .dense(RAD_I32, { 1 }, sent, true).dense(RAD_I32, { 1 }, sent, true).pi("M", 1)
+        .pi("blocks", 4).pi("topk", 2).pi("ratio", 4).pi("seqs", 1).refuses(RAD_E_INVAL);
 
     /* ---- qsa_tail_store ------------------------------------------------------------------ */
     {
@@ -3720,19 +3012,13 @@ void qsa_cases(std::vector<Hand>& hs) {
         for (int64_t t = 0; t < T; ++t)
             pos[(size_t)t] = t < 3 ? 5 : t < 14 ? 30 + (t - 3) : t == 14 ? 42 : t == 15 ? 7
                            : t < 19 ? 100 + (t - 16) : 5;
-        Hand h("a chunk past the ring, cu from 3, a slot-less sequence, sidx at pitch 2, k a "
-               "column slice", "qsa_tail_store", 0.0);
-        h.view(RAD_BF16, { T, n }, { 5 * n, 1 }, T * 5 * n, hfill(210))
-         .idx(pos)
-         .idx({ 3, 15, 16, 19 })
-         .dense(RAD_BF16, { slots, 1, ring, n }, hfill(211), true)
-         .dense(RAD_I32, { S, 2 }, [](int64_t i) {
-             static const float v[6] = { 2, 3, -1, 0, 0, 1 };
-             return v[i];
-         })
-         .pi("M", T).pi("n", n).pi("ratio", ratio).pi("ring", ring).pi("seqs", S)
-         .ps("dtype", "bf16");
-        hs.push_back(std::move(h));
+        add(hs, "a chunk past the ring, cu from 3, a slot-less sequence, sidx at pitch 2, k a "
+               "column slice", "qsa_tail_store", 0.0)
+            .vp(RAD_BF16, T, n, 5 * n, 210).idx(pos).idx({ 3, 15, 16, 19 })
+            .df(RAD_BF16, { slots, 1, ring, n }, 211, true)
+            .dense(RAD_I32, { S, 2 }, [](int64_t i) { static const float v[6] = { 2, 3, -1, 0, 0, 1 }; return v[i]; })
+            .pi("M", T).pi("n", n).pi("ratio", ratio).pi("ring", ring).pi("seqs", S)
+            .ps("dtype", "bf16");
     }
 
     /* ---- qsa_work ------------------------------------------------------------------------ */
@@ -3749,28 +3035,22 @@ void qsa_cases(std::vector<Hand>& hs) {
         Hand h(mrope ? "straddling blocks, a slot-less sequence, items past the count, M-RoPE"
                      : "straddling blocks, a slot-less sequence, items past the count",
                "qsa_work", 0.0);
-        h.view(RAD_BF16, { T, n }, { 5 * n, 1 }, T * 5 * n, hfill(212))
-         .idx(pos)
-         .idx({ 2, 8, 9, 13 })
-         .dense(RAD_BF16, { slots, 1, ring, n }, hfill(213))
-         .dense(RAD_I32, { S, 2 }, [](int64_t i) {
-             static const float v[6] = { 1, 2, -1, 0, 0, 2 };
+        h.vp(RAD_BF16, T, n, 5 * n, 212).idx(pos)
+         .idx({ 2, 8, 9, 13 }).df(RAD_BF16, { slots, 1, ring, n }, 213)
+         .dense(RAD_I32, { S, 2 }, [](int64_t i) { static const float v[6] = { 1, 2, -1, 0, 0, 2 };
              return v[i];
          })
          .dense(RAD_I32, { S, 6 }, [](int64_t i) { return (float)(100 + 3 * i); });
         if (mrope)
-            h.dense(RAD_I32, { 3, T }, [=](int64_t i) {
-                return (float)(1000 * (i / T) + 2 * (i % T) + 7);
+            h.dense(RAD_I32, { 3, T }, [=](int64_t i) { return (float)(1000 * (i / T) + 2 * (i % T) + 7);
             });
         else
             h.none();
-        h.dense(RAD_BF16, { mw * ratio, n }, sent, true)
-         .dense(RAD_I32, { mw }, sent, true);
+        h.dense(RAD_BF16, { mw * ratio, n }, sent, true).dense(RAD_I32, { mw }, sent, true);
         if (mrope) h.dense(RAD_I32, { mw, 3 }, sent, true);
         else       h.dense(RAD_I32, { mw }, sent, true);
-        h.dense(RAD_I32, { S }, sent, true)
-         .pi("M", T).pi("n", n).pi("ratio", ratio).pi("ring", ring).pi("seqs", S).pi("work", mw)
-         .ps("dtype", "bf16");
+        h.dense(RAD_I32, { S }, sent, true).pi("M", T).pi("n", n).pi("ratio", ratio)
+         .pi("ring", ring).pi("seqs", S).pi("work", mw).ps("dtype", "bf16");
         hs.push_back(std::move(h));
     }
     {
@@ -3779,48 +3059,31 @@ void qsa_cases(std::vector<Hand>& hs) {
         const int64_t n = 16, ratio = 4, ring = 4, T = 12, mw = 2;
         std::vector<int64_t> pos((size_t)T);
         for (int64_t t = 0; t < T; ++t) pos[(size_t)t] = t;
-        Hand h("more blocks complete than `work` admits", "qsa_work", 0.0);
-        h.dense(RAD_F32, { T, n }, hfill(214))
-         .idx(pos)
-         .idx({ 0, T })
-         .dense(RAD_F32, { 1, 1, ring, n }, hfill(215))
-         .idx({ 0 })
-         .dense(RAD_I32, { 1, 4 }, [](int64_t i) { return (float)(9 - i); })
-         .none()
-         .dense(RAD_F32, { mw * ratio, n }, sent, true)
-         .dense(RAD_I32, { mw }, sent, true)
-         .dense(RAD_I32, { mw }, sent, true)
-         .dense(RAD_I32, { 1 }, sent, true)
-         .pi("M", T).pi("n", n).pi("ratio", ratio).pi("ring", ring).pi("seqs", 1).pi("work", mw)
-         .ps("dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, "more blocks complete than `work` admits", "qsa_work", 0.0)
+            .df(RAD_F32, { T, n }, 214).idx(pos).idx({ 0, T }).df(RAD_F32, { 1, 1, ring, n }, 215)
+            .idx({ 0 }).dense(RAD_I32, { 1, 4 }, [](int64_t i) { return (float)(9 - i); }).none()
+            .dense(RAD_F32, { mw * ratio, n }, sent, true).dense(RAD_I32, { mw }, sent, true)
+            .dense(RAD_I32, { mw }, sent, true).dense(RAD_I32, { 1 }, sent, true).pi("M", T)
+            .pi("n", n).pi("ratio", ratio).pi("ring", ring).pi("seqs", 1).pi("work", mw)
+            .ps("dtype", "f32");
     }
 
     /* ---- dflash_conv --------------------------------------------------------------------- */
     {
         /* Groups of 24 take the broadcast path at 8 lanes and the expanded one at 16. */
         const int64_t T = 9, H = 96, taps = 2, G = 24, NG = 4, bsz = 4;
-        Hand h("delta [T, taps, NG] at padded strides, a rank-3 base, x at a row pitch, groups "
-               "of 24", "dflash_conv", 6e-3);
-        h.view(RAD_BF16, { T, H }, { H + 8, 1 }, T * (H + 8), hfill(220))
-         .view(RAD_BF16, { T, taps, NG }, { 16, 6, 1 }, T * 16, hfill(221))
-         .dense(RAD_BF16, { 1, taps, H }, hfill(222))
-         .dense(RAD_BF16, { T, H }, sent, true)
-         .pi("T", T).pi("hidden_size", H).pi("taps", taps).pi("group_size", G).pi("NG", NG)
-         .pi("block_size", bsz).ps("dtype", "bf16");
-        hs.push_back(std::move(h));
+        add(hs, "delta [T, taps, NG] at padded strides, a rank-3 base, x at a row pitch, groups "
+               "of 24", "dflash_conv", 6e-3).vp(RAD_BF16, T, H, H + 8, 220)
+            .vf(RAD_BF16, { T, taps, NG }, { 16, 6, 1 }, T * 16, 221)
+            .df(RAD_BF16, { 1, taps, H }, 222).dense(RAD_BF16, { T, H }, sent, true).pi("T", T)
+            .pi("hidden_size", H).pi("taps", taps).pi("group_size", G).pi("NG", NG)
+            .pi("block_size", bsz).ps("dtype", "bf16");
     }
-    {
-        Hand h("zero rows are refused", "dflash_conv", 0.0);
-        h.dense(RAD_F32, { 0, 32 }, sent)
-         .dense(RAD_F32, { 0, 8 }, sent)
-         .dense(RAD_F32, { 2, 32 }, hfill(223))
-         .dense(RAD_F32, { 0, 32 }, sent, true)
-         .pi("T", 0).pi("hidden_size", 32).pi("taps", 2).pi("group_size", 8).pi("NG", 4)
-         .pi("block_size", 4).ps("dtype", "f32")
-         .refuses(RAD_E_SHAPE);
-        hs.push_back(std::move(h));
-    }
+    add(hs, "zero rows are refused", "dflash_conv", 0.0).dense(RAD_F32, { 0, 32 }, sent)
+        .dense(RAD_F32, { 0, 8 }, sent).df(RAD_F32, { 2, 32 }, 223)
+        .dense(RAD_F32, { 0, 32 }, sent, true).pi("T", 0).pi("hidden_size", 32).pi("taps", 2)
+        .pi("group_size", 8).pi("NG", 4).pi("block_size", 4).ps("dtype", "f32")
+        .refuses(RAD_E_SHAPE);
 }
 
 /* ================================================================== the streamed KV residency map
@@ -3849,24 +3112,15 @@ Hand pool(const char* name, int64_t M, int64_t blocks, int64_t slots, int64_t pi
           std::vector<int64_t> res, std::vector<int64_t> sblk, std::vector<int64_t> sst,
           std::vector<int64_t> ctl) {
     Hand h(name, "kv_resolve", 0.0);
-    h.dense(RAD_I32, { M, pitch },
-            [sel](int64_t i) { return (float)sel[(size_t)i]; }, true)
-     .idx(nsel)
-     .idx(res, true)
-     .idx(sblk, true)
-     .dense(RAD_I32, { slots, 2 },
-            [sst](int64_t i) { return (float)sst[(size_t)i]; }, true)
+    h.dense(RAD_I32, { M, pitch }, [sel](int64_t i) { return (float)sel[(size_t)i]; }, true)
+     .idx(nsel).idx(res, true).idx(sblk, true)
+     .dense(RAD_I32, { slots, 2 }, [sst](int64_t i) { return (float)sst[(size_t)i]; }, true)
      .idx(ctl, true)
-     .dense(RAD_U8, { blocks, bbytes },
-            [bbytes](int64_t i) { return block_byte(i / bbytes, i % bbytes); })
-     /* A slot's contents are the block `slot_block` says it holds; a free slot is the marker. */
-     .dense(RAD_U8, { slots, bbytes },
-            [sblk, bbytes](int64_t i) {
-                const int64_t b = sblk[(size_t)(i / bbytes)];
+     .dense(RAD_U8, { blocks, bbytes }, [bbytes](int64_t i) { return block_byte(i / bbytes, i % bbytes); })
+     .dense(RAD_U8, { slots, bbytes }, [sblk, bbytes](int64_t i) { const int64_t b = sblk[(size_t)(i / bbytes)];
                 return b < 0 ? (float)kNOB : block_byte(b, i % bbytes);
             },
-            true)
-     .pi("M", M).pi("blocks", blocks).pi("slots", slots).pi("sel_pitch", pitch)
+            true).pi("M", M).pi("blocks", blocks).pi("slots", slots).pi("sel_pitch", pitch)
      .pi("block_bytes", bbytes);
     return h;
 }
@@ -4085,36 +3339,26 @@ void kv_cases(std::vector<Hand>& hs) {
     /* The mirror's row pitch is not `block_bytes`: a copy would move a block over its neighbour. */
     {
         const int64_t blocks = 8, slots = 4, pitch = 2, bbytes = 4, stride = bbytes + 4;
-        Hand h("a mirror row pitch that is not block_bytes is refused", "kv_resolve", 0.0);
-        h.dense(RAD_I32, { 1, pitch }, [](int64_t i) { return i == 0 ? 1.0f : -1.0f; }, true)
-         .idx({ 1 })
-         .idx(res_ok, true).idx(sblk_ok, true)
-         .dense(RAD_I32, { slots, 2 }, [](int64_t) { return 0.0f; }, true)
-         .idx(ctl_ok, true)
-         .view(RAD_U8, { blocks, bbytes }, { stride, 1 }, blocks * stride,
-               [bbytes](int64_t i) { return (float)((29 * (i / stride) + i % bbytes) & 0xff); })
-         .dense(RAD_U8, { slots, bbytes }, [](int64_t) { return (float)kNOB; }, true)
-         .pi("M", 1).pi("blocks", blocks).pi("slots", slots).pi("sel_pitch", pitch)
-         .pi("block_bytes", bbytes)
-         .refuses(RAD_E_STRIDE);
-        hs.push_back(std::move(h));
+        add(hs, "a mirror row pitch that is not block_bytes is refused", "kv_resolve", 0.0)
+            .dense(RAD_I32, { 1, pitch }, [](int64_t i) { return i == 0 ? 1.0f : -1.0f; }, true)
+            .idx({ 1 }).idx(res_ok, true).idx(sblk_ok, true)
+            .z(RAD_I32, { slots, 2 }).idx(ctl_ok, true)
+            .view(RAD_U8, { blocks, bbytes }, { stride, 1 }, blocks * stride, [bbytes](int64_t i) { return (float)((29 * (i / stride) + i % bbytes) & 0xff); })
+            .dense(RAD_U8, { slots, bbytes }, [](int64_t) { return (float)kNOB; }, true).pi("M", 1)
+            .pi("blocks", blocks).pi("slots", slots).pi("sel_pitch", pitch)
+            .pi("block_bytes", bbytes).refuses(RAD_E_STRIDE);
     }
     /* A ring shallower than `slots` blocks is refused before the sweep could walk past it. */
     {
         const int64_t blocks = 8, slots = 4, pitch = 2, bbytes = 4;
-        Hand h("a ring with fewer blocks than slots is refused", "kv_resolve", 0.0);
-        h.dense(RAD_I32, { 1, pitch }, [](int64_t i) { return i == 0 ? 1.0f : -1.0f; }, true)
-         .idx({ 1 })
-         .idx(res_ok, true).idx(sblk_ok, true)
-         .dense(RAD_I32, { slots, 2 }, [](int64_t) { return 0.0f; }, true)
-         .idx(ctl_ok, true)
-         .dense(RAD_U8, { blocks, bbytes }, [bbytes](int64_t i) { return block_byte(i / bbytes,
-                                                                                   i % bbytes); })
-         .dense(RAD_U8, { slots - 1, bbytes }, [](int64_t) { return (float)kNOB; }, true)
-         .pi("M", 1).pi("blocks", blocks).pi("slots", slots).pi("sel_pitch", pitch)
-         .pi("block_bytes", bbytes)
-         .refuses(RAD_E_SHAPE);
-        hs.push_back(std::move(h));
+        add(hs, "a ring with fewer blocks than slots is refused", "kv_resolve", 0.0)
+            .dense(RAD_I32, { 1, pitch }, [](int64_t i) { return i == 0 ? 1.0f : -1.0f; }, true)
+            .idx({ 1 }).idx(res_ok, true).idx(sblk_ok, true)
+            .z(RAD_I32, { slots, 2 }).idx(ctl_ok, true)
+            .dense(RAD_U8, { blocks, bbytes }, [bbytes](int64_t i) { return block_byte(i / bbytes, i % bbytes); })
+            .dense(RAD_U8, { slots - 1, bbytes }, [](int64_t) { return (float)kNOB; }, true)
+            .pi("M", 1).pi("blocks", blocks).pi("slots", slots).pi("sel_pitch", pitch)
+            .pi("block_bytes", bbytes).refuses(RAD_E_SHAPE);
     }
 }
 
@@ -4131,22 +3375,16 @@ namespace kvstream {
 
 Hand store(const char* name, int64_t blocks, int64_t slots, int64_t bs, int64_t kvh, int64_t hd,
            std::vector<int64_t> sm, std::vector<int64_t> res, uint32_t dt = RAD_I8) {
-    const int64_t M    = (int64_t)sm.size();
-    const int64_t lane = kvh * hd;
+    const int64_t M    = (int64_t)sm.size(), lane = kvh * hd;
     const int64_t rowe = dt == RAD_I4R ? hd + 4 : dt == RAD_I6R ? hd * 3 / 2 + 4 : 2 * hd + 4;
-    const int64_t row  = kvh * bs * rowe;
-    const int64_t span = M * 2 * lane;
+    const int64_t row  = kvh * bs * rowe, span = M * 2 * lane;
     Hand h(name, "kv_store_streamed", 0.0);
-    h.view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span,
-           [](int64_t i) { return (float)((int)(i % 31) - 15) * 0.5f; })          /* k */
-     .view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span,
-           [](int64_t i) { return (float)((int)(i % 13) - 6) * 0.25f; })           /* v */
+    h.view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span, [](int64_t i) { return (float)((int)(i % 31) - 15) * 0.5f; })
+     .view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span, [](int64_t i) { return (float)((int)(i % 13) - 6) * 0.25f; })
      .idx(sm)
-     .dense(dt, { slots, kvh, bs, rowe },
-            [](int64_t i) { return (float)((int)(i % 5) + 1); }, true)            /* the ring */
+     .dense(dt, { slots, kvh, bs, rowe }, [](int64_t i) { return (float)((int)(i % 5) + 1); }, true)
      .idx(res)
-     .dense(RAD_U8, { blocks, row },
-            [](int64_t i) { return (float)(int)((i * 37) % 251); }, true)         /* the mirror */
+     .dense(RAD_U8, { blocks, row }, [](int64_t i) { return (float)(int)((i * 37) % 251); }, true)
      .pi("M", M).pi("head_dim", hd).pi("n_head_kv", kvh).pi("block_size", bs)
      .ps("kv_dtype", rad_dtype_name(dt));
     return h;
@@ -4208,16 +3446,11 @@ void kvstream_cases(std::vector<Hand>& hs) {
         const int8_t vc[M][2] = { { -127, 1 }, { 1, 127 }, { -127, -16 }, { 127, 24 } };
         Hand h("the mirror's bytes, block-id addressing and the int8 rows", "kv_store_streamed",
                0.0);
-        h.view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span,
-               [&](int64_t i) { return i % 4 < 2 ? kd[i / 4][i % 4] : 0.0f; })
-         .view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span,
-               [&](int64_t i) { return i % 4 < 2 ? vd[i / 4][i % 4] : 0.0f; })
-         .idx({ 0, 1, 2, 3 })
-         .dense(RAD_I8, { slots, kvh, bs, rowe }, [](int64_t) { return 0.0f; }, true)
-         .idx({ 0, 1 })
-         .dense(RAD_U8, { blocks, row }, [](int64_t) { return 0.0f; }, true)  /* the mirror */
-         .pi("M", M).pi("head_dim", hd).pi("n_head_kv", kvh).pi("block_size", bs)
-         .ps("kv_dtype", "i8");
+        h.view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span, [&](int64_t i) { return i % 4 < 2 ? kd[i / 4][i % 4] : 0.0f; })
+         .view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span, [&](int64_t i) { return i % 4 < 2 ? vd[i / 4][i % 4] : 0.0f; })
+         .idx({ 0, 1, 2, 3 }).z(RAD_I8, { slots, kvh, bs, rowe }).idx({ 0, 1 })
+         .z(RAD_U8, { blocks, row }).pi("M", M)
+         .pi("head_dim", hd).pi("n_head_kv", kvh).pi("block_size", bs).ps("kv_dtype", "i8");
         std::vector<uint8_t> want((size_t)(blocks * row), 0);
         for (int64_t t = 0; t < M; ++t) {
             const int64_t blk = t / bs, off = t % bs;
@@ -4233,20 +3466,15 @@ void kvstream_cases(std::vector<Hand>& hs) {
     {
         const int64_t blocks = 4, slots = 2, bs = 2, kvh = 2, hd = 4, M = 4;
         const int64_t lane = kvh * hd, row = kvh * bs * 2 * hd * 2, span = M * 2 * lane;
-        Hand h("bf16: the mirror always, the resident slot too", "kv_store_streamed", 0.0);
-        h.view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span,
-               [](int64_t i) { return (float)((int)(i % 31) - 15) * 0.5f; })
-         .view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span,
-               [](int64_t i) { return (float)((int)(i % 13) - 6) * 0.25f; })
-         .idx({ 1, 3, 6, 2 })
-         .dense(RAD_BF16, { slots, kvh, bs, 2 * hd },
-                [](int64_t i) { return (float)((int)(i % 5) + 1); }, true)
-         .idx({ -1, 0, -1, 1 })
-         .dense(RAD_U8, { blocks, row },
-                [](int64_t i) { return (float)(int)((i * 37) % 251); }, true)
-         .pi("M", M).pi("head_dim", hd).pi("n_head_kv", kvh).pi("block_size", bs)
-         .ps("kv_dtype", "bf16");
-        hs.push_back(std::move(h));
+        add(hs, "bf16: the mirror always, the resident slot too", "kv_store_streamed", 0.0)
+            .view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span, [](int64_t i) { return (float)((int)(i % 31) - 15) * 0.5f; })
+            .view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span, [](int64_t i) { return (float)((int)(i % 13) - 6) * 0.25f; })
+            .idx({ 1, 3, 6, 2 })
+            .dense(RAD_BF16, { slots, kvh, bs, 2 * hd }, [](int64_t i) { return (float)((int)(i % 5) + 1); }, true)
+            .idx({ -1, 0, -1, 1 })
+            .dense(RAD_U8, { blocks, row }, [](int64_t i) { return (float)(int)((i * 37) % 251); }, true)
+            .pi("M", M).pi("head_dim", hd).pi("n_head_kv", kvh).pi("block_size", bs)
+            .ps("kv_dtype", "bf16");
     }
     /* ---- the refusals, before any write ---- */
     {
@@ -4267,20 +3495,13 @@ void kvstream_cases(std::vector<Hand>& hs) {
     /* A mirror row that is not the block's pitch: a write would spill into the next block. */
     {
         const int64_t blocks = 2, slots = 1, bs = 2, kvh = 1, hd = 2, row = 16;
-        Hand h("a padded mirror row is refused", "kv_store_streamed", 0.0);
-        h.view(RAD_BF16, { 2, 2 }, { 4, 1 }, 8,
-               [](int64_t i) { return (float)((int)(i % 7) - 3); })
-         .view(RAD_BF16, { 2, 2 }, { 4, 1 }, 8,
-               [](int64_t i) { return (float)((int)(i % 5) - 2); })
-         .idx({ 0, 1 })
-         .dense(RAD_I8, { slots, kvh, bs, 2 * hd + 4 }, [](int64_t) { return 1.0f; }, true)
-         .idx({ -1, -1 })
-         .view(RAD_U8, { blocks, row }, { row + 4, 1 }, blocks * (row + 4),
-               [](int64_t i) { return (float)(int)(i % 251); }, true)
-         .pi("M", 2).pi("head_dim", hd).pi("n_head_kv", kvh).pi("block_size", bs)
-         .ps("kv_dtype", "i8")
-         .refuses(RAD_E_STRIDE);
-        hs.push_back(std::move(h));
+        add(hs, "a padded mirror row is refused", "kv_store_streamed", 0.0)
+            .view(RAD_BF16, { 2, 2 }, { 4, 1 }, 8, [](int64_t i) { return (float)((int)(i % 7) - 3); })
+            .view(RAD_BF16, { 2, 2 }, { 4, 1 }, 8, [](int64_t i) { return (float)((int)(i % 5) - 2); })
+            .idx({ 0, 1 }).fc(RAD_I8, { slots, kvh, bs, 2 * hd + 4 }, 1.0f, true).idx({ -1, -1 })
+            .view(RAD_U8, { blocks, row }, { row + 4, 1 }, blocks * (row + 4), [](int64_t i) { return (float)(int)(i % 251); }, true)
+            .pi("M", 2).pi("head_dim", hd).pi("n_head_kv", kvh).pi("block_size", bs)
+            .ps("kv_dtype", "i8").refuses(RAD_E_STRIDE);
     }
 }
 
@@ -4472,12 +3693,6 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
         for (auto& [k, v] : strs) p.push_back(RadParam{ k, RAD_P_STR, 0, 0, v, 0 });
         return p;
     };
-    /* The stored bytes as the engine passes them: the joined form's dtype, the declared extents. */
-    auto add_joined = [](Hand& h, uint32_t dt, std::vector<int64_t> shape,
-                         const std::vector<uint8_t>& bytes) -> Hand& {
-        const int64_t span = (int64_t)bytes.size() * 8 / rad_dtype_bits(dt);
-        return h.bytes(dt, shape, { shape.size() > 1 ? shape[1] : 1, 1 }, span, bytes, false);
-    };
 
     /* ---- the lm head: E4M3 with a bf16 scale per 128 x 128, int8 with one per (row, 128) ---- *
      * N = 200 gives a second, partial block row and K = 320 a partial last column block. M = 9
@@ -4513,9 +3728,8 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
                     ", " + adt + ", M=" + std::to_string(M);
                 Hand h(nm.c_str(), "logits_gemm", ad == RAD_F32 ? 2e-5 : 8e-3);
                 h.dense(ad, { M, K }, [&a](int64_t t) { return a[(size_t)t]; });
-                add_joined(h, jdt, { N, K }, j);
-                h.dense(RAD_F32, { M, N }, zero, true)
-                 .pi("M", M).pi("n_vocab", N).pi("n_embd", K).ps("dtype", adt);
+                h.joined(jdt, { N, K }, j);
+                h.z(RAD_F32, { M, N }).pi("M", M).pi("n_vocab", N).pi("n_embd", K).ps("dtype", adt);
                 h.oracle_opd = 2;
                 h.oracle = oracle_gemm(a, K, W, M, N, K, [](int64_t) { return 0; });
                 h.oracle_tol = 1e-5;
@@ -4538,17 +3752,13 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
         static const int32_t kIds[3][5] = { { 21, 150, 19, -1, 60 },
                                             { 199, 20, 140, 77, 300 },
                                             { 33, 34, 35, 36, 37 } };
-        Hand h(i8 ? "int8 head joined, ids across the shard" : "fp8 head joined, ids across both "
-               "block rows", "logit_rerank", 1e-5);
-        h.dense(RAD_F32, { M, K }, hfill(220));
-        add_joined(h, jdt, { N, K }, j);
-        h.dense(RAD_I32, { M, R }, [](int64_t t) { return (float)kIds[t / 5][t % 5]; })
-         .dense(RAD_I32, { M, R }, [](int64_t) { return 7.0f; }, true)
-         .dense(RAD_F32, { M, R }, zero, true)
-         .dense(RAD_F32, { M, R, 2 }, zero, true)
-         .pi("M", M).pi("R", R).pi("n_vocab", N).pi("n_embd", K).pi("vocab_off", VOFF)
-         .ps("dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, i8 ? "int8 head joined, ids across the shard" : "fp8 head joined, ids across both "
+               "block rows", "logit_rerank", 1e-5).df(RAD_F32, { M, K }, 220)
+            .joined(jdt, { N, K }, j)
+            .dense(RAD_I32, { M, R }, [](int64_t t) { return (float)kIds[t / 5][t % 5]; })
+            .fc(RAD_I32, { M, R }, 7.0f, true).z(RAD_F32, { M, R }).z(RAD_F32, { M, R, 2 })
+            .pi("M", M).pi("R", R).pi("n_vocab", N).pi("n_embd", K).pi("vocab_off", VOFF)
+            .ps("dtype", "f32");
     }
 
     /* ---- hc_read and mtp_enter over E4M3 rows with f32 scales in their rows' groups --------- *
@@ -4586,17 +3796,16 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
                 const std::string nm = std::string("mix e4m3 joined, ") + dt +
                                        (inject ? ", inject" : ", final mixer");
                 Hand h(nm.c_str(), "hc_read", ad == RAD_F32 ? 1e-5 : 6e-3);
-                h.dense(ad, { M, HN }, hfill(234))
+                h.df(ad, { M, HN }, 234)
                  .dense(RAD_F32, { HN }, [](int64_t i) { return 0.1f * (float)(i % 7); });
-                add_joined(h, dd, { lr, HN }, jd);
-                add_joined(h, ud, { HN, lr }, ju);
-                if (inject) h.dense(RAD_BF16, { hc, HN }, hfill(235, 0.05f));
+                h.joined(dd, { lr, HN }, jd);
+                h.joined(ud, { HN, lr }, ju);
+                if (inject) h.df(RAD_BF16, { hc, HN }, 235, 0.05f);
                 else        h.none();
-                h.dense(ad, { M, n }, zero, true);
-                if (inject) h.dense(RAD_F32, { M, hc }, zero, true);
+                h.z(ad, { M, n });
+                if (inject) h.z(RAD_F32, { M, hc });
                 else        h.none();
-                h.none().none().none().none()
-                 .pi("M", M).pi("n", n).pi("hc", hc).pi("lowrank", lr).pf("eps", 1e-6)
+                h.none(4).pi("M", M).pi("n", n).pi("hc", hc).pi("lowrank", lr).pf("eps", 1e-6)
                  .ps("dtype", dt).pf("wadd", 1.0).pi("inject", inject).pi("group", 0)
                  .ps("mix", "e4m3");
                 hs.push_back(std::move(h));
@@ -4616,18 +3825,13 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
                 continue;
             }
             const uint32_t ad = rad_dtype_parse(dt);
-            Hand h((std::string("fc e4m3 joined, ") + dt).c_str(), "mtp_enter",
-                   ad == RAD_F32 ? 1e-5 : 6e-3);
-            h.dense(ad, { M, HN }, hfill(240))
-             .dense(ad, { M, n }, hfill(241))
-             .dense(RAD_F32, { HN }, [](int64_t i) { return 0.05f * (float)(i % 5); })
-             .dense(RAD_F32, { n }, [](int64_t i) { return 0.03f * (float)(i % 3); });
-            add_joined(h, hd, { n, n }, jh);
-            add_joined(h, ed, { n, n }, je);
-            h.dense(ad, { M, HN }, zero, true)
-             .pi("M", M).pi("n", n).pi("hc", hc).pf("eps", 1e-6).ps("dtype", dt).pf("wadd", 1.0)
-             .pi("ngroup", hc).ps("fc", "e4m3");
-            hs.push_back(std::move(h));
+            add(hs, (std::string("fc e4m3 joined, ") + dt).c_str(), "mtp_enter",
+                   ad == RAD_F32 ? 1e-5 : 6e-3).df(ad, { M, HN }, 240).df(ad, { M, n }, 241)
+                .dense(RAD_F32, { HN }, [](int64_t i) { return 0.05f * (float)(i % 5); })
+                .dense(RAD_F32, { n }, [](int64_t i) { return 0.03f * (float)(i % 3); })
+                .joined(hd, { n, n }, jh).joined(ed, { n, n }, je).z(ad, { M, HN }).pi("M", M)
+                .pi("n", n).pi("hc", hc).pf("eps", 1e-6).ps("dtype", dt).pf("wadd", 1.0)
+                .pi("ngroup", hc).ps("fc", "e4m3");
         }
     }
 
@@ -4739,23 +3943,22 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
                 h.dense(RAD_I8, { M, K }, [st](int64_t t) { return st[(size_t)t]; })
                  .dense(RAD_F32, { M, 1 }, [sa](int64_t t) { return sa[(size_t)t]; });
                 h.raw(gd.codes, { N, K }, w.data[0].data());
-                add_joined(h, jdt, { N, K }, j);
-                h.dense(RAD_BF16, { M, N }, zero, true)
-                 .dense(RAD_F32, { G, mpad }, [sums](int64_t t) { return sums[(size_t)t]; })
-                 .none();
+                h.joined(jdt, { N, K }, j);
+                h.z(RAD_BF16, { M, N })
+                 .dense(RAD_F32, { G, mpad }, [sums](int64_t t) { return sums[(size_t)t]; }).none();
             } else if (gd.act == 1) {
                 h.dense(RAD_I8, { M, AC }, [codes](int64_t t) { return codes[(size_t)t]; })
                  .dense(RAD_F32, { M, P * G }, [sa](int64_t t) { return sa[(size_t)t]; });
                 h.raw(gd.codes, { N, K }, w.data[0].data());
-                add_joined(h, jdt, { N, K }, j);
-                h.dense(RAD_BF16, { M, N }, zero, true).none().none();
+                h.joined(jdt, { N, K }, j);
+                h.z(RAD_BF16, { M, N }).none(2);
             } else {
                 const uint32_t adt = gd.act == 3 ? RAD_BF16 : RAD_F16;
                 const auto& input = gd.act == 3 ? bf_input : af;
                 h.dense(adt, { M, AC }, [input](int64_t t) { return input[(size_t)t]; }).none();
                 h.raw(gd.codes, { N, K }, w.data[0].data());
-                add_joined(h, jdt, { N, K }, j);
-                h.dense(RAD_BF16, { M, N }, zero, true).none().none();
+                h.joined(jdt, { N, K }, j);
+                h.z(RAD_BF16, { M, N }).none(2);
             }
             h.pi("M", M).pi("N", N).pi("K", K).pi("group", GS).ps("dtype", gd.dtype);
             if (pb1) h.pi("pb1", pb1);
@@ -4775,16 +3978,12 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
      * A zero-point grid's `b_scale` that is not joined has no zero to read: both refuse. */
     {
         const int64_t M = 2, N = 16, K = 128;
-        Hand h("w4a16_asym with a plain scale, no zero", "gemm_nt_q", 1e-5);
-        h.dense(RAD_F16, { M, K }, hfill(260))
-         .none()
-         .dense(RAD_U4, { N, K }, [](int64_t i) { return (float)(i % 16); })
-         .dense(RAD_F16, { N, 1 }, [](int64_t) { return 0.5f; })
-         .dense(RAD_BF16, { M, N }, zero, true)
-         .none().none()
-         .pi("M", M).pi("N", N).pi("K", K).pi("group", 128).ps("dtype", "w4a16_asym")
-         .refuses(RAD_E_DTYPE);
-        hs.push_back(std::move(h));
+        add(hs, "w4a16_asym with a plain scale, no zero", "gemm_nt_q", 1e-5)
+            .df(RAD_F16, { M, K }, 260).none()
+            .dense(RAD_U4, { N, K }, [](int64_t i) { return (float)(i % 16); })
+            .fc(RAD_F16, { N, 1 }, 0.5f)
+            .z(RAD_BF16, { M, N }).none(2).pi("M", M).pi("N", N).pi("K", K)
+            .pi("group", 128).ps("dtype", "w4a16_asym").refuses(RAD_E_DTYPE);
     }
 }
 
@@ -4904,18 +4103,13 @@ void encoder_cases(std::vector<Hand>& hs) {
         const std::string nm = "res is y, M=" + std::to_string(c.M) + " N=" + std::to_string(c.N) +
                                " K=" + std::to_string(c.K) + " " + c.act +
                                (c.dt == RAD_BF16 ? " bf16" : " f32");
-        Hand h(nm.c_str(), "gemm_nt_bias", c.dt == RAD_F32 ? 1e-5 : 8e-3);
-        h.dense(c.dt, { c.M, c.K }, [&a](int64_t i) { return a[(size_t)i]; })
-         .dense(c.dt, { c.N, c.K }, [&w](int64_t i) { return w[(size_t)i]; })
-         .dense(c.dt, { c.N }, [&bias](int64_t i) { return bias[(size_t)i]; })
-         .dense(c.dt, { c.M, c.N }, [&res](int64_t i) { return res[(size_t)i]; }, true)
-         .alias(3)
-         .pi("M", c.M).pi("N", c.N).pi("K", c.K).ps("dtype", c.dt == RAD_BF16 ? "bf16" : "f32")
-         .ps("act", c.act);
-        h.oracle_opd = 4;
-        h.oracle = want;
-        h.oracle_tol = c.dt == RAD_F32 ? 1e-5 : 1e-2;
-        hs.push_back(std::move(h));
+        add(hs, nm.c_str(), "gemm_nt_bias", c.dt == RAD_F32 ? 1e-5 : 8e-3)
+            .dense(c.dt, { c.M, c.K }, [&a](int64_t i) { return a[(size_t)i]; })
+            .dense(c.dt, { c.N, c.K }, [&w](int64_t i) { return w[(size_t)i]; })
+            .dense(c.dt, { c.N }, [&bias](int64_t i) { return bias[(size_t)i]; })
+            .dense(c.dt, { c.M, c.N }, [&res](int64_t i) { return res[(size_t)i]; }, true).alias(3)
+            .pi("M", c.M).pi("N", c.N).pi("K", c.K).ps("dtype", c.dt == RAD_BF16 ? "bf16" : "f32")
+            .ps("act", c.act).with_oracle(4, want, c.dt == RAD_F32 ? 1e-5 : 1e-2);
     }
     for (const uint32_t dt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
         const char* dn = dt == RAD_F32 ? "f32" : "bf16";
@@ -4924,72 +4118,54 @@ void encoder_cases(std::vector<Hand>& hs) {
          * call a model without a bias makes, five operands as before the bias existed. */
         {
             const int64_t M = 24, W = 16, cin = 1, cout = 8, Wo = 8;
-            Hand h(dt == RAD_F32 ? "no bias, masked rows, two clips" : "no bias, masked rows, bf16",
-                   "conv2d", tol);
-            h.dense(dt, { M, W * cin }, hfill(901))
-             .dense(dt, { cout, cin, 3, 3 }, hfill(902, 0.5f))
-             .idx({ 0, 10, 24 })
-             .dense(RAD_I32, { M }, [](int64_t i) { return (float)(i % 7 != 3); })
-             .dense(dt, { 12, Wo * cout }, hfill(903), true)
-             .pi("M", M).pi("width", W).pi("cin", cin).pi("cout", cout).pi("kh", 3).pi("kw", 3)
-             .pi("stride", 2).pi("pad", 1).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, dt == RAD_F32 ? "no bias, masked rows, two clips" : "no bias, masked rows, bf16",
+                   "conv2d", tol).df(dt, { M, W * cin }, 901).df(dt, { cout, cin, 3, 3 }, 902, 0.5f)
+                .idx({ 0, 10, 24 })
+                .dense(RAD_I32, { M }, [](int64_t i) { return (float)(i % 7 != 3); })
+                .df(dt, { 12, Wo * cout }, 903, true).pi("M", M).pi("width", W).pi("cin", cin)
+                .pi("cout", cout).pi("kh", 3).pi("kw", 3).pi("stride", 2).pi("pad", 1)
+                .ps("dtype", dn);
         }
         /* A bias and gelu with no row mask, over a time-last kernel. */
         {
             const int64_t M = 16, W = 8, cin = 3, cout = 5, Wo = 4;
-            Hand h(dt == RAD_F32 ? "bias, gelu, time last, no mask" : "bias, gelu, no mask, bf16",
-                   "conv2d", tol);
-            h.dense(dt, { M, W * cin }, hfill(911))
-             .dense(dt, { cout, cin, 3, 3 }, hfill(912, 0.5f))
-             .idx({ 0, 6, 16 })
-             .none()
-             .dense(dt, { 8, Wo * cout }, hfill(913), true)
-             .dense(dt, { cout }, hfill(914))
-             .pi("M", M).pi("width", W).pi("cin", cin).pi("cout", cout).pi("kh", 3).pi("kw", 3)
-             .pi("stride", 2).pi("pad", 1).ps("dtype", dn).pi("t_last", 1).ps("act", "gelu");
-            hs.push_back(std::move(h));
+            add(hs, dt == RAD_F32 ? "bias, gelu, time last, no mask" : "bias, gelu, no mask, bf16",
+                   "conv2d", tol).df(dt, { M, W * cin }, 911).df(dt, { cout, cin, 3, 3 }, 912, 0.5f)
+                .idx({ 0, 6, 16 }).none().df(dt, { 8, Wo * cout }, 913, true).df(dt, { cout }, 914)
+                .pi("M", M).pi("width", W).pi("cin", cin).pi("cout", cout).pi("kh", 3).pi("kw", 3)
+                .pi("stride", 2).pi("pad", 1).ps("dtype", dn).pi("t_last", 1).ps("act", "gelu");
         }
         /* The tower's output projection as Qwen3-ASR issues it: a 1 x f3 kernel over rows whose
          * clip bounds are in frames (cu_div 8), no mask, and four rows past the last clip. */
         {
             const int64_t R = 24, f3 = 2, C = 6;
-            Hand h(dt == RAD_F32 ? "1 x 2 kernel, cu_div 8, uncovered rows"
-                                 : "1 x 2 kernel, cu_div 8, bf16", "conv2d_unfold", tol);
-            h.dense(dt, { R, f3 * C }, hfill(921))
-             .idx({ 0, 104, 160 })
-             .none()
-             .dense(dt, { R, C * f3 }, hfill(922), true)
-             .pi("M", R).pi("width", f3).pi("cin", C).pi("kh", 1).pi("kw", f3).pi("stride", 1)
-             .pi("pad", 0).pi("cu_div", 8).pi("valid_stride", 8).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, dt == RAD_F32 ? "1 x 2 kernel, cu_div 8, uncovered rows"
+                                 : "1 x 2 kernel, cu_div 8, bf16", "conv2d_unfold", tol)
+                .df(dt, { R, f3 * C }, 921).idx({ 0, 104, 160 }).none()
+                .df(dt, { R, C * f3 }, 922, true).pi("M", R).pi("width", f3).pi("cin", C)
+                .pi("kh", 1).pi("kw", f3).pi("stride", 1).pi("pad", 0).pi("cu_div", 8)
+                .pi("valid_stride", 8).ps("dtype", dn);
         }
         /* Attention in 13-row blocks over two clips of 30 and 10 rows, bounds in frames, q, k and v
          * column slices of one fused projection, as the tower's layers read it. */
         {
             const int64_t R = 40, H = 2, HD = 64, Wd = 3 * H * HD;
-            Hand h(dt == RAD_F32 ? "blocks of 13 over two clips, cu_div 8, fused qkv"
+            add(hs, dt == RAD_F32 ? "blocks of 13 over two clips, cu_div 8, fused qkv"
                                  : "blocks of 13, cu_div 8, fused qkv, bf16", "attn_dense",
-                   dt == RAD_F32 ? 1e-4 : 2e-2);
-            h.view(dt, { R, H * HD }, { Wd, 1 }, R * Wd, hfill(931))
-             .view(dt, { R, H * HD }, { Wd, 1 }, R * Wd, hfill(932))
-             .view(dt, { R, H * HD }, { Wd, 1 }, R * Wd, hfill(933))
-             .idx({ 0, 240, 320 })
-             .dense(dt, { R, H * HD }, hfill(934), true)
-             .pi("M", R).pi("head_dim", HD).pi("gqa", 1).pi("causal", 0).ps("dtype", dn)
-             .pf("scale", 0.125).pi("max_seqlen", 30).pi("cu_div", 8).pi("block", 13);
-            hs.push_back(std::move(h));
+                   dt == RAD_F32 ? 1e-4 : 2e-2).vp(dt, R, H * HD, Wd, 931)
+                .vp(dt, R, H * HD, Wd, 932).vp(dt, R, H * HD, Wd, 933).idx({ 0, 240, 320 })
+                .df(dt, { R, H * HD }, 934, true).pi("M", R).pi("head_dim", HD).pi("gqa", 1)
+                .pi("causal", 0).ps("dtype", dn).pf("scale", 0.125).pi("max_seqlen", 30)
+                .pi("cu_div", 8).pi("block", 13);
         }
         /* Positions restarting every 13 rows of three clips (bounds in frames), and seven rows
          * past the last clip that keep what they held. */
         {
             const int64_t R = 40, n = 64;
-            Hand h(dt == RAD_F32 ? "three clips at cu_div 8, uncovered rows"
-                                 : "three clips at cu_div 8, bf16", "seg_sinusoid", tol);
-            h.idx({ 0, 104, 208, 264 })
-             .dense(dt, { R, n }, hfill(941), true)
-             .pi("M", R).pi("n", n).pi("period", 13).pi("cu_div", 8).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, dt == RAD_F32 ? "three clips at cu_div 8, uncovered rows"
+                                 : "three clips at cu_div 8, bf16", "seg_sinusoid", tol)
+                .idx({ 0, 104, 208, 264 }).df(dt, { R, n }, 941, true).pi("M", R).pi("n", n)
+                .pi("period", 13).pi("cu_div", 8).ps("dtype", dn);
         }
     }
 }
@@ -5015,61 +4191,38 @@ void audio_cases(std::vector<Hand>& hs) {
              * the polynomial's range, so the row takes the libm sine), row 2 a NaN, row 4 an
              * infinity. */
             const int64_t n = 67;
-            Hand h(("trained alphas, a large argument, NaN and infinity" + sfx).c_str(), "snake",
-                   norm_tol);
-            h.dense(dt, { 5, n }, [n](int64_t i) {
-                 if (i == 3 * n + 4) return 30000.0f;
-                 if (i == 2 * n + 10) return NAN;
-                 if (i == 4 * n + 66) return INFINITY;
-                 return hfill(260, 8.0f)(i);
-             })
-             .dense(RAD_F32, { n }, [](int64_t c) { return 0.25f + 0.06f * (float)c; })
-             .dense(dt, { 5, n }, zero, true)
-             .pi("M", 5).pi("n", n).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("trained alphas, a large argument, NaN and infinity" + sfx).c_str(), "snake",
+                   norm_tol)
+                .dense(dt, { 5, n }, [n](int64_t i) { if (i == 3 * n + 4) return 30000.0f; if (i == 2 * n + 10) return NAN; if (i == 4 * n + 66) return INFINITY; return hfill(260, 8.0f)(i); })
+                .dense(RAD_F32, { n }, [](int64_t c) { return 0.25f + 0.06f * (float)c; })
+                .z(dt, { 5, n }).pi("M", 5).pi("n", n).ps("dtype", dn);
         }
         {
             /* Three sequences from row 2, the second empty, no bias and no residual; rows 0, 1,
              * 16 and 17 of y are outside every sequence and keep their bytes. */
             const int64_t cin = 20, cout = 13;
-            Hand h(("rows 2..16 in three sequences, no bias or residual, tanh" + sfx).c_str(),
-                   "conv1d", norm_tol);
-            h.dense(dt, { 18, cin }, hfill(261))
-             .dense(dt, { cout, cin, 5 }, hfill(262, 0.3f))
-             .idx({ 2, 7, 7, 16 })
-             .none()
-             .dense(dt, { 18, cout }, hfill(263), true)
-             .none()
-             .pi("M", 18).pi("cin", cin).pi("cout", cout).pi("k", 5).pi("dil", 2)
-             .ps("act", "tanh").ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("rows 2..16 in three sequences, no bias or residual, tanh" + sfx).c_str(),
+                   "conv1d", norm_tol).df(dt, { 18, cin }, 261).df(dt, { cout, cin, 5 }, 262, 0.3f)
+                .idx({ 2, 7, 7, 16 }).none().df(dt, { 18, cout }, 263, true).none().pi("M", 18)
+                .pi("cin", cin).pi("cout", cout).pi("k", 5).pi("dil", 2).ps("act", "tanh")
+                .ps("dtype", dn);
 
             /* x rows at a wider pitch than its channels, with the residual and the bias. */
-            Hand g(("input rows at a wider pitch, residual and bias" + sfx).c_str(), "conv1d",
-                   norm_tol);
-            g.view(dt, { 16, cin }, { cin + 3, 1 }, 16 * (cin + 3), hfill(264))
-             .dense(dt, { cout, cin, 3 }, hfill(265, 0.3f))
-             .idx({ 0, 9, 16 })
-             .dense(dt, { 16, cout }, hfill(266))
-             .dense(dt, { 16, cout }, zero, true)
-             .dense(dt, { cout }, hfill(267, 0.5f))
-             .pi("M", 16).pi("cin", cin).pi("cout", cout).pi("k", 3).pi("dil", 1)
-             .ps("dtype", dn);
-            hs.push_back(std::move(g));
+            add(hs, ("input rows at a wider pitch, residual and bias" + sfx).c_str(), "conv1d",
+                   norm_tol).vp(dt, 16, cin, cin + 3, 264)
+                .df(dt, { cout, cin, 3 }, 265, 0.3f).idx({ 0, 9, 16 }).df(dt, { 16, cout }, 266)
+                .z(dt, { 16, cout }).df(dt, { cout }, 267, 0.5f).pi("M", 16)
+                .pi("cin", cin).pi("cout", cout).pi("k", 3).pi("dil", 1).ps("dtype", dn);
         }
         for (const int64_t s : { 4, 2 }) {
             /* Sequences of 3, 1 and 5 rows from row 1: output rows [s, 10 s); the first s rows of
              * y keep their bytes. */
             const int64_t cin = 12, cout = 7;
-            Hand h(("three uneven sequences from row 1, stride " + std::to_string(s) + sfx).c_str(),
-                   "conv_t1d", norm_tol);
-            h.dense(dt, { 10, cin }, hfill(268))
-             .dense(dt, { cin, cout, 2 * s }, hfill(269, 0.3f))
-             .dense(dt, { cout }, hfill(270, 0.5f))
-             .idx({ 1, 4, 5, 10 })
-             .dense(dt, { 10 * s, cout }, hfill(271), true)
-             .pi("M", 10).pi("cin", cin).pi("cout", cout).pi("stride", s).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("three uneven sequences from row 1, stride " + std::to_string(s) + sfx).c_str(),
+                   "conv_t1d", norm_tol).df(dt, { 10, cin }, 268)
+                .df(dt, { cin, cout, 2 * s }, 269, 0.3f).df(dt, { cout }, 270, 0.5f)
+                .idx({ 1, 4, 5, 10 }).df(dt, { 10 * s, cout }, 271, true).pi("M", 10).pi("cin", cin)
+                .pi("cout", cout).pi("stride", s).ps("dtype", dn);
         }
         {
             /* Lanes 2, 0, 1, 3 of four ten-row lanes, overlap 4, seven channels (a Philox block of
@@ -5078,105 +4231,64 @@ void audio_cases(std::vector<Hand>& hs) {
              * shorter than the overlap; FIRST alone over 6 rows. */
             static const uint32_t kSeeds[8] = { 0x9e3779b9u, 1u, 7u, 0u, 3u, 0xfffffffeu, 11u,
                                                 0x80000001u };
-            Hand h(("every flag combination, an unconditional entry, a short window" + sfx).c_str(),
-                   "win_prep", 0.0);
-            h.idx({ 17, 17, 16, 1 })
-             .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.7f - 0.13f * (float)i; })
-             .raw(RAD_U32, { 8 }, kSeeds)
-             .idx({ 0, 5, 2, 9 })
-             .idx({ 2, 0, 1, 3 })
-             .idx({ 1, -2, -1, -1 })
-             .idx({ 0, 10, 20, 23, 29 })
-             .dense(RAD_BF16, { 16, 7 }, hfill(272))
-             .dense(RAD_BF16, { 16, 7 }, hfill(273), true)
-             .dense(RAD_BF16, { 40, 7 }, hfill(274), true)
-             .pi("M", 29).pi("n", 7).pi("stride", 10).pi("ov", 4).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("every flag combination, an unconditional entry, a short window" + sfx).c_str(),
+                   "win_prep", 0.0).idx({ 17, 17, 16, 1 })
+                .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.7f - 0.13f * (float)i; })
+                .raw(RAD_U32, { 8 }, kSeeds).idx({ 0, 5, 2, 9 }).idx({ 2, 0, 1, 3 })
+                .idx({ 1, -2, -1, -1 }).idx({ 0, 10, 20, 23, 29 }).df(RAD_BF16, { 16, 7 }, 272)
+                .df(RAD_BF16, { 16, 7 }, 273, true).df(RAD_BF16, { 40, 7 }, 274, true).pi("M", 29)
+                .pi("n", 7).pi("stride", 10).pi("ov", 4).ps("dtype", dn);
         }
         {
             /* LAST | JOIN over a whole window; LAST over 7 rows (rows - 2 ov < 0, so the kept
              * overlap starts at row 0); LAST on an unconditional branch; JOIN without LAST. */
-            Hand h(("LAST with and without JOIN, a short window, two skipped" + sfx).c_str(),
-                   "win_finish", 0.0);
-            h.idx({ 24, 8, 8, 16 })
-             .idx({ -1, -1, -2, 0 })
-             .idx({ 1, 3, 2, 0 })
-             .idx({ 0, 10, 17, 20, 25 })
-             .dense(dt, { 40, 5 }, hfill(275))
-             .dense(RAD_BF16, { 40, 7 }, hfill(276), true)
-             .dense(RAD_BF16, { 16, 7 }, hfill(277), true)
-             .dense(dt, { 16, 5 }, hfill(278), true)
-             .pi("M", 25).pi("n", 7).pi("n_cond", 5).pi("stride", 10).pi("ov", 4)
-             .ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("LAST with and without JOIN, a short window, two skipped" + sfx).c_str(),
+                   "win_finish", 0.0).idx({ 24, 8, 8, 16 }).idx({ -1, -1, -2, 0 })
+                .idx({ 1, 3, 2, 0 }).idx({ 0, 10, 17, 20, 25 }).df(dt, { 40, 5 }, 275)
+                .df(RAD_BF16, { 40, 7 }, 276, true).df(RAD_BF16, { 16, 7 }, 277, true)
+                .df(dt, { 16, 5 }, 278, true).pi("M", 25).pi("n", 7).pi("n_cond", 5)
+                .pi("stride", 10).pi("ov", 4).ps("dtype", dn);
         }
         {
             /* Lane 1 twice, the second an unconditional branch (zeros for its conditioning). */
-            Hand h(("an unconditional entry beside its conditional one" + sfx).c_str(),
-                   "win_input", 0.0);
-            h.dense(dt, { 24, 9 }, hfill(279))
-             .dense(dt, { 24, 5 }, hfill(280))
-             .idx({ 0, 6, 12, 15 })
-             .idx({ 1, 1, 0 })
-             .idx({ 1, -2, -1 })
-             .dense(dt, { 15, 16 }, hfill(281), true)
-             .pi("M", 15).pi("n_lat", 9).pi("n_zero", 2).pi("n_cond", 5).pi("stride", 8)
-             .ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("an unconditional entry beside its conditional one" + sfx).c_str(),
+                   "win_input", 0.0).df(dt, { 24, 9 }, 279).df(dt, { 24, 5 }, 280)
+                .idx({ 0, 6, 12, 15 }).idx({ 1, 1, 0 }).idx({ 1, -2, -1 })
+                .df(dt, { 15, 16 }, 281, true).pi("M", 15).pi("n_lat", 9).pi("n_zero", 2)
+                .pi("n_cond", 5).pi("stride", 8).ps("dtype", dn);
         }
         {
             /* Four lanes, two branch rows each: entry 0 at frame 0 (moves past the prompt only),
              * entry 1 on an ended lane, entries 2 and 3 stored. */
-            Hand h(("frame 0, an ended lane, two stored" + sfx).c_str(), "frame_mix_store", 0.0);
-            h.dense(dt, { 3 * 8, 37 }, hfill(282, 4.0f))
-             .dense(RAD_F32, { 3 }, [](int64_t l) { return l == 0 ? 0.3f : l == 1 ? -1.2f : 2.0f; })
-             .dense(RAD_F32, { 1 }, [](int64_t) { return 1.7f; })
-             .idx({ 2, 0, 3, 1 })
-             .idx({ 0, 3, 2, 5 })
-             .idx({ -1, 2, 5, 7 })
-             .dense(dt, { 20, 37 }, hfill(283), true)
-             .pi("M", 4).pi("n_embd", 37).pi("L", 3).pi("stride", 5).pi("rep", 2)
-             .ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("frame 0, an ended lane, two stored" + sfx).c_str(), "frame_mix_store", 0.0)
+                .df(dt, { 3 * 8, 37 }, 282, 4.0f)
+                .dense(RAD_F32, { 3 }, [](int64_t l) { return l == 0 ? 0.3f : l == 1 ? -1.2f : 2.0f; })
+                .fc(RAD_F32, { 1 }, 1.7f).idx({ 2, 0, 3, 1 })
+                .idx({ 0, 3, 2, 5 }).idx({ -1, 2, 5, 7 }).df(dt, { 20, 37 }, 283, true).pi("M", 4)
+                .pi("n_embd", 37).pi("L", 3).pi("stride", 5).pi("rep", 2).ps("dtype", dn);
         }
         {
             /* Codes past either table: row 1's first code (its row is not written), row 2's
              * second (skipped in the sum). Code-major [3, 4]. */
             static const int32_t kCodes[12] = { 3, 10, 0, -2,   4, 1, -15, 7,   9, 2, 5, 0 };
-            Hand h(("codes past either table" + sfx).c_str(), "rvq_embed", 0.0);
-            h.raw(RAD_I32, { 3, 4 }, kCodes)
-             .dense(RAD_BF16, { 12, 9 }, hfill(284))
-             .dense(RAD_BF16, { 20, 9 }, hfill(285))
-             .dense(dt, { 4, 9 }, hfill(286), true)
-             .pi("M", 4).pi("n_embd", 9).pi("n_codes", 3).pi("vocab", 10).pi("off0", 2)
-             .pf("scale", 0.75).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("codes past either table" + sfx).c_str(), "rvq_embed", 0.0)
+                .raw(RAD_I32, { 3, 4 }, kCodes).df(RAD_BF16, { 12, 9 }, 284)
+                .df(RAD_BF16, { 20, 9 }, 285).df(dt, { 4, 9 }, 286, true).pi("M", 4).pi("n_embd", 9)
+                .pi("n_codes", 3).pi("vocab", 10).pi("off0", 2).pf("scale", 0.75).ps("dtype", dn);
         }
         for (int round : { 1, 0 }) {
             /* A trained projection's scale: angles to about 25 radians. */
-            Hand h(("trained frequencies, round " + std::to_string(round) + sfx).c_str(),
-                   "fourier_embed", 0.0);
-            h.dense(RAD_F32, { 5 }, [](int64_t i) { return i == 4 ? 1.0f : 0.23f * (float)i; })
-             .dense(RAD_F32, { 32 }, hfill(287, 4.0f))
-             .dense(dt, { 5, 64 }, zero, true)
-             .pi("M", 5).pi("n", 64).pi("round", round).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("trained frequencies, round " + std::to_string(round) + sfx).c_str(),
+                   "fourier_embed", 0.0)
+                .dense(RAD_F32, { 5 }, [](int64_t i) { return i == 4 ? 1.0f : 0.23f * (float)i; })
+                .df(RAD_F32, { 32 }, 287, 4.0f).z(dt, { 5, 64 }).pi("M", 5)
+                .pi("n", 64).pi("round", round).ps("dtype", dn);
         }
-        {
-            Hand h(("ten rows down to four" + sfx).c_str(), "resample_nearest", 0.0);
-            h.dense(dt, { 10, 7 }, hfill(288))
-             .dense(dt, { 4, 7 }, zero, true)
-             .pi("M", 4).pi("n", 7).ps("dtype", dn);
-            hs.push_back(std::move(h));
-        }
-        {
-            Hand h(("three groups of input rows at a wider pitch" + sfx).c_str(), "chan_split",
-                   0.0);
-            h.view(dt, { 5, 21 }, { 25, 1 }, 125, hfill(289))
-             .dense(dt, { 15, 7 }, zero, true)
-             .pi("M", 5).pi("n", 7).pi("parts", 3).ps("dtype", dn);
-            hs.push_back(std::move(h));
-        }
+        add(hs, ("ten rows down to four" + sfx).c_str(), "resample_nearest", 0.0)
+            .df(dt, { 10, 7 }, 288).z(dt, { 4, 7 }).pi("M", 4).pi("n", 7).ps("dtype", dn);
+        add(hs, ("three groups of input rows at a wider pitch" + sfx).c_str(), "chan_split",
+               0.0).vf(dt, { 5, 21 }, { 25, 1 }, 125, 289).z(dt, { 15, 7 })
+            .pi("M", 5).pi("n", 7).pi("parts", 3).ps("dtype", dn);
         for (int lg : { 0, 1 }) {
             /* SnakeBeta over x in [-8, 8]: alpha and beta as a codec stores them (logarithms in
              * [-1, 1], `log` 1) or as positive values. */
@@ -5189,41 +4301,27 @@ void audio_cases(std::vector<Hand>& hs) {
                 lg ? hfill(292) : std::function<float(int64_t)>([](int64_t c) {
                     return 0.2f + 0.03f * (float)c;
                 });
-            Hand h(("SnakeBeta, alpha and beta as " + std::string(lg ? "logarithms" : "values") +
-                    sfx).c_str(), "snake", norm_tol);
-            h.dense(dt, { 4, n }, hfill(293, 8.0f))
-             .dense(RAD_F32, { n }, al)
-             .dense(dt, { 4, n }, zero, true)
-             .dense(RAD_F32, { n }, be)
-             .pi("M", 4).pi("n", n).pi("log", lg).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("SnakeBeta, alpha and beta as " + std::string(lg ? "logarithms" : "values") +
+                    sfx).c_str(), "snake", norm_tol).df(dt, { 4, n }, 293, 8.0f)
+                .dense(RAD_F32, { n }, al).z(dt, { 4, n }).dense(RAD_F32, { n }, be)
+                .pi("M", 4).pi("n", n).pi("log", lg).ps("dtype", dn);
         }
         {
             /* Two segments from row 1, with a bias; row 0 keeps its bytes. */
             const int64_t C = 21;
-            Hand h(("two segments from row 1, with a bias" + sfx).c_str(), "conv1d_dw", norm_tol);
-            h.dense(dt, { 12, C }, hfill(294))
-             .dense(dt, { C, 1, 5 }, hfill(295, 0.4f))
-             .idx({ 1, 6, 12 })
-             .dense(dt, { 12, C }, zero, true)
-             .dense(dt, { C }, hfill(296, 0.5f))
-             .pi("M", 12).pi("n", C).pi("k", 5).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("two segments from row 1, with a bias" + sfx).c_str(), "conv1d_dw", norm_tol)
+                .df(dt, { 12, C }, 294).df(dt, { C, 1, 5 }, 295, 0.4f).idx({ 1, 6, 12 })
+                .z(dt, { 12, C }).df(dt, { C }, 296, 0.5f).pi("M", 12).pi("n", C)
+                .pi("k", 5).ps("dtype", dn);
         }
         for (int dil : { 1, 3 }) {
             /* Causal with an even kernel (a codec's), two sequences, a bias. */
             const int64_t cin = 20, cout = 13;
-            Hand h(("causal, k 4, dilation " + std::to_string(dil) + sfx).c_str(), "conv1d",
-                   norm_tol);
-            h.dense(dt, { 16, cin }, hfill(296 + dil))
-             .dense(dt, { cout, cin, 4 }, hfill(300, 0.3f))
-             .idx({ 0, 7, 16 })
-             .none()
-             .dense(dt, { 16, cout }, zero, true)
-             .dense(dt, { cout }, hfill(301, 0.5f))
-             .pi("M", 16).pi("cin", cin).pi("cout", cout).pi("k", 4).pi("dil", dil)
-             .pi("causal", 1).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("causal, k 4, dilation " + std::to_string(dil) + sfx).c_str(), "conv1d",
+                   norm_tol).df(dt, { 16, cin }, 296 + dil).df(dt, { cout, cin, 4 }, 300, 0.3f)
+                .idx({ 0, 7, 16 }).none().z(dt, { 16, cout })
+                .df(dt, { cout }, 301, 0.5f).pi("M", 16).pi("cin", cin).pi("cout", cout).pi("k", 4)
+                .pi("dil", dil).pi("causal", 1).ps("dtype", dn);
         }
         if (dt == (uint32_t)RAD_BF16) {
             /* The zero-padded strided form, bf16 only: one sequence, kernel 2 stride, pad
@@ -5231,65 +4329,47 @@ void audio_cases(std::vector<Hand>& hs) {
             const int64_t cin = 20, cout = 13;
             for (const int64_t s : { 2, 4 }) {
                 const int64_t k = 2 * s, in = 16, out = in / s;
-                Hand h(("stride " + std::to_string(s) + ", even kernel, one sequence" + sfx)
+                add(hs, ("stride " + std::to_string(s) + ", even kernel, one sequence" + sfx)
                            .c_str(),
-                       "conv1d", norm_tol);
-                h.dense(dt, { in, cin }, hfill(350 + s))
-                 .dense(dt, { cout, cin, k }, hfill(356, 0.3f))
-                 .idx({ 0, in })
-                 .none()
-                 .dense(dt, { out, cout }, zero, true)
-                 .dense(dt, { cout }, hfill(357, 0.5f))
-                 .pi("M", in).pi("cin", cin).pi("cout", cout).pi("k", k).pi("dil", 1)
-                 .pi("stride", s).pi("pad", s / 2).ps("dtype", dn);
-                hs.push_back(std::move(h));
+                       "conv1d", norm_tol).df(dt, { in, cin }, 350 + s)
+                    .df(dt, { cout, cin, k }, 356, 0.3f).idx({ 0, in }).none()
+                    .z(dt, { out, cout }).df(dt, { cout }, 357, 0.5f).pi("M", in)
+                    .pi("cin", cin).pi("cout", cout).pi("k", k).pi("dil", 1).pi("stride", s)
+                    .pi("pad", s / 2).ps("dtype", dn);
             }
         }
         for (const int64_t s : { 2, 4 }) {
             /* A codec encoder's downsampling: kernel 2 stride, causal, the bounds in samples
              * (cu_div 8 input rows), two clips of 4 and 2 strides from input row 2 s. */
             const int64_t cin = 12, cout = 9, M = 8 * s;
-            Hand h(("stride " + std::to_string(s) + ", bounds in units of 8 rows" + sfx).c_str(),
-                   "conv1d", norm_tol);
-            h.dense(dt, { M, cin }, hfill(330 + s))
-             .dense(dt, { cout, cin, 2 * s }, hfill(334, 0.3f))
-             .idx({ (int32_t)(16 * s), (int32_t)(48 * s), (int32_t)(64 * s) })
-             .none()
-             .dense(dt, { M / s, cout }, hfill(335), true)
-             .dense(dt, { cout }, hfill(336, 0.5f))
-             .pi("M", M).pi("cin", cin).pi("cout", cout).pi("k", 2 * s).pi("dil", 1)
-             .pi("causal", 1).pi("stride", s).pi("cu_div", 8).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("stride " + std::to_string(s) + ", bounds in units of 8 rows" + sfx).c_str(),
+                   "conv1d", norm_tol).df(dt, { M, cin }, 330 + s)
+                .df(dt, { cout, cin, 2 * s }, 334, 0.3f)
+                .idx({ (int32_t)(16 * s), (int32_t)(48 * s), (int32_t)(64 * s) }).none()
+                .df(dt, { M / s, cout }, 335, true).df(dt, { cout }, 336, 0.5f).pi("M", M)
+                .pi("cin", cin).pi("cout", cout).pi("k", 2 * s).pi("dil", 1).pi("causal", 1)
+                .pi("stride", s).pi("cu_div", 8).ps("dtype", dn);
         }
         for (const int64_t s : { 5, 3 }) {
             /* A codec's odd strides at kernel 2 stride, causal, over sequences of 3, 1 and 5 rows
              * from row 1. */
             const int64_t cin = 12, cout = 7;
-            Hand h(("odd stride " + std::to_string(s) + ", causal" + sfx).c_str(), "conv_t1d",
-                   norm_tol);
-            h.dense(dt, { 10, cin }, hfill(314 + s))
-             .dense(dt, { cin, cout, 2 * s }, hfill(320, 0.3f))
-             .dense(dt, { cout }, hfill(321, 0.5f))
-             .idx({ 1, 4, 5, 10 })
-             .dense(dt, { 10 * s, cout }, hfill(322), true)
-             .pi("M", 10).pi("cin", cin).pi("cout", cout).pi("stride", s).pi("pad", 0)
-             .ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("odd stride " + std::to_string(s) + ", causal" + sfx).c_str(), "conv_t1d",
+                   norm_tol).df(dt, { 10, cin }, 314 + s).df(dt, { cin, cout, 2 * s }, 320, 0.3f)
+                .df(dt, { cout }, 321, 0.5f).idx({ 1, 4, 5, 10 })
+                .df(dt, { 10 * s, cout }, 322, true).pi("M", 10).pi("cin", cin).pi("cout", cout)
+                .pi("stride", s).pi("pad", 0).ps("dtype", dn);
         }
         for (const int64_t s : { 5, 2 }) {
             /* BigVGAN's upsamplers (kernel 9 at stride 5, pad 2; kernel 12 at stride 2, its
              * default pad 5 past a stride) over sequences of 3, 1 and 5 rows from row 1. */
             const int64_t cin = 12, cout = 7, K = s == 5 ? 9 : 12;
-            Hand h(("kernel " + std::to_string(K) + " at stride " + std::to_string(s) +
-                    ", three uneven sequences" + sfx).c_str(), "conv_t1d", norm_tol);
-            h.dense(dt, { 10, cin }, hfill(330 + s))
-             .dense(dt, { cin, cout, K }, hfill(336, 0.3f))
-             .dense(dt, { cout }, hfill(337, 0.5f))
-             .idx({ 1, 4, 5, 10 })
-             .dense(dt, { 10 * s, cout }, hfill(338), true)
-             .pi("M", 10).pi("cin", cin).pi("cout", cout).pi("stride", s).pi("k", K)
-             .ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("kernel " + std::to_string(K) + " at stride " + std::to_string(s) +
+                    ", three uneven sequences" + sfx).c_str(), "conv_t1d", norm_tol)
+                .df(dt, { 10, cin }, 330 + s).df(dt, { cin, cout, K }, 336, 0.3f)
+                .df(dt, { cout }, 337, 0.5f).idx({ 1, 4, 5, 10 })
+                .df(dt, { 10 * s, cout }, 338, true).pi("M", 10).pi("cin", cin).pi("cout", cout)
+                .pi("stride", s).pi("k", K).ps("dtype", dn);
         }
         for (const int64_t k : { 12, 7 }) {
             /* The alias-free SnakeBeta over sequences of 5, 1 and 9 rows from row 1 (row 0 and
@@ -5300,69 +4380,49 @@ void audio_cases(std::vector<Hand>& hs) {
                 const float t = ((float)j + 0.5f) / (float)k - 0.5f;
                 return (1.0f - 4.0f * t * t) / (float)k * 1.5f;
             };
-            Hand h(("three uneven sequences, filters of " + std::to_string(k) + sfx).c_str(),
-                   "snake_aa", norm_tol);
-            h.dense(dt, { 18, n }, hfill(340, 4.0f))
-             .dense(RAD_F32, { n }, hfill(341, 0.8f))
-             .dense(RAD_F32, { n }, hfill(342, 0.8f))
-             .dense(RAD_F32, { 1, 1, k }, lowpass)
-             .dense(RAD_F32, { 1, 1, k }, lowpass)
-             .idx({ 1, 6, 7, 16 })
-             .dense(dt, { 18, n }, hfill(343), true)
-             .pi("M", 18).pi("n", n).pi("ratio", 2).pi("k", k).pi("log", 1).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("three uneven sequences, filters of " + std::to_string(k) + sfx).c_str(),
+                   "snake_aa", norm_tol).df(dt, { 18, n }, 340, 4.0f).df(RAD_F32, { n }, 341, 0.8f)
+                .df(RAD_F32, { n }, 342, 0.8f).dense(RAD_F32, { 1, 1, k }, lowpass)
+                .dense(RAD_F32, { 1, 1, k }, lowpass).idx({ 1, 6, 7, 16 })
+                .df(dt, { 18, n }, 343, true).pi("M", 18).pi("n", n).pi("ratio", 2).pi("k", k)
+                .pi("log", 1).ps("dtype", dn);
         }
         {
             /* A kernel of one stride at an odd stride: each output row reads one input row. */
             const int64_t cin = 12, cout = 7, s = 3;
-            Hand h(("kernel 3 at stride 3" + sfx).c_str(), "conv_t1d", norm_tol);
-            h.dense(dt, { 10, cin }, hfill(323))
-             .dense(dt, { cin, cout, s }, hfill(324, 0.3f))
-             .dense(dt, { cout }, hfill(325, 0.5f))
-             .idx({ 1, 4, 5, 10 })
-             .dense(dt, { 10 * s, cout }, hfill(326), true)
-             .pi("M", 10).pi("cin", cin).pi("cout", cout).pi("stride", s).pi("k", s)
-             .ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("kernel 3 at stride 3" + sfx).c_str(), "conv_t1d", norm_tol)
+                .df(dt, { 10, cin }, 323).df(dt, { cin, cout, s }, 324, 0.3f)
+                .df(dt, { cout }, 325, 0.5f).idx({ 1, 4, 5, 10 })
+                .df(dt, { 10 * s, cout }, 326, true).pi("M", 10).pi("cin", cin).pi("cout", cout)
+                .pi("stride", s).pi("k", s).ps("dtype", dn);
         }
         {
             /* The causal transposed form over sequences of 3, 1 and 5 rows from row 1. */
             const int64_t cin = 12, cout = 7, s = 4;
-            Hand h(("the causal form over three uneven sequences" + sfx).c_str(), "conv_t1d",
-                   norm_tol);
-            h.dense(dt, { 10, cin }, hfill(302))
-             .dense(dt, { cin, cout, 2 * s }, hfill(303, 0.3f))
-             .dense(dt, { cout }, hfill(304, 0.5f))
-             .idx({ 1, 4, 5, 10 })
-             .dense(dt, { 10 * s, cout }, hfill(305), true)
-             .pi("M", 10).pi("cin", cin).pi("cout", cout).pi("stride", s).pi("pad", 0)
-             .ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("the causal form over three uneven sequences" + sfx).c_str(), "conv_t1d",
+                   norm_tol).df(dt, { 10, cin }, 302).df(dt, { cin, cout, 2 * s }, 303, 0.3f)
+                .df(dt, { cout }, 304, 0.5f).idx({ 1, 4, 5, 10 })
+                .df(dt, { 10 * s, cout }, 305, true).pi("M", 10).pi("cin", cin).pi("cout", cout)
+                .pi("stride", s).pi("pad", 0).ps("dtype", dn);
         }
         {
             /* One rounding of the whole sum, with codes past either table (row 1's first code
              * leaves its row unwritten, row 2's second adds nothing). Code-major [3, 4]. */
             static const int32_t kCodes1[12] = { 3, 10, 0, -2,   4, 1, -15, 7,   9, 2, 5, 0 };
-            Hand h(("one rounding, codes past either table" + sfx).c_str(), "rvq_embed", 0.0);
-            h.raw(RAD_I32, { 3, 4 }, kCodes1)
-             .dense(RAD_BF16, { 12, 9 }, hfill(306))
-             .dense(RAD_BF16, { 20, 9 }, hfill(307))
-             .dense(dt, { 4, 9 }, hfill(308), true)
-             .pi("M", 4).pi("n_embd", 9).pi("n_codes", 3).pi("vocab", 10).pi("off0", 2)
-             .pf("scale", 0.75).pi("round", 1).ps("dtype", dn);
-            hs.push_back(std::move(h));
+            add(hs, ("one rounding, codes past either table" + sfx).c_str(), "rvq_embed", 0.0)
+                .raw(RAD_I32, { 3, 4 }, kCodes1).df(RAD_BF16, { 12, 9 }, 306)
+                .df(RAD_BF16, { 20, 9 }, 307).df(dt, { 4, 9 }, 308, true).pi("M", 4).pi("n_embd", 9)
+                .pi("n_codes", 3).pi("vocab", 10).pi("off0", 2).pf("scale", 0.75).pi("round", 1)
+                .ps("dtype", dn);
 
             /* The codes as a block of a wider plane (a lane's history over a run of frames): rows
              * at pitch 11, read at the operand's strides. */
-            Hand g(("one rounding, codes a block of a wider plane" + sfx).c_str(), "rvq_embed",
-                   0.0);
-            g.view(RAD_I32, { 3, 5 }, { 11, 1 }, 33, [](int64_t i) { return (float)(i % 9); })
-             .dense(RAD_BF16, { 12, 9 }, hfill(309))
-             .dense(RAD_BF16, { 20, 9 }, hfill(310))
-             .dense(dt, { 5, 9 }, zero, true)
-             .pi("M", 5).pi("n_embd", 9).pi("n_codes", 3).pi("vocab", 10).pi("off0", 2)
-             .pf("scale", 1.0).pi("round", 1).ps("dtype", dn);
-            hs.push_back(std::move(g));
+            add(hs, ("one rounding, codes a block of a wider plane" + sfx).c_str(), "rvq_embed",
+                   0.0)
+                .view(RAD_I32, { 3, 5 }, { 11, 1 }, 33, [](int64_t i) { return (float)(i % 9); })
+                .df(RAD_BF16, { 12, 9 }, 309).df(RAD_BF16, { 20, 9 }, 310)
+                .z(dt, { 5, 9 }).pi("M", 5).pi("n_embd", 9).pi("n_codes", 3)
+                .pi("vocab", 10).pi("off0", 2).pf("scale", 1.0).pi("round", 1).ps("dtype", dn);
         }
     }
     {
@@ -5370,138 +4430,83 @@ void audio_cases(std::vector<Hand>& hs) {
          * conditional's cond_k-th. Three lanes, two branches each. */
         static const uint32_t kSeeds[6] = { 5u, 0u, 0xdeadbeefu, 7u, 1u, 1u };
         const auto grid = [](int64_t i) { return std::round(hfill(290)(i) * 20.0f) / 20.0f; };
-        Hand h("ties at the cut and in the guided order", "cfg_topk_sample", 0.0);
-        h.dense(RAD_F32, { 6, 40 }, grid)
-         .raw(RAD_U32, { 6 }, kSeeds)
-         .idx({ 0, 17, 123456 })
-         .dense(RAD_I32, { 6 }, zero, true)
-         .pi("M", 6).pi("n_vocab", 40).pi("k", 12).pi("rep", 2).pi("cond_k", 9).pf("cfg", 1.5)
-         .pi("stream", 2).ps("dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, "ties at the cut and in the guided order", "cfg_topk_sample", 0.0)
+            .dense(RAD_F32, { 6, 40 }, grid).raw(RAD_U32, { 6 }, kSeeds).idx({ 0, 17, 123456 })
+            .z(RAD_I32, { 6 }).pi("M", 6).pi("n_vocab", 40).pi("k", 12).pi("rep", 2)
+            .pi("cond_k", 9).pf("cfg", 1.5).pi("stream", 2).ps("dtype", "f32");
 
-        Hand g("one branch, every entry a candidate, a temperature", "cfg_topk_sample", 0.0);
-        g.dense(RAD_F32, { 3, 40 }, grid)
-         .raw(RAD_U32, { 6 }, kSeeds)
-         .idx({ 4, 4, 9 })
-         .dense(RAD_I32, { 3 }, zero, true)
-         .pi("M", 3).pi("n_vocab", 40).pi("k", 40).pi("rep", 1).pf("cfg", 1.0).pf("temp", 0.6)
-         .pi("stream", 0).ps("dtype", "f32");
-        hs.push_back(std::move(g));
+        add(hs, "one branch, every entry a candidate, a temperature", "cfg_topk_sample", 0.0)
+            .dense(RAD_F32, { 3, 40 }, grid).raw(RAD_U32, { 6 }, kSeeds).idx({ 4, 4, 9 })
+            .z(RAD_I32, { 3 }).pi("M", 3).pi("n_vocab", 40).pi("k", 40).pi("rep", 1)
+            .pf("cfg", 1.0).pf("temp", 0.6).pi("stream", 0).ps("dtype", "f32");
     }
     {
         /* A speech model's frame: three lanes with their own guidance, each lane's history of
          * earlier picks penalised (lane 2 at frame 0, its row cleared first), reserved ids
          * suppressed; the picks recorded in the history. */
         static const uint32_t kSeeds[6] = { 5u, 0u, 0xdeadbeefu, 7u, 1u, 1u };
-        Hand h("guidance a lane, a history, reserved ids", "cfg_topk_sample", 0.0);
-        h.dense(RAD_F32, { 6, 40 }, hfill(311, 3.0f))
-         .raw(RAD_U32, { 6 }, kSeeds)
-         .idx({ 4, 0, 9 })
-         .dense(RAD_I32, { 6 }, zero, true)
-         .dense(RAD_F32, { 3 }, [](int64_t i) { return 1.0f + 1.5f * (float)i; })
-         .idx({ 1, 2, 3 })
-         .dense(RAD_I32, { 4, 40 }, [](int64_t i) { return (float)((i * 7) % 3 == 0); }, true)
-         .pi("M", 6).pi("n_vocab", 40).pi("k", 12).pi("rep", 2).pf("cfg", 1.0).pf("temp", 0.9)
-         .pi("stream", 0).pi("sup_lo", 36).pi("sup_hi", 39).pf("penalty", 1.1)
-         .ps("dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, "guidance a lane, a history, reserved ids", "cfg_topk_sample", 0.0)
+            .df(RAD_F32, { 6, 40 }, 311, 3.0f).raw(RAD_U32, { 6 }, kSeeds).idx({ 4, 0, 9 })
+            .z(RAD_I32, { 6 })
+            .dense(RAD_F32, { 3 }, [](int64_t i) { return 1.0f + 1.5f * (float)i; })
+            .idx({ 1, 2, 3 })
+            .dense(RAD_I32, { 4, 40 }, [](int64_t i) { return (float)((i * 7) % 3 == 0); }, true)
+            .pi("M", 6).pi("n_vocab", 40).pi("k", 12).pi("rep", 2).pf("cfg", 1.0).pf("temp", 0.9)
+            .pi("stream", 0).pi("sup_lo", 36).pi("sup_hi", 39).pf("penalty", 1.1)
+            .ps("dtype", "f32");
 
         /* One lane twice, in order: logits 4 - 0.5 j at temperature 0.01, so each entry takes its
          * best candidate; the first takes id 0, which the second sees penalised (4 / 1.5 falls
          * below id 1's 3.5). */
         static const uint32_t kSeeds2[4] = { 9u, 0u, 9u, 0u };
-        Hand g("one lane twice: the second entry sees the first's pick", "cfg_topk_sample", 0.0);
-        g.dense(RAD_F32, { 2, 40 }, [](int64_t i) { return 4.0f - 0.5f * (float)(i % 40); })
-         .raw(RAD_U32, { 4 }, kSeeds2)
-         .idx({ 3, 4 })
-         .dense(RAD_I32, { 2 }, zero, true)
-         .none()
-         .idx({ 1, 1 })
-         .dense(RAD_I32, { 2, 40 }, zero, true)
-         .pi("M", 2).pi("n_vocab", 40).pi("k", 3).pi("rep", 1).pf("cfg", 1.0).pf("temp", 0.01)
-         .pi("stream", 0).pf("penalty", 1.5).ps("dtype", "f32")
-         .expect(3, { 0, 1 });
-        hs.push_back(std::move(g));
+        add(hs, "one lane twice: the second entry sees the first's pick", "cfg_topk_sample", 0.0)
+            .dense(RAD_F32, { 2, 40 }, [](int64_t i) { return 4.0f - 0.5f * (float)(i % 40); })
+            .raw(RAD_U32, { 4 }, kSeeds2).idx({ 3, 4 }).z(RAD_I32, { 2 }).none()
+            .idx({ 1, 1 }).z(RAD_I32, { 2, 40 }).pi("M", 2).pi("n_vocab", 40)
+            .pi("k", 3).pi("rep", 1).pf("cfg", 1.0).pf("temp", 0.01).pi("stream", 0)
+            .pf("penalty", 1.5).ps("dtype", "f32").expect(3, { 0, 1 });
 
         /* Refusals before anything is written: a lane past the history, every id suppressed, and
          * the conditional's best ids all suppressed. */
-        Hand r1("a lane past the history", "cfg_topk_sample", 0.0);
-        r1.dense(RAD_F32, { 2, 40 }, hfill(312))
-          .raw(RAD_U32, { 2 }, kSeeds)
-          .idx({ 0 })
-          .dense(RAD_I32, { 2 }, zero, true)
-          .none()
-          .idx({ 5 })
-          .dense(RAD_I32, { 4, 40 }, zero, true)
-          .pi("M", 2).pi("n_vocab", 40).pi("k", 5).pi("rep", 2).pf("cfg", 2.0)
-          .pi("stream", 0).pf("penalty", 1.1).ps("dtype", "f32")
-          .refuses(RAD_E_SHAPE);
-        hs.push_back(std::move(r1));
-        Hand r2("every id suppressed", "cfg_topk_sample", 0.0);
-        r2.dense(RAD_F32, { 1, 40 }, hfill(313))
-          .raw(RAD_U32, { 2 }, kSeeds)
-          .idx({ 2 })
-          .dense(RAD_I32, { 1 }, zero, true)
-          .pi("M", 1).pi("n_vocab", 40).pi("k", 5).pi("rep", 1).pf("cfg", 1.0)
-          .pi("stream", 0).pi("sup_lo", 0).pi("sup_hi", 40).ps("dtype", "f32")
-          .refuses(RAD_E_SHAPE);
-        hs.push_back(std::move(r2));
-        Hand r3("the conditional's best ids all suppressed", "cfg_topk_sample", 0.0);
-        r3.dense(RAD_F32, { 2, 40 }, [](int64_t i) {
-              const int64_t j = i % 40;
-              return j >= 10 && j < 15 ? 5.0f : -0.01f * (float)j;
-          })
-          .raw(RAD_U32, { 2 }, kSeeds)
-          .idx({ 2 })
-          .dense(RAD_I32, { 2 }, zero, true)
-          .pi("M", 2).pi("n_vocab", 40).pi("k", 5).pi("rep", 2).pi("cond_k", 5).pf("cfg", 1.5)
-          .pi("stream", 0).pi("sup_lo", 10).pi("sup_hi", 20).ps("dtype", "f32")
-          .refuses(RAD_E_SHAPE);
-        hs.push_back(std::move(r3));
+        add(hs, "a lane past the history", "cfg_topk_sample", 0.0).df(RAD_F32, { 2, 40 }, 312)
+            .raw(RAD_U32, { 2 }, kSeeds).idx({ 0 }).z(RAD_I32, { 2 }).none()
+            .idx({ 5 }).z(RAD_I32, { 4, 40 }).pi("M", 2).pi("n_vocab", 40)
+            .pi("k", 5).pi("rep", 2).pf("cfg", 2.0).pi("stream", 0).pf("penalty", 1.1)
+            .ps("dtype", "f32").refuses(RAD_E_SHAPE);
+        add(hs, "every id suppressed", "cfg_topk_sample", 0.0).df(RAD_F32, { 1, 40 }, 313)
+            .raw(RAD_U32, { 2 }, kSeeds).idx({ 2 }).z(RAD_I32, { 1 }).pi("M", 1)
+            .pi("n_vocab", 40).pi("k", 5).pi("rep", 1).pf("cfg", 1.0).pi("stream", 0)
+            .pi("sup_lo", 0).pi("sup_hi", 40).ps("dtype", "f32").refuses(RAD_E_SHAPE);
+        add(hs, "the conditional's best ids all suppressed", "cfg_topk_sample", 0.0)
+            .dense(RAD_F32, { 2, 40 }, [](int64_t i) { const int64_t j = i % 40; return j >= 10 && j < 15 ? 5.0f : -0.01f * (float)j; })
+            .raw(RAD_U32, { 2 }, kSeeds).idx({ 2 }).z(RAD_I32, { 2 }).pi("M", 2).pi("n_vocab", 40)
+            .pi("k", 5).pi("rep", 2).pi("cond_k", 5).pf("cfg", 1.5).pi("stream", 0).pi("sup_lo", 10)
+            .pi("sup_hi", 20).ps("dtype", "f32").refuses(RAD_E_SHAPE);
     }
     {
         /* Four entries, codes a block of a wider plane (pitch 11, each lane's two branch columns):
          * entry 0 at frame 0 under skip 1 (moves past the prompt), entry 3 on an ended lane,
          * entries 1 and 2 stored. */
-        Hand h("frame 0 under skip, an ended lane, codes a block", "frame_store", 0.0);
-        h.view(RAD_I32, { 3, 8 }, { 11, 1 }, 33, [](int64_t i) { return (float)(100 + i); })
-         .idx({ 2, 0, 3, 1 })
-         .idx({ 0, 3, 2, 5 })
-         .idx({ 1, -1, 4, 2 })
-         .dense(RAD_I32, { 12, 6 }, [](int64_t) { return -7.0f; }, true)
-         .pi("M", 4).pi("n_codes", 3).pi("stride", 6).pi("rep", 2).pi("skip", 1);
-        hs.push_back(std::move(h));
+        add(hs, "frame 0 under skip, an ended lane, codes a block", "frame_store", 0.0)
+            .view(RAD_I32, { 3, 8 }, { 11, 1 }, 33, [](int64_t i) { return (float)(100 + i); })
+            .idx({ 2, 0, 3, 1 }).idx({ 0, 3, 2, 5 }).idx({ 1, -1, 4, 2 })
+            .fc(RAD_I32, { 12, 6 }, -7.0f, true).pi("M", 4)
+            .pi("n_codes", 3).pi("stride", 6).pi("rep", 2).pi("skip", 1);
 
         /* Refusals before anything is written: a frame past its lane's row, a lane past the
          * status. */
-        Hand r1("a frame past its lane's row", "frame_store", 0.0);
-        r1.idx({ 1, 2, 3, 4, 5, 6 })
-          .idx({ 0, 1 })
-          .idx({ 7, 2 })
-          .idx({ 0, 0 })
-          .dense(RAD_I32, { 6, 6 }, [](int64_t) { return -7.0f; }, true)
-          .pi("M", 2).pi("n_codes", 3).pi("stride", 6).pi("rep", 1).pi("skip", 1)
-          .refuses(RAD_E_SHAPE);
-        hs.push_back(std::move(r1));
-        Hand r2("a lane past the status", "frame_store", 0.0);
-        r2.idx({ 1, 2, 3 })
-          .idx({ 4 })
-          .idx({ 2 })
-          .idx({ 0, 0, 0, 0 })
-          .dense(RAD_I32, { 12, 6 }, [](int64_t) { return -7.0f; }, true)
-          .pi("M", 1).pi("n_codes", 3).pi("stride", 6).pi("rep", 1).pi("skip", 0)
-          .refuses(RAD_E_SHAPE);
-        hs.push_back(std::move(r2));
+        add(hs, "a frame past its lane's row", "frame_store", 0.0).idx({ 1, 2, 3, 4, 5, 6 })
+            .idx({ 0, 1 }).idx({ 7, 2 }).idx({ 0, 0 }).fc(RAD_I32, { 6, 6 }, -7.0f, true).pi("M", 2)
+            .pi("n_codes", 3).pi("stride", 6).pi("rep", 1).pi("skip", 1).refuses(RAD_E_SHAPE);
+        add(hs, "a lane past the status", "frame_store", 0.0).idx({ 1, 2, 3 }).idx({ 4 }).idx({ 2 })
+            .idx({ 0, 0, 0, 0 }).fc(RAD_I32, { 12, 6 }, -7.0f, true).pi("M", 1).pi("n_codes", 3)
+            .pi("stride", 6).pi("rep", 1).pi("skip", 0).refuses(RAD_E_SHAPE);
     }
     {
         /* Lane 2 ends (its pick is `end`), lanes 0 and 1 continue, lane 3 is not in the frame. */
-        Hand h("an ending lane among continuing ones", "end_status", 0.0);
-        h.idx({ 5, 5, 3, 3, 5, 5 })
-         .idx({ 2, 0, 1 })
-         .idx({ 7, 7, 7, 7 }, true)
-         .pi("M", 3).pi("end", 5).pi("rep", 2)
-         .expect(2, { 3, -1, -1, 7 });
-        hs.push_back(std::move(h));
+        add(hs, "an ending lane among continuing ones", "end_status", 0.0).idx({ 5, 5, 3, 3, 5, 5 })
+            .idx({ 2, 0, 1 }).idx({ 7, 7, 7, 7 }, true).pi("M", 3).pi("end", 5).pi("rep", 2)
+            .expect(2, { 3, -1, -1, 7 });
     }
 }
 
@@ -5592,8 +4597,7 @@ void attnres_cases(std::vector<Hand>& hs) {
                                    (with ? ", addend and gain" : ", no addend or gain") + ", " + g.dt;
             Hand h(nm.c_str(), "attn_res_mix", tol);
             if (g.nS > 0)
-                h.view(dt, { g.MB, g.MT, g.n }, { g.MT * g.n, g.n, 1 }, g.MB * g.MT * g.n,
-                       [&st](int64_t i) { return st[(size_t)i]; });
+                h.view(dt, { g.MB, g.MT, g.n }, { g.MT * g.n, g.n, 1 }, g.MB * g.MT * g.n, [&st](int64_t i) { return st[(size_t)i]; });
             else
                 h.none();
             h.dense(dt, { g.M, g.n }, [&cur](int64_t i) { return cur[(size_t)i]; });
@@ -5602,13 +4606,10 @@ void attnres_cases(std::vector<Hand>& hs) {
             h.dense(RAD_F32, { g.nQ, g.n }, [&q](int64_t i) { return q[(size_t)i]; });
             if (with) h.dense(RAD_F32, { g.nQ, g.n }, [&w](int64_t i) { return w[(size_t)i]; });
             else      h.none();
-            h.dense(dt, { g.nQ, g.M, g.n }, [](int64_t) { return 0.0f; }, true)
-             .pi("M", g.M).pi("n", g.n).pi("n_state", g.nS).pi("n_query", g.nQ)
-             .ps("dtype", g.dt).pf("eps", eps);
+            h.z(dt, { g.nQ, g.M, g.n }).pi("M", g.M)
+             .pi("n", g.n).pi("n_state", g.nS).pi("n_query", g.nQ).ps("dtype", g.dt).pf("eps", eps);
             /* The query and gain are f32, unrounded, as the oracle reads them. */
-            h.oracle_opd = 5;
-            h.oracle = attn_res_oracle(st, g.MT, g.nS, cur, ad, q, wp, g.M, g.n, g.nQ, eps);
-            h.oracle_tol = bf ? 6e-3 : 1e-5;
+            h.with_oracle(5, attn_res_oracle(st, g.MT, g.nS, cur, ad, q, wp, g.M, g.n, g.nQ, eps), bf ? 6e-3 : 1e-5);
             hs.push_back(std::move(h));
         }
     }
@@ -5618,13 +4619,11 @@ void attnres_cases(std::vector<Hand>& hs) {
      * on where the saturation starts. */
     for (const char* dt : { "f32", "bf16" }) {
         const uint32_t d = std::string(dt) == "bf16" ? RAD_BF16 : RAD_F32;
-        Hand h(std::string(dt) == "bf16" ? "situ far past both caps, bf16"
+        add(hs, std::string(dt) == "bf16" ? "situ far past both caps, bf16"
                : "situ far past both caps, f32",
-               "situ_mul", 6e-3);
-        h.dense(d, { 4, 2 * 64 }, hfill(401, 60.0f))
-         .dense(d, { 4, 64 }, [](int64_t) { return 0.0f; }, true)
-         .pi("M", 4).pi("n", 64).ps("dtype", dt).pf("gate_cap", 4.0).pf("up_cap", 25.0);
-        hs.push_back(std::move(h));
+               "situ_mul", 6e-3).df(d, { 4, 2 * 64 }, 401, 60.0f)
+            .z(d, { 4, 64 }).pi("M", 4).pi("n", 64)
+            .ps("dtype", dt).pf("gate_cap", 4.0).pf("up_cap", 25.0);
     }
 }
 
@@ -5669,50 +4668,38 @@ void ds41_cases(std::vector<Hand>& hs) {
             {
                 const std::vector<uint8_t> w = blocks(ty, N, K);
                 std::string nm = std::string("native ") + ty.name + " blocks, " + dt;
-                Hand h(nm.c_str(), "gemm_nt_ggml", tol);
-                h.dense(D, { M, K }, hfill(51))
-                 .raw(RAD_U8, { N, rb }, w.data())
-                 .dense(D, { M, N }, hfill(52), true)
-                 .pi("M", M).pi("N", N).pi("K", K).ps("type", ty.name).ps("dtype", dt);
-                hs.push_back(std::move(h));
+                add(hs, nm.c_str(), "gemm_nt_ggml", tol).df(D, { M, K }, 51)
+                    .raw(RAD_U8, { N, rb }, w.data()).df(D, { M, N }, 52, true).pi("M", M)
+                    .pi("N", N).pi("K", K).ps("type", ty.name).ps("dtype", dt);
             }
             {
                 /* The engine's form: the stored bytes at the declared shape [N, K]. */
                 const std::vector<uint8_t> w = blocks(ty, N, K);
                 std::string nm = std::string("native ") + ty.name + " blocks at the declared shape, " + dt;
-                Hand h(nm.c_str(), "logits_gemm_ggml", tol);
-                h.dense(D, { 1, K }, hfill(53))
-                 .bytes(RAD_U8, { N, K }, { K, 1 }, N * rb, w, false)
-                 .dense(RAD_F32, { 1, N }, hfill(54), true)
-                 .pi("M", 1).pi("n_vocab", N).pi("n_embd", K).ps("type", ty.name).ps("dtype", dt);
-                hs.push_back(std::move(h));
+                add(hs, nm.c_str(), "logits_gemm_ggml", tol).df(D, { 1, K }, 53)
+                    .bytes(RAD_U8, { N, K }, { K, 1 }, N * rb, w, false)
+                    .df(RAD_F32, { 1, N }, 54, true).pi("M", 1).pi("n_vocab", N).pi("n_embd", K)
+                    .ps("type", ty.name).ps("dtype", dt);
             }
             {
                 const int64_t V = 11;
                 const std::vector<uint8_t> w = blocks(ty, V, K);
                 std::string nm = std::string("native ") + ty.name + " rows, a padded id, mult, " + dt;
-                Hand h(nm.c_str(), "embed_lookup_ggml", D == RAD_F32 ? 0.0 : 4e-3);
-                h.idx({ 3, 10, -1, 0, 7, 3 })
-                 .raw(RAD_U8, { V, rb }, w.data())
-                 .dense(D, { 6, K }, hfill(55), true)
-                 .pi("M", 6).pi("n_embd", K).pi("n_vocab", V).ps("type", ty.name).ps("dtype", dt)
-                 .pf("mult", 1.75);
-                hs.push_back(std::move(h));
+                add(hs, nm.c_str(), "embed_lookup_ggml", D == RAD_F32 ? 0.0 : 4e-3)
+                    .idx({ 3, 10, -1, 0, 7, 3 }).raw(RAD_U8, { V, rb }, w.data())
+                    .df(D, { 6, K }, 55, true).pi("M", 6).pi("n_embd", K).pi("n_vocab", V)
+                    .ps("type", ty.name).ps("dtype", dt).pf("mult", 1.75);
             }
             {
                 /* Five tokens, top 2, four experts stacked; one dropped slot, one expert idle. */
                 const int64_t NE = 4, TK = 2, T = M * TK, NN = 24;
                 const std::vector<uint8_t> w = blocks(ty, NE * NN, K);
                 std::string nm = std::string("native ") + ty.name + " experts stacked, " + dt;
-                Hand h(nm.c_str(), "moe_gemm_ggml", tol);
-                h.dense(D, { M, K }, hfill(56))
-                 .raw(RAD_U8, { NE, NN, rb }, w.data())
-                 .idx({ 7, 0, 4, 9, -1, 2, 5, 1, 8, 3 })
-                 .idx({ 0, 4, 4, 7, T })
-                 .dense(D, { T, NN }, hfill(57), true)
-                 .pi("M", M).pi("N", NN).pi("K", K).pi("n_expert", NE).pi("top_k", TK)
-                 .ps("a_order", "token").ps("type", ty.name).ps("dtype", dt);
-                hs.push_back(std::move(h));
+                add(hs, nm.c_str(), "moe_gemm_ggml", tol).df(D, { M, K }, 56)
+                    .raw(RAD_U8, { NE, NN, rb }, w.data()).idx({ 7, 0, 4, 9, -1, 2, 5, 1, 8, 3 })
+                    .idx({ 0, 4, 4, 7, T }).df(D, { T, NN }, 57, true).pi("M", M).pi("N", NN)
+                    .pi("K", K).pi("n_expert", NE).pi("top_k", TK).ps("a_order", "token")
+                    .ps("type", ty.name).ps("dtype", dt);
             }
         }
     }
@@ -5722,63 +4709,47 @@ void ds41_cases(std::vector<Hand>& hs) {
         /* keep as index_candidates writes it, a bit a block of four: two blocks kept a row, one
          * row keeping none it can reach. Positions past the width, before it and at its edge. */
         const int64_t M = 4, C = 16, K = 5;
-        Hand h("keep given; reach 0, 8, 5 and past the width", "index_topk", 0.0);
-        h.dense(RAD_F32, { M, C }, hfill(61))
-         .dense(RAD_I32, { M, 1 },
-                [](int64_t m) { return (float)(m == 3 ? 0b1000 : 0b0101 << (m % 2)); })
-         .idx({ 0, 15, 40, 9 })
-         .dense(RAD_I32, { M, K }, [](int64_t) { return 7.0f; }, true)
-         .pi("M", M).pi("width", C).pi("topk", K).pi("ratio", 2).pi("block", 4);
-        hs.push_back(std::move(h));
+        add(hs, "keep given; reach 0, 8, 5 and past the width", "index_topk", 0.0)
+            .df(RAD_F32, { M, C }, 61)
+            .dense(RAD_I32, { M, 1 }, [](int64_t m) { return (float)(m == 3 ? 0b1000 : 0b0101 << (m % 2)); })
+            .idx({ 0, 15, 40, 9 }).fc(RAD_I32, { M, K }, 7.0f, true)
+            .pi("M", M).pi("width", C).pi("topk", K).pi("ratio", 2).pi("block", 4);
     }
     {
         /* Blocks of one over 40 positions, two words a row: bit 31 (the word's sign) beside bits
          * of the second word; every bit, the row reaching two; the second word alone. */
         const int64_t M = 3, C = 40, K = 4;
         const int32_t keep[] = { (int32_t)0x80000080u, 0x5, -1, -1, 0, 0x90 };
-        Hand h("keep a bit a position across two words", "index_topk", 0.0);
-        h.dense(RAD_F32, { M, C }, hfill(520))
-         .raw(RAD_I32, { M, 2 }, keep)
-         .idx({ 39, 1, 60 })
-         .dense(RAD_I32, { M, K }, [](int64_t) { return 7.0f; }, true)
-         .expect(3, { 7, 31, 32, 34, 0, 1, -1, -1, 36, 39, -1, -1 })
-         .pi("M", M).pi("width", C).pi("topk", K).pi("ratio", 1).pi("block", 1);
-        hs.push_back(std::move(h));
+        add(hs, "keep a bit a position across two words", "index_topk", 0.0)
+            .df(RAD_F32, { M, C }, 520).raw(RAD_I32, { M, 2 }, keep).idx({ 39, 1, 60 })
+            .fc(RAD_I32, { M, K }, 7.0f, true)
+            .expect(3, { 7, 31, 32, 34, 0, 1, -1, -1, 36, 39, -1, -1 }).pi("M", M).pi("width", C)
+            .pi("topk", K).pi("ratio", 1).pi("block", 1);
     }
     {
         /* keep's words are read only with `block`: without it they are refused, nothing written. */
-        Hand h("keep without block is refused", "index_topk", 0.0);
-        h.dense(RAD_F32, { 2, 8 }, hfill(521))
-         .dense(RAD_I32, { 2, 1 }, [](int64_t) { return 3.0f; })
-         .idx({ 7, 7 })
-         .dense(RAD_I32, { 2, 2 }, [](int64_t) { return 7.0f; }, true)
-         .refuses(RAD_E_SHAPE)
-         .pi("M", 2).pi("width", 8).pi("topk", 2).pi("ratio", 1);
-        hs.push_back(std::move(h));
+        add(hs, "keep without block is refused", "index_topk", 0.0).df(RAD_F32, { 2, 8 }, 521)
+            .fc(RAD_I32, { 2, 1 }, 3.0f).idx({ 7, 7 }).fc(RAD_I32, { 2, 2 }, 7.0f, true)
+            .refuses(RAD_E_SHAPE).pi("M", 2).pi("width", 8).pi("topk", 2).pi("ratio", 1);
     }
     {
         /* Ties: equal scores in a block and across blocks pick the lower index. */
         const int64_t M = 2, C = 12;
-        Hand h("tied block maxima, the newest reachable block pinned", "index_candidates", 0.0);
-        h.dense(RAD_F32, { M, C }, [](int64_t i) { return (float)((i % 5) == 0 ? 2 : (i % 3)); })
-         .idx({ 11, 2 })
-         .dense(RAD_I32, { M, 1 }, [](int64_t) { return 9.0f; }, true)
-         .pi("M", M).pi("width", C).pi("block", 3).pi("topk_blocks", 2).pi("ratio", 1);
-        hs.push_back(std::move(h));
+        add(hs, "tied block maxima, the newest reachable block pinned", "index_candidates", 0.0)
+            .dense(RAD_F32, { M, C }, [](int64_t i) { return (float)((i % 5) == 0 ? 2 : (i % 3)); })
+            .idx({ 11, 2 }).fc(RAD_I32, { M, 1 }, 9.0f, true).pi("M", M)
+            .pi("width", C).pi("block", 3).pi("topk_blocks", 2).pi("ratio", 1);
     }
     {
         /* keep's bit layout by hand: 35 blocks of two, block 33 the best and block 34 (the newest
          * reachable) pinned, so word 0 is clear and word 1 holds bits 1 and 2; the bits past the
          * last block, preset, are cleared. */
         const int64_t C = 70;
-        Hand h("keep's bits: blocks 33 and 34 in the second word", "index_candidates", 0.0);
-        h.dense(RAD_F32, { 1, C },
-                [](int64_t j) { return j == 66 ? 5.0f : 0.01f * (float)(j % 7); })
-         .idx({ 69 })
-         .dense(RAD_I32, { 1, 2 }, [](int64_t) { return -1.0f; }, true)
-         .expect_bytes(2, { 0, 0, 0, 0, 6, 0, 0, 0 })
-         .pi("M", 1).pi("width", C).pi("block", 2).pi("topk_blocks", 2).pi("ratio", 1);
-        hs.push_back(std::move(h));
+        add(hs, "keep's bits: blocks 33 and 34 in the second word", "index_candidates", 0.0)
+            .dense(RAD_F32, { 1, C }, [](int64_t j) { return j == 66 ? 5.0f : 0.01f * (float)(j % 7); })
+            .idx({ 69 }).fc(RAD_I32, { 1, 2 }, -1.0f, true)
+            .expect_bytes(2, { 0, 0, 0, 0, 6, 0, 0, 0 }).pi("M", 1).pi("width", C).pi("block", 2)
+            .pi("topk_blocks", 2).pi("ratio", 1);
     }
     for (int part : { 0, 1, 2 }) {
         /* index_score's runs (row_part): five rows of two sequences (rows 0-2 and 3-4) in runs of
@@ -5788,84 +4759,47 @@ void ds41_cases(std::vector<Hand>& hs) {
                              "index scorer row_part: a run across two sequences",
                              "index scorer row_part: a run past the step's last row" };
         const int64_t Mq = 5, H = 2, Dm = 64, R = 4, C = 6;
-        Hand h(nm[part], "index_score", 1e-5);
-        h.dense(RAD_F32, { Mq, H * Dm }, hfill(522 + part))
-         .dense(RAD_F32, { Mq, H }, hfill(525 + part))
-         .dense(RAD_F32, { 4, 1, R, Dm / R }, hfill(528 + part))
-         .dense(RAD_I32, { 2, C }, [](int64_t i) {
-             const int64_t t[] = { 0, 2, 1, -1, 3, 0, 3, 1, 9, 2, -1, 1 };
-             return (float)t[i];
-         })
-         .idx({ 13, 14, 15, 20, 22 })
-         .idx({ 0, 3, 5 })
-         .dense(RAD_F32, { 2, C }, [](int64_t) { return 0.0f; }, true)
-         .pi("M", 2).pi("heads", H).pi("dim", Dm).pi("ratio", R).pi("width", C)
-         .pf("wscale", 0.5).ps("dtype", "f32").pi("row_part", part);
-        hs.push_back(std::move(h));
+        add(hs, nm[part], "index_score", 1e-5).df(RAD_F32, { Mq, H * Dm }, 522 + part)
+            .df(RAD_F32, { Mq, H }, 525 + part).df(RAD_F32, { 4, 1, R, Dm / R }, 528 + part)
+            .dense(RAD_I32, { 2, C }, [](int64_t i) { const int64_t t[] = { 0, 2, 1, -1, 3, 0, 3, 1, 9, 2, -1, 1 }; return (float)t[i]; })
+            .idx({ 13, 14, 15, 20, 22 }).idx({ 0, 3, 5 }).z(RAD_F32, { 2, C }).pi("M", 2)
+            .pi("heads", H).pi("dim", Dm).pi("ratio", R).pi("width", C).pf("wscale", 0.5)
+            .ps("dtype", "f32").pi("row_part", part);
     }
     {
         /* Without row_part score holds every row of q: fewer rows are refused, nothing written. */
-        Hand h("index scorer refuses a short score without row_part", "index_score", 1e-5);
-        h.dense(RAD_F32, { 3, 2 * 64 }, hfill(531))
-         .dense(RAD_F32, { 3, 2 }, hfill(532))
-         .dense(RAD_F32, { 2, 1, 4, 16 }, hfill(533))
-         .dense(RAD_I32, { 1, 2 }, [](int64_t i) { return (float)i; })
-         .idx({ 9, 10, 11 })
-         .idx({ 0, 3 })
-         .dense(RAD_F32, { 2, 3 }, [](int64_t) { return 0.0f; }, true)
-         .refuses(RAD_E_SHAPE)
-         .pi("M", 2).pi("heads", 2).pi("dim", 64).pi("ratio", 4).pi("width", 3)
-         .pf("wscale", 0.5).ps("dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, "index scorer refuses a short score without row_part", "index_score", 1e-5)
+            .df(RAD_F32, { 3, 2 * 64 }, 531).df(RAD_F32, { 3, 2 }, 532)
+            .df(RAD_F32, { 2, 1, 4, 16 }, 533)
+            .dense(RAD_I32, { 1, 2 }, [](int64_t i) { return (float)i; }).idx({ 9, 10, 11 })
+            .idx({ 0, 3 }).z(RAD_F32, { 2, 3 })
+            .refuses(RAD_E_SHAPE).pi("M", 2).pi("heads", 2).pi("dim", 64).pi("ratio", 4)
+            .pi("width", 3).pf("wscale", 0.5).ps("dtype", "f32");
     }
-    {
-        Hand h("a negative page skips its entry", "softmax_pool", 1e-6);
-        h.dense(RAD_F32, { 3 * 4, 2 * 40 }, hfill(62, 2.0f))
-         .dense(RAD_BF16, { 3, 40 }, hfill(63), true)
-         .idx({ 2, -1, 0 })
-         .pi("M", 3).pi("n", 40).pi("ratio", 4).ps("dtype", "bf16");
-        hs.push_back(std::move(h));
-    }
-    {
-        Hand h("a negative page writes nothing", "entry_store", 0.0);
-        h.dense(RAD_BF16, { 3, 32 }, hfill(64))
-         .idx({ 4, -1, 1 })
-         .dense(RAD_BF16, { 6, 1, 4, 8 }, hfill(65), true)
-         .pi("M", 3).pi("n", 32).pi("block_size", 4).ps("dtype", "bf16");
-        hs.push_back(std::move(h));
-    }
-    {
-        Hand h("a page past the cache is refused before any write", "entry_store", 0.0);
-        h.dense(RAD_BF16, { 2, 32 }, hfill(66))
-         .idx({ 6, 1 })
-         .dense(RAD_BF16, { 6, 1, 4, 8 }, hfill(67), true)
-         .pi("M", 2).pi("n", 32).pi("block_size", 4).ps("dtype", "bf16")
-         .refuses(RAD_E_INVAL);
-        hs.push_back(std::move(h));
-    }
+    add(hs, "a negative page skips its entry", "softmax_pool", 1e-6)
+        .df(RAD_F32, { 3 * 4, 2 * 40 }, 62, 2.0f).df(RAD_BF16, { 3, 40 }, 63, true)
+        .idx({ 2, -1, 0 }).pi("M", 3).pi("n", 40).pi("ratio", 4).ps("dtype", "bf16");
+    add(hs, "a negative page writes nothing", "entry_store", 0.0).df(RAD_BF16, { 3, 32 }, 64)
+        .idx({ 4, -1, 1 }).df(RAD_BF16, { 6, 1, 4, 8 }, 65, true).pi("M", 3).pi("n", 32)
+        .pi("block_size", 4).ps("dtype", "bf16");
+    add(hs, "a page past the cache is refused before any write", "entry_store", 0.0)
+        .df(RAD_BF16, { 2, 32 }, 66).idx({ 6, 1 }).df(RAD_BF16, { 6, 1, 4, 8 }, 67, true)
+        .pi("M", 2).pi("n", 32).pi("block_size", 4).ps("dtype", "bf16").refuses(RAD_E_INVAL);
     {
         /* Two sequences, the second's window partly evicted (window_used short of its length),
          * absent selections (-1) and a selection past the compressed table. */
         const int64_t M = 6, H = 2, Dm = 16, win = 4, ratio = 4, topk = 3, bs = 2, nb = 6, ncb = 4;
-        Hand h("two sequences, a short window, absent and out-of-table selections",
-               "attn_sparse_sink", 1e-4);
-        h.dense(RAD_F32, { M, H * Dm }, hfill(71))
-         .dense(RAD_F32, { nb, 1, bs, Dm }, hfill(72))
-         .dense(RAD_I32, { 2, 3 }, [](int64_t i) { const float t[6] = { 0, 1, 2, 3, 5, -1 }; return t[i]; })
-         .idx({ 3, 2 })
-         .dense(RAD_F32, { ncb, 1, ratio, Dm / ratio }, hfill(73))
-         .dense(RAD_I32, { 2, 2 }, [](int64_t i) { const float t[4] = { 1, 0, 3, 2 }; return t[i]; })
-         .dense(RAD_I32, { M, topk }, [](int64_t i) { const float t[18] = { 0, 1, -1, 1, 0, 7,
-                                                                         -1, -1, -1, 0, 1, 2,
-                                                                         1, -1, 0, 3, 2, 1 };
-                                                     return t[i]; })
-         .idx({ 0, 1, 2, 0, 1, 2 })
-         .idx({ 0, 3, 6 })
-         .dense(RAD_F32, { H }, hfill(74))
-         .dense(RAD_F32, { M, H * Dm }, hfill(75), true)
-         .pi("M", M).pi("heads", H).pi("dim", Dm).pi("window", win).pi("ratio", ratio)
-         .pi("topk", topk).pf("scale", 0.25).ps("dtype", "f32");
-        hs.push_back(std::move(h));
+        add(hs, "two sequences, a short window, absent and out-of-table selections",
+               "attn_sparse_sink", 1e-4).df(RAD_F32, { M, H * Dm }, 71)
+            .df(RAD_F32, { nb, 1, bs, Dm }, 72)
+            .dense(RAD_I32, { 2, 3 }, [](int64_t i) { const float t[6] = { 0, 1, 2, 3, 5, -1 }; return t[i]; })
+            .idx({ 3, 2 }).df(RAD_F32, { ncb, 1, ratio, Dm / ratio }, 73)
+            .dense(RAD_I32, { 2, 2 }, [](int64_t i) { const float t[4] = { 1, 0, 3, 2 }; return t[i]; })
+            .dense(RAD_I32, { M, topk }, [](int64_t i) { const float t[18] = { 0, 1, -1, 1, 0, 7, -1, -1, -1, 0, 1, 2, 1, -1, 0, 3, 2, 1 }; return t[i]; })
+            .idx({ 0, 1, 2, 0, 1, 2 }).idx({ 0, 3, 6 }).df(RAD_F32, { H }, 74)
+            .df(RAD_F32, { M, H * Dm }, 75, true).pi("M", M).pi("heads", H).pi("dim", Dm)
+            .pi("window", win).pi("ratio", ratio).pi("topk", topk).pf("scale", 0.25)
+            .ps("dtype", "f32");
     }
 }
 

@@ -23,6 +23,75 @@
 using namespace rad;
 using namespace rad::server;
 
+namespace {
+
+TransportOptions loopback_opts(const char* api_key = nullptr) {
+    TransportOptions o;
+    o.host = "127.0.0.1";
+    o.port = 0;
+    if (api_key) o.api_key = api_key;
+    return o;
+}
+
+struct LoopbackFront {
+    Front front;
+    std::thread thread;
+    explicit LoopbackFront(const TransportOptions& o = loopback_opts()) : front(o, 0) {}
+    ~LoopbackFront() { front.stop(); if (thread.joinable()) thread.join(); }
+    bool start() {
+        thread = std::thread([this] { front.run(); });
+        for (int i = 0; i < 200 && !front.port(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return front.port() > 0;
+    }
+    httplib::Client client(int timeout_s = 10) const {
+        httplib::Client c("127.0.0.1", front.port());
+        c.set_read_timeout(timeout_s, 0);
+        return c;
+    }
+};
+
+struct DemandLog {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::string> names;
+    void wire(Front& f) {
+        f.set_demand([this](const std::string& n) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                names.push_back(n);
+            }
+            cv.notify_all();
+        });
+    }
+    void clear() { std::lock_guard<std::mutex> lk(mu); names.clear(); }
+    bool empty() { std::lock_guard<std::mutex> lk(mu); return names.empty(); }
+    std::string front_or_empty() {
+        std::lock_guard<std::mutex> lk(mu);
+        return names.empty() ? std::string() : names.front();
+    }
+    bool contains(const char* name) {
+        std::lock_guard<std::mutex> lk(mu);
+        return std::find(names.begin(), names.end(), name) != names.end();
+    }
+    bool wait_any(int timeout_s = 10) {
+        std::unique_lock<std::mutex> lk(mu);
+        return cv.wait_for(lk, std::chrono::seconds(timeout_s), [&] { return !names.empty(); });
+    }
+};
+
+std::string comp_body(const char* model) {
+    return std::string(R"({"model":")") + model + R"(","prompt":"hello","max_tokens":2})";
+}
+
+const json* find_card(const json& data, const char* id) {
+    for (const json& c : data)
+        if (c.value("id", "") == id) return &c;
+    return nullptr;
+}
+
+}  /* namespace */
+
 TEST(the_top_level_model_string_is_found_without_a_parse) {
     size_t b = 0, e = 0;
     const std::string body =
@@ -279,29 +348,17 @@ TEST(metrics_from_several_models_declare_each_family_once) {
  * inspect it, but only a request for work changes its idle clock and use count. */
 TEST(model_discovery_does_not_restart_the_idle_clock) {
     Fixture model;
-    TransportOptions options;
-    options.host = "127.0.0.1";
-    options.port = 0;
     std::atomic<bool> held_during_description{ false };
-    struct Listener {
-        Front front;
-        std::thread thread;
-        explicit Listener(const TransportOptions& options) : front(options, 0) {}
-        ~Listener() { front.stop(); if (thread.joinable()) thread.join(); }
-    } listener(options);
-    Front& front = listener.front;
+    LoopbackFront lf;
+    Front& front = lf.front;
     front.add("test-model", {}, 100, false);
     front.attach("test-model", {}, model.srv.get());
     front.set_describe([&front, &held_during_description](const std::string& name) {
         held_during_description.store(front.activity(name).leases == 1);
         return std::string("{}");
     });
-    listener.thread = std::thread([&] { front.run(); });
-    for (int i = 0; i < 200 && !front.port(); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    REQUIRE(front.port() > 0);
-    httplib::Client client("127.0.0.1", front.port());
-    client.set_read_timeout(2, 0);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
     const auto before = front.activity("test-model");
     for (const char* path : { "/v1/models", "/models", "/v1/models/test-model" }) {
         const auto response = client.Get(path);
@@ -325,8 +382,7 @@ TEST(model_discovery_does_not_restart_the_idle_clock) {
         CHECK_EQ(after.leases, 0);
     }
     CHECK(held_during_description.load());
-    const auto response = client.Post("/v1/completions",
-        R"({"model":"test-model","prompt":"hello","max_tokens":2})", "application/json");
+    const auto response = client.Post("/v1/completions", comp_body("test-model"), "application/json");
     CHECK(response != nullptr);
     if (response) CHECK_EQ(response->status, 200);
     const auto after_work = front.activity("test-model");
@@ -340,121 +396,76 @@ TEST(model_discovery_does_not_restart_the_idle_clock) {
 TEST(a_virtual_id_routes_to_the_resident_member) {
     Fixture flashnext(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "flashnext"; }});
     Fixture qwen(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "qwen"; }});
-    TransportOptions options;
-    options.host = "127.0.0.1";
-    options.port = 0;
-    struct Listener {
-        Front front;
-        std::thread thread;
-        explicit Listener(const TransportOptions& o) : front(o, 0) {}
-        ~Listener() { front.stop(); if (thread.joinable()) thread.join(); }
-    } listener(options);
-    Front& front = listener.front;
-    std::mutex dm;
-    std::vector<std::string> demanded;
-    front.set_demand([&](const std::string& n) {
-        std::lock_guard<std::mutex> lk(dm);
-        demanded.push_back(n);
-    });
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demanded;
+    demanded.wire(front);
     front.add("flashnext", {}, 300, false);
     front.add("qwen", {}, 300, false);
     front.add("coding", {"assist"}, 300, false, {"flashnext", "qwen"});
-    listener.thread = std::thread([&] { front.run(); });
-    for (int i = 0; i < 200 && !front.port(); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    CHECK(front.port() > 0);
-    if (front.port() <= 0) return;
-    httplib::Client client("127.0.0.1", front.port());
-    client.set_read_timeout(10, 0);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(10);
 
     /* Cold: a request naming the virtual id asks for the front of the pool and waits on it;
      * the timeout names both the id and the member. */
-    auto r = client.Post("/v1/completions", R"({"model":"coding","prompt":"hello","max_tokens":2})",
-                         "application/json");
+    auto r = client.Post("/v1/completions", comp_body("coding"), "application/json");
     CHECK(r != nullptr);
     if (r) CHECK_EQ(r->status, 503);
     if (r) CHECK(r->body.find("routes to 'flashnext'") != std::string::npos);
-    {
-        std::lock_guard<std::mutex> lk(dm);
-        CHECK(!demanded.empty());
-        if (!demanded.empty()) CHECK_EQ(demanded.front(), "flashnext");
-        demanded.clear();   /* what comes next must ask for nothing */
-    }
+    CHECK(!demanded.empty());
+    if (!demanded.empty()) CHECK_EQ(demanded.front_or_empty(), "flashnext");
+    demanded.clear();   /* what comes next must ask for nothing */
+
     /* Reads do not wake a model, and say so through the routing. */
-    const auto cold_health = client.Get("/health?model=coding");
-    CHECK(cold_health != nullptr);
-    if (cold_health) {
+    if (const auto cold_health = client.Get("/health?model=coding")) {
         CHECK_EQ(cold_health->status, 503);
         const json j = json::parse(cold_health->body, nullptr, false);
         CHECK_EQ(j.value("model", ""), "flashnext");
         CHECK_EQ(j.value("via", ""), "coding");
-    }
-    const auto cards = client.Get("/v1/models");
-    CHECK(cards != nullptr);
-    if (cards) {
+    } else CHECK(false);
+
+    if (const auto cards = client.Get("/v1/models")) {
         const json data = json::parse(cards->body)["data"];
-        const json* coding = nullptr;
-        for (const json& c : data)
-            if (c.value("id", "") == "coding") coding = &c;
+        const json* coding = find_card(data, "coding");
         CHECK(coding != nullptr);
         if (coding) {
             CHECK(coding->value("virtual", false));
             CHECK_EQ(coding->value("routes_to", ""), "flashnext");
             CHECK_EQ(coding->value("state", ""), "cold");
         }
-    }
-    {
-        std::lock_guard<std::mutex> lk(dm);
-        CHECK(demanded.empty());   /* the reads above woke nothing */
-    }
+    } else CHECK(false);
+    CHECK(demanded.empty());   /* the reads above woke nothing */
+
     /* The single card of a virtual id describes the member it routes to, under the name that
      * was asked -- cold as well as resident (§8.5). */
-    const auto cold_card = client.Get("/v1/models/coding");
-    CHECK(cold_card != nullptr);
-    if (cold_card) {
-        CHECK_EQ(cold_card->status, 200);
-        const json j = json::parse(cold_card->body, nullptr, false);
-        CHECK_EQ(j.value("id", ""), "coding");
+    struct CardCase { const char* path; const char* id; bool check_state; };
+    for (const CardCase& tc : { CardCase{ "/v1/models/coding", "coding", true },
+                                CardCase{ "/v1/models/assist", "assist", false } }) {
+        const auto card = client.Get(tc.path);
+        CHECK(card != nullptr);
+        if (!card) continue;
+        CHECK_EQ(card->status, 200);
+        const json j = json::parse(card->body, nullptr, false);
+        CHECK_EQ(j.value("id", ""), tc.id);
         CHECK(j.value("virtual", false));
         CHECK_EQ(j.value("routes_to", ""), "flashnext");
-        CHECK_EQ(j.value("state", ""), "cold");
-    }
-    /* An alias asked of the same cold card is answered under the alias: this card is the
-     * fleet's own answer, so §8.5's kept-id promise covers it as it covers the list. */
-    const auto cold_alias = client.Get("/v1/models/assist");
-    CHECK(cold_alias != nullptr);
-    if (cold_alias) {
-        CHECK_EQ(cold_alias->status, 200);
-        const json j = json::parse(cold_alias->body, nullptr, false);
-        CHECK_EQ(j.value("id", ""), "assist");
-        CHECK(j.value("virtual", false));
-        CHECK_EQ(j.value("routes_to", ""), "flashnext");
+        if (tc.check_state) CHECK_EQ(j.value("state", ""), "cold");
     }
 
     front.attach("qwen", {}, qwen.srv.get());
-    /* The resident member answers -- under its own name: the body named `coding`, the server
-     * serves `qwen`, and the adapter-less rewrite is what made them meet. */
-    r = client.Post("/v1/completions", R"({"model":"coding","prompt":"hello","max_tokens":2})",
-                    "application/json");
-    CHECK(r != nullptr);
-    if (r) CHECK_EQ(r->status, 200);
-    if (r) {
-        const json done = json::parse(r->body, nullptr, false);
-        CHECK_EQ(done.value("model", ""), "qwen");
+    /* The resident member answers -- under its own name: the body named `coding` or `assist`,
+     * the server serves `qwen`, and the adapter-less rewrite is what made them meet. */
+    for (const char* name : { "coding", "assist" }) {
+        r = client.Post("/v1/completions", comp_body(name), "application/json");
+        CHECK(r != nullptr);
+        if (r) {
+            CHECK_EQ(r->status, 200);
+            CHECK_EQ(json::parse(r->body, nullptr, false).value("model", ""), "qwen");
+        }
     }
-    /* The alias of the virtual id routes the same request; the card now says resident. */
-    r = client.Post("/v1/completions", R"({"model":"assist","prompt":"hello","max_tokens":2})",
-                    "application/json");
-    CHECK(r != nullptr);
-    if (r) CHECK_EQ(r->status, 200);
-    /* The alias was rewritten too: the answer names the member, not the alias asked. */
-    if (r) CHECK_EQ(json::parse(r->body, nullptr, false).value("model", ""), "qwen");
-    const auto warm_cards = client.Get("/v1/models");
-    if (warm_cards) {
+    if (const auto warm_cards = client.Get("/v1/models")) {
         const json data = json::parse(warm_cards->body)["data"];
-        const json* coding = nullptr;
-        for (const json& c : data)
-            if (c.value("id", "") == "coding") coding = &c;
+        const json* coding = find_card(data, "coding");
         CHECK(coding != nullptr);
         if (coding) {
             CHECK(coding->value("virtual", false));
@@ -464,37 +475,26 @@ TEST(a_virtual_id_routes_to_the_resident_member) {
     }
     /* Once a member is resident the reads route through it: health answers through the member
      * and still says which id was asked; the single card keeps the markers. */
-    const auto warm_health = client.Get("/health?model=coding");
-    CHECK(warm_health != nullptr);
-    if (warm_health) {
+    if (const auto warm_health = client.Get("/health?model=coding")) {
         CHECK_EQ(warm_health->status, 200);
-        const json j = json::parse(warm_health->body, nullptr, false);
-        CHECK_EQ(j.value("via", ""), "coding");
-    }
-    const auto warm_card = client.Get("/v1/models/coding");
-    CHECK(warm_card != nullptr);
-    if (warm_card) {
+        CHECK_EQ(json::parse(warm_health->body, nullptr, false).value("via", ""), "coding");
+    } else CHECK(false);
+    if (const auto warm_card = client.Get("/v1/models/coding")) {
         CHECK_EQ(warm_card->status, 200);
         const json j = json::parse(warm_card->body, nullptr, false);
         CHECK_EQ(j.value("id", ""), "coding");
         CHECK(j.value("virtual", false));
         CHECK_EQ(j.value("routes_to", ""), "qwen");
-    }
+    } else CHECK(false);
+
     /* The member's own name keeps its force-load semantics: flashnext is cold and naming it
      * demands flashnext, not the resident qwen. */
-    {
-        std::lock_guard<std::mutex> lk(dm);
-        demanded.clear();
-    }
-    r = client.Post("/v1/completions", R"({"model":"flashnext","prompt":"hello","max_tokens":2})",
-                    "application/json");
+    demanded.clear();
+    r = client.Post("/v1/completions", comp_body("flashnext"), "application/json");
     CHECK(r != nullptr);
     if (r) CHECK_EQ(r->status, 503);
-    {
-        std::lock_guard<std::mutex> lk(dm);
-        CHECK(!demanded.empty());
-        if (!demanded.empty()) CHECK_EQ(demanded.front(), "flashnext");
-    }
+    CHECK(!demanded.empty());
+    if (!demanded.empty()) CHECK_EQ(demanded.front_or_empty(), "flashnext");
 }
 
 /* The pool is a preference order: its front answers among co-resident members, demand steps
@@ -502,79 +502,54 @@ TEST(a_virtual_id_routes_to_the_resident_member) {
 TEST(a_virtual_id_follows_the_pool_preference_order) {
     Fixture flashnext(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "flashnext"; }});
     Fixture qwen(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "qwen"; }});
-    TransportOptions options;
-    options.host = "127.0.0.1";
-    options.port = 0;
-    struct Listener {
-        Front front;
-        std::thread thread;
-        explicit Listener(const TransportOptions& o) : front(o, 0) {}
-        ~Listener() { front.stop(); if (thread.joinable()) thread.join(); }
-    } listener(options);
-    Front& front = listener.front;
-    std::mutex dm;
-    std::vector<std::string> demanded;
-    front.set_demand([&](const std::string& n) {
-        std::lock_guard<std::mutex> lk(dm);
-        demanded.push_back(n);
-    });
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demanded;
+    demanded.wire(front);
     front.add("flashnext", {}, 300, false);
     front.add("qwen", {}, 300, false);
     front.add("coding", {}, 300, false, {"flashnext", "qwen"});
-    listener.thread = std::thread([&] { front.run(); });
-    for (int i = 0; i < 200 && !front.port(); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    CHECK(front.port() > 0);
-    if (front.port() <= 0) return;
-    httplib::Client client("127.0.0.1", front.port());
-    client.set_read_timeout(10, 0);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(10);
 
     /* Co-resident members: qwen opened first, yet flashnext -- the front of the pool -- takes the
      * request the moment it is open too. */
     front.attach("qwen", {}, qwen.srv.get());
     front.attach("flashnext", {}, flashnext.srv.get());
-    auto r = client.Post("/v1/completions", R"({"model":"coding","prompt":"hello","max_tokens":2})",
-                         "application/json");
+    auto r = client.Post("/v1/completions", comp_body("coding"), "application/json");
     CHECK(r != nullptr);
-    if (r) CHECK_EQ(r->status, 200);
-    if (r) CHECK_EQ(json::parse(r->body, nullptr, false).value("model", ""), "flashnext");
+    if (r) {
+        CHECK_EQ(r->status, 200);
+        CHECK_EQ(json::parse(r->body, nullptr, false).value("model", ""), "flashnext");
+    }
 
     /* A failed front is not demanded while its retry is pending: the request asks the next
      * preference and waits on it instead. */
     CHECK(front.detach("flashnext", 5000));
     front.fail("flashnext", "boom", 60000);
     CHECK(front.detach("qwen", 5000));
-    {
-        std::lock_guard<std::mutex> lk(dm);
-        demanded.clear();
-    }
-    r = client.Post("/v1/completions", R"({"model":"coding","prompt":"hello","max_tokens":2})",
-                    "application/json");
+    demanded.clear();
+    r = client.Post("/v1/completions", comp_body("coding"), "application/json");
     CHECK(r != nullptr);
-    if (r) CHECK_EQ(r->status, 503);
-    if (r) CHECK(r->body.find("routes to 'qwen'") != std::string::npos);
-    {
-        std::lock_guard<std::mutex> lk(dm);
-        CHECK(std::find(demanded.begin(), demanded.end(), "qwen") != demanded.end());
-        CHECK(std::find(demanded.begin(), demanded.end(), "flashnext") == demanded.end());
+    if (r) {
+        CHECK_EQ(r->status, 503);
+        CHECK(r->body.find("routes to 'qwen'") != std::string::npos);
     }
+    CHECK(demanded.contains("qwen"));
+    CHECK(!demanded.contains("flashnext"));
+
     /* Every preference failed within its window: the refusal names the front of the pool and
      * carries its Retry-After -- demand stays quiet until a retry opens. */
     front.fail("qwen", "boom", 60000);
-    {
-        std::lock_guard<std::mutex> lk(dm);
-        demanded.clear();
-    }
-    r = client.Post("/v1/completions", R"({"model":"coding","prompt":"hello","max_tokens":2})",
-                    "application/json");
+    demanded.clear();
+    r = client.Post("/v1/completions", comp_body("coding"), "application/json");
     CHECK(r != nullptr);
-    if (r) CHECK_EQ(r->status, 503);
-    if (r) CHECK(r->body.find("routes to 'flashnext'") != std::string::npos);
-    if (r) CHECK(r->has_header("Retry-After"));
-    {
-        std::lock_guard<std::mutex> lk(dm);
-        CHECK(demanded.empty());
+    if (r) {
+        CHECK_EQ(r->status, 503);
+        CHECK(r->body.find("routes to 'flashnext'") != std::string::npos);
+        CHECK(r->has_header("Retry-After"));
     }
+    CHECK(demanded.empty());
 }
 
 /* A request that joined a member loading follows the handover: whichever member opens first
@@ -582,51 +557,24 @@ TEST(a_virtual_id_follows_the_pool_preference_order) {
 TEST(a_request_joins_a_loading_member_and_follows_the_first_to_open) {
     Fixture flashnext(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "flashnext"; }});
     Fixture qwen(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "qwen"; }});
-    TransportOptions options;
-    options.host = "127.0.0.1";
-    options.port = 0;
-    struct Listener {
-        Front front;
-        std::thread thread;
-        explicit Listener(const TransportOptions& o) : front(o, 0) {}
-        ~Listener() { front.stop(); if (thread.joinable()) thread.join(); }
-    } listener(options);
-    Front& front = listener.front;
-    std::mutex dm;
-    std::condition_variable dcv;
-    std::vector<std::string> demanded;
-    front.set_demand([&](const std::string& n) {
-        {
-            std::lock_guard<std::mutex> lk(dm);
-            demanded.push_back(n);
-        }
-        dcv.notify_all();
-    });
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demanded;
+    demanded.wire(front);
     front.add("flashnext", {}, 10000, false);
     front.add("qwen", {}, 10000, false);
     front.add("coding", {}, 10000, false, {"flashnext", "qwen"});
-    listener.thread = std::thread([&] { front.run(); });
-    for (int i = 0; i < 200 && !front.port(); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    CHECK(front.port() > 0);
-    if (front.port() <= 0) return;
-    httplib::Client client("127.0.0.1", front.port());
-    client.set_read_timeout(30, 0);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(30);
     httplib::Result answer;
     std::thread worker([&] {
-        answer = client.Post("/v1/completions", R"({"model":"coding","prompt":"hello","max_tokens":2})",
-                             "application/json");
+        answer = client.Post("/v1/completions", comp_body("coding"), "application/json");
     });
-    /* Wait for the request to ask for its member: the demand is its arrival signal. (Not a poll
-     * that holds the lock across its sleep -- that starves the demanding thread's lock.) */
-    bool arrived = false;
-    {
-        std::unique_lock<std::mutex> lk(dm);
-        arrived = dcv.wait_for(lk, std::chrono::seconds(10), [&] { return !demanded.empty(); });
-    }
+    /* Wait for the request to ask for its member: the demand is its arrival signal. */
+    const bool arrived = demanded.wait_any(10);
     CHECK(arrived);
     if (arrived) {
-        CHECK_EQ(demanded.front(), "flashnext");   /* it asked for the preferred member */
+        CHECK_EQ(demanded.front_or_empty(), "flashnext");   /* it asked for the preferred member */
         /* Another request brings qwen up first while flashnext still waits for room: the
          * waiting request re-routes onto the member that opened, rather than sitting through
          * the preferred member's slower load. */
@@ -638,8 +586,7 @@ TEST(a_request_joins_a_loading_member_and_follows_the_first_to_open) {
     CHECK(answer != nullptr);
     if (answer) {
         CHECK_EQ(answer->status, 200);
-        const json done = json::parse(answer->body, nullptr, false);
-        CHECK_EQ(done.value("model", ""), "qwen");   /* it rode the member that opened first */
+        CHECK_EQ(json::parse(answer->body, nullptr, false).value("model", ""), "qwen");
     }
 }
 
@@ -648,45 +595,19 @@ TEST(a_request_joins_a_loading_member_and_follows_the_first_to_open) {
  * the request completes on the member it was waiting for. */
 TEST(removing_a_virtual_id_drains_behind_a_request_waiting_through_it) {
     Fixture qwen(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "qwen"; }});
-    TransportOptions options;
-    options.host = "127.0.0.1";
-    options.port = 0;
-    struct Listener {
-        Front front;
-        std::thread thread;
-        explicit Listener(const TransportOptions& o) : front(o, 0) {}
-        ~Listener() { front.stop(); if (thread.joinable()) thread.join(); }
-    } listener(options);
-    Front& front = listener.front;
-    std::mutex dm;
-    std::condition_variable dcv;
-    std::vector<std::string> demanded;
-    front.set_demand([&](const std::string& n) {
-        {
-            std::lock_guard<std::mutex> lk(dm);
-            demanded.push_back(n);
-        }
-        dcv.notify_all();
-    });
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demanded;
+    demanded.wire(front);
     front.add("qwen", {}, 10000, false);
     front.add("coding", {}, 10000, false, {"qwen"});
-    listener.thread = std::thread([&] { front.run(); });
-    for (int i = 0; i < 200 && !front.port(); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    CHECK(front.port() > 0);
-    if (front.port() <= 0) return;
-    httplib::Client client("127.0.0.1", front.port());
-    client.set_read_timeout(30, 0);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(30);
     httplib::Result answer;
     std::thread worker([&] {
-        answer = client.Post("/v1/completions", R"({"model":"coding","prompt":"hello","max_tokens":2})",
-                             "application/json");
+        answer = client.Post("/v1/completions", comp_body("coding"), "application/json");
     });
-    bool arrived = false;
-    {
-        std::unique_lock<std::mutex> lk(dm);
-        arrived = dcv.wait_for(lk, std::chrono::seconds(10), [&] { return !demanded.empty(); });
-    }
+    const bool arrived = demanded.wait_any(10);
     CHECK(arrived);
     if (!arrived) {
         /* Stop first: cutting the listener ends the blocked Post, so the worker can be joined
@@ -722,15 +643,12 @@ TEST(removing_a_virtual_id_drains_behind_a_request_waiting_through_it) {
     CHECK(answer != nullptr);
     if (answer) {
         CHECK_EQ(answer->status, 200);
-        const json done = json::parse(answer->body, nullptr, false);
-        CHECK_EQ(done.value("model", ""), "qwen");
+        CHECK_EQ(json::parse(answer->body, nullptr, false).value("model", ""), "qwen");
     }
     reloader.join();
     CHECK(removed.load());
     /* The dropped id answers 404 to the next request; the member keeps serving its own name. */
-    const auto gone = client.Post("/v1/completions",
-                                  R"({"model":"coding","prompt":"hello","max_tokens":2})",
-                                  "application/json");
+    const auto gone = client.Post("/v1/completions", comp_body("coding"), "application/json");
     CHECK(gone != nullptr);
     if (gone) CHECK_EQ(gone->status, 404);
     CHECK(!front.is_virtual("coding"));
@@ -755,39 +673,24 @@ TEST(an_adapter_named_through_a_virtual_id_is_counted_on_the_member) {
             *e = "the fake loads nothing"; return (int)RAD_E_INVAL;
         };
     }});
-    TransportOptions options;
-    options.host = "127.0.0.1";
-    options.port = 0;
-    struct Listener {
-        Front front;
-        std::thread thread;
-        explicit Listener(const TransportOptions& o) : front(o, 0) {}
-        ~Listener() { front.stop(); if (thread.joinable()) thread.join(); }
-    } listener(options);
-    Front& front = listener.front;
+    LoopbackFront lf;
+    Front& front = lf.front;
     front.add("qwen", {}, 10000, false);
     front.add("coding", {"assist"}, 10000, false, {"qwen"});
     front.attach("qwen", {}, qwen.srv.get());
-    listener.thread = std::thread([&] { front.run(); });
-    for (int i = 0; i < 200 && !front.port(); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    CHECK(front.port() > 0);
-    if (front.port() <= 0) return;
-    httplib::Client client("127.0.0.1", front.port());
-    client.set_read_timeout(30, 0);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(30);
     /* The fake scheduler takes requests and leaves them for the test: the request rests inside
      * the member with its lease held, which is when the front's books can be read. */
     qwen.sched.manual = true;
-    /* The request is submitted on a front thread, which holds the fake scheduler's lock while
-     * it records `seen`; read the count through that same lock. */
     auto seen_n = [&] {
         std::lock_guard<std::mutex> lk(qwen.sched.mu);
         return qwen.sched.seen.size();
     };
-    auto probe = [&](const std::string& body, size_t expect_seen) {
+    auto probe = [&](const char* model, size_t expect_seen) {
         httplib::Result answer;
         std::thread worker([&] {
-            answer = client.Post("/v1/completions", body, "application/json");
+            answer = client.Post("/v1/completions", comp_body(model), "application/json");
         });
         const bool got = eventually([&] { return seen_n() == expect_seen; });
         CHECK(got);
@@ -797,83 +700,49 @@ TEST(an_adapter_named_through_a_virtual_id_is_counted_on_the_member) {
         }
         /* The lease is booked on the member's adapter -- the whole point of the extraction. */
         CHECK_EQ(front.adapter_leases("qwen", "sql"), 1);
-        /* Only release a request that arrived: otherwise the Post times out and fails its own
-         * checks instead of taking a dangling sink. */
         if (got) qwen.sched.finish(seen_n() - 1, Finish::Stop);
         worker.join();
         CHECK(answer != nullptr);
-        if (answer) CHECK_EQ(answer->status, 200);
-        /* An adapter request is served under the tail -- the member-side spelling base's own
-         * splice always produced. All three request spellings must land identically. */
-        if (answer)
+        if (answer) {
+            CHECK_EQ(answer->status, 200);
             CHECK_EQ(json::parse(answer->body, nullptr, false).value("model", ""), "sql");
+        }
     };
-    probe(R"({"model":"coding:sql","prompt":"hello","max_tokens":2})", 1);   /* the virtual name */
-    probe(R"({"model":"assist:sql","prompt":"hello","max_tokens":2})", 2); /* and its alias */
-    /* The member's own `base:adapter` spelling rides the same extractor on the legacy path:
-     * same acquired tail, same lease booking, byte-for-byte what it was before virtual ids. */
-    probe(R"({"model":"qwen:sql","prompt":"hello","max_tokens":2})", 3);
+    probe("coding:sql", 1);   /* the virtual name */
+    probe("assist:sql", 2);   /* and its alias */
+    probe("qwen:sql", 3);     /* the member's own base:adapter spelling */
     qwen.sched.manual = false;
     CHECK_EQ(front.adapter_leases("qwen", "sql"), 0);   /* every lease was given back */
 }
 
 TEST(health_error_detail_is_gated_behind_operator_rule) {
-    TransportOptions options;
-    options.host = "127.0.0.1";
-    options.port = 0;
-    options.api_key = "k";
-    struct Listener {
-        Front front;
-        std::thread thread;
-        explicit Listener(const TransportOptions& o) : front(o, 0) {}
-        ~Listener() { front.stop(); if (thread.joinable()) thread.join(); }
-    } listener(options);
-    Front& front = listener.front;
+    LoopbackFront lf(loopback_opts("k"));
+    Front& front = lf.front;
     front.add("m", {}, 300, false);
     front.fail("m", "internal detail", 60000);
     front.set_operator_rule([](const HttpRequest& q) {
         return q.authenticated || q.raw_peer.empty();
     });
-    listener.thread = std::thread([&] { front.run(); });
-    for (int i = 0; i < 200 && !front.port(); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    REQUIRE(front.port() > 0);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
 
-    httplib::Client client("127.0.0.1", front.port());
-    client.set_read_timeout(2, 0);
-
-    /* Unauthenticated /health?model=m must NOT leak internal error detail. */
-    {
-        const auto r = client.Get("/health?model=m");
+    auto check_health = [&](const httplib::Headers& hdr, const char* want_error) {
+        const auto r = hdr.empty() ? client.Get("/health?model=m")
+                                   : client.Get("/health?model=m", hdr);
         REQUIRE(r != nullptr);
         CHECK_EQ(r->status, 503);
         const json j = json::parse(r->body, nullptr, false);
         REQUIRE(j.is_object());
-        CHECK(!j.contains("error"));
-    }
-    /* Authenticated /health?model=m exposes the operator error detail. */
-    {
-        const httplib::Headers hdr = { { "Authorization", "Bearer k" } };
-        const auto r = client.Get("/health?model=m", hdr);
-        REQUIRE(r != nullptr);
-        CHECK_EQ(r->status, 503);
-        const json j = json::parse(r->body, nullptr, false);
-        REQUIRE(j.is_object());
-        CHECK_EQ(j.value("error", ""), std::string("internal detail"));
-    }
+        if (want_error) CHECK_EQ(j.value("error", ""), std::string(want_error));
+        else CHECK(!j.contains("error"));
+    };
+    check_health({}, nullptr);
+    check_health({ { "Authorization", "Bearer k" } }, "internal detail");
     /* Keyless local_operator rule with cross-origin header hides detail too. */
     front.set_operator_rule([](const HttpRequest& q) {
         return local_operator(q, "127.0.0.1", {});
     });
-    {
-        const httplib::Headers hdr = { { "Origin", "http://evil.test" } };
-        const auto r = client.Get("/health?model=m", hdr);
-        REQUIRE(r != nullptr);
-        CHECK_EQ(r->status, 503);
-        const json j = json::parse(r->body, nullptr, false);
-        REQUIRE(j.is_object());
-        CHECK(!j.contains("error"));
-    }
+    check_health({ { "Origin", "http://evil.test" } }, nullptr);
 }
 
 RAD_TEST_MAIN()

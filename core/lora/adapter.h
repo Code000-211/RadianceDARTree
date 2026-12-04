@@ -33,7 +33,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <regex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -135,9 +134,8 @@ private:
     };
     struct Alias {
         size_t root;
-        std::string from, to;
+        std::string from, to, kohya;
         int64_t from_lo, from_hi, to_lo;
-        std::regex dotted, kohya;
     };
     bool lookup(const Root& r, const std::string& rel, bool kohya, std::vector<Target>* out,
                 std::string* why) const;

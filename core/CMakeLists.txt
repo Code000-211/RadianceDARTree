@@ -42,26 +42,13 @@ add_library(rad_simd STATIC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp)
 target_include_directories(rad_simd PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
                                            ${CMAKE_SOURCE_DIR}/abi)
 set_property(TARGET rad_simd PROPERTY POSITION_INDEPENDENT_CODE ON)
-set(RAD_SIMD_FLAGS_0 "")
-set(RAD_SIMD_FLAGS_1 -msse4.1 -msse4.2 -mpopcnt)
-set(RAD_SIMD_FLAGS_2 -mavx -mpopcnt)
-set(RAD_SIMD_FLAGS_3 -mavx2 -mfma -mf16c -mpopcnt)
-set(RAD_SIMD_FLAGS_4 -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx2 -mfma -mf16c -mpopcnt)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-  set(RAD_SIMD_LEVELS 0 1 2 3 4)
   target_compile_definitions(rad_simd PRIVATE RAD_SIMD_HAVE_X86_LEVELS=1)
-else()
-  set(RAD_SIMD_LEVELS 0)
 endif()
-foreach(lvl ${RAD_SIMD_LEVELS})
-  add_library(rad_simd_lvl${lvl} OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp)
-  target_compile_definitions(rad_simd_lvl${lvl} PRIVATE RAD_SIMD_LEVEL=${lvl})
-  target_include_directories(rad_simd_lvl${lvl} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
-                             ${CMAKE_SOURCE_DIR}/abi)
-  target_compile_options(rad_simd_lvl${lvl} PRIVATE ${RAD_SIMD_FLAGS_${lvl}})
-  set_property(TARGET rad_simd_lvl${lvl} PROPERTY POSITION_INDEPENDENT_CODE ON)
-  target_sources(rad_simd PRIVATE $<TARGET_OBJECTS:rad_simd_lvl${lvl}>)
-endforeach()
+include(${CMAKE_SOURCE_DIR}/cmake/RadSimdLevels.cmake)
+rad_simd_level_objects(rad_simd ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp RAD_SIMD_OBJS
+  INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/abi)
+target_sources(rad_simd PRIVATE ${RAD_SIMD_OBJS})
 target_link_libraries(rad_core PUBLIC rad_simd)
 
 # The ordered JSON DOM (util/json.h), its own small library for the same reason rad_simd is:
@@ -75,11 +62,6 @@ set_property(TARGET rad_json PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(rad_json PRIVATE rad_vendor_yyjson rad_simd)
 target_link_libraries(rad_core PUBLIC rad_json)
 target_compile_definitions(rad_core PUBLIC RAD_VERSION="${PROJECT_VERSION}")
-if(RAD_ENABLE_KV_ROLLBACK_TEST_HOOK)
-  # Scheduler is embedded in Engine and its test-only callback changes its class layout.
-  # Propagate the definition to every consumer to keep all translation units ABI-consistent.
-  target_compile_definitions(rad_core PUBLIC RAD_ENABLE_KV_ROLLBACK_TEST_HOOK=1)
-endif()
 target_include_directories(rad_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}/abi
@@ -153,5 +135,7 @@ endif()
 #
 # RAD_PLUGIN_INSTALL=OFF for this subtree only. rad_add_plugin normally installs what it builds,
 # but these plugins exist only for tests and must never be selectable from a real prefix.
-set(RAD_PLUGIN_INSTALL OFF)
-add_subdirectory(plugin)
+if(RAD_BUILD_TESTS)
+  set(RAD_PLUGIN_INSTALL OFF)
+  add_subdirectory(plugin)
+endif()

@@ -56,15 +56,13 @@ typedef struct RadFileHeader {
     uint64_t prof_off,  prof_count;    /* RadFileProfile[] -- expert popularity */
     uint64_t data_off,  data_bytes;    /* the blob; RAD_ALIGN_POOL-aligned */
 
-    /* reserved[RAD_HDR_AUX_VOCAB_OFF] and reserved[RAD_HDR_AUX_VOCAB_BYTES] place a second vocab
-     * section, laid out as the first (RadVocabHeader + its payload, its strings in the one string
-     * blob): a tokenizer a generator reads its prompt through beside the model's own
-     * (RadGeneratorDecl::aux_tokens). Both zero when there is none, as in a file written before
-     * the section existed; the rest are zero. */
-    uint64_t reserved[8];
+    /* A second vocab section, laid out as the first (RadVocabHeader + its payload, its strings in
+     * the one string blob): a tokenizer a generator reads its prompt through beside the model's
+     * own (RadGeneratorDecl::aux_tokens). Both zero when there is none, as in a file written
+     * before the section existed; reserved[] is zero. */
+    uint64_t aux_vocab_off, aux_vocab_bytes;
+    uint64_t reserved[6];
 } RadFileHeader;
-
-enum { RAD_HDR_AUX_VOCAB_OFF = 0, RAD_HDR_AUX_VOCAB_BYTES = 1 };
 
 /* ------------------------------------------------------------------ metadata */
 typedef struct RadFileKV {

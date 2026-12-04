@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "rad_core.h"
+#include "sched/metrics_common.h"
 #include "util/json.h"
 
 #include <map>
@@ -37,9 +38,8 @@ using json = Json;
  * `cancel` is idempotent and frees the request's KV blocks immediately, not at the next
  * completion (spec §14), since abandoned generations are routine for agent clients.
  */
-struct SchedMetrics {
+struct SchedMetrics : rad::SchedMetricsCommon {
     int64_t waiting = 0;
-    int64_t running = 0;
     int64_t preempted = 0;
     double  kv_util = 0.0;            /* 0..1 of the paged KV pool */
     /* The paged pools in tokens: how much context fits, which kv_util does not say. */
@@ -63,138 +63,21 @@ struct SchedMetrics {
      * expert slab (`kv_bytes_carved` in bytes). The smallest over the paged groups, which share
      * one token axis; windowed groups are excluded, since their carve bounds lookback, not fit. */
     int64_t kv_tokens_max = 0;
-    /* KV streaming: the rings' depth over every streamed group, and the resolve's cumulative misses
-     * and bytes copied in from the host mirrors. Zero when nothing streams. */
-    int64_t kv_resident_blocks = 0;
-    int64_t kv_stream_misses = 0;
-    int64_t kv_stream_bytes_in = 0;
 
     double  prefix_hit_rate = 0.0;    /* 0..1 */
-    /* Cumulative prefix-cache evictions. They rise as reusable prefixes are dropped, while
-     * `prefix_hit_rate` falls only afterwards. */
-    int64_t prefix_evictions = 0;
-    int64_t prefix_ckpt_evictions = 0;
-    /* Snapshot evictions by reason (the retention policy; the least recently used of a store
-     * retention left full) and reservations that went without a snapshot. */
-    int64_t prefix_ckpt_retired = 0, prefix_ckpt_lru = 0, prefix_ckpt_refused = 0;
-    /* Admissions whose prefix hit was cut to nothing, by reason, and the checkpoint shortfall:
-     * attention-cached prompt tokens computed again (rad::SchedMetrics::hit_cut_tokens). */
-    int64_t hit_cut_no_snapshot = 0, hit_cut_window = 0, hit_cut_adopt = 0;
-    int64_t hit_cut_resumed_below = 0;   /* resumed more than an interval below the hit */
-    int64_t hit_cut_tokens = 0;
-    /* Host-tier restores the pool could not hold whole (rad::SchedMetrics::prefix_restore_cuts). */
-    int64_t prefix_restore_cuts = 0;
-    /* Removed by --prefix-cache-ttl, cumulative. Not evictions: nothing wanted the memory. */
-    int64_t prefix_expired = 0, prefix_ckpt_expired = 0;
-    int64_t prefix_released = 0, prefix_ckpt_released = 0;
     /* Decoupled prefix caching (spec §7.3). `prefix_hit_rate` is the attention hit rate, as in
      * vLLM. The linear side hits at a different granularity (whole checkpoints, not blocks), so
      * it is reported separately, with token counts and checkpoints written. */
     double  linear_hit_rate = 0.0;
-    int64_t attn_cached_tokens = 0;
-    int64_t linear_cached_tokens = 0;
     /* Prompt tokens of every admitted request: what the two cached counts above are out of, counted
      * at the admission as they are. */
     int64_t prefix_queries = 0;
-    int64_t checkpoints_written = 0;
     double  prefill_tps = 0.0;
     double  decode_tps = 0.0;
-    /* Exact cumulative counts behind the EWMA rates above, for comparing runs.
-     * `vllm:generation_tokens_total` is charged when a request finishes, so it cannot serve. */
-    int64_t prefill_tokens = 0;
-    int64_t decode_tokens = 0;
     double  draft_acceptance = 0.0;   /* 0..1, spec §10 */
-    /* The exact pair the ratio is computed from. */
-    int64_t draft_tokens = 0;
-    int64_t draft_accepted = 0;
-    /* Prefix hits ended early for a windowed block drafter, and the tokens they gave back. */
-    int64_t draft_refills = 0;
-    int64_t draft_refill_tokens = 0;
-    int64_t window_seed_failures = 0;   /* hits dropped for want of window blocks */
-    int64_t draft_window_stale_ckpts = 0;     /* checkpoints not committed for a stale/unsaved drafter window */
-    /* Steps the block drafter sat out under --draft-max-lanes. */
-    int64_t draft_gated_steps = 0;
-    int64_t draft_acc_gated_steps = 0;   /* sequence-steps skipped under --draft-min-accept */
-    int64_t draft_reach_declined_steps = 0;   /* sequence-steps declined for a prefix-hit hole */
-    int64_t draft_spec_off_seqs = 0;          /* gauge: running sequences stopped by --draft-min-accept */
-    /* Prompt lookup's verify gate, lookup the only drafter (sched/lookup.h): proposals made,
-     * held back and their drafts, and of the held ones scored, the drafts that came true. */
-    int64_t lookup_proposals = 0;
-    int64_t lookup_held = 0;
-    int64_t lookup_held_drafts = 0;
-    int64_t lookup_held_hits = 0;
-    /* --draft-suffix: verifies that carried a suffix chain, their rows and accepted drafts, and the
-     * decode steps kept from being issued ahead by a recurring pattern. */
-    int64_t suffix_steps = 0;
-    int64_t suffix_rows = 0;
-    int64_t suffix_accepted = 0;
-    int64_t suffix_held_ahead = 0;
-    /* Depth 0 and the hybrid (draft.h, scheduler.h; --draft-depth0 / --draft-hybrid),
-     * zero while off: cycles planned at D = 0, probe cycles, moves between 0 and drafting; proposals
-     * the hybrid took from the lookup and left to the head, and steps it kept from issuing ahead. */
-    int64_t draft_zero_cycles = 0;
-    int64_t draft_probe_cycles = 0;
-    int64_t draft_zero_moves = 0;
-    int64_t hybrid_lookup = 0;
-    int64_t hybrid_head = 0;
-    int64_t hybrid_unahead = 0;
-    /* Per-position draft acceptance. The pooled `draft_acceptance` cannot tell a drafter that
-     * decays with depth from one whose later rounds are broken. Per position j: verifies that
-     * reached j (every earlier position accepted) and how many of those took j. */
-    static const int MAX_DRAFT_POS = 64;
-    int     draft_depth_seen = 0;
-    int64_t draft_pos_reached [MAX_DRAFT_POS] = {};
-    int64_t draft_pos_accepted[MAX_DRAFT_POS] = {};
-    /* Adaptive draft window (--draft-window adaptive), zero while off: the running sequences'
-     * mean window, and verifies by the window they carried (index = drafts). */
-    bool    draft_adaptive = false;
+    static const int MAX_DRAFT_POS = RAD_METRICS_MAX_SPEC;
     double  draft_depth_adaptive = 0.0;
-    int64_t draft_verify_depth[MAX_DRAFT_POS + 1] = {};
-    int64_t preemptions = 0;
-    int64_t preempt_forced = 0;       /* --preempt-wait-ms fallback victims */
     int64_t total_requests = 0;
-    /* Engine steps: one forward pass plus any draft rounds after it. With speculation a step
-     * emits more than one token, so step time cannot be derived from tokens per second. */
-    int64_t steps = 0;
-    /* Steps by shape. A mixed step carries a prefill chunk and decode rows, and its decode rows
-     * take drafts like a decode step's (Scheduler::step). */
-    int64_t steps_prefill = 0;
-    int64_t steps_mixed = 0;
-    int64_t steps_decode = 0;
-    int64_t steps_ahead = 0;          /* issued behind the step before, ahead of its commit */
-    int64_t prefill_chunks_capped = 0; /* held back for other work in the step (--busy-prefill-chunk) */
-    int64_t steps_held = 0;           /* decode-only steps --prefill-interleave inserted */
-    int64_t mixed_step_target_steps = 0; /* mixed steps observed by --mixed-step-target-ms */
-    int64_t mixed_step_target_misses = 0;      /* those whose completed wall time exceeded the target */
-    int64_t mixed_step_target_prefill_cap = 0; /* current learned mixed-prefill row cap */
-    int64_t decode_rows_unspeculated = 0;
-    /* Runtime LoRA, by slot index (rad::SchedMetrics::loras): what completed under each slot
-     * and what runs there now. The dashboard's adapter rows read these; the names come from
-     * IScheduler::lora_names(), which indexes the same slots. */
-    static const int MAX_LORA_SLOTS = 16;
-    struct LoraCount {
-        int64_t requests = 0, prompt_tokens = 0, output_tokens = 0, running = 0;
-    };
-    LoraCount  loras[MAX_LORA_SLOTS] = {};
-    /* Cumulative nanoseconds inside steps, all shapes and decode-only. Wall clock over a step
-     * count is not a step time: the engine idles between turns, and a prefill chunk costs an
-     * order of magnitude more than a decode step. `step_ns_decode / steps_decode` is the cost of
-     * a decode step regardless of load. */
-    int64_t step_ns = 0;
-    int64_t step_ns_decode = 0;
-    /* The single-sequence decode floor and most recent window (rad::SchedMetrics). */
-    int64_t step_ns_decode_best = 0;
-    int64_t step_ns_decode_recent = 0;
-    /* The step under way: its phase (0 prefill, 1 decode, 2 mixed; -1 none) and its age in
-     * nanoseconds (rad::SchedMetrics::step_open_phase). */
-    int     step_open_phase = -1;
-    int64_t step_open_ns = 0;
-    /* The encoder: cumulative items, patches and nanoseconds, and the items waiting or being
-     * encoded now (rad::SchedMetrics::encode_items). */
-    int64_t encode_items = 0;
-    int64_t encode_patches = 0;
-    int64_t encode_ns = 0;
-    int64_t encode_pending = 0;
 };
 
 
@@ -262,6 +145,8 @@ struct RequestStat {
     int32_t     slot = -1;
     /* The runtime LoRA this row runs under; "" for the base. */
     std::string lora;
+    /* The request's session label (OpenAI session_id or Anthropic metadata.user_id); "" when unset. */
+    std::string session_id;
     double      age_s = 0;
     double      ttft_s = -1;       /* negative until the first token */
     double      prefill_s = -1;    /* first token minus admission; negative until both */

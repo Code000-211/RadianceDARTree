@@ -39,11 +39,12 @@
  */
 #include "ref_common.h"
 #include "ref_ops.h"
-#include "ref_planes.h"
+#include "rad_host_planes.h"
 
 #include <cmath>
 
 using namespace ref;
+using namespace rad_host_planes;
 
 /* ------------------------------------------------------------------ hc_enter */
 /* The wide stream's initial value: hc identical copies of the embedding. Separate from the

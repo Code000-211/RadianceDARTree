@@ -25,8 +25,10 @@
  * A claim count is bounded by the launch's entries, `sum_q nsel[q] <= M * sel_pitch`, so every
  * fixture's claim count is a number the kernel derives rather than one it assumes. */
 #include "rad_abi.h"
+#include "gen_plugin.h"
 #include "rad_plugin.h"
-#include "r4d_plugin.h"
+#include "emu_backend.h"
+#include "emu_test_util.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -35,25 +37,13 @@
 #include <string>
 #include <vector>
 
-extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream);
+extern "C" int gen_rad_kv_resolve(const RadArgs* a, RadStream stream);
 
 namespace {
 
-enum { kNOB = 0xEE };
+using emu_test::tens;
 
-RadTensor tens(void* p, uint32_t dt, std::vector<int64_t> shape) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = dt;
-    t.rank = (uint32_t)shape.size();
-    int64_t st = 1;
-    for (int i = (int)shape.size() - 1; i >= 0; --i) {
-        t.shape[i] = shape[i];
-        t.stride[i] = st;
-        st *= shape[i];
-    }
-    return t;
-}
+enum { kNOB = 0xEE };
 
 /* Block `b`'s bytes: a pattern whose block digit is recoverable, so a copy that landed in the wrong
  * slot shows up in the ring's bytes. */
@@ -235,7 +225,7 @@ int dev_resolve(Fix& f) {
     a.n_p = 5;
     a.scratch = scratch.data();
     a.scratch_bytes = (int64_t)scratch.size() * 4;
-    return r4d_rad_kv_resolve(&a, nullptr);
+    return gen_rad_kv_resolve(&a, nullptr);
 }
 
 size_t mismatch(const std::vector<int32_t>& a, const std::vector<int32_t>& b, const char* what,

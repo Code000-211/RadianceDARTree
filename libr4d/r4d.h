@@ -131,6 +131,13 @@ int  r4d_attn_prefill_h128_gqa2w_bf16kv(const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h128_gqa2w_i8kv   (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h128_gqa2w_bf16kv (const R4DArgs* a, hipStream_t stream);
 long r4d_attn_decode_h128_gqa2w_scratch_bytes(const R4DArgs* a);
+/* A DFlash2 drafter's sliding window (r4d_attn_paged_h128_gqa8w.hip): head_dim 128, gqa 8,
+ * window >= 1. */
+int  r4d_attn_prefill_h128_gqa8w_i8kv  (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_prefill_h128_gqa8w_bf16kv(const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h128_gqa8w_i8kv   (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h128_gqa8w_bf16kv (const R4DArgs* a, hipStream_t stream);
+long r4d_attn_decode_h128_gqa8w_scratch_bytes(const R4DArgs* a);
 // ...with q at R4DArgs::q_ld (attn_paged_qrow).
 int  r4d_attn_decode_h256_gqa2_qld_i8kv   (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h256_gqa2_qld_bf16kv (const R4DArgs* a, hipStream_t stream);
@@ -189,70 +196,12 @@ int r4d_gdn_kkt_solve_k128_c64_bf16(const void* k, const void* beta, const void*
                                     const void* cu, int N, int T, int H, int Hg, int K, int bt,
                                     void* stream);
 
-// DFlash2's grouped dynamic depthwise convolution in one pass (the reference uses ~6 elementwise
-// passes and a materialised coefficient tensor). delta is a slice of the [T, 2, taps, NG] kernel
-// projection, so dpitch is 2*taps*NG; out must not alias x. block_size must be a power of two.
-int r4d_dflash_conv_t2_g16_bf16(
-        const void* x, const void* delta, const void* base, void* out,
-        int T, int H, int dpitch, int NG, int taps, int group, int block_size, void* stream);
-
-// DFlash2's candidate selector: the low-rank edge scores and the greedy path walk, one workgroup
-// a sequence. `cand` and `unary` are row_topk's two output planes at row s*steps+l, `hp` is
-// hidden_projection(x) for the same row, and `anchor` is the token the target just committed,
-// read at anchor[s * anchor_stride]. R must be a multiple of 32 and at most 512; K at most 32.
-//
-// A null `hp` means ones: the score is the plain bigram <pred[prev], succ[c]>, DSpark's rank-256
-// Markov head over the base head's top K; `hp_ld` is then ignored.
-//
-// `V` is the codebooks' row count. An id outside [0, V) (a merge pad is -1) reads no codebook row:
-// the predecessor contributes nothing and the candidate scores its unary term alone, as in
-// ref_dflash_select.
-int r4d_dflash_select_bf16(
-        const void* cand, const void* unary, const void* hp, const void* anchor,
-        const void* pred, const void* succ, void* out,
-        int M, int steps, int K, int R, int V, int cand_ld, int hp_ld, int out_ld,
-        int anchor_stride, void* stream);
-
 // Everything between the qkv projection and the chunked scan, in one kernel: the depthwise causal
 // convolution (width 4, silu) with its state cache, the q/k/v split, the l2 norm on q and k, the
 // gate g = -exp(A_log).softplus(a + dt_bias) with its per-chunk cumsum, and beta = sigmoid(b).
 // Replaces causal_conv1d_fn + fused_post_conv_prep + chunk_local_cumsum. Strides are in elements;
 // x may be a padded view (the qkvz split). `hi_i32` is has_init's width: 1 for int32, 0 for
 // unsigned char (reading int32 flags as bytes is right only when the value is 0).
-int r4d_gdn_conv_prep_w4_h128_bf16(
-        const void* x, long xpitch, const void* wgt, const void* bias, void* cstate,
-        long cs_seq, long cs_dim, long cs_tok, const void* cache_idx, long ci_stride,
-        const void* has_init, int hi_i32,
-        const void* a, const void* b, long ab_stride, int ab_is_bf16,
-        const void* A_log, const void* dt_bias, void* q, void* k, void* v, void* g, void* beta,
-        const void* cu, int N, int T, int H, int Hg, int K, int V, int width, float softplus_thr,
-        void* stream);
-// The same with an f32 `wgt`, as a GGUF stores ssm_conv1d. Every other operand is as above, and
-// a bf16-representable weight gives the same bytes.
-int r4d_gdn_conv_prep_w4_h128_bf16_f32wgt(
-        const void* x, long xpitch, const void* wgt, const void* bias, void* cstate,
-        long cs_seq, long cs_dim, long cs_tok, const void* cache_idx, long ci_stride,
-        const void* has_init, int hi_i32,
-        const void* a, const void* b, long ab_stride, int ab_is_bf16,
-        const void* A_log, const void* dt_bias, void* q, void* k, void* v, void* g, void* beta,
-        const void* cu, int N, int T, int H, int Hg, int K, int V, int width, float softplus_thr,
-        void* stream);
-
-// The same convolution for a decode step over a speculative window. The state cache is a rolling
-// buffer of width-1 + num_spec entries read at the slot the last accepted token left; q / k / v
-// are written straight into their own layouts. Replaces causal_conv1d_update and its cat.
-int r4d_gdn_conv_update_w4_h128_bf16(
-        const void* x, long xpitch, const void* wgt, const void* bias, void* cstate,
-        long cs_seq, long cs_dim, long cs_tok, int state_len_max, const void* cache_idx,
-        long ci_stride, const void* num_accepted, void* q, void* k, void* v, const void* cu,
-        int N, int H, int Hg, int K, int V, int width, int max_query_len, void* stream);
-// The same with an f32 `wgt`, as for the prefill convolution.
-int r4d_gdn_conv_update_w4_h128_bf16_f32wgt(
-        const void* x, long xpitch, const void* wgt, const void* bias, void* cstate,
-        long cs_seq, long cs_dim, long cs_tok, int state_len_max, const void* cache_idx,
-        long ci_stride, const void* num_accepted, void* q, void* k, void* v, const void* cu,
-        int N, int H, int Hg, int K, int V, int width, int max_query_len, void* stream);
-
 // The gated RMS norm on the layer's output: out = rms(x) . w . act(z), one row per (token, head).
 // Replaces FLA's rmsnorm_fn. act: 0 = silu/swish, 1 = sigmoid. Prefill only; the decode kernel
 // folds the same arithmetic into its epilogue.
@@ -866,12 +815,6 @@ struct R4DSpecDraw {
     unsigned int  tok_excl;   // a draw with `query` removed and the remainder renormalised
     float         p_query;    // filtered probability of `query` -- the accept probability
 };
-// `logits[pos*col_stride + v*row_stride]`, so either head layout is read without a transpose.
-// `query` may be 0; `u` is two uniforms a position. `n_vocab` is the full vocabulary: a
-// vocab-parallel rank gathers the other bands first, since a nucleus needs the whole distribution.
-int  r4d_sample_chain_f32(long logits, long query, long u, long out,
-                          int M, int n_vocab, int row_stride, int col_stride,
-                          float temperature, float top_p, int top_k, float min_p, long stream);
 
 // ---------------------------------------------------------------------------- the quantisers
 //
@@ -932,14 +875,6 @@ void r4d_ar_ln_had_quant_i8(long peer_scratch, long my_scratch, long peer_flags,
 // `zgrp`/`zblk` let Z be the interleaved qkvz projection instead of a compacted gate: element i of
 // the flattened row is at (i / zblk) * zgrp + (i % zblk). Pass 0 for a contiguous gate.
 //   r4d_rad_gdn_gated_norm_hq_i8
-// The packed 4-bit weight back to plain row-major bf16 [N, K], undoing the fragment order. For
-// prefill, where W4A8 gains nothing: dequantise a layer into scratch and use the bf16 GEMM. Serves
-// both grids; the zero comes from the scale dword's high half (the constant 8 for symz).
-// `twos` selects the encoding: 1 for the symmetric grid's two's-complement code (value =
-// (n^8)-8, what radiance_w4.pack writes), 0 for the asymmetric grid's unsigned nibble minus a
-// per-group zero. They differ by bit 3; the wrong one agrees for n<8 and is off by 16 above.
-void r4d_dequant_w4_bf16(long wq, long ws, long out, int N, int K, int group, int twos,
-                         long stream);
 
 // ---- the small bf16 model ops (r4d_model_bf16.hip) ---------------------------------------------
 //
@@ -952,14 +887,6 @@ void r4d_dequant_w4_bf16(long wq, long ws, long out, int N, int K, int group, in
 // index writes a zero row or skips the store: a kernel cannot return a per-row error, and a
 // defined answer beats a fault, which is why the bounds are arguments.
 
-// y = x * rsqrt(mean(x^2) + eps): rmsnorm without the gain multiply, Gemma's value normalisation.
-int r4d_rmsnorm_p_bf16(long x, long y, int M, int n, float eps, int x_ld, int y_ld, long stream);
-// `op` 0 sums, 1 multiplies. A `b_ld` of 0 broadcasts one row of n elements to every row (a bias
-// add).
-int r4d_binary_bf16(long a, long b, long y, int M, int n, int op,
-                    int a_ld, int b_ld, int y_ld, long stream);
-int r4d_fill_bf16(long y, int M, int n, int y_ld, float value, long stream);
-int r4d_fill_f32(long y, int M, int n, int y_ld, float value, long stream);
 // C[M,N] f32 = A[M,K] bf16 @ W[N,K]^T bf16, f32 accumulate. The output is f32 because the
 // engine's logits buffer is: a bf16 logit has eight mantissa bits, too coarse for a nucleus cut
 // that compares neighbouring probabilities. K must be a multiple of 8.
@@ -971,7 +898,8 @@ int r4d_logits_gemm_bf16_cols(long a, long w, long c, int M, int K, int N, int a
 
 // ---- the decomposed sampler chain (r4d_sample_stages_f32.hip) -----------------------------------
 //
-// docs/OPS.md's eleven ops, one entry point each, beside r4d_sample_chain_f32's fused form. The
+// docs/OPS.md's eleven ops, one entry point each, beside sample_chain's fused form
+// (libgeneric/gen_sample_chain_f32.hip). The
 // fused one suits a fixed order and a speculative verify; these let an engine compose the chain
 // per request and add the stages the fused one lacks: penalties, DRY, a grammar bitmask,
 // locally-typical, XTC.

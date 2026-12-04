@@ -23,31 +23,70 @@
  */
 #pragma once
 #include "gen.h"
-#include "pass.h"
-#include "device/device.h"
+#include "driver_base.h"
 
-#include <mutex>
 #include <unordered_map>
 
 namespace rad {
 namespace gen {
 
-class Driver final : public IPassDriver {
-public:
-    struct RankIO {
-        int       device = 0;
-        RadStream stream = nullptr;
-    };
+namespace detail {
+enum { I_TOK, I_POS, I_ROPE, I_CU, I_MMROW, I_ENCPIX, I_ENCCRD, I_ENCCU, I_SRC, I_GROPE,
+       I_SEG, I_SLOT, I_PX, I_MASK, I_SIG, I_SIGN, I_CFG, I_PAIR, I_LANE, I_FLAGS, I_SEED,
+       I_BT, I_USED, I_ROPEF, I_ICU, I_IROWS, I_MCU, I_VCU, I_MROWS, I_MSRC, I_MCCU, I_MROPE,
+       I_AUX, I_SIGP, I_TSTEP, I_SAMP, I_STEPI, I_SIZE, I_REF_BIAS, I_MODE_SIGMA, I_REG_N };
 
+struct ImageCond {
+    Layout   lay;
+    uint64_t seq = 0;          /* the KV manager's key */
+    bool     have_kv = false;
+    bool     encoded = false;
+    std::vector<int32_t> rope_img;   /* [3, image tokens]: the image's rows at this sequence */
+    std::vector<float>   rope_img_f; /* JOINT_STEP: [4, image tokens] */
+};
+
+struct ImageJob {
+    uint64_t id = 0;
+    std::unique_ptr<Request> req;
+    int      n_branch = 1;
+    ImageCond cond[2];
+    int32_t  h_lat = 0, w_lat = 0;
+    int64_t  tokens = 0;
+    std::vector<float> sigmas;
+    /* A discrete-time model's: each step's timestep, beside `sigmas`. */
+    std::vector<float> tsteps;
+    std::vector<int32_t> lanes;
+    std::vector<std::pair<int32_t, int32_t>> ref_hw;
+    int32_t  images_done = 0;
+    bool     admitted = false;
+    bool     failed = false;
+};
+
+struct ImagePass {
+    int      kind = 0;
+    uint64_t job = 0;
+    int      branch = 0;
+    int32_t  lane = -1;
+    bool     preview = false;
+    std::vector<int32_t> lanes;   /* DENOISE: the lanes it stepped, one per image */
+    std::vector<char>    marks;   /* ... and whether each was marked for a preview */
+    int32_t  lora_slot = -1;      /* every image of a pass runs with the same adapters */
+};
+}  /* namespace detail */
+
+class Driver final
+    : public DriverBase<Driver, detail::ImageJob, Request, detail::ImagePass, detail::I_REG_N> {
+    using Base = DriverBase<Driver, detail::ImageJob, Request, detail::ImagePass, detail::I_REG_N>;
+    friend Base;
+
+public:
     /* `kv` is rank 0's KV manager: one block table serves every rank. */
     int  init(const Program& prog, IKVManager* kv, const std::vector<RankIO>& ranks);
-    void fini();
-    ~Driver() { fini(); }
+    ~Driver() override { fini(); }
 
     /* The bytes init() allocates on each rank's card, for the VRAM budget. */
     static int64_t device_bytes(const Program& prog);
 
-    /* ---------------------------------------------------------- HTTP threads */
     /* Queue a request. Refused at once, with `why`, when it can never run: a size past the
      * largest image, more pictures than the model takes, a conditioning longer than a pass. */
     int  submit(std::unique_ptr<Request> r, std::string* why);
@@ -55,45 +94,12 @@ public:
      * request. */
     const RadGeneratorDecl&    decl() const { return decl_; }
     int64_t max_cond_tokens() const { return max_tok_; }
-    void shutdown(const char* why, int status) override;
-
-    /* ---------------------------------------------------------- the engine thread */
-    const RadBatch* next(int step) override;
-    const RadBatch* batch_for(int rank) const override;
     int32_t lora_slot() const override { return pass_.lora_slot; }
-    /* A decode pass's pixels: `image_out` into the pinned image buffer. */
-    const std::vector<Readback>& readbacks() const override { return rb_; }
-    int  done() override;
-    bool busy() const;
-
-    int64_t queued() const override;
-    int64_t running() const override;
 
 private:
-    struct Cond {
-        Layout   lay;
-        uint64_t seq = 0;          /* the KV manager's key */
-        bool     have_kv = false;
-        bool     encoded = false;
-        std::vector<int32_t> rope_img;   /* [3, image tokens]: the image's rows at this sequence */
-        std::vector<float>   rope_img_f; /* JOINT_STEP: [4, image tokens] */
-    };
-    struct Job {
-        uint64_t id = 0;
-        std::unique_ptr<Request> req;
-        int      n_branch = 1;
-        Cond     cond[2];
-        int32_t  h_lat = 0, w_lat = 0;
-        int64_t  tokens = 0;
-        std::vector<float> sigmas;
-        /* A discrete-time model's: each step's timestep, beside `sigmas`. */
-        std::vector<float> tsteps;
-        std::vector<int32_t> lanes;
-        std::vector<std::pair<int32_t, int32_t>> ref_hw;
-        int32_t  images_done = 0;
-        bool     admitted = false;
-        bool     failed = false;
-    };
+    using Cond = detail::ImageCond;
+    using Job = detail::ImageJob;
+    using Pass = detail::ImagePass;
     struct Lane {
         bool     busy = false;      /* held by request job_id */
         uint64_t job_id = 0;
@@ -106,37 +112,31 @@ private:
         bool     final_due = false;
         bool     finished = false;
     };
-    /* The pass in flight, for done(). */
-    struct Pass {
-        int      kind = 0;
-        uint64_t job = 0;
-        int      branch = 0;
-        int32_t  lane = -1;
-        bool     preview = false;
-        std::vector<int32_t> lanes;   /* DENOISE: the lanes it stepped, one per image */
-        std::vector<char>    marks;   /* ... and whether each was marked for a preview */
-        int32_t  lora_slot = -1;      /* every image of a pass runs with the same adapters */
-    };
+    enum { R_TOK = detail::I_TOK, R_POS = detail::I_POS, R_ROPE = detail::I_ROPE,
+           R_CU = detail::I_CU, R_MMROW = detail::I_MMROW, R_ENCPIX = detail::I_ENCPIX,
+           R_ENCCRD = detail::I_ENCCRD, R_ENCCU = detail::I_ENCCU, R_SRC = detail::I_SRC,
+           R_GROPE = detail::I_GROPE, R_SEG = detail::I_SEG, R_SLOT = detail::I_SLOT,
+           R_PX = detail::I_PX, R_MASK = detail::I_MASK, R_SIG = detail::I_SIG,
+           R_SIGN = detail::I_SIGN, R_CFG = detail::I_CFG, R_PAIR = detail::I_PAIR,
+           R_LANE = detail::I_LANE, R_FLAGS = detail::I_FLAGS, R_SEED = detail::I_SEED,
+           R_BT = detail::I_BT, R_USED = detail::I_USED, R_ROPEF = detail::I_ROPEF,
+           R_ICU = detail::I_ICU, R_IROWS = detail::I_IROWS, R_MCU = detail::I_MCU,
+           R_VCU = detail::I_VCU, R_MROWS = detail::I_MROWS, R_MSRC = detail::I_MSRC,
+           R_MCCU = detail::I_MCCU, R_MROPE = detail::I_MROPE, R_AUX = detail::I_AUX,
+           R_SIGP = detail::I_SIGP, R_TSTEP = detail::I_TSTEP, R_SAMP = detail::I_SAMP,
+           R_STEPI = detail::I_STEPI, R_SIZE = detail::I_SIZE, R_REF_BIAS = detail::I_REF_BIAS,
+           R_MODE_SIGMA = detail::I_MODE_SIGMA, R_N = detail::I_REG_N };
 
-    /* Staging regions: their offsets in the host span and every rank's slab. */
-    struct Region { int64_t off = 0, bytes = 0, used = 0; };
-    enum { R_TOK, R_POS, R_ROPE, R_CU, R_MMROW, R_ENCPIX, R_ENCCRD, R_ENCCU, R_SRC, R_GROPE,
-           R_SEG, R_SLOT, R_PX, R_MASK, R_SIG, R_SIGN, R_CFG, R_PAIR, R_LANE, R_FLAGS, R_SEED,
-           R_BT, R_USED, R_ROPEF, R_ICU, R_IROWS, R_MCU, R_VCU, R_MROWS, R_MSRC, R_MCCU, R_MROPE,
-           R_AUX, R_SIGP, R_TSTEP, R_SAMP, R_STEPI, R_SIZE, R_REF_BIAS, R_MODE_SIGMA, R_N };
-
-    template <class T> T* hptr(int r) const { return reinterpret_cast<T*>(host_ + reg_[r].off); }
-    template <class T> T* dptr(int rank, int r) const {
-        return reinterpret_cast<T*>((char*)dev_[(size_t)rank] + reg_[r].off);
-    }
-    int  upload();
-    void finish_batches(int64_t n_tok, int64_t n_seq, int32_t max_q, int step);
-
+    void fini_extra();
+    void on_next_reset() { dec_bytes_ = 0; }
+    bool job_finished(const Job& j) const { return j.admitted && j.images_done >= j.req->n; }
     int  admit_locked();
     void release_kv_locked(Job& j);
     void release_locked(Job& j);
-    void fail_locked(Job& j, int status, const std::string& why);
-    Job* job_locked(uint64_t id);
+    const RadBatch* pick_pass_locked(int step);
+    void finish_pass_locked(int64_t now);
+
+    void finish_batches(int64_t n_tok, int64_t n_seq, int32_t max_q, int step);
 
     /* The JOINT_STEP layout: the conditioning rides in every denoising entry, and no KV. */
     bool joint() const { return decl_.layout == RAD_GEN_LAYOUT_JOINT_STEP; }
@@ -160,37 +160,22 @@ private:
     int64_t               max_px_ = 0;       /* pixels the staging holds */
     int64_t               block_size_ = 0, max_blocks_ = 0;
     int32_t               kv_group_ = 0;
-    std::vector<RankIO>   ranks_;
     IKVManager*           kv_ = nullptr;
 
-    char*                 host_ = nullptr;   /* pinned, same layout as each slab */
-    int64_t               bytes_ = 0;
-    std::vector<void*>    dev_;
-    Region                reg_[R_N];
     void*                 img_host_ = nullptr;
     int64_t               img_bytes_ = 0;
     int64_t               dec_bytes_ = 0;
-    std::vector<Readback> rb_;
 
-    std::vector<RadBatch>        out_;     /* one per rank */
     std::vector<RadGenBatch>     gout_;
     std::vector<RadKVGroupBatch> kout_;
-    Pass                         pass_;
     /* Host arrays a COND pass's plugin reads on the host (RadGenBatch's _h fields). */
     std::vector<int32_t>         host_bidi_, host_px_, host_lanes_;
     /* A DENOISE pass's per-entry host array (RadGenBatch::entry_h). */
     std::vector<int32_t>         host_entry_;
     int64_t                      host_nmode_[3] = { 0, 0, 0 };
 
-    mutable std::mutex           mu_;
-    std::deque<std::unique_ptr<Job>> jobs_;  /* arrival order */
     std::vector<Lane>            lanes_;
-    std::vector<int32_t>         free_lanes_;
-    uint64_t                     next_id_ = 1;
     uint64_t                     next_seq_ = 1;
-    bool                         closed_ = false;
-    std::string                  closed_why_;
-    int                          closed_status_ = RAD_E_STATE;
 };
 
 }  /* namespace gen */

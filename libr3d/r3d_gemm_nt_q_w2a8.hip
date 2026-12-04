@@ -260,44 +260,6 @@ int mt_for(int M) { return M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : M <= 8 ? 8 : k
  * (rad_planes.h's rad_planes_find) and passes each plane's base and row pitch in bytes, so the
  * kernel reads the container's bytes in place. */
 
-/* A probe of the dot's exactness: one 64-code sample per lane, the f32 the dot produces beside the
- * exact integer. The test driver runs it as `dot [n]`; it is what sizes the bias. Two extern "C"
- * symbols, no row, nothing at serve time. */
-extern "C" __global__ void __launch_bounds__(256) probe_dot_kernel(const int8_t* a,
-                                                                   const uint8_t* codes,
-                                                                   float* out, long long* exact)
-{
-    const int g = blockIdx.x * 32 + (int)(threadIdx.x / kWave) * 4 + (int)(threadIdx.x & 3);
-    const uint32_t* w4 = (const uint32_t*)(codes + (long long)g * 16);
-    float p = 0.0f;
-    long long ex = 0;
-#pragma unroll
-    for (int v = 0; v < 4; ++v) {
-#pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const uint32_t aw = *(const uint32_t*)(a + (long long)g * 64 + 4 * (4 * v + b));
-            uint32_t ql, qh;
-            u2x4_biased((w4[v] >> (8 * b)) & 0xffu, ql, qh);
-            uint32_t lo, hi;
-            i8x4_to_f16x2(aw, lo, hi);
-            p = dot4_f16x4(lo, hi, ql, qh, p);
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
-                ex += (long long)(int)(int8_t)((aw >> (8 * j)) & 0xffu) *
-                      (long long)(128 + ((w4[v] >> (8 * b + 2 * j)) & 3u));
-        }
-    }
-    out[g] = p;
-    exact[g] = ex;
-}
-
-extern "C" int r3d_w2a8_probe_launch(const int8_t* a, const uint8_t* codes, float* out,
-                                     long long* exact, int n)
-{
-    probe_dot_kernel<<<(n + 31) / 32, 256, 0, 0>>>(a, codes, out, exact);
-    return hipGetLastError() == hipSuccess ? 0 : -1;
-}
-
 extern "C" int r3d_gemm_nt_q_w2a8(long a, long a_scale, long b, long b_scale, long a_sum, long y,
                                   int M, int N, int K, int group, int a_ld, int y_ld, int nt,
                                   long stream)
@@ -399,6 +361,12 @@ extern "C" int r3d_rad_gemm_nt_q_w2a8(const RadArgs* a, RadStream s)
     if (yp < N) return R3D_NO(RAD_E_STRIDE);
     if (!r3d_contig(ASUM)) return R3D_NO(RAD_E_STRIDE);
 
+    {   /* the planes header is read on the host: a device-only plane (the MTP head's) is declined, not dereferenced */
+        hipPointerAttribute_t at{};
+        if (hipPointerGetAttributes(&at, r3d_p(BS)) == hipSuccess && at.type == hipMemoryTypeDevice && at.hostPointer == nullptr)
+            return R3D_NO(RAD_E_UNSUPPORTED);
+        (void)hipGetLastError();
+    }
     const RadPlanesHeader* h = rad_planes_header(r3d_p(BS));
     if (!h) return R3D_NO(RAD_E_DTYPE);                       /* the joined form is the operand */
     const RadPlanesEntry* es = nullptr;

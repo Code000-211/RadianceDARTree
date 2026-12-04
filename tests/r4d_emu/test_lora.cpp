@@ -26,9 +26,10 @@
  */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include "r4d_plugin.h"
+#include "emu_backend.h"
 #include "ref_host.h"
 #include "lora_cases.h"
+#include "../plugin_loader.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -36,7 +37,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <random>
 #include <string>
 #include <vector>
@@ -54,20 +54,18 @@ static void load_libref(LaunchFn* shrink, LaunchFn* expand) {
     *shrink = *expand = nullptr;
     const char* home = std::getenv("RADIANCE_HOME");
     if (!home || !*home) return;
-    const std::string p = std::string(home) + "/kernels/libref.so";
-    void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!h) return;
-    auto open = (int (*)(void))dlsym(h, "rad_plugin_open");      /* as the loader does */
+    static KernelPlugin plug;
+    if (!plug.handle && !plug.open_named("libref", false)) return;
+    auto open = plug.sym<int (*)(void)>("rad_plugin_open");      /* as the loader does */
     if (open && open() < 0) return;
-    auto cnt = (int (*)(void))dlsym(h, "rad_kernel_count");
-    auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
-    if (!cnt || !at) return;
-    for (int i = 0; i < cnt(); ++i) {
-        const RadKernelInfo* k = at(i);
-        if (!k || !k->op) continue;
-        if (!std::strcmp(k->op, "lora_shrink")) *shrink = k->launch;
-        if (!std::strcmp(k->op, "lora_expand")) *expand = k->launch;
-    }
+    if (const auto* k = plug.find_if([](const RadKernelInfo* r) {
+            return r->op && !std::strcmp(r->op, "lora_shrink");
+        }))
+        *shrink = k->launch;
+    if (const auto* k = plug.find_if([](const RadKernelInfo* r) {
+            return r->op && !std::strcmp(r->op, "lora_expand");
+        }))
+        *expand = k->launch;
 }
 
 static int g_fails = 0;
@@ -325,7 +323,7 @@ static void test_shapes(const Rows& R) {
         const std::vector<int32_t> slot = rand_slots(rng, sh.M, sh.S, 25);
         const Shrink P = make_shrink(rng, sh.M, sh.K, sh.R, sh.S, sh.adt, slot, sh.al);
         std::vector<float> t;
-        const int rc = run_shrink(P, r4d_rad_lora_shrink_wmma, r4d_rad_lora_shrink_wmma_scratch, &t);
+        const int rc = run_shrink(P, EMU_RAD(lora_shrink_wmma), EMU_RAD(lora_shrink_wmma_scratch), &t);
         if (rc != RAD_OK) { fail("shapes", fmt("shrink_wmma rc %d", rc)); continue; }
         check_shrink("shapes/shrink_wmma", P, t, &wb, &wr);
         /* expand over the t just computed; base rows' t is the sentinel, never read */
@@ -333,7 +331,7 @@ static void test_shapes(const Rows& R) {
         E.t = t;
         std::vector<uint8_t> want, got;
         if (run_expand(E, R.ref_expand, &want) != RAD_OK) { fail("shapes", "reference expand"); continue; }
-        if (run_expand(E, r4d_rad_lora_expand_tiled, &got) != RAD_OK) {
+        if (run_expand(E, EMU_RAD(lora_expand_tiled), &got) != RAD_OK) {
             fail("shapes", "expand_tiled rc");
             continue;
         }
@@ -363,16 +361,16 @@ static void test_invariance() {
                 const std::vector<int32_t> one = { s };
                 const Shrink P1 = make_shrink(rng, 1, sh.K, sh.R, sh.S, sh.adt, one, al);
                 std::vector<float> t1, t1s;
-                if (run_shrink(P1, r4d_rad_lora_shrink_wmma, r4d_rad_lora_shrink_wmma_scratch,
+                if (run_shrink(P1, EMU_RAD(lora_shrink_wmma), EMU_RAD(lora_shrink_wmma_scratch),
                                &t1) != RAD_OK ||
-                    run_shrink(P1, r4d_rad_lora_shrink, nullptr, &t1s) != RAD_OK) {
+                    run_shrink(P1, EMU_RAD(lora_shrink), nullptr, &t1s) != RAD_OK) {
                     fail("invariance", "M=1 launch");
                     continue;
                 }
                 Expand E1 = make_expand(rng, 1, sh.N, sh.R, sh.S, sh.ydt, one, al);
                 std::vector<uint8_t> y1, y1s;
-                run_expand(E1, r4d_rad_lora_expand_tiled, &y1);
-                run_expand(E1, r4d_rad_lora_expand, &y1s);
+                run_expand(E1, EMU_RAD(lora_expand_tiled), &y1);
+                run_expand(E1, EMU_RAD(lora_expand), &y1s);
                 if (y1 != y1s) fail("invariance", "tiled and scalar expand differ at M=1");
                 for (int M : Ms) {
                     const std::vector<int32_t> slot0 = rand_slots(rng, M, sh.S, 30);
@@ -384,8 +382,8 @@ static void test_invariance() {
                         PB.la = P1.la;
                         copy_row(PB, p, P1, 0);
                         std::vector<float> tb;
-                        if (run_shrink(PB, r4d_rad_lora_shrink_wmma,
-                                       r4d_rad_lora_shrink_wmma_scratch, &tb) != RAD_OK) {
+                        if (run_shrink(PB, EMU_RAD(lora_shrink_wmma),
+                                       EMU_RAD(lora_shrink_wmma_scratch), &tb) != RAD_OK) {
                             fail("invariance", "batch launch");
                             continue;
                         }
@@ -404,8 +402,8 @@ static void test_invariance() {
                         std::memcpy(&EB.y0[((size_t)EB.yoff + (size_t)p * EB.ldy) * e],
                                     &E1.y0[(size_t)E1.yoff * e], (size_t)sh.N * e);
                         std::vector<uint8_t> yb, ys;
-                        run_expand(EB, r4d_rad_lora_expand_tiled, &yb);
-                        run_expand(EB, r4d_rad_lora_expand, &ys);
+                        run_expand(EB, EMU_RAD(lora_expand_tiled), &yb);
+                        run_expand(EB, EMU_RAD(lora_expand), &ys);
                         if (std::memcmp(&yb[((size_t)EB.yoff + (size_t)p * EB.ldy) * e],
                                         &y1[(size_t)E1.yoff * e], (size_t)sh.N * e))
                             fail("invariance", fmt("expand_tiled: row %d of M %d (N %d R %d) is "
@@ -425,8 +423,8 @@ static void test_invariance() {
         U.la = A.la;
         for (int m = 0; m < 37; ++m) copy_row(U, m, A, m);
         std::vector<float> ta, tu;
-        run_shrink(A, r4d_rad_lora_shrink_wmma, r4d_rad_lora_shrink_wmma_scratch, &ta);
-        run_shrink(U, r4d_rad_lora_shrink_wmma, r4d_rad_lora_shrink_wmma_scratch, &tu);
+        run_shrink(A, EMU_RAD(lora_shrink_wmma), EMU_RAD(lora_shrink_wmma_scratch), &ta);
+        run_shrink(U, EMU_RAD(lora_shrink_wmma), EMU_RAD(lora_shrink_wmma_scratch), &tu);
         if (std::memcmp(ta.data(), tu.data(), ta.size() * 4))
             fail("layout", fmt("shrink_wmma: aligned and unaligned x differ (K %d R %d)", sh.K, sh.R));
         ++compared;
@@ -443,12 +441,12 @@ static void test_all_base() {
     const Shrink P = make_shrink(rng, 2048, 256, 48, 4, RAD_BF16, slot, true);
     std::vector<float> t;
     double wb = 0, wr = 0;
-    if (run_shrink(P, r4d_rad_lora_shrink_wmma, r4d_rad_lora_shrink_wmma_scratch, &t) != RAD_OK)
+    if (run_shrink(P, EMU_RAD(lora_shrink_wmma), EMU_RAD(lora_shrink_wmma_scratch), &t) != RAD_OK)
         fail("all-base", "shrink rc");
     check_shrink("all-base/shrink_wmma", P, t, &wb, &wr);
     const Expand E = make_expand(rng, 2048, 640, 48, 4, RAD_BF16, slot, false);
     std::vector<uint8_t> y;
-    if (run_expand(E, r4d_rad_lora_expand_tiled, &y) != RAD_OK) fail("all-base", "expand rc");
+    if (run_expand(E, EMU_RAD(lora_expand_tiled), &y) != RAD_OK) fail("all-base", "expand rc");
     if (y != E.y0) fail("all-base", "expand_tiled touched a base-only launch");
     std::printf("lora base rows only: M 2048, t and y untouched\n");
 }
@@ -483,7 +481,7 @@ static void test_codes() {
         P.la.assign((size_t)R * K, 0);
         for (int j = 0; j < R; ++j) P.la[(size_t)j * K + j] = rad_f32_to_bf16(1.0f);
         std::vector<float> t;
-        if (run_shrink(P, r4d_rad_lora_shrink_wmma, r4d_rad_lora_shrink_wmma_scratch, &t) != RAD_OK) {
+        if (run_shrink(P, EMU_RAD(lora_shrink_wmma), EMU_RAD(lora_shrink_wmma_scratch), &t) != RAD_OK) {
             fail("codes", "rc");
             continue;
         }
@@ -533,7 +531,7 @@ static void test_expand_mm() {
         const std::vector<int32_t> slot = rand_slots(rng, sh.M, sh.S, sh.base_pct);
         Expand E = make_expand(rng, sh.M, sh.N, sh.R, sh.S, sh.ydt, slot, sh.al);
         std::vector<uint8_t> got;
-        if (run_expand(E, r4d_rad_lora_expand_mm, &got) != RAD_OK) {
+        if (run_expand(E, EMU_RAD(lora_expand_mm), &got) != RAD_OK) {
             fail("expand_mm", fmt("rc (M %d N %d R %d)", sh.M, sh.N, sh.R));
             continue;
         }
@@ -587,9 +585,9 @@ int main() {
                 : "not found ($RADIANCE_HOME): held to ref_host.cpp and the double sums only");
     std::vector<Impl> impls = { { "host", host_shrink, host_expand, true, nullptr } };
     if (rs && re) impls.push_back({ "libref", rs, re, true, nullptr });
-    impls.push_back({ "r4d-emu", r4d_rad_lora_shrink, r4d_rad_lora_expand, true, nullptr });
-    impls.push_back({ "r4d-tile", r4d_rad_lora_shrink_wmma, r4d_rad_lora_expand_tiled, true,
-                      r4d_rad_lora_shrink_wmma_scratch });
+    impls.push_back({ "r4d-emu", EMU_RAD(lora_shrink), EMU_RAD(lora_expand), true, nullptr });
+    impls.push_back({ "r4d-tile", EMU_RAD(lora_shrink_wmma), EMU_RAD(lora_expand_tiled), true,
+                      EMU_RAD(lora_shrink_wmma_scratch) });
     lora_cases::Tally T;
     lora_cases::run_matrix(T, impls, 11);
     std::printf("lora: %d implementation-cases, %d failure(s); worst |err|/tol shrink %.3f, "

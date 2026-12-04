@@ -3,7 +3,9 @@
 #include "arch_fakes.h"
 #include "rad_plugin.h"
 #include "../arch/spark25_bf16/spark25_bf16.cpp"
-#include "../arch/spark25_w8a8/spark25_w8a8.cpp"
+#define SPARK25_W8A8 1
+#include "../arch/spark25_bf16/spark25_bf16.cpp"
+#undef SPARK25_W8A8
 
 using namespace rad_fake;
 

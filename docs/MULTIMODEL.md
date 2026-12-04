@@ -6,7 +6,7 @@ Radiance serves multiple models from one process behind one port (`radiance --co
 
 ## Architecture
 
-- **One front, one engine per resident model:** The HTTP front accepts requests, routes them by `model` (or `aliases` / `pool:` virtual ID), and hands them to the model's `Engine`.
+- **One front, one engine per resident model:** The HTTP front accepts requests, routes them by `model` (or its `aliases`, or a pool's virtual id), and hands them to the model's `Engine`.
 - **Card ledger (fixed vs. flex memory):**
   - *Fixed* memory is a model's weights, activations and minimum KV floor.
   - *Flex* memory is extra KV cache beyond the floor; the fleet shrinks flex pools before evicting another resident model, allowing multiple smaller models to share a card simultaneously.
@@ -47,7 +47,6 @@ models:
   qwen-27b:
     model: /models/qwen3.8-27b-iq8r-dflash.rad
     aliases: ["default", "chat"]
-    pool: coding          # virtual pool ID: clients can send "model": "pool:coding"
     tp: 2
     priority: 10
     pin: false            # true = never evict
@@ -59,10 +58,13 @@ models:
 
   minicpm:
     model: /models/minicpm5-2b-iq8r.rad
-    pool: coding
     tp: 1
     cards: [0]            # restrict to specific card(s)
     pin: true
+
+  summarize:                   # not a model: a virtual id that routes to pool
+    pool: [qwen-27b, minicpm]  # prefers warm member, else in order
+    aliases: [assist]
 
 groups:
   pair:
@@ -73,7 +75,7 @@ groups:
 
 ### Key Fleet Features
 
-- **Virtual Pool IDs (`pool:`):** Tag multiple models with the same `pool: <name>`. A client requesting `"model": "pool:<name>"` is routed to whichever pool member is currently resident (avoiding unnecessary swaps), or loads the highest-priority member if none is loaded.
+- **Virtual Pool IDs (`pool:`):** A `models:` entry that lists `pool: [id, id]` and names no `model:` file is a virtual id: a request naming it rides whichever member is resident — joining a load in flight, or loading the list's first member when none is — so a consumer that does not care which member answers never starts a swap. Members keep their own names; the scheduler never loads or parks the virtual id.
 - **Swap Hold (`scheduler.swap-hold`):** Prevents thrashing under mixed traffic by holding a model resident for at least `swap-hold` after serving a request before evicting it for another model.
 - **Live Concurrency Caps (`max-in-flight`):** Set globally under `scheduler.max-in-flight`, per model under `models.<id>.max-in-flight`, or updated live at runtime via `POST /admin/max-in-flight` and `POST /admin/models/:name/max-in-flight`.
 - **Two Models on One Card:** Possible whenever the sum of fixed footprints fits in VRAM (`gpu-headroom-mib` respected) and `flex: true` is enabled so KV pools share the remaining card memory.
@@ -82,7 +84,7 @@ groups:
 
 ## Fleet Admin API
 
-All fleet admin endpoints require loopback access or a valid API key:
+All fleet admin endpoints require loopback access or a valid API key. The per-model commands name real models — a virtual id is refused with its member list:
 
 | Method & Path | Action |
 |---|---|

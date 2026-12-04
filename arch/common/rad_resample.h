@@ -32,8 +32,6 @@
  * 16x20->10x13, and both checkpoint tables).
  */
 #pragma once
-#ifndef RAD_RESAMPLE_H
-#define RAD_RESAMPLE_H
 
 #include <cmath>
 #include <cstdint>
@@ -163,5 +161,3 @@ inline void resample_bicubic_aa(const float* src, int in_h, int in_w, int out_h,
 
 }  // namespace arch
 }  // namespace rad
-
-#endif  // RAD_RESAMPLE_H

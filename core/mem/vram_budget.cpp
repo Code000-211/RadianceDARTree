@@ -332,14 +332,40 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * An uneven world under expert_tiered sizes it per rank instead (VramBudget::stage_per_rank):
      * the floor here is the dearest rank's against an even share of a host pool that is then
      * re-split by overflow, so it would refuse every rank the ring, and a rank whose experts are
-     * all resident would be charged one it never fills. */
+     * all resident would be charged one it never fills.
+     *
+     * One uneven world keeps the common ring: the cache lends, the experts sit at their host-pool
+     * floor, the cache can spare the ring, and the per-rank path would refuse a rank its own. That
+     * path pays for a ring out of the room the host pool has left after every rank's overflow, and
+     * ranks that all sit at the floor leave none whatever --host-pool-mib is: Flash-Next at two
+     * ranks, whose arenas differ by two MiB, got no ring at all. The cache pays for the common one
+     * there, as in an even world. A world where a rank frees pool room (an attention-zero rank with
+     * every expert resident) still sizes its rings per rank. */
     bool stage_from_experts = false;
-    if (layer_max > 0 && b.expert_ceiling > b.experts && cfg.placement == "expert_tiered" &&
-        uneven) {
+    const bool off_card = layer_max > 0 && b.expert_ceiling > b.experts;
+    const int64_t one =
+        off_card ? stage_buffer(b.expert_ceiling - b.experts, b.expert_ceiling, layer_max) : 0;
+    /* Engine::plan's own arithmetic for the per-rank rings, at the common split: true when some
+     * rank that leaves experts off the card would get no ring. */
+    auto per_rank_refuses = [&]() {
+        const int64_t w_mib = to_mib_up(b.statics + b.experts);
+        int64_t room = cfg.host_pool_mib * (int64_t)per_rank.size();
+        for (const VramFacts& f : per_rank)
+            room -= to_mib_up(std::max<int64_t>(f.statics + f.experts - w_mib * kMiB, 0));
+        for (const VramFacts& f : per_rank) {
+            const RankStage st = vram_budget_rank_stage(w_mib, f.statics, f.experts,
+                                                        f.expert_layer_max,
+                                                        std::max<int64_t>(room, 0));
+            if (st.no_room) return true;
+            room -= st.pool_mib;
+        }
+        return false;
+    };
+    const bool cache_pays_common = off_card && b.lends && b.experts - 2 * one < b.expert_floor &&
+                                   b.kv - 2 * one >= kv_one && per_rank_refuses();
+    if (off_card && cfg.placement == "expert_tiered" && uneven && !cache_pays_common) {
         b.stage_per_rank = true;
-    } else if (layer_max > 0 && b.expert_ceiling > b.experts && cfg.placement != "all_vram" &&
-               cfg.placement != "layer_offload") {
-        const int64_t one = stage_buffer(b.expert_ceiling - b.experts, b.expert_ceiling, layer_max);
+    } else if (off_card && cfg.placement != "all_vram" && cfg.placement != "layer_offload") {
         if (b.lends) {
             /* Expert residency above its host-pool floor pays first, so the cache keeps its
              * configured coverage; otherwise the cache pays. Either way the region is lent to the

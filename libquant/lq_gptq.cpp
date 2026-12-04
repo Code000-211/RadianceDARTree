@@ -285,6 +285,7 @@ Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, d
     std::vector<double> acc;
     const int found = calib_sum(dir, stem, K, domain, &acc);
     if (!found) {
+        calib_note_missing(name);   /* once per weight; rescale and cd note the same name */
         std::fprintf(stderr, "libquant: no calibration for '%s' in %s (looked for gram.r*.%s.bin); "
                              "rounding it to nearest\n", name, dir, stem.c_str());
         return keep(nullptr);
@@ -449,7 +450,7 @@ bool gptq_dynamic_ok(const Grid& g, const Scales& s) {
     return (!g.lv2 || g.tcq_L) && g.rule != Grid::FIXED && s.br == 1 && s.bc == 128;
 }
 
-void gptq_tcq_colf(const float* w, Scales& scales, int64_t N, int64_t K) {
+static void gptq_tcq_colf(const float* w, Scales& scales, int64_t N, int64_t K) {
     /* Block kb's factor: the root of its share of the weight's energy over the mean block's; then
      * each row's scale, which was its whole row's rms, is taken against the factors, so its values
      * span the table the same over the row. */

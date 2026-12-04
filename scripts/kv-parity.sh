@@ -34,128 +34,19 @@ SEED="${SEED:-12345}"
 # --max-model-len 4096), so this ring covers the group and nothing streams.
 RESIDENT="${RESIDENT:-4096}"
 
-BIN="$BUILD/bin/radiance"
-export RADIANCE_HOME="$BUILD/radiance_home"   # absolute: the engine will not find the kernels without it
-[ -x "$BIN" ] || { echo "no engine at $BIN (build it first; this script builds nothing)" >&2; exit 2; }
-[ -f "$MODEL" ] || { echo "no model at $MODEL" >&2; exit 2; }
-command -v curl >/dev/null || { echo "curl is needed" >&2; exit 2; }
+# shellcheck source=scripts/kv-common.sh
+source "$ROOT/scripts/kv-common.sh"
 
-mkdir -p "$OUT"
-SERVER_PID=""
-cleanup() {
-  # Only our own process, by the pid this script recorded: the engine is one process (its TP ranks
-  # are threads), so there is no group to sweep and nothing else can be hit by mistake. No pkill.
-  if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-    kill -TERM "$SERVER_PID" 2>/dev/null || true
-    # Generous: with --profile-ops the per-op table is printed by ~Engine on SIGTERM, and killing
-    # before it lands would lose the only per-op issue counts the engine ever reports.
-    for _ in $(seq 1 240); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
-    kill -KILL "$SERVER_PID" 2>/dev/null || true
-  fi
-  SERVER_PID=""
-}
-trap cleanup EXIT INT TERM
-
-# A one-line prompt, so the request body needs no JSON string escapes at all: the records are
-# joined with spaces deliberately (text is identical in both arms either way).
-gen_prompt() {
-  local n="$1" i first=$(( $1 + 1 )) last=$(( $1 + 10 ))
-  for ((i = 1; i <= n; i++)); do
-    printf 'Record %d: the archivist checked the shelf, noted the catalogue number, and returned the volume to the east wing of the reading room. ' "$i"
-  done
-  printf 'Continue the register: write records %d through %d in the same form, one per line.' "$first" "$last"
-}
 gen_prompt "$SPARSE_LINES" > "$OUT/prompt-sparse.txt"
 gen_prompt "$DENSE_LINES"  > "$OUT/prompt-dense.txt"
-
-# The raw JSON-escaped value of the completion's "content". Escaping is a deterministic function of
-# the text, so equal escaped bytes mean equal text -- and comparing the escaped form is strictly
-# safer than any unescaper this script could carry.
-content_of() {
-  awk '
-    { s = $0
-      i = index(s, "\"message\":"); if (i == 0) exit 1
-      s = substr(s, i)
-      i = index(s, "\"content\":\""); if (i == 0) exit 1
-      s = substr(s, i + 11)
-      out = ""
-      for (j = 1; j <= length(s); j++) {
-        c = substr(s, j, 1)
-        if (c == "\\") { out = out substr(s, j, 2); j++; continue }
-        if (c == "\"") break
-        out = out c
-      }
-      printf "%s", out
-    }' "$1"
-}
 
 # One arm: start a server, wait for /health (never a blind sleep), ask once, stop the server.
 # `$1` is the arm's name, `$2` its prompt, the rest is the streaming flags -- identical otherwise,
 # which is the point. Returns non-zero (and leaves the engine's last errors on stderr) if the arm
 # could not serve, so every arm gets to report before the script decides.
-run_arm() {  local arm="$1" prompt="$2"; shift 2
-  local log="$OUT/$arm.log" req="$OUT/$arm.req.json" resp="$OUT/$arm.json"
-  echo "== $arm: $* =="
-  ( exec "$ROOT/scripts/radiance-flags" "$BIN" --model "$MODEL" \
-      --tp 2 --tp-wire exact \
-      --max-num-seqs 1 --max-model-len 4096 --placement expert_tiered --host-pool-mib 47304 \
-      --kv-cache-dtype i8 --prefix-cache-mib 4096 --vision-tower-placement ram \
-      --num-speculative-tokens 0 --deterministic \
-      "$@" --host 127.0.0.1 --port "$PORT" --api-key test ) > "$log" 2>&1 &
-  SERVER_PID=$!
-
-  local i code
-  for i in $(seq 1 180); do   # 15 min at 5 s: a cold load of this container is under a minute
-    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-      echo "FAIL $arm: the engine exited before serving; last errors:" >&2
-      grep -E "^(E |radiance: fatal)" "$log" | tail -12 >&2 || tail -12 "$log" >&2
-      cleanup
-      return 1
-    fi
-    code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" 2>/dev/null || true)
-    [ "$code" = 200 ] && break
-    sleep 5
-  done
-  if [ "${code:-}" != 200 ]; then
-    echo "FAIL $arm: /health did not answer" >&2
-    cleanup
-    return 1
-  fi
-
-  # temperature 0 and a fixed seed: greedy, so the only thing that can move a token is the engine.
-  local prompt_text
-  prompt_text=$(cat "$prompt")
-  printf '{"model":"%s","temperature":0,"seed":%s,"max_tokens":%s,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"%s"}]}' \
-    "qwen4exp" "$SEED" "$MAXTOK" "$prompt_text" > "$req"
-  code=$(curl -s -m 900 -o "$resp" -w '%{http_code}' \
-    -H "Authorization: Bearer test" -H "Content-Type: application/json" \
-    --data-binary "@$req" "http://127.0.0.1:$PORT/v1/chat/completions" 2>/dev/null || true)
-  if [ "${code:-}" != 200 ]; then
-    echo "FAIL $arm: /v1/chat/completions answered $code; last errors:" >&2
-    grep -E "^(E |radiance: fatal)" "$log" | tail -12 >&2 || tail -12 "$log" >&2
-    cleanup
-    return 1
-  fi
-  content_of "$resp" > "$OUT/$arm.txt"
-  if [ ! -s "$OUT/$arm.txt" ]; then
-    echo "FAIL $arm: empty completion text" >&2
-    cleanup
-    return 1
-  fi
-
-  # What the prompt actually cost, straight from the engine: it must be past qsa_exact_to for the
-  # sparse arm, and cached_tokens 0 shows the whole prompt was prefilled on this server (a prefix
-  # hit would leave the arm's own token count unproven).
-  local ptok ctok cache
-  ptok=$(grep -o '"prompt_tokens":[0-9]*' "$resp" | head -1 | cut -d: -f2)
-  ctok=$(grep -o '"completion_tokens":[0-9]*' "$resp" | head -1 | cut -d: -f2)
-  cache=$(grep -o '"cached_tokens":[0-9]*' "$resp" | head -1 | cut -d: -f2)
-  echo "   prompt_tokens=$ptok completion_tokens=$ctok cached_tokens=$cache"
-  echo "   sha256 $(sha256sum "$OUT/$arm.txt" | cut -d' ' -f1)  ($(wc -c < "$OUT/$arm.txt") bytes)"
-  echo "$ptok $ctok $cache" > "$OUT/$arm.counts"
-
-  cleanup
-  return 0
+run_arm() {
+  KV_CTX=4096 KV_MAXTOK="$MAXTOK" KV_DTYPE=i8 KV_POLLS=180 KV_TIMEOUT=900 KV_ROUNDS=1 KV_ALLOW_FAIL=0 \
+    kv_run_arm "$@"
 }
 
 # What a byte comparison cannot tell you, asserted on the streaming log:

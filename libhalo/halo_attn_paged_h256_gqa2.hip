@@ -122,64 +122,31 @@ extern "C" int halo_attn_decode_h256_gqa2_qld_tree_i8kv(const HaloArgs* a, hipSt
 }
 
 /* ---- the plugin ABI entry points of the decode band */
+#define DEF_HDEC_SCR(name, ...)                                                                    \
+    extern "C" int64_t name(const RadArgs* a) {                                                    \
+        return decode_scratch<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, ##__VA_ARGS__);        \
+    }
+#define DEF_HDEC(name, fn, ...)                                                                    \
+    extern "C" int name(const RadArgs* a, RadStream s) {                                           \
+        HaloArgs r;                                                                                \
+        const int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r, ##__VA_ARGS__); \
+        return rc != RAD_OK ? rc : fn(&r, (hipStream_t)s);                                         \
+    }
 
-extern "C" int64_t halo_rad_attn_decode_h256_gqa2_scratch(const RadArgs* a) {
-    return decode_scratch<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a);
-}
-extern "C" int halo_rad_attn_decode_h256_gqa2_fp8(const RadArgs* a, RadStream s) {
-    HaloArgs r;
-    int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa2_fp8kv(&r, (hipStream_t)s);
-}
-extern "C" int halo_rad_attn_decode_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
-    HaloArgs r;
-    int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa2_bf16kv(&r, (hipStream_t)s);
-}
+DEF_HDEC_SCR(halo_rad_attn_decode_h256_gqa2_scratch)
+DEF_HDEC(halo_rad_attn_decode_h256_gqa2_fp8, halo_attn_decode_h256_gqa2_fp8kv)
+DEF_HDEC(halo_rad_attn_decode_h256_gqa2_bf16, halo_attn_decode_h256_gqa2_bf16kv)
+DEF_HDEC_SCR(halo_rad_attn_qrow_decode_h256_gqa2_scratch, 0, 1, true)
+DEF_HDEC(halo_rad_attn_qrow_decode_h256_gqa2_fp8, halo_attn_decode_h256_gqa2_qld_fp8kv, 0, 1, true)
+DEF_HDEC(halo_rad_attn_qrow_decode_h256_gqa2_bf16, halo_attn_decode_h256_gqa2_qld_bf16kv, 0, 1, true)
+DEF_HDEC_SCR(halo_rad_attn_decode_h256_gqa2_i8_scratch, 2 * B_HEAD_DIM + 4)
+DEF_HDEC(halo_rad_attn_decode_h256_gqa2_i8, halo_attn_decode_h256_gqa2_i8kv, 2 * B_HEAD_DIM + 4)
+DEF_HDEC_SCR(halo_rad_attn_qrow_decode_h256_gqa2_i8_scratch, 2 * B_HEAD_DIM + 4, 1, true)
+DEF_HDEC(halo_rad_attn_qrow_decode_h256_gqa2_i8, halo_attn_decode_h256_gqa2_qld_i8kv, 2 * B_HEAD_DIM + 4, 1, true)
+#undef DEF_HDEC
+#undef DEF_HDEC_SCR
 
-/* The same decode under attn_paged_qrow: q read at its own row pitch (HaloArgs::q_ld), the sliding
- * layers' q where a fused q|k|v projection left it. Same kernel, same arithmetic. */
-extern "C" int64_t halo_rad_attn_qrow_decode_h256_gqa2_scratch(const RadArgs* a) {
-    return decode_scratch<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, 0, 1, true);
-}
-extern "C" int halo_rad_attn_qrow_decode_h256_gqa2_fp8(const RadArgs* a, RadStream s) {
-    HaloArgs r;
-    int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r, 0, 1, true);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa2_qld_fp8kv(&r, (hipStream_t)s);
-}
-extern "C" int halo_rad_attn_qrow_decode_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
-    HaloArgs r;
-    int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r, 0, 1, true);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa2_qld_bf16kv(&r, (hipStream_t)s);
-}
-
-/* The int8 cache (a token's row 2 * 256 + 4 bytes), plain and under attn_paged_qrow. */
-extern "C" int64_t halo_rad_attn_decode_h256_gqa2_i8_scratch(const RadArgs* a) {
-    return decode_scratch<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, 2 * B_HEAD_DIM + 4);
-}
-extern "C" int halo_rad_attn_decode_h256_gqa2_i8(const RadArgs* a, RadStream s) {
-    HaloArgs r;
-    int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r, 2 * B_HEAD_DIM + 4);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa2_i8kv(&r, (hipStream_t)s);
-}
-extern "C" int64_t halo_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs* a) {
-    return decode_scratch<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, 2 * B_HEAD_DIM + 4, 1, true);
-}
-extern "C" int halo_rad_attn_qrow_decode_h256_gqa2_i8(const RadArgs* a, RadStream s) {
-    HaloArgs r;
-    int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r, 2 * B_HEAD_DIM + 4, 1,
-                                                                       true);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa2_qld_i8kv(&r, (hipStream_t)s);
-}
-
-/* ...under attn_paged_qrow_tree: the same, with the tree verify's mask from `spec_parent` (operand
- * 8, one int32 a query row; docs/OPS.md). Causal only, as the op is. */
+/* ...under attn_paged_qrow_tree: the same, with the tree verify's mask from `spec_parent`. */
 static int tree_operand(const RadArgs* a, HaloArgs* r) {
     const RadTensor* tp = a->n_t > 8 ? halo_opt(a, 8) : nullptr;
     if (!tp || !tp->data) return HALO_NO(RAD_E_INVAL);
@@ -189,18 +156,13 @@ static int tree_operand(const RadArgs* a, HaloArgs* r) {
     r->spec_parent = (const int*)tp->data;
     return RAD_OK;
 }
-extern "C" int halo_rad_attn_qrow_tree_decode_h256_gqa2_i8(const RadArgs* a, RadStream s) {
-    HaloArgs r;
-    int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r, 2 * B_HEAD_DIM + 4, 1,
-                                                                       true);
-    if (rc == RAD_OK) rc = tree_operand(a, &r);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa2_qld_tree_i8kv(&r, (hipStream_t)s);
-}
-extern "C" int halo_rad_attn_qrow_tree_decode_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
-    HaloArgs r;
-    int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r, 0, 1, true);
-    if (rc == RAD_OK) rc = tree_operand(a, &r);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa2_qld_tree_bf16kv(&r, (hipStream_t)s);
-}
+#define DEF_HTREE_DEC(name, fn, ...)                                                               \
+    extern "C" int name(const RadArgs* a, RadStream s) {                                           \
+        HaloArgs r;                                                                                \
+        int rc = decode_common<B_HEAD_DIM, B_GQA, B_BLOCK_SIZE, B_OPT, 1>(a, &r, ##__VA_ARGS__);   \
+        if (rc == RAD_OK) rc = tree_operand(a, &r);                                                \
+        return rc != RAD_OK ? rc : fn(&r, (hipStream_t)s);                                         \
+    }
+DEF_HTREE_DEC(halo_rad_attn_qrow_tree_decode_h256_gqa2_i8, halo_attn_decode_h256_gqa2_qld_tree_i8kv, 2 * B_HEAD_DIM + 4, 1, true)
+DEF_HTREE_DEC(halo_rad_attn_qrow_tree_decode_h256_gqa2_bf16, halo_attn_decode_h256_gqa2_qld_tree_bf16kv, 0, 1, true)
+#undef DEF_HTREE_DEC

@@ -146,22 +146,28 @@ endif()
 # ============================ the harnesses ============================
 # The harnesses dlopen both plugins by path and link neither, so they exercise the exact .so the
 # engine would load, in either build or against a plugin built elsewhere.
-add_executable(rad-avx-check avx_check.cpp avx_check_hand.cpp avx_check_rows.cpp avx_cases.cpp)
-target_include_directories(rad-avx-check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(rad-avx-check PRIVATE radiance::abi ${CMAKE_DL_LIBS} Threads::Threads)
-# In the source tree the checker also decodes weights with the core's own decoder, an oracle
-# independent of both plugins (avx_check_hand.cpp). One source file, not the core library.
-if(TARGET rad_core)
-  target_sources(rad-avx-check PRIVATE ${CMAKE_SOURCE_DIR}/core/format/encoding.cpp)
-  target_include_directories(rad-avx-check PRIVATE ${CMAKE_SOURCE_DIR}/core)
-  target_compile_definitions(rad-avx-check PRIVATE AVX_CHECK_CORE_DECODER=1)
-endif()
-set_target_properties(rad-avx-check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${AVX_OUT_DIR})
+if(RAD_BUILD_TESTS OR CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  add_library(rad_avx_cases_obj OBJECT avx_cases.cpp)
+  target_include_directories(rad_avx_cases_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(rad_avx_cases_obj PRIVATE radiance::abi)
 
-add_executable(rad-avx-bench avx_bench.cpp avx_cases.cpp)
-target_include_directories(rad-avx-bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(rad-avx-bench PRIVATE radiance::abi ${CMAKE_DL_LIBS})
-set_target_properties(rad-avx-bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${AVX_OUT_DIR})
-if(OpenMP_CXX_FOUND)
-  target_link_libraries(rad-avx-bench PRIVATE OpenMP::OpenMP_CXX)
+  add_executable(rad-avx-check avx_check.cpp avx_check_hand.cpp avx_check_rows.cpp)
+  target_include_directories(rad-avx-check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(rad-avx-check PRIVATE rad_avx_cases_obj radiance::abi ${CMAKE_DL_LIBS} Threads::Threads)
+  # In the source tree the checker also decodes weights with the core's own decoder, an oracle
+  # independent of both plugins (avx_check_hand.cpp). One source file, not the core library.
+  if(TARGET rad_core)
+    target_sources(rad-avx-check PRIVATE ${CMAKE_SOURCE_DIR}/core/format/encoding.cpp)
+    target_include_directories(rad-avx-check PRIVATE ${CMAKE_SOURCE_DIR}/core)
+    target_compile_definitions(rad-avx-check PRIVATE AVX_CHECK_CORE_DECODER=1)
+  endif()
+  set_target_properties(rad-avx-check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${AVX_OUT_DIR})
+
+  add_executable(rad-avx-bench avx_bench.cpp)
+  target_include_directories(rad-avx-bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(rad-avx-bench PRIVATE rad_avx_cases_obj radiance::abi ${CMAKE_DL_LIBS})
+  set_target_properties(rad-avx-bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${AVX_OUT_DIR})
+  if(OpenMP_CXX_FOUND)
+    target_link_libraries(rad-avx-bench PRIVATE OpenMP::OpenMP_CXX)
+  endif()
 endif()

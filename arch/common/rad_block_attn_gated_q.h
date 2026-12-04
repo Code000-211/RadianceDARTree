@@ -145,6 +145,7 @@ struct AttnGatedQ {
     rad_op     op_q_norm = 0, op_k_norm = 0, op_rope_q = 0, op_rope_k = 0;
     rad_op     op_attn = 0, op_kv_store = 0, op_gq = 0;
     rad_op     op_attn_gq = 0;          /* attn_paged + gate_quant_fp8 or gate_had_quant_i8g */
+    rad_op     op_attn_gq_dense = 0;    /* dense attn_paged + gate_had_quant_i8g (when supported) */
     /* Tree verification (rad_drafter_tree): `attn_paged_tree` over a step's decode rows, which
      * honours RadBatch::spec_parent. Declared only when `tree` is set before declare; 0 where no
      * library serves it, which the architecture reads as "no trees". */
@@ -252,6 +253,12 @@ struct AttnGatedQ {
         return qsa_reach(batch) <= qsa_exact_to ? kQsaUnread : kQsaOnce;
     }
 
+    /* Set before declare for plain bf16 / bf16x12 trunks: declares weights and ops in the bf16
+     * block's order via decl_linear_bf16 and uses exact-wire ar_rmsnorm. */
+    bool       bf16_pack = false;
+    rad_op     op_pf = 0;
+    rad_weight pf_w  = 0;
+
     bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
         const int64_t T = batch->n_tok;
         const RadKVGroupBatch* kvb = kv_batch(batch, kv);
@@ -298,6 +305,103 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         fprintf(stderr, "radiance: rotary_dim %lld is not an even width inside head_dim %lld\n",
                 (long long)n_rot, (long long)g.head_dim);
         return RAD_E_INVAL;
+    }
+
+    if (bf16_pack) {
+        if (g.world > g.n_head_kv_all) {
+            fprintf(stderr, "radiance: %s declares no KV row span and cannot serve world_size = %d "
+                            "with n_head_kv = %lld; the KV-head replication in geom_from needs the "
+                            "span passed to its k/v weights.\n", __func__, g.world,
+                    (long long)g.n_head_kv_all);
+            return RAD_E_UNSUPPORTED;
+        }
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_norm.weight", l),   src.norm));
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_qg.weight", l),     src.qg));
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_k.weight", l),      src.k));
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_v.weight", l),      src.v));
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_q_norm.weight", l), src.q_norm));
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_k_norm.weight", l), src.k_norm));
+        RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_output.weight", l), src.o));
+        w_norm = decl_w(b, nm.f("blk.%d.attn_norm.weight", l), RAD_F32, {g.n_embd},
+                        RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+        const LinearBF16 qgl = decl_linear_bf16(b, g, nm.f("blk.%d.attn_qg.weight", l),
+                                                {qg_dim, g.n_embd}, RAD_SHARD_ROW, grp_layer(l));
+        const LinearBF16 kpl = decl_linear_bf16(b, g, nm.f("blk.%d.attn_k.weight", l),
+                                                {kv_dim, g.n_embd}, RAD_SHARD_ROW, grp_layer(l));
+        const LinearBF16 vpl = decl_linear_bf16(b, g, nm.f("blk.%d.attn_v.weight", l),
+                                                {kv_dim, g.n_embd}, RAD_SHARD_ROW, grp_layer(l));
+        qg.w = qgl.w; qg.bf16 = true; qg.N = qg_dim; qg.K = g.n_embd;
+        kp.w = kpl.w; kp.bf16 = true; kp.N = kv_dim; kp.K = g.n_embd;
+        vp.w = vpl.w; vp.bf16 = true; vp.N = kv_dim; vp.K = g.n_embd;
+        w_q_norm = decl_w(b, nm.f("blk.%d.attn_q_norm.weight", l), RAD_F32, {g.head_dim},
+                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+        w_k_norm = decl_w(b, nm.f("blk.%d.attn_k_norm.weight", l), RAD_F32, {g.head_dim},
+                          RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+        const LinearBF16 out = decl_linear_bf16(b, g, nm.f("blk.%d.attn_output.weight", l),
+                                                {g.n_embd, q_dim}, RAD_SHARD_COL, grp_layer(l));
+        o.w = out.w; o.bf16 = true; o.N = g.n_embd; o.K = q_dim;
+        RAD_ARCH_TRY(nq_h.declare(b, g, w_norm, fold ? w.h.x : w.x, w.h, g.n_embd,
+                                  fold ? w.x : 0, 0, ar_in));
+        qg.op = rw(b, RAD_OP(b, "gemm_nt",
+                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", qg_dim),
+                                  RAD_INT("K", g.n_embd), RAD_STR("dtype", qgl.dtype)),
+                       RAD_WEIGHTS(qg.w)), {w.h.x}, {w.qg});
+        kp.op = rw(b, RAD_OP(b, "gemm_nt",
+                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", kv_dim),
+                                  RAD_INT("K", g.n_embd), RAD_STR("dtype", kpl.dtype)),
+                       RAD_WEIGHTS(kp.w)), {w.h.x}, {w.k});
+        vp.op = rw(b, RAD_OP(b, "gemm_nt",
+                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", kv_dim),
+                                  RAD_INT("K", g.n_embd), RAD_STR("dtype", vpl.dtype)),
+                       RAD_WEIGHTS(vp.w)), {w.h.x}, {w.v});
+        op_q_norm = rw(b, RAD_OP(b, "rmsnorm",
+                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
+                                      RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
+                                      RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
+                           RAD_WEIGHTS(w_q_norm)), {w.qg}, {w.q});
+        op_k_norm = rw(b, RAD_OP(b, "rmsnorm",
+                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head_kv),
+                                      RAD_INT("n", g.head_dim), RAD_F64("eps", g.eps),
+                                      RAD_F64("wadd", g.wadd_qk), RAD_STR("dtype", g.dtype)),
+                           RAD_WEIGHTS(w_k_norm)), {w.k}, {w.k});
+        op_rope_q = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head, 0, n_rot, mode),
+                       {w.q}, {w.q});
+        op_rope_k = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head_kv, 0, n_rot, mode),
+                       {w.k}, {w.k});
+        op_attn = rw(b, rad_decl_op(b, "attn_paged",
+                         RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
+                                    RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
+                                    RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
+                                    RAD_INT("block_size", RAD_KV_BLOCK),
+                                    RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
+                                    RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                         RAD_NOWEIGHTS), {w.q}, {w.attn.x});
+        op_kv_store = rw(b, RAD_OP(b, "kv_store",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
+                                        RAD_INT("n_head_kv", g.n_head_kv),
+                                        RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                        RAD_STR("kv_dtype", g.kv_dtype)),
+                             RAD_NOWEIGHTS), {w.k, w.v}, {});
+        gate = w.gate;
+        op_sig = rw(b, RAD_OP(b, "sigmoid",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
+                                   RAD_INT("n", g.head_dim), RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS), {w.qg}, {gate});
+        op_mul = rw(b, RAD_OP(b, "mul",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                   RAD_STR("dtype", g.dtype)),
+                        RAD_NOWEIGHTS), {w.attn.x, gate}, {w.attn.x});
+        o.op = rw(b, RAD_OP(b, "gemm_nt",
+                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", g.n_embd),
+                                 RAD_INT("K", q_dim), RAD_STR("dtype", out.dtype)),
+                      RAD_WEIGHTS(o.w)), {w.attn.x}, {w.h.x});
+        if (g.world > 1) op_ar = decl_all_reduce(b, g, w.h.x);
+        if (add_out)
+            op_add = rw(b, RAD_OP(b, "add",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                       RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS), {w.x, w.h.x}, {w.x});
+        return RAD_OK;
     }
 
     /* `src.norm == nullptr`: the architecture prepares the input. A pre-norm block owns its norm
@@ -577,6 +681,33 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
             RAD_ARCH_TRY(rad_op_writes(b, op_attn_gq, wr, 3));
         }
     }
+    /* Dense fused attn + gate + FWHT-128 quant: only when the device library serves full-range
+     * dense fused attention (libv20 registers attn_paged_quant_i8 beside it; libr4d's
+     * attn_paged_gate_had_quant is sparse/q_len=1 only and would leave fatal device holes on
+     * dense gqa=6 block_size=16 prefill). */
+    if (op_attn && !(qsa_sel && qsa_sequ) && !g.w_bf16 && w.attn.q8_rot &&
+        w.attn.cg() == RAD_SCALE_GROUP && rad_op_declared(b, "attn_paged_gate_had_quant") &&
+        rad_op_declared(b, "attn_paged_quant_i8")) {
+        op_attn_gq_dense = RAD_OP(b, "attn_paged_gate_had_quant",
+                            RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
+                                       RAD_INT("head_dim", g.head_dim),
+                                       RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
+                                       RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
+                                       RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                       RAD_INT("max_seqs", g.max_seqs),
+                                       RAD_INT("max_ctx", g.max_ctx),
+                                       RAD_STR("q_dtype", g.dtype),
+                                       RAD_STR("kv_dtype", g.kv_dtype),
+                                       RAD_INT("group", RAD_SCALE_GROUP),
+                                       RAD_STR("act", "sigmoid")),
+                            RAD_NOWEIGHTS);
+        if (op_attn_gq_dense) {
+            const rad_buf rd[2] = { w.q, w.qg };
+            const rad_buf wr[3] = { w.attn.x, w.attn.cq(), w.attn.cs() };
+            RAD_ARCH_TRY(rad_op_reads (b, op_attn_gq_dense, rd, 2));
+            RAD_ARCH_TRY(rad_op_writes(b, op_attn_gq_dense, wr, 3));
+        }
+    }
 
     /* qwen4exp_lora: self_attn.o_proj is a LoRA module kind. Over a rotated int8 container
      * it runs as a plain bf16 GEMM over the kernel-relaid weight view (LinearQ::plain_bf16_view)
@@ -640,7 +771,22 @@ inline void AttnGatedQ::store_cache(RadCtx* c, const RadKVGroupBatch* kvb,
 
 inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
     const int64_t T = batch->n_tok;
-    if (!ext_in) nq_h.step(c, T);
+    if (!ext_in) {
+        if (bf16_pack) {
+            if (nq_h.op_arn && ar_wire_is_exact(g, T)) {
+                RAD_ISSUE(c, nq_h.op_arn, brows(nq_h.src, T), brows(nq_h.res, T), RAD_W(w_norm),
+                          brows(w.h.x, T));
+            } else {
+                if (nq_h.op_add)
+                    RAD_ISSUE(c, nq_h.op_add, brows(nq_h.res, T), brows(nq_h.src, T),
+                              brows(nq_h.res, T));
+                RAD_ISSUE(c, nq_h.op, brows(nq_h.res ? nq_h.res : nq_h.src, T), RAD_W(w_norm),
+                          brows(w.h.x, T));
+            }
+        } else {
+            nq_h.step(c, T);
+        }
+    }
     if (op_fill) return;                /* the attention-zero rank holds no heads to store */
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
@@ -705,7 +851,22 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         return;
     }
 
-    if (!ext_in) nq_h.step(c, T);
+    if (!ext_in) {
+        if (bf16_pack) {
+            if (nq_h.op_arn && ar_wire_is_exact(g, T)) {
+                RAD_ISSUE(c, nq_h.op_arn, brows(nq_h.src, T), brows(nq_h.res, T), RAD_W(w_norm),
+                          brows(w.h.x, T));
+            } else {
+                if (nq_h.op_add)
+                    RAD_ISSUE(c, nq_h.op_add, brows(nq_h.res, T), brows(nq_h.src, T),
+                              brows(nq_h.res, T));
+                RAD_ISSUE(c, nq_h.op, brows(nq_h.res ? nq_h.res : nq_h.src, T), RAD_W(w_norm),
+                          brows(w.h.x, T));
+            }
+        } else {
+            nq_h.step(c, T);
+        }
+    }
     if (op_fill) {
         /* Attention-zero rank: zero output, then the reduce and the residual. */
         RAD_ISSUE_N(c, op_fill, T, brows(w.h.x, T));
@@ -720,7 +881,11 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * go first: behind the wide q|gate projection their launches wait until its blocks are all
      * on the card, and the prologue then waits for them. Qwen3.8-Flash-Next at tp 2, chain 3
      * with coupling (twelve trunk layers and the head's): -0.66% a step. */
-    if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
+    if (bf16_pack) {
+        RAD_ISSUE(c, qg.op, brows(w.h.x, T), RAD_W(qg.w), brows(w.qg, T));
+        RAD_ISSUE(c, kp.op, brows(w.h.x, T), RAD_W(kp.w), brows(w.k,  T));
+        RAD_ISSUE(c, vp.op, brows(w.h.x, T), RAD_W(vp.w), brows(w.v,  T));
+    } else if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
         kp.step(c, w.h, w.k,  T);
         vp.step(c, w.h, w.v,  T);
         qg.step(c, w.h, w.qg, T);
@@ -816,6 +981,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         return by_table ? praw(used + off, RAD_I32, rows) : brow_slice(qsa_sequ, off, rows, 1);
     };
     const bool gated = sparse && op_attn_gq;
+    bool dense_gated = false;
     /* A streamed group's selection, per launch: make the rows' blocks resident and rewrite `sel`
      * as ring slots, after this layer's store (a block copied in from the mirror must carry this
      * step's tokens) and before the attention. A pass on the stage view leaves `sel` as block ids
@@ -936,18 +1102,55 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             batch->max_q_len_decode > 0 && qp > batch->max_q_len_decode) {
             const int64_t P = batch->n_seq - D;
             if (tree_step) tree_rows();
-            else
-            RAD_ISSUE_N(c, op_attn, batch->max_q_len_decode,
-                        brows(w.q, DT), kv_cache(kv, layer),
-                        praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
-                        RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
-                        brows(w.attn.x, DT));
-            RAD_ISSUE_N(c, op_attn, g.max_tok,
+            else if (op_attn_gq_dense) {
+                RAD_ISSUE_N(c, op_attn_gq_dense, batch->max_q_len_decode,
+                            brows(w.q, DT), kv_cache(kv, layer),
+                            praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
+                            RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
+                            brows(w.attn.x, DT),
+                            bcol(w.qg, g.head_dim, g.head_dim, DT),
+                            brows(w.attn.cq(), DT), brows(w.attn.cs(), DT));
+                RAD_ISSUE_N(c, op_attn_gq_dense, g.max_tok,
+                            brows(w.q, T), kv_cache(kv, layer),
+                            praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
+                            praw(used ? used + D : nullptr, RAD_I32, P),
+                            RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                            brows(w.attn.x, T),
+                            bcol(w.qg, g.head_dim, g.head_dim, T),
+                            brows(w.attn.cq(), T), brows(w.attn.cs(), T));
+                dense_gated = true;
+            } else {
+                RAD_ISSUE_N(c, op_attn, batch->max_q_len_decode,
+                            brows(w.q, DT), kv_cache(kv, layer),
+                            praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
+                            RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
+                            brows(w.attn.x, DT));
+                RAD_ISSUE_N(c, op_attn, g.max_tok,
+                            brows(w.q, T), kv_cache(kv, layer),
+                            praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
+                            praw(used ? used + D : nullptr, RAD_I32, P),
+                            RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                            brows(w.attn.x, T));
+            }
+            if (tree_step) {
+                RAD_ISSUE_N(c, op_attn, g.max_tok,
+                            brows(w.q, T), kv_cache(kv, layer),
+                            praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
+                            praw(used ? used + D : nullptr, RAD_I32, P),
+                            RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
+                            brows(w.attn.x, T));
+            }
+        } else if (!tree_step && op_attn_gq_dense) {
+            RAD_ISSUE_N(c, op_attn_gq_dense, batch->max_q_len,
                         brows(w.q, T), kv_cache(kv, layer),
-                        praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
-                        praw(used ? used + D : nullptr, RAD_I32, P),
-                        RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
-                        brows(w.attn.x, T));
+                        praw2(table, RAD_I32, batch->n_seq, pitch),
+                        praw(used, RAD_I32, batch->n_seq),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        brows(w.attn.x, T),
+                        bcol(w.qg, g.head_dim, g.head_dim, T),
+                        brows(w.attn.cq(), T), brows(w.attn.cs(), T));
+            dense_gated = true;
         } else {
             RAD_ISSUE_N(c, op_attn, batch->max_q_len,
                         brows(w.q, T), kv_cache(kv, layer),
@@ -965,8 +1168,8 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * crosses the link under the out projection and the next layer's projections. */
     if (kvb && kvb->stream) kv_stage_next(c, kv, layer);
     if (side) side->at(1);
-    if (gated) {
-        /* the sparse attention gated and quantised in its merge */
+    if (gated || dense_gated) {
+        /* the attention gated and quantised in its epilogue/merge */
     } else if (op_sig) {
         /* The gate is the strided second half of each head's [q|gate] pair. */
         RAD_ISSUE_N(c, op_sig, T * g.n_head,
@@ -978,10 +1181,15 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     bcol(w.qg, g.head_dim, g.head_dim, T), brows(w.attn.x, T),
                     brows(w.attn.cq(), T), brows(w.attn.cs(), T), brows(w.attn.x, T));
     }
-    if (side && !gated) side->at(2);
+    if (side && !gated && !dense_gated) side->at(2);
 
-    o.step(c, w.attn, w.h.x, T);
-    if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
+    if (bf16_pack)
+        RAD_ISSUE(c, o.op, brows(w.attn.x, T), RAD_W(o.w), brows(w.h.x, T));
+    else
+        o.step(c, w.attn, w.h.x, T);
+    if (op_pf) prefetch_beside(c, op_pf, pf_w, batch->phase == RAD_PHASE_DECODE ? T : INT64_MAX);
+    if (own_ar && op_ar &&
+        !(bf16_pack ? (ar_out && ar_wire_is_exact(g, T)) : ar_taken(g, T, ar_out, ar_out_take)))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));
 }

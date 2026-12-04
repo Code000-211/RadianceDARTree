@@ -1,0 +1,60 @@
+# qwen4-35b-a3b-iq8r.recipe -- Qwen4-35B-A3B (`qwen4_moe`) from its bf16 release, data-free, int8
+# wherever a GEMM reads it, served by qwen4exp_fp8 (the same architecture as Qwen3.8-Flash-Next at
+# hidden 2048, 40 layers, 256 experts of 512 at top-8, hc_lowrank 256).
+#
+#   rad-convert <Qwen4-35B-A3B bf16 checkpoint> \
+#       --recipe data/recipes/qwen4-35b-a3b-iq8r.recipe -o qwen4-35b-a3b-iq8r.rad
+#
+# The release ships tokenizer.json and chat_template.jinja under tokenizer-compat/, which
+# core/format/checkpoint.cpp auto-discovers (manual --tokenizer / --chat-template flags are not
+# required). No --arch: `qwen4_moe` maps to qwen4exp in core/format/checkpoint.cpp. No calibration
+# data is read anywhere.
+#
+#   - Every trunk linear (attention q/gate, k, v and output, the delta net's input and output
+#     projections, the shared expert's pair; the MTP layer's too) as int8 codes -127..127 with a
+#     bf16 scale per (row, 128 of K), each 128 of K rotated by the Hadamard (i8a8h), round to
+#     nearest with a scale search -- the IQR-V4 trunk without its trellis.
+#   - The 256 routed experts of every layer as rotated int8 at a bf16 scale per (row, 128 of K):
+#     an expert is 512 columns, four blocks, so tp1/tp2/tp4 slices are whole blocks.
+#   - The n-gram layer's key and value projections int8 on the same rotated grid.
+#   - The connections' mixing matrices and the MTP head's fc matrices as E4M3 rows with f32
+#     scales: down [256, 8192] a scale per 128 columns; up [8192, 256] a quarter row (64), the
+#     group hc_read_e4m3 reads for mix_up (Flash-Next's 80 is its 320 / 4).
+#   - The lm_head int8 unrotated (logits_gemm_i8); the MTP head's 2-bit draft head.
+#   - The router, the shared expert's gate, the QSA indexer, the delta net's a/b projections, the
+#     norms, the embedding, the PLE inject weights and the vision tower stay bf16.
+
+# The n-gram layer's key and value projections.
+blk.*.ple_key.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ple_value.weight               rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# The trunk (and the MTP layer).
+blk.*.attn_qg.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_out.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight       rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# The routed experts.
+blk.*.ffn_gate_up_exps.*.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_exps.*.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# The hyper-connection mixing matrices and the draft head's entry.
+*_hc_down.weight                     rtn  codes=fp8_e4m3 group=128 scale=f32
+*_hc_up.weight                       rtn  codes=fp8_e4m3 group=64 scale=f32
+mtp.fc_hidden.weight                 rtn  codes=fp8_e4m3 group=128 scale=f32
+mtp.fc_embedding.weight              rtn  codes=fp8_e4m3 group=128 scale=f32
+
+# The lm_head, int8 with a bf16 scale a row per 128 columns (logits_gemm_i8).
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# The n-gram table (160M rows x 128) as E4M3 under ONE fixed scale: the table streams, so its
+# absmax was measured beforehand over all 128 bf16 shards -- 2.296875 -- and the scale is bf16 0x3C0F
+# = 2^-7 x 1.1171875 = 8.72802734375e-3, giving 448 x scale = 3.91, 1.70x headroom over it.
+blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=8.72802734375e-3
+
+# The MTP head's 2-bit draft head.
+mtp.draft_head.weight                rtn  codes=u2 zero=u8 group=128 scale=f16

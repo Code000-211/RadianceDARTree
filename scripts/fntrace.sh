@@ -19,19 +19,14 @@ N="${N:-20000}"
 BPT="${BPT:-4}"
 OUT="${OUT:-$HOME/traces/fnpf}"
 ROOT="${ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+. "$ROOT/scripts/serve-common.sh"
 CORPUS=/dev/shm/fntrace-corpus.txt
 BUILD="${BUILD:-$ROOT/build}"
 cd "$BUILD" || exit 1
 
-want=$((N * BPT + 4096))
-if [ "$(wc -c < "$CORPUS" 2>/dev/null || echo 0)" -lt "$want" ]; then
-    : > "$CORPUS"
-    while [ "$(wc -c < "$CORPUS")" -lt "$want" ]; do
-        cat "$ROOT"/spec.md "$ROOT"/docs/*.md >> "$CORPUS" 2>/dev/null || exit 1
-    done
-fi
+rad_build_corpus "$CORPUS" $((N * BPT + 4096))
 
-pkill -f "bin/radianc[e]"; while pgrep -f "bin/radianc[e]" >/dev/null; do sleep 1; done; sleep 2
+rad_stop_server 2
 rm -rf "$OUT"; mkdir -p "$OUT"
 env GPU_MAX_ALLOC_PERCENT=100 GPU_MAX_HEAP_SIZE=100 $EXTRA_ENV \
   "$ROOT/libr4d/isa/trace.sh" "$OUT" -- \
@@ -44,12 +39,7 @@ env GPU_MAX_ALLOC_PERCENT=100 GPU_MAX_HEAP_SIZE=100 $EXTRA_ENV \
     --num-speculative-tokens ${NS:-3} \
     --max-num-batched-tokens ${MNBT:-2048} \
     $EXTRA > "$HOME/fntrace.log" 2>&1 &
-for i in $(seq 1 150); do
-  [ "$(curl -s -m 3 -o /dev/null -w %{http_code} http://127.0.0.1:$P/health 2>/dev/null)" = 200 ] && break
-  pgrep -f "bin/radianc[e]" >/dev/null || { echo "DIED"; grep -iE "^E |error" "$HOME/fntrace.log" | tail -10; exit 1; }
-  sleep 4
-done
-[ "$(curl -s -m 3 -o /dev/null -w %{http_code} http://127.0.0.1:$P/health)" = 200 ] || { echo "DID NOT START"; exit 1; }
+rad_wait_health "$P" "$HOME/fntrace.log" 150 4 127.0.0.1 "^E |error" 10
 
 st() { curl -s -m 5 "http://127.0.0.1:$P/stats" | jq -r ".link.$1 // 0"; }
 s0=$(st stream_bytes); a0=$(st ar_bytes); h0=$(st h2d_bytes)

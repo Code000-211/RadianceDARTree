@@ -58,16 +58,11 @@ int read_ask(const HttpRequest& q, const OaiLimits& lim, const gen::ShapeGenInfo
     };
     /* `model` names the model in a process that serves several (the front routes by it); the
      * reference's own server takes none, and a one-model process ignores it. */
-    static const char* const kFields[] = { "model", "image", "seed", "octree_resolution",
-                                           "num_inference_steps", "guidance_scale", "type",
-                                           "volume_decoding", "texture", "text", "mesh",
-                                           "face_count", "num_chunks", "mc_algo" };
-    for (auto it = b.begin(); it != b.end(); ++it) {
-        bool known = false;
-        for (const char* k : kFields) known = known || it.key() == k;
-        if (!known)
-            return bad(it.key(), "'" + it.key() + "' is not a field of /generate");
-    }
+    if (!vet_known_fields(b, { "model", "image", "seed", "octree_resolution",
+                               "num_inference_steps", "guidance_scale", "type",
+                               "volume_decoding", "texture", "text", "mesh",
+                               "face_count", "num_chunks", "mc_algo" }, "/generate", err))
+        return RAD_E_INVAL;
     if (b.contains("mc_algo") && !b["mc_algo"].is_null() &&
         !(b["mc_algo"].is_string() && b["mc_algo"].get<std::string>() == "mc")) {
         *err = err_unsupported("mc_algo", "the surface is marching cubes ('mc'); differentiable "
@@ -88,16 +83,11 @@ int read_ask(const HttpRequest& q, const OaiLimits& lim, const gen::ShapeGenInfo
     }
     if (!b.contains("image") || !b["image"].is_string() || b["image"].get<std::string>().empty())
         return bad("image", "'image' must be the picture as base64");
-    std::string img = b["image"].get<std::string>();
-    if (img.starts_with("data:")) {
-        const size_t comma = img.find(',');
-        if (comma == std::string::npos || comma < 7 || img.compare(comma - 7, 7, ";base64") != 0)
-            return bad("image", "a data URL must be base64 ('data:<type>;base64,...')");
-        img = img.substr(comma + 1);
-    }
     std::vector<uint8_t> bytes;
-    if (!base64_decode(img, &bytes) || bytes.empty())
-        return bad("image", "'image' is not valid base64");
+    if (decode_base64_or_data_url(b["image"].get_ref<const std::string&>(), "image", &bytes,
+                                  err) < 0)
+        return RAD_E_INVAL;
+    if (bytes.empty()) return bad("image", "'image' is not valid base64");
     mm::FrameRGBA f;
     std::string why;
     if (mm::decode_image_rgba(bytes.data(), bytes.size(), kMaxSourcePixels, &f, &why) < 0)
@@ -199,8 +189,7 @@ HttpResponse Server::handle_shape_generate(const HttpRequest& req) {
     ApiError err;
     if (read_ask(req, lim_, info, &a, &err) < 0) return error_response(err, req.peer);
     if (auto no = admit(1, req.peer)) return *no;
-    auto release_admission = [this](Server*) { release(1); };
-    std::unique_ptr<Server, decltype(release_admission)> admission(this, release_admission);
+    AdmissionGuard admission(this);
     std::shared_ptr<gen::ShapeTicket> t = a.req->ticket;
     std::string why;
     if (const int st = deps_.shapes->submit(std::move(a.req), &why); st < 0)
@@ -319,8 +308,7 @@ HttpResponse Server::handle_shape_send(const HttpRequest& req) {
     ApiError err;
     if (read_ask(req, lim_, info, &a, &err) < 0) return error_response(err, req.peer);
     if (auto no = admit(1, req.peer)) return *no;
-    auto release_admission = [this](Server*) { release(1); };
-    std::unique_ptr<Server, decltype(release_admission)> admission(this, release_admission);
+    AdmissionGuard admission(this);
     auto j = std::make_shared<ShapeJob>();
     j->uid = random_id("shape_");
     j->type = a.type;
@@ -368,10 +356,8 @@ HttpResponse Server::handle_shape_status(const HttpRequest& req) {
         if (j->uid != uid) continue;
         return HttpResponse::json_body(200, json_dump(shape_status(*j)));
     }
-    ApiError e = err_bad("uid", "no shape '" + uid + "'; it may have expired");
-    e.status = 404;
-    e.type = "not_found_error";
-    return error_response(e, req.peer);
+    return error_response(err_not_found("uid", "no shape '" + uid + "'; it may have expired"),
+                          req.peer);
 }
 
 }  /* namespace server */

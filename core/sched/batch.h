@@ -132,10 +132,20 @@ public:
      * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
     static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
 
+    /* Cause of a null return from build(): status == RAD_OK means the plan was empty (nothing to
+     * do); status < 0 means staging failed. When seq != 0 the failure belongs to that single
+     * request and the scheduler can close it and keep stepping the rest. */
+    struct BuildFault {
+        int         status = RAD_OK;
+        uint64_t    seq    = 0;
+        const char* why    = nullptr;
+    };
+
     /* Build the batch for this step. The returned pointer stays valid for the next kOut - 1
-     * calls and is shared by pointer across rank threads (spec §1). Null on a device failure,
-     * which is fatal for the step. */
-    const RadBatch* build(const StepPlan& plan, const IKVManager& kv, int step);
+     * calls and is shared by pointer across rank threads (spec §1). Null on an empty plan or
+     * staging failure (distinguished by `fault`). */
+    const RadBatch* build(const StepPlan& plan, const IKVManager& kv, int step,
+                          BuildFault* fault = nullptr);
 
     /* The last build's batch for one rank: build()'s result with that rank's slab pointers. */
     const RadBatch* batch_for(int rank) const;
@@ -416,7 +426,8 @@ private:
     /* Reserve `need` bytes of the ring, waiting for old uploads when it is full. */
     int  reserve(int64_t need, int64_t* off);
     int  run_derivations(const StepPlan& plan, Set& s);
-    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o);
+    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o,
+                      uint64_t* bad_seq = nullptr);
 };
 
 }  /* namespace rad */

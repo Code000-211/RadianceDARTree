@@ -9,8 +9,7 @@
 #include "rad_test.h"
 
 #include "rad_abi.h"
-
-#include <dlfcn.h>
+#include "plugin_loader.h"
 
 #include <map>
 #include <string>
@@ -19,24 +18,20 @@
 namespace {
 
 struct Plugin {
-    void* handle = nullptr;
+    KernelPlugin plug;
     const RadPluginInfo* (*info)() = nullptr;
     int (*reference)() = nullptr;
     int (*kern_ref)(int) = nullptr;
-    int (*count)() = nullptr;
-    const RadKernelInfo* (*at)(int) = nullptr;
 
     bool open(const char* path) {
-        handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!handle) return false;
-        info      = (const RadPluginInfo* (*)())dlsym(handle, "rad_plugin_info");
-        reference = (int (*)())dlsym(handle, "rad_plugin_reference");
-        kern_ref  = (int (*)(int))dlsym(handle, "rad_kernel_reference");
-        count     = (int (*)())dlsym(handle, "rad_kernel_count");
-        at        = (const RadKernelInfo* (*)(int))dlsym(handle, "rad_kernel_at");
-        return info && reference && count && at;
+        if (!plug.open(path, false)) return false;
+        info      = plug.sym<const RadPluginInfo* (*)()>("rad_plugin_info");
+        reference = plug.sym<int (*)()>("rad_plugin_reference");
+        kern_ref  = plug.sym<int (*)(int)>("rad_kernel_reference");
+        return info && reference;
     }
-    ~Plugin() { if (handle) dlclose(handle); }
+    int count() const { return plug.count(); }
+    const RadKernelInfo* at(int i) const { return plug.at(i); }
 };
 
 /* The rule rad_reference_ops applies, over the rows as the loader would classify them: an op is on

@@ -54,8 +54,8 @@
  * (no mrope_section), and the reference's position ids count the placeholders like text.
  */
 #include <arch/rad_arch.h>
-#include <arch/rad_block_attn.h>
-#include <arch/rad_block_mlp.h>
+#include <arch/rad_block_attn_q.h>
+#include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_vit.h>
 
 #include <cmath>
@@ -393,15 +393,15 @@ struct AudioTower {
 
 /* ============================== THE DECODER ============================== */
 struct Layer {
-    AttnBF16 attn;
-    MlpBF16  mlp;
+    AttnQ    attn;
+    MlpQ     mlp;
 };
 
 struct Model {
     Names nm{""};
     Geom  g{};
     rad_kvgroup kv = 0;
-    rad_buf b_x = 0, b_h = 0, b_q = 0, b_k = 0, b_v = 0, b_attn = 0;
+    rad_buf b_x = 0, b_h = 0, b_qkv = 0, b_q = 0, b_k = 0, b_attn = 0;
     rad_buf b_gate_up = 0, b_ffn = 0, b_hout = 0, b_logits = 0;
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
@@ -439,6 +439,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     g.wadd = 0.0f;
     g.wadd_qk = 0.0f;
+    g.w_bf16 = true;
 
     RadKVGroupDecl fd{};
     fd.kind      = RAD_KV_FULL;
@@ -450,9 +451,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.b_x       = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
     m.b_h       = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
+    m.b_qkv     = decl_b(b, nm.f("attn_qkv"), g.act_dtype, {g.max_tok, g.q_dim() + 2 * g.kv_dim()});
     m.b_q       = decl_b(b, nm.f("attn_q"),   g.act_dtype, {g.max_tok, g.q_dim()});
     m.b_k       = decl_b(b, nm.f("attn_k"),   g.act_dtype, {g.max_tok, g.kv_dim()});
-    m.b_v       = decl_b(b, nm.f("attn_v"),   g.act_dtype, {g.max_tok, g.kv_dim()});
     m.b_attn    = decl_b(b, nm.f("attn_out"), g.act_dtype, {g.max_tok, g.q_dim()});
     m.b_gate_up = decl_b(b, nm.f("gate_up"),  g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.b_ffn     = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
@@ -487,16 +488,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.world > 1)
         m.op_embed_ar = decl_all_reduce_exact(b, g, m.b_x);
 
-    AttnBF16::Wire aw{};
-    aw.x = m.b_x; aw.h = m.b_h; aw.q = m.b_q; aw.k = m.b_k; aw.v = m.b_v; aw.attn = m.b_attn;
-    MlpBF16::Wire mw{};
-    mw.x = m.b_x; mw.h = m.b_h; mw.gate_up = m.b_gate_up; mw.ffn = m.b_ffn;
+    AttnQ::Wire aw{};
+    aw.x = m.b_x; aw.h.x = m.b_h; aw.qkv = m.b_qkv; aw.q = m.b_q; aw.k = m.b_k; aw.attn.x = m.b_attn;
+    MlpQ::Wire mw{};
+    mw.x = m.b_x; mw.h.x = m.b_h; mw.gate_up = m.b_gate_up; mw.ffn.x = m.b_ffn;
     m.layers.resize((size_t)g.n_layer);
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         const char* lp = "model.language_model.layers";
         const long long li = (long long)l;
-        AttnBF16::Src as{};
+        AttnQ::Src as{};
         as.norm   = nm.ckpt("%s.%lld.input_layernorm.weight",  lp, li);
         as.q      = nm.ckpt("%s.%lld.self_attn.q_proj.weight", lp, li);
         as.k      = nm.ckpt("%s.%lld.self_attn.k_proj.weight", lp, li);
@@ -505,8 +506,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight", lp, li);
         as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight", lp, li);
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv));
-        RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv, aw, as));
-        MlpBF16::Src ms{};
+        RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv, g.head_dim, aw, as));
+        MlpQ::Src ms{};
         ms.norm = nm.ckpt("%s.%lld.post_attention_layernorm.weight", lp, li);
         ms.gate = nm.ckpt("%s.%lld.mlp.gate_proj.weight",            lp, li);
         ms.up   = nm.ckpt("%s.%lld.mlp.up_proj.weight",              lp, li);

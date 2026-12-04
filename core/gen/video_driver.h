@@ -23,20 +23,75 @@
  */
 #pragma once
 #include "video.h"
-#include "pass.h"
-#include "device/device.h"
-
-#include <mutex>
+#include "driver_base.h"
 
 namespace rad {
 namespace gen {
 
-class VideoDriver final : public IPassDriver {
+namespace detail {
+enum { V_TOK, V_POS, V_CU, V_ROPE, V_GEOM, V_SCHED, V_TV, V_TA, V_SEED, V_LANE, V_FIRST,
+       V_SEG, V_MOD, V_LAT, V_UP, V_MMROW, V_ENCPIX, V_ENCCRD, V_ENCCU, V_ENCPX, V_ENCSM,
+       V_ENCG, V_IMG, V_GUIDE, V_REG_N };
+
+/* A step's packed sequence with references in (rad_arch_video_pack). */
+struct VideoPack {
+    int64_t              rows = 0;
+    std::vector<int32_t> seg;        /* segment boundaries */
+    std::vector<int32_t> mod;        /* modulation-group boundaries, then a cell a group */
+    std::vector<float>   pos;        /* [3, rows] */
+};
+
+struct VideoJob {
+    uint64_t id = 0;
+    std::unique_ptr<VideoRequest> req;
+    RadVideoGeom  geom{};
+    int64_t       rows = 0, dec_rows = 0;
+    int32_t       n_chunks = 0;
+    int64_t       n_samples = 0;     /* the soundtrack's samples a channel */
+    VideoSchedule sched;
+    std::vector<float> pos;          /* [3, rows] */
+    std::vector<int32_t> ref_tab;
+    VideoPack            pack, pack_small;
+    /* RAD_ENC_*, its number, its req->refs, and whether it is the media's small_pixels. */
+    struct EncItem { int32_t kind, slot, ref; bool small = false; };
+    std::vector<EncItem> enc_q;
+    size_t               enc_next = 0, enc_pre = 0;
+    /* Latent upscaling: the evaluations at the small size (0: none), its geometry, rows and
+     * positions, the factor the network is told, and whether the upscale has run. */
+    int32_t       split = 0;
+    RadVideoGeom  geom_small{};
+    int64_t       rows_small = 0;
+    std::vector<float> pos_small;
+    float         factor = 0.0f;
+    bool          upscaled = false;
+    float         guidance[8] = {};
+    int32_t       n_neg = 0;
+    bool          auto_len = false;
+    int32_t  lane = -1;
+    bool     admitted = false;
+    bool     cond_done = false;
+    int32_t  step = 0;               /* steps done */
+    bool     audio_done = false;
+    int32_t  chunk = 0;              /* chunks decoded */
+    int32_t  frames_out = 0;         /* frames handed to the caller */
+    bool     failed = false;
+    bool     finished = false;
+};
+
+struct VideoPass {
+    int      kind = 0;
+    uint64_t job = 0;
+    int32_t  n_frames = 0;
+    int32_t  lora_slot = -1;
+};
+}  /* namespace detail */
+
+class VideoDriver final
+    : public DriverBase<VideoDriver, detail::VideoJob, VideoRequest, detail::VideoPass, detail::V_REG_N> {
+    using Base = DriverBase<VideoDriver, detail::VideoJob, VideoRequest, detail::VideoPass, detail::V_REG_N>;
+    friend Base;
+
 public:
-    struct RankIO {
-        int       device = 0;
-        RadStream stream = nullptr;
-    };
     using PositionsFn = int64_t (*)(int, const RadVideoGeom*, float*, int64_t);
     using PackFn = int64_t (*)(const RadVideoGeom*, const int32_t*, int32_t*, int32_t*, int32_t*,
                                int32_t*, float*, int64_t);
@@ -46,103 +101,34 @@ public:
      * (null without reference conditioning, which then refuses every reference). */
     int  init(const Program& prog, PositionsFn positions, const std::vector<RankIO>& ranks,
               PackFn pack = nullptr, EncodeGeomFn enc_geom = nullptr);
-    void fini();
     ~VideoDriver() override { fini(); }
 
     /* The bytes init() allocates on each rank's card, for the VRAM budget. */
     static int64_t device_bytes(const Program& prog);
 
-    /* ---------------------------------------------------------- HTTP threads */
     /* Queue a request, refused at once with `why` when it can never run. */
     int  submit(std::unique_ptr<VideoRequest> r, std::string* why);
     const RadVideoGenDecl& decl() const { return decl_; }
-    void shutdown(const char* why, int status) override;
-
-    /* ---------------------------------------------------------- the engine thread */
-    const RadBatch* next(int step) override;
-    const RadBatch* batch_for(int rank) const override;
     int32_t lora_slot() const override { return pass_.lora_slot; }
-    const std::vector<Readback>& readbacks() const override { return rb_; }
-    int  done() override;
-
-    int64_t queued() const override;
-    int64_t running() const override;
 
 private:
-    /* A step's packed sequence with references in (rad_arch_video_pack). */
-    struct Pack {
-        int64_t              rows = 0;
-        std::vector<int32_t> seg;        /* segment boundaries */
-        std::vector<int32_t> mod;        /* modulation-group boundaries, then a cell a group */
-        std::vector<float>   pos;        /* [3, rows] */
-    };
-    struct Job {
-        uint64_t id = 0;
-        std::unique_ptr<VideoRequest> req;
-        RadVideoGeom  geom{};
-        int64_t       rows = 0, dec_rows = 0;
-        int32_t       n_chunks = 0;
-        int64_t       n_samples = 0;     /* the soundtrack's samples a channel */
-        VideoSchedule sched;
-        std::vector<float> pos;          /* [3, rows] */
-        /* References and keyframes: their table (RadVideoGenBatch::ref_tab), the step's packed
-         * sequence at the full size and at an upscale's small one (rows 0 without references),
-         * and the encode passes, one a media in order, `enc_next` the next to run. The first
-         * `enc_pre` run before the prompt; the rest, an upscaled request's keyframes at the full
-         * size, run into the same slots once the upscale is done. */
-        std::vector<int32_t> ref_tab;
-        Pack                 pack, pack_small;
-        /* RAD_ENC_*, its number, its req->refs, and whether it is the media's small_pixels. */
-        struct EncItem { int32_t kind, slot, ref; bool small = false; };
-        std::vector<EncItem> enc_q;
-        size_t               enc_next = 0, enc_pre = 0;
-        /* Latent upscaling: the evaluations at the small size (0: none), its geometry, rows and
-         * positions, the factor the network is told, and whether the upscale has run. */
-        int32_t       split = 0;
-        RadVideoGeom  geom_small{};
-        int64_t       rows_small = 0;
-        std::vector<float> pos_small;
-        float         factor = 0.0f;
-        bool          upscaled = false;
-        /* Guidance resolved against the model's defaults (RadVideoGenBatch::guidance_h) and the
-         * negative prompt's tokens the VCOND pass carries (0: none). */
-        float         guidance[8] = {};
-        int32_t       n_neg = 0;
-        /* The request named no length and the model predicts one (RadVideoGenDecl::duration_out):
-         * shaped at default_chunks until its VCOND pass is done. */
-        bool          auto_len = false;
-        int32_t  lane = -1;
-        bool     admitted = false;
-        bool     cond_done = false;
-        int32_t  step = 0;               /* steps done */
-        bool     audio_done = false;
-        int32_t  chunk = 0;              /* chunks decoded */
-        int32_t  frames_out = 0;         /* frames handed to the caller */
-        bool     failed = false;
-        bool     finished = false;
-    };
-    /* The pass in flight, for done(). */
-    struct Pass {
-        int      kind = 0;
-        uint64_t job = 0;
-        int32_t  n_frames = 0;
-        int32_t  lora_slot = -1;
-    };
+    using Pack = detail::VideoPack;
+    using Job = detail::VideoJob;
+    using Pass = detail::VideoPass;
+    enum { R_TOK = detail::V_TOK, R_POS = detail::V_POS, R_CU = detail::V_CU,
+           R_ROPE = detail::V_ROPE, R_GEOM = detail::V_GEOM, R_SCHED = detail::V_SCHED,
+           R_TV = detail::V_TV, R_TA = detail::V_TA, R_SEED = detail::V_SEED,
+           R_LANE = detail::V_LANE, R_FIRST = detail::V_FIRST, R_SEG = detail::V_SEG,
+           R_MOD = detail::V_MOD, R_LAT = detail::V_LAT, R_UP = detail::V_UP,
+           R_MMROW = detail::V_MMROW, R_ENCPIX = detail::V_ENCPIX, R_ENCCRD = detail::V_ENCCRD,
+           R_ENCCU = detail::V_ENCCU, R_ENCPX = detail::V_ENCPX, R_ENCSM = detail::V_ENCSM,
+           R_ENCG = detail::V_ENCG, R_IMG = detail::V_IMG, R_GUIDE = detail::V_GUIDE,
+           R_N = detail::V_REG_N };
 
-    /* Staging regions: their offsets in the host span and every rank's slab. */
-    struct Region { int64_t off = 0, bytes = 0, used = 0; };
-    /* R_MMROW .. R_ENCCU are the prompt's pictures for the vision tower, as the image driver
-     * stages them (driver.cpp), and R_ROPE then their M-RoPE; R_ENCPX .. R_ENCG an encode pass's
-     * media and geometry. */
-    enum { R_TOK, R_POS, R_CU, R_ROPE, R_GEOM, R_SCHED, R_TV, R_TA, R_SEED, R_LANE, R_FIRST,
-           R_SEG, R_MOD, R_LAT, R_UP, R_MMROW, R_ENCPIX, R_ENCCRD, R_ENCCU, R_ENCPX, R_ENCSM,
-           R_ENCG, R_IMG, R_GUIDE, R_N };
+    void fini_extra();
+    const RadBatch* pick_pass_locked(int step);
+    void finish_pass_locked(int64_t now);
 
-    template <class T> T* hptr(int r) const { return reinterpret_cast<T*>(host_ + reg_[r].off); }
-    template <class T> T* dptr(int rank, int r) const {
-        return reinterpret_cast<T*>((char*)dev_[(size_t)rank] + reg_[r].off);
-    }
-    int  upload();
     /* The geometry and rows of the job's next step: the small ones before its upscale. */
     bool small_now(const Job& j) const { return j.split > 0 && !j.upscaled; }
     int  shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_t steps, std::string* why);
@@ -156,11 +142,6 @@ private:
                     const Pack* pack = nullptr);
     void stage_sched(const Job& j, int32_t i, bool to_clean);
     void stage_seed(const Job& j);
-
-    void admit_locked();
-    void release_locked(Job& j);
-    void fail_locked(Job& j, int status, const std::string& why);
-    Job* job_locked(uint64_t id);
 
     const RadBatch* build_cond(Job& j, int step);
     const RadBatch* build_step(Job& j, int step);
@@ -182,30 +163,13 @@ private:
     int64_t             max_tok_ = 0;
     /* The vision tower's patch width and the patches a pass carries; 0 without a tower. */
     int64_t             patch_dim_ = 0, max_enc_ = 0;
-    std::vector<RankIO> ranks_;
 
-    char*               host_ = nullptr;   /* pinned, same layout as each slab */
-    int64_t             bytes_ = 0;
-    std::vector<void*>  dev_;
-    Region              reg_[R_N];
     uint8_t*            frames_host_ = nullptr;
     int64_t             frames_bytes_ = 0;
     float*              audio_host_ = nullptr;
     int64_t             audio_bytes_ = 0;
     float*              duration_host_ = nullptr;   /* duration_out's readback, f32 [1] */
-    std::vector<Readback> rb_;
-
-    std::vector<RadBatch>         out_;      /* one per rank */
     std::vector<RadVideoGenBatch> vout_;
-    Pass                          pass_;
-
-    mutable std::mutex               mu_;
-    std::deque<std::unique_ptr<Job>> jobs_;  /* arrival order */
-    std::vector<int32_t>             free_lanes_;
-    uint64_t                         next_id_ = 1;
-    bool                             closed_ = false;
-    std::string                      closed_why_;
-    int                              closed_status_ = RAD_E_STATE;
 };
 
 }  /* namespace gen */

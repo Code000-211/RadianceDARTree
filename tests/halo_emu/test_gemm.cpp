@@ -15,6 +15,7 @@
 #include "rad_abi.h"
 #include "rad_plugin.h"   // rad_f32_to_fp8e4m3: the saturating encoder every fp8 store is held to
 #include "halo_fp8_frag.h"
+#include "emu_test_util.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -47,17 +48,12 @@ static uint32_t mix(uint32_t x) {
     x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x;
 }
 static RadTensor T(void* d, uint32_t dt, std::vector<int64_t> sh) {
-    RadTensor t; std::memset(&t, 0, sizeof t);
-    t.data = d; t.dtype = dt; t.rank = (uint32_t)sh.size();
-    int64_t acc = 1;
-    for (size_t i = 0; i < sh.size(); ++i) t.shape[i] = sh[i];
-    for (int i = (int)sh.size() - 1; i >= 0; --i) { t.stride[i] = acc; acc *= sh[i]; }
-    return t;
+    return emu_test::tens(d, dt, std::move(sh));
 }
-static RadParam PI(const char* k, long long v) { RadParam p; std::memset(&p, 0, sizeof p); p.key = k; p.kind = RAD_P_INT; p.ival = v; return p; }
-static RadParam PS(const char* k, const char* v) { RadParam p; std::memset(&p, 0, sizeof p); p.key = k; p.kind = RAD_P_STR; p.sval = v; return p; }
-static float bf(uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; std::memcpy(&f, &u, 4); return f; }
-static uint16_t to_bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
+static RadParam PI(const char* k, long long v) { return emu_test::pint(k, v); }
+static RadParam PS(const char* k, const char* v) { return emu_test::pstr(k, v); }
+static float bf(uint16_t h) { return rad_bf16_to_f32(h); }
+static uint16_t to_bf(float f) { return rad_f32_to_bf16(f); }
 static double e4m3(uint8_t b) {
     const double s = (b & 0x80) ? -1 : 1; const int ex = (b >> 3) & 15, mn = b & 7;
     return ex == 0 ? s * mn / 512.0 : s * (1 + mn / 8.0) * std::ldexp(1.0, ex - 7);

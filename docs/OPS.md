@@ -1,6 +1,6 @@
 # Op Schema Contract
 
-This document is the machine-checked op contract between architecture plugins (`arch/`, `plugin/*_exl3`) and kernel libraries (`libr4d`, `libhalo`, `libr3d`, `libavx`, `libref`, `plugin/*`). `tools/ops_doc_check.sh` (run by `ctest -R ops_doc`) verifies every table row below against `rad-schemas` output from the built plugins.
+This document is the machine-checked op contract between architecture plugins (`arch/`) and kernel libraries (`libr4d`, `libhalo`, `libr3d`, `libavx`, `libref`, `plugin/*`). `tools/ops_doc_check.sh` (run by `ctest -R ops_doc`) verifies every table row below against `rad-schemas` output from the built plugins.
 
 ## Conventions & Schema Notation
 

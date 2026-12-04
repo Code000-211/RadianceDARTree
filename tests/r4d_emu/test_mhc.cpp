@@ -5,9 +5,11 @@
  * run, and they are held bit for bit to the same operands on pitched rows, where the scalar forms
  * run. */
 #include "rad_abi.h"
+#include "gen_plugin.h"
 #include "rad_plugin.h"
-#include "r4d_plugin.h"
+#include "emu_backend.h"
 #include "ref_host.h"
+#include "emu_test_util.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,26 +17,8 @@
 #include <random>
 #include <vector>
 
-static RadTensor mat(void* p, uint32_t dt, int64_t rows, int64_t cols, int64_t ld) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = dt;
-    t.rank = 2;
-    t.shape[0] = rows;
-    t.shape[1] = cols;
-    t.stride[0] = ld;
-    t.stride[1] = 1;
-    return t;
-}
-static RadTensor vec(void* p, int64_t n) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = RAD_F32;
-    t.rank = 1;
-    t.shape[0] = n;
-    t.stride[0] = 1;
-    return t;
-}
+using emu_test::mat;
+static RadTensor vec(void* p, int64_t n) { return emu_test::vec(p, RAD_F32, n); }
 
 int main() {
     std::mt19937 rng(23);
@@ -76,7 +60,7 @@ int main() {
         a.n_t = 7;
         a.p = coef;
         a.n_p = 7;
-        if (r4d_rad_mhc_pre(&a, nullptr) != RAD_OK) {
+        if (gen_rad_mhc_pre(&a, nullptr) != RAD_OK) {
             std::printf("FAIL mhc_pre M=%lld\n", (long long)rows);
             ++fails;
             continue;
@@ -105,7 +89,7 @@ int main() {
                 pa.n_t = 3;
                 pa.p = pp;
                 pa.n_p = 7;
-                launched = launched && r4d_rad_mhc_pre_partial(&pa, nullptr) == RAD_OK;
+                launched = launched && gen_rad_mhc_pre_partial(&pa, nullptr) == RAD_OK;
                 for (int64_t r = 0; r < rows; ++r) {
                     for (int64_t c = 0; c < mine; ++c)
                         for (int64_t j = mix + 1; j < S; ++j)
@@ -134,7 +118,7 @@ int main() {
             fa.n_t = 7;
             fa.p = fp;
             fa.n_p = 8;
-            launched = launched && r4d_rad_mhc_pre_finish(&fa, nullptr) == RAD_OK;
+            launched = launched && gen_rad_mhc_pre_finish(&fa, nullptr) == RAD_OK;
             const bool same = launched && x2 == x &&
                               std::memcmp(post2.data(), post.data(), post.size() * 4) == 0 &&
                               std::memcmp(comb2.data(), comb.data(), comb.size() * 4) == 0;
@@ -196,7 +180,7 @@ int main() {
             a.n_t = 7;
             a.p = coef;
             a.n_p = 7;
-            bool okay = r4d_rad_mhc_pre(&a, nullptr) == RAD_OK;
+            bool okay = gen_rad_mhc_pre(&a, nullptr) == RAD_OK;
             RadTensor pt[3] = { t[0], t[1],
                                 mat(r->part.data(), RAD_F32, rows, total * S, total * S) };
             RadParam pp[7]{};
@@ -214,7 +198,7 @@ int main() {
             pa.n_t = 3;
             pa.p = pp;
             pa.n_p = 7;
-            okay = okay && r4d_rad_mhc_pre_partial(&pa, nullptr) == RAD_OK;
+            okay = okay && gen_rad_mhc_pre_partial(&pa, nullptr) == RAD_OK;
             RadTensor ot[5] = { mat(y.data(), RAD_BF16, rows, n, n), t[0], t[5], t[6],
                                 mat(r->o.data(), RAD_BF16, rows, W, W) };
             RadArgs oa{};
@@ -222,7 +206,7 @@ int main() {
             oa.n_t = 5;
             oa.p = coef;
             oa.n_p = 7;
-            return okay && r4d_rad_mhc_post(&oa, nullptr) == RAD_OK;
+            return okay && gen_rad_mhc_post(&oa, nullptr) == RAD_OK;
         };
         Out ref, got;
         ++cases;

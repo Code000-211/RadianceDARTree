@@ -258,46 +258,31 @@ AVX_KERNEL(gate_add) {
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ ln_mod_quant_fp8 */
-/* gate_add (with `gated` 1), ln_mod and quant_act_fp8 in one pass over each row: the residual
- * rounded to x's dtype and stored, the norm to bf16, the codes as quant_act_fp8 writes them over
- * that bf16 row (avx_had.h: fp8_emit), and the bf16 row into `z` when bound. */
-/* ------------------------------------------------------------------ rms_mod / rms_mod_quant_fp8 */
-/* Both forms: with `gated` the branch added through the gate row (no tanh) and the residual stored
- * in x's dtype; then n1 = rd(x rsqrt(mean(x^2) + eps)), n2 = rd(n1 w), m = rd(n2 rd(1 + scale)),
- * z = rd(m + shift), rd the norm chain's dtype (z's for rms_mod, bf16 for the quantised form,
- * libref's rule); `norm` none takes n2 = x. The sum of squares is the vector reduction, held to
- * the tolerance table; every rounding is a pass through the stored dtype, so the rest is
- * libref's arithmetic. The per-entry rows (1 + scale rounded, the shift and the gate) and the
- * gain are built once a launch. */
-static int rms_mod_run(const RadArgs* a, bool quant) {
-    if (a->n_t < (quant ? 9 : 7)) return RAD_E_INVAL;
+/* ------------------------------------------------------------------ rms_mod */
+/* Adaptive RMS/Layer/none norm with optional gated residual and shift/scale modulation.
+ * Every rounding matches libref's arithmetic; the per-entry modulation rows and gain are built
+ * once per launch. */
+AVX_KERNEL(rms_mod) {
+    if (a->n_t < 7) return RAD_E_INVAL;
     const RadTensor *Yv = rad_arg_in(a, 0), *G = rad_arg_in(a, 1), *S = &a->t[2];
-    const RadTensor* W = rad_arg_in(a, 3);
-    const RadTensor *cu = &a->t[4], *X = &a->t[5];
-    const RadTensor *Q = quant ? &a->t[6] : nullptr, *SC = quant ? &a->t[7] : nullptr;
-    const RadTensor* Z = quant ? rad_arg_in(a, 8) : &a->t[6];
-    const int64_t n = p_int(a, "n", 0), grp = quant ? p_int(a, "group", 0) : 1;
+    const RadTensor *W = rad_arg_in(a, 3), *cu = &a->t[4], *X = &a->t[5], *Z = &a->t[6];
+    const RadTensor* cm = rad_arg_in(a, 7);
+    const int64_t n = p_int(a, "n", 0);
     const bool gated = p_int(a, "gated", 0) != 0;
     const float eps = p_f32(a, "eps", 1e-6f);
     const float wadd = p_f32(a, "wadd", 0.0f);
     const bool once = p_int(a, "norm_once", 0) != 0;
     const char* nk = p_str(a, "norm", "rms");
     const bool layer = std::strcmp(nk, "layer") == 0, none = std::strcmp(nk, "none") == 0;
-    /* The optional trailing column map (slot 9 quantising, slot 7 plain): a sequence reads the
-     * modulation table at its mapped row, so `s` and `g` may hold fewer rows than there are
-     * sequences; the map's bound is the issuer's. */
-    const RadTensor* cm = rad_arg_in(a, quant ? 9 : 7);
     if ((!layer && !none && std::strcmp(nk, "rms") != 0) || (none && W)) return RAD_E_INVAL;
-    if (n <= 0 || grp <= 0 || n % grp || (gated && (!Yv || !G))) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(quant ? Q : Z, n), n_seq = numel(cu) - 1, ngrp = n / grp;
+    if (n <= 0 || (gated && (!Yv || !G))) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Z, n), n_seq = numel(cu) - 1;
     if (cm && (cm->dtype != RAD_I32 || numel(cm) < n_seq)) return RAD_E_SHAPE;
     if (rows <= 0 || n_seq <= 0 || rows_of(X, n) < rows || (W && numel(W) < n) ||
         (!cm && numel(S) < n_seq * 2 * n))
         return RAD_E_SHAPE;
     if (gated && (rows_of(Yv, n) < rows || (!cm && numel(G) < n_seq * n))) return RAD_E_SHAPE;
-    if (quant && (numel(SC) < rows * ngrp || (Z && rows_of(Z, n) < rows))) return RAD_E_SHAPE;
-    const uint32_t dt = quant ? (uint32_t)RAD_BF16 : Z->dtype;
+    const uint32_t dt = Z->dtype;
     /* The tables from one scratch_raw call, [gain | shift | gate] a sequence and the weight row:
      * a second call may reallocate the first. */
     const int64_t tw = gated ? 3 * n : 2 * n;
@@ -357,17 +342,10 @@ static int rms_mod_run(const RadArgs* a, bool quant) {
         mul_rows(o, ent, n);
         narrow_row(dt, o, n, tmp);
         add_rows(o, ent + n, n);
-        if (!quant) {
-            out_row(Z, rowoff(Z, r, n), n, o);
-            continue;
-        }
-        narrow_row(dt, o, n, tmp);
-        fp8_emit(o, codes, n, grp, Q, SC, Z, r);
+        out_row(Z, rowoff(Z, r, n), n, o);
     }
     return RAD_OK;
 }
-
-AVX_KERNEL(rms_mod) { return rms_mod_run(a, false); }
 /* ------------------------------------------------------------------ timestep_embed */
 /* y[m] = [cos(t' f_0) .. cos(t' f_{h-1}) | sin(t' f_0) .. sin(t' f_{h-1})] with libref's libm
  * calls: a pass embeds one row per entry, so this is a few thousand transcendentals. With

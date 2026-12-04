@@ -55,7 +55,7 @@
 
 #include <arch/rad_arch.h>
 #include <arch/rad_block_attn_q.h>
-#include <arch/rad_block_dspark.h>
+#include <arch/rad_block_dflash1.h>
 #include <arch/rad_block_mlp_q.h>
 
 namespace LLAMA_NS {
@@ -122,20 +122,11 @@ static Model g_model[MAX_SLOTS];
  * half disagrees rather than fail at a name map. */
 static int check_format(const RadModelMeta* meta) {
     const char* q = meta->quant ? meta->quant : "";
-#if LLAMA_DENSE_SRC
-    if (*q) {
-        fprintf(stderr, "radiance: llama_dense_fp8 serves an unquantised checkpoint and this one "
-                        "declares '%s'; llama_fp8 serves it\n", q);
+    if (*q && std::strncmp(q, "fp8", 3) != 0) {
+        fprintf(stderr, "radiance: llama_fp8 serves an unquantised or block-scaled fp8 checkpoint "
+                        "and this one declares '%s'\n", q);
         return RAD_E_UNSUPPORTED;
     }
-#else
-    if (std::strncmp(q, "fp8", 3) != 0) {
-        fprintf(stderr, "radiance: llama_fp8 serves a block-scaled fp8 checkpoint and this one "
-                        "declares '%s'; llama_dense_fp8 serves a dense bf16 one\n",
-                *q ? q : "(unquantised)");
-        return RAD_E_UNSUPPORTED;
-    }
-#endif
     if (meta->n_expert > 0) {
         fprintf(stderr, "radiance: llama has no routed feed-forward and this checkpoint declares "
                         "%lld experts\n", (long long)meta->n_expert);
@@ -163,6 +154,7 @@ static int declare_dspark(RadBuilder* b, const RadModelMeta* meta, const RadBuil
     RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DSpark"));
 
     Dspark::Config dc{};
+    dc.sample_from_anchor = true;
     dc.n_taps = m.n_taps;
     dc.rank   = rad_meta_geti(meta, "draft.markov_rank", 0);
     dc.causal = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
@@ -554,20 +546,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              g.rank, g.world, (long long)m.n_main, (long long)g.n_head, (long long)g.n_head_kv,
              (long long)g.head_dim, (long long)m.n_rot, (long long)g.n_ff,
              (long long)g.vocab_off, (long long)(g.vocab_off + g.n_vocab));
-#if LLAMA_DENSE_SRC
-    if (m.trunk_i8)
-        rad_note(b, "a dense bf16 checkpoint, every linear quantised by the recipe to rotated "
-                    "int8 with one scale a [1 x %lld] of K, read against int8 activations with a "
-                    "scale per (token, %lld)", (long long)m.trunk_g8, (long long)m.trunk_g8);
-    else
-    rad_note(b, "a dense bf16 checkpoint, every linear quantised by the recipe to E4M3 with a "
-                "bf16 [N/%d,K/%d] scale plane (scale = block amax / 448, rounded to bf16)",
-             RAD_SCALE_GROUP, RAD_SCALE_GROUP);
-#else
-    rad_note(b, "weights are block-scaled fp8: E4M3 [N,K] with a bf16 [N/%d,K/%d] scale plane, "
-                "one stored weight taken by gemm_nt_q as two operands",
-             RAD_SCALE_GROUP, RAD_SCALE_GROUP);
-#endif
+    const bool dense_src = !meta->quant || !meta->quant[0];
+    if (dense_src) {
+        if (m.trunk_i8)
+            rad_note(b, "a dense bf16 checkpoint, every linear quantised by the recipe to rotated "
+                        "int8 with one scale a [1 x %lld] of K, read against int8 activations with a "
+                        "scale per (token, %lld)", (long long)m.trunk_g8, (long long)m.trunk_g8);
+        else
+            rad_note(b, "a dense bf16 checkpoint, every linear quantised by the recipe to E4M3 with a "
+                        "bf16 [N/%d,K/%d] scale plane (scale = block amax / 448, rounded to bf16)",
+                     RAD_SCALE_GROUP, RAD_SCALE_GROUP);
+    } else {
+        rad_note(b, "weights are block-scaled fp8: E4M3 [N,K] with a bf16 [N/%d,K/%d] scale plane, "
+                    "one stored weight taken by gemm_nt_q as two operands",
+                 RAD_SCALE_GROUP, RAD_SCALE_GROUP);
+    }
     rad_note(b, "bf16 in the checkpoint: every norm, the embedding and the lm_head, which is "
                 "declared at what the container holds");
     if (m.n_taps > 0) {
@@ -643,14 +636,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->draft_depth = 0;
-#if LLAMA_DENSE_SRC
-    /* Chained launches pay on an IQ8R trunk with and without its drafter: libr4d's
-     * rad_kernel_chain holds the IQ8R decode rows. MiniCPM5-2B on one R9700, ms a decode step
-     * unchained / chained: 5.57 / 5.17 at one sequence and 6.09 / 5.71 at eight without a drafter,
-     * and with DSpark 7.32 / 6.87 at one and 8.15 / 7.92 at four. A block-fp8 trunk gains less
-     * and loses nowhere: 5.45 / 5.40 and 5.92 / 5.89 without, 7.14 / 7.12 and 8.17 / 8.16 with. */
-    out->chain_pays = RAD_CHAIN_ALWAYS;
-#endif
+    if (!meta->quant || !meta->quant[0]) {
+        /* Chained launches pay on an IQ8R trunk with and without its drafter. */
+        out->chain_pays = RAD_CHAIN_ALWAYS;
+    }
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && (std::strstr(da, "DSpark") || std::strstr(da, "DFlash"))) {
         const long long bs = rad_meta_geti(meta, "draft.block_size", 0);
@@ -665,20 +654,12 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 }  /* namespace LLAMA_NS */
 
 #ifndef RAD_ARCH_NO_EXPORTS
-/* One more level of expansion so `#NS` sees the expanded namespace. */
-#define LLAMA_PROBE_X(NS)        RAD_ARCH_PROBE(NS)
-#define LLAMA_PLUGIN_X(NS, ...)  RAD_ARCH_PLUGIN(NS, __VA_ARGS__)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
-LLAMA_PROBE_X(LLAMA_NS)
-#if LLAMA_DENSE_SRC
-LLAMA_PLUGIN_X(LLAMA_NS, "llama", LLAMA_QUANT, "0.1.0",
-               "LLaMA-shaped decoders (MiniCPM5, Llama 3, and every derivative that reports "
-               "model_type llama) from a dense bf16 checkpoint, made block-scaled fp8 by a recipe "
-               "at convert time and served fp8 weights / fp8 activations")
-#else
-LLAMA_PLUGIN_X(LLAMA_NS, "llama", LLAMA_QUANT, "0.1.0",
-               "LLaMA-shaped decoders (MiniCPM5, Llama 3, and every derivative that reports "
-               "model_type llama), block-scaled fp8 weights and fp8 activations")
-#endif
+RAD_ARCH_PROBE(llama_fp8)
+RAD_ARCH_PLUGIN_CLAIMS(llama_fp8, "0.1.0",
+                       "LLaMA-shaped decoders (MiniCPM5, Llama 3, and every derivative that reports "
+                       "model_type llama), dense bf16 or block-scaled fp8 weights",
+                       { "llama", "fp8_e4m3", 0, 0 },
+                       { "llama", "",         0, 0 })
 #endif

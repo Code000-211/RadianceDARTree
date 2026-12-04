@@ -678,7 +678,7 @@ uint64_t kf_weight_seed(const KfOperand& d, size_t k) {
     return rad_splitmix(s);
 }
 
-KfOperand kf_table_entry(const KfOperand& d) {
+static KfOperand kf_table_entry(const KfOperand& d) {
     KfOperand one = d;
     one.role = RAD_OPD_WEIGHT;
     if (!d.shape.empty()) one.shape.assign(d.shape.begin() + 1, d.shape.end());

@@ -42,21 +42,63 @@ using namespace ref;
 namespace {
 
 /* The params operand, checked once. */
-struct Rows {
-    const RadSampleParams* p;
-    int64_t                n;
-};
-
-static inline int param_rows(const RadTensor* t, int64_t M, Rows* out) {
+static inline int param_rows(const RadTensor* t, int64_t M, const RadSampleParams** out) {
     if (!t || !t->data) return RAD_E_INVAL;
     /* The row array is a byte blob declared as [rows, sizeof(RadSampleParams)/4] u32, the only way
      * the builder can express a per-row byte size. The dtype must be 32-bit: a 16-bit view could
      * pass a byte-count check and then misread every row. */
     if (t->dtype != RAD_U32 && t->dtype != RAD_I32 && t->dtype != RAD_F32) return RAD_E_DTYPE;
     if (numel(t) * 4 < M * (int64_t)sizeof(RadSampleParams)) return RAD_E_SHAPE;
-    out->p = (const RadSampleParams*)t->data;
-    out->n = M;
+    *out = (const RadSampleParams*)t->data;
     return RAD_OK;
+}
+
+struct LogitsCtx { const RadTensor* lg; int64_t n_vocab, M, hmax, voff; const RadSampleParams* p; };
+
+static inline int logits_ctx(const RadArgs* a, int min_t, bool with_pr, bool with_hist,
+                             LogitsCtx* o) {
+    if (min_t > 0 && !have(a, min_t)) return RAD_E_INVAL;
+    o->lg = &a->t[0];
+    o->n_vocab = p_int(a, "n_vocab", o->lg->rank >= 2 ? o->lg->shape[o->lg->rank - 1] : 0);
+    if (o->n_vocab <= 0 || (o->M = numel(o->lg) / o->n_vocab) <= 0) return RAD_E_SHAPE;
+    o->p = nullptr;
+    if (with_pr) RAD_REF_TRY(param_rows(&a->t[1], o->M, &o->p));
+    o->hmax = with_hist ? numel(&a->t[2]) / o->M : 0;
+    if (with_hist && o->hmax <= 0) return RAD_E_SHAPE;
+    o->voff = p_int(a, "vocab_off", 0);
+    return RAD_OK;
+}
+
+struct CandCtx { const RadTensor *ci, *cv; int64_t n_cand, M; const RadSampleParams* p; };
+
+static inline int cand_ctx(const RadArgs* a, int min_t, int ci_i, int cv_i, int pr_i,
+                           const RadTensor* tok, CandCtx* o) {
+    if (!have(a, min_t)) return RAD_E_INVAL;
+    o->ci = &a->t[ci_i]; o->cv = &a->t[cv_i];
+    o->n_cand = p_int(a, "n_cand", o->ci->rank >= 2 ? o->ci->shape[o->ci->rank - 1] : 0);
+    if (o->n_cand <= 0 || (o->M = numel(o->ci) / o->n_cand) <= 0 ||
+        numel(o->cv) < o->M * o->n_cand || (tok && numel(tok) < o->M))
+        return RAD_E_SHAPE;
+    return param_rows(&a->t[pr_i], o->M, &o->p);
+}
+
+static inline float cand_max(const RadTensor* ci, const RadTensor* cv, int64_t ib, int64_t is,
+                             int64_t vb, int64_t vs, int64_t n_cand) {
+    float mx = -INFINITY;
+    for (int64_t i = 0; i < n_cand; ++i)
+        if (ld_int(ci->dtype, ci->data, ib + i * is) >= 0) {
+            const float v = ldt(cv, vb + i * vs);
+            if (v > mx) mx = v;
+        }
+    return mx;
+}
+
+static inline float cand_softmax_inv(const RadTensor* ci, const RadTensor* cv, int64_t ib,
+                                     int64_t is, int64_t vb, int64_t vs, int64_t n_cand, float mx) {
+    float sum = 0.0f;
+    for (int64_t i = 0; i < n_cand; ++i)
+        if (ld_int(ci->dtype, ci->data, ib + i * is) >= 0) sum += ref_exp(ldt(cv, vb + i * vs) - mx);
+    return sum > 0.0f ? 1.0f / sum : 0.0f;
 }
 
 }  /* namespace */
@@ -95,21 +137,14 @@ static inline bool hist_window(const RadSampleParams& sp, int32_t last_n, int64_
  * History ids are global and the logits row is this rank's vocabulary shard, so a token's column is
  * its id less `vocab_off`; tokens outside the shard are other ranks'. */
 int ref_sample_penalties(const RadArgs* a, RadStream) {
-    if (!have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
-    Rows R;
-    RAD_REF_TRY(param_rows(pr, M, &R));
-    const int64_t hmax = numel(hist) / M;
-    if (hmax <= 0) return RAD_E_SHAPE;
-    const int64_t voff = p_int(a, "vocab_off", 0);
+    LogitsCtx C;
+    RAD_REF_TRY(logits_ctx(a, 3, true, true, &C));
+    const auto [lg, n_vocab, M, hmax, voff, rp] = C;
+    const RadTensor* hist = &a->t[2];
 
     REF_PAR_FOR(M * (n_vocab + hmax))
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = R.p[m];
+        const RadSampleParams& sp = rp[m];
         if (!(sp.flags & RAD_SP_PENALTY)) continue;
         const float rep = sp.rep_penalty, freq = sp.freq_penalty, pres = sp.pres_penalty;
         if (rep == 1.0f && freq == 0.0f && pres == 0.0f) continue;
@@ -174,24 +209,16 @@ static inline float dry_penalty(float multiplier, float base, int64_t e) {
 }
 
 int ref_sample_dry(const RadArgs* a, RadStream) {
-    if (!have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2];
-    const RadTensor* brk = t_in(a, 3);
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
-    Rows R;
-    RAD_REF_TRY(param_rows(pr, M, &R));
-    const int64_t hmax = numel(hist) / M;
-    if (hmax <= 0) return RAD_E_SHAPE;
+    LogitsCtx C;
+    RAD_REF_TRY(logits_ctx(a, 3, true, true, &C));
+    const auto [lg, n_vocab, M, hmax, voff, rp] = C;
+    const RadTensor *hist = &a->t[2], *brk = t_in(a, 3);
     /* The breaker plane matches the history position for position. */
     if (brk && numel(brk) < M * hmax) return RAD_E_SHAPE;
-    const int64_t voff = p_int(a, "vocab_off", 0);
 
     REF_PAR_FOR(M * (n_vocab + hmax * hmax))
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = R.p[m];
+        const RadSampleParams& sp = rp[m];
         if (!(sp.flags & RAD_SP_DRY) || !(sp.dry_multiplier > 0.0f)) continue;
         const int64_t allowed = sp.dry_allowed_length > 0 ? sp.dry_allowed_length : 2;
 
@@ -265,28 +292,21 @@ int ref_sample_dry(const RadArgs* a, RadStream) {
  * banned. Absent, nothing is exempt -- the default serving form, bit-identical to the ban
  * without the operand. */
 int ref_sample_ngram_ban(const RadArgs* a, RadStream) {
-    if (!have(a, 4)) return RAD_E_INVAL;
-    const RadTensor *lg = &a->t[0], *pr = &a->t[1], *hist = &a->t[2], *ng = &a->t[3];
+    LogitsCtx C;
+    RAD_REF_TRY(logits_ctx(a, 4, true, true, &C));
+    const auto [lg, n_vocab, M, hmax, voff, rp] = C;
+    const RadTensor *hist = &a->t[2], *ng = &a->t[3];
     const RadTensor* wl = a->n_t > 4 && a->t[4].data ? &a->t[4] : nullptr;
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
-    Rows R;
-    RAD_REF_TRY(param_rows(pr, M, &R));
-    const int64_t hmax = numel(hist) / M;
-    if (hmax <= 0) return RAD_E_SHAPE;
     /* One {n, window} pair a row. At least M pairs, so a plane shared by sparser row sets is not
      * read past its end. */
     if (numel(ng) < 2 * M) return RAD_E_SHAPE;
-    const int64_t voff = p_int(a, "vocab_off", 0);
     const int64_t wwords = (n_vocab + 31) / 32;
     if (wl && wl->dtype != RAD_I32 && wl->dtype != RAD_U32) return RAD_E_DTYPE;
     if (wl && numel(wl) < M * wwords) return RAD_E_SHAPE;
 
     REF_PAR_FOR(M * hmax)
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = R.p[m];
+        const RadSampleParams& sp = rp[m];
         const int64_t nb = rowoff(ng, m, 2), ns = laststride(ng);
         const int64_t n = ld_int(ng->dtype, ng->data, nb);
         const int64_t win_req = ld_int(ng->dtype, ng->data, nb + ns);
@@ -342,36 +362,26 @@ int ref_sample_ngram_ban(const RadArgs* a, RadStream) {
 /* ------------------------------------------------------------------ sample_temp */
 /* temp <= 0 leaves the row untouched; greedy decoding is `sample_argmax`. */
 int ref_sample_temp(const RadArgs* a, RadStream) {
-    if (!have(a, 2)) return RAD_E_INVAL;
-    const RadTensor *lg = &a->t[0], *pr = &a->t[1];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
-    Rows R;
-    RAD_REF_TRY(param_rows(pr, M, &R));
+    LogitsCtx C;
+    RAD_REF_TRY(logits_ctx(a, 2, true, false, &C));
 
-    REF_PAR_FOR(M * n_vocab)
-    for (int64_t m = 0; m < M; ++m) {
-        const float t = R.p[m].temp;
+    REF_PAR_FOR(C.M * C.n_vocab)
+    for (int64_t m = 0; m < C.M; ++m) {
+        const float t = C.p[m].temp;
         if (!(t > 0.0f) || t == 1.0f) continue;
         const float inv = 1.0f / t;
-        const int64_t lb = rowoff(lg, m, n_vocab), ls = laststride(lg);
-        for (int64_t i = 0; i < n_vocab; ++i) stt(lg, lb + i * ls, ldt(lg, lb + i * ls) * inv);
+        const int64_t lb = rowoff(C.lg, m, C.n_vocab), ls = laststride(C.lg);
+        for (int64_t i = 0; i < C.n_vocab; ++i) stt(C.lg, lb + i * ls, ldt(C.lg, lb + i * ls) * inv);
     }
     return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ sample_topk */
 int ref_sample_topk(const RadArgs* a, RadStream) {
-    if (!have(a, 4)) return RAD_E_INVAL;
-    const RadTensor *lg = &a->t[0], *pr = &a->t[1], *ci = &a->t[2], *cv = &a->t[3];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
-    Rows R;
-    RAD_REF_TRY(param_rows(pr, M, &R));
+    LogitsCtx C;
+    RAD_REF_TRY(logits_ctx(a, 4, true, false, &C));
+    const RadTensor *lg = C.lg, *ci = &a->t[2], *cv = &a->t[3];
+    const int64_t n_vocab = C.n_vocab, M = C.M, voff = C.voff;
     /* The candidate width is the buffer's (the declare-time bound), not the request's. */
     const int64_t n_cand = ci->rank >= 2 ? ci->shape[ci->rank - 1] : numel(ci) / M;
     if (n_cand <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
@@ -380,16 +390,15 @@ int ref_sample_topk(const RadArgs* a, RadStream) {
      * row); `pairs` carries the same candidates as (u32 global id, f32 logit) with `vocab_off`
      * added, for the all-gather and sample_merge_topk. */
     const RadTensor* pp = a->n_t > 4 && a->t[4].data ? &a->t[4] : nullptr;
-    const int64_t voff = p_int(a, "vocab_off", 0);
     if (pp && numel(pp) < M * 2 * n_cand) return RAD_E_SHAPE;
 
     REF_PAR_FOR(M * n_vocab * 4)
     for (int64_t m = 0; m < M; ++m) {
         /* The row's top_k, clamped to the buffer; <= 0 means the whole width. A greedy row takes
          * none. */
-        int64_t k = R.p[m].top_k;
+        int64_t k = C.p[m].top_k;
         if (k <= 0 || k > n_cand) k = n_cand;
-        if (R.p[m].flags & RAD_SP_GREEDY) k = 0;
+        if (C.p[m].flags & RAD_SP_GREEDY) k = 0;
 
         const int64_t lb = rowoff(lg, m, n_vocab), ls = laststride(lg);
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
@@ -420,18 +429,13 @@ namespace {
 enum Narrow { NR_TOPP, NR_MINP, NR_TYPICAL, NR_XTC };
 
 static int narrow(const RadArgs* a, Narrow which) {
-    if (!have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *ci = &a->t[0], *cv = &a->t[1], *pr = &a->t[2];
-    const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
-    Rows R;
-    RAD_REF_TRY(param_rows(pr, M, &R));
+    CandCtx C;
+    RAD_REF_TRY(cand_ctx(a, 3, 0, 1, 2, nullptr, &C));
+    const auto [ci, cv, n_cand, M, rp] = C;
 
     REF_PAR_FOR(M * n_cand * 4)
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = R.p[m];
+        const RadSampleParams& sp = rp[m];
         if (sp.flags & RAD_SP_GREEDY) continue;
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
         const int64_t vb = rowoff(cv, m, n_cand), vs = laststride(cv);
@@ -444,9 +448,7 @@ static int narrow(const RadArgs* a, Narrow which) {
             return ld_int(ci->dtype, ci->data, ib + i * is) >= 0;
         };
 
-        float mx = -INFINITY;
-        for (int64_t i = 0; i < n_cand; ++i)
-            if (live(i)) { const float v = ldt(cv, vb + i * vs); if (v > mx) mx = v; }
+        const float mx = cand_max(ci, cv, ib, is, vb, vs, n_cand);
         if (mx == -INFINITY) continue;
 
         if (which == NR_MINP) {
@@ -464,10 +466,7 @@ static int narrow(const RadArgs* a, Narrow which) {
         }
 
         /* The other three stages need normalised probabilities. */
-        float sum = 0.0f;
-        for (int64_t i = 0; i < n_cand; ++i)
-            if (live(i)) sum += ref_exp(ldt(cv, vb + i * vs) - mx);
-        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        const float inv = cand_softmax_inv(ci, cv, ib, is, vb, vs, n_cand, mx);
 
         if (which == NR_TOPP) {
             const float p = sp.top_p;
@@ -563,21 +562,16 @@ int ref_sample_xtc(const RadArgs* a, RadStream)     { return narrow(a, NR_XTC); 
  *
  * Each row names its mask row; unconstrained rows share the plane with `mask_row` -1. */
 int ref_sample_mask(const RadArgs* a, RadStream) {
-    if (!have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *lg = &a->t[0], *pr = &a->t[1], *bm = &a->t[2];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0) return RAD_E_SHAPE;
-    Rows R;
-    RAD_REF_TRY(param_rows(pr, M, &R));
-    const int64_t words = (n_vocab + 31) / 32;
+    LogitsCtx C;
+    RAD_REF_TRY(logits_ctx(a, 3, true, false, &C));
+    const RadTensor *lg = C.lg, *bm = &a->t[2];
+    const int64_t n_vocab = C.n_vocab, M = C.M, words = (n_vocab + 31) / 32;
     const int64_t mask_rows = numel(bm) / (words > 0 ? words : 1);
     if (mask_rows <= 0) return RAD_E_SHAPE;
 
     REF_PAR_FOR(M * n_vocab)
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = R.p[m];
+        const RadSampleParams& sp = C.p[m];
         if (!(sp.flags & RAD_SP_MASK)) continue;
         const int64_t row = sp.mask_row;
         if (row < 0 || row >= mask_rows) continue;
@@ -593,37 +587,23 @@ int ref_sample_mask(const RadArgs* a, RadStream) {
 
 /* ------------------------------------------------------------------ sample_pick */
 int ref_sample_pick(const RadArgs* a, RadStream) {
-    if (!have(a, 4)) return RAD_E_INVAL;
-    const RadTensor *ci = &a->t[0], *cv = &a->t[1], *pr = &a->t[2], *tok = &a->t[3];
-    const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand || numel(tok) < M) return RAD_E_SHAPE;
-    Rows R;
-    RAD_REF_TRY(param_rows(pr, M, &R));
+    CandCtx C;
+    RAD_REF_TRY(cand_ctx(a, 4, 0, 1, 2, &a->t[3], &C));
+    const auto [ci, cv, n_cand, M, rp] = C;
+    const RadTensor* tok = &a->t[3];
 
     REF_PAR_FOR(M * n_cand * 4)
     for (int64_t m = 0; m < M; ++m) {
         /* A greedy row's token is the argmax's, already written. */
-        if (R.p[m].flags & RAD_SP_GREEDY) continue;
+        if (rp[m].flags & RAD_SP_GREEDY) continue;
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
         const int64_t vb = rowoff(cv, m, n_cand), vs = laststride(cv);
 
-        float mx = -INFINITY;
-        for (int64_t i = 0; i < n_cand; ++i) {
-            if (ld_int(ci->dtype, ci->data, ib + i * is) < 0) continue;
-            const float v = ldt(cv, vb + i * vs);
-            if (v > mx) mx = v;
-        }
+        const float mx = cand_max(ci, cv, ib, is, vb, vs, n_cand);
         if (mx == -INFINITY) { st_int(tok->dtype, tok->data, offlin(tok, m), -1); continue; }
 
-        float sum = 0.0f;
-        for (int64_t i = 0; i < n_cand; ++i) {
-            if (ld_int(ci->dtype, ci->data, ib + i * is) < 0) continue;
-            sum += ref_exp(ldt(cv, vb + i * vs) - mx);
-        }
-        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-        const float u = rad_sample_uniform01(R.p[m].seed ^ RAD_SAMPLE_KEY_PICK, R.p[m].pos);
+        const float inv = cand_softmax_inv(ci, cv, ib, is, vb, vs, n_cand, mx);
+        const float u = rad_sample_uniform01(rp[m].seed ^ RAD_SAMPLE_KEY_PICK, rp[m].pos);
 
         /* Inverse CDF in candidate order, accumulating in f32. The f32 probabilities may sum to
          * less than u < 1, so a draw that falls through takes the last candidate above
@@ -647,12 +627,11 @@ int ref_sample_pick(const RadArgs* a, RadStream) {
 /* ------------------------------------------------------------------ sample_argmax */
 /* Greedy, ties to the lower token id, as in top-k selection, so greedy and top-1 agree. */
 int ref_sample_argmax(const RadArgs* a, RadStream) {
-    if (!have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *lg = &a->t[0], *tok = &a->t[2];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    if (n_vocab <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    if (M <= 0 || numel(tok) < M) return RAD_E_SHAPE;
+    LogitsCtx C;
+    RAD_REF_TRY(logits_ctx(a, 3, false, false, &C));
+    const RadTensor *lg = C.lg, *tok = &a->t[2];
+    const int64_t n_vocab = C.n_vocab, M = C.M;
+    if (numel(tok) < M) return RAD_E_SHAPE;
 
     REF_PAR_FOR(M * n_vocab)
     for (int64_t m = 0; m < M; ++m) {
@@ -677,20 +656,18 @@ int ref_sample_argmax(const RadArgs* a, RadStream) {
  * in double. Without `params` every row is written (a drafter's candidate logprobs). */
 int ref_sample_logprobs(const RadArgs* a, RadStream) {
     if (a->n_t < 3 || !a->t[0].data || !a->t[2].data) return RAD_E_INVAL;
-    const RadTensor *lg = &a->t[0], *pr = &a->t[1], *st = &a->t[2];
-    const int64_t n_vocab = p_int(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
-    const int64_t k = p_int(a, "k", 0);
-    const int64_t voff = p_int(a, "vocab_off", 0);
-    if (n_vocab <= 0 || k <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(lg) / n_vocab;
-    const int64_t w = 2 + 2 * k;
-    if (M <= 0 || numel(st) < M * w) return RAD_E_SHAPE;
-    Rows R;
-    if (pr->data) RAD_REF_TRY(param_rows(pr, M, &R));
+    LogitsCtx C;
+    RAD_REF_TRY(logits_ctx(a, 0, false, false, &C));
+    const RadTensor *lg = C.lg, *pr = &a->t[1], *st = &a->t[2];
+    const int64_t n_vocab = C.n_vocab, M = C.M, voff = C.voff;
+    const int64_t k = p_int(a, "k", 0), w = 2 + 2 * k;
+    if (k <= 0 || numel(st) < M * w) return RAD_E_SHAPE;
+    const RadSampleParams* rp = nullptr;
+    if (pr->data) RAD_REF_TRY(param_rows(pr, M, &rp));
 
     REF_PAR_FOR(M * n_vocab * (k + 2))
     for (int64_t m = 0; m < M; ++m) {
-        if (pr->data && !(R.p[m].flags & RAD_SP_LOGPROBS)) continue;
+        if (rp && !(rp[m].flags & RAD_SP_LOGPROBS)) continue;
         const int64_t lb = rowoff(lg, m, n_vocab), ls = laststride(lg);
         const int64_t sb = rowoff(st, m, w), ss = laststride(st);
         float mx = -INFINITY;
@@ -728,14 +705,10 @@ int ref_sample_logprobs(const RadArgs* a, RadStream) {
  * global. The output is the single-rank path's descending candidate set, so later stages are
  * unchanged. */
 int ref_sample_merge_topk(const RadArgs* a, RadStream) {
-    if (!have(a, 4)) return RAD_E_INVAL;
-    const RadTensor *gt = &a->t[0], *pr = &a->t[1], *ci = &a->t[2], *cv = &a->t[3];
-    const int64_t n_cand = p_int(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
-    if (n_cand <= 0) return RAD_E_SHAPE;
-    const int64_t M = numel(ci) / n_cand;
-    if (M <= 0 || numel(cv) < M * n_cand) return RAD_E_SHAPE;
-    Rows R;
-    RAD_REF_TRY(param_rows(pr, M, &R));
+    CandCtx C;
+    RAD_REF_TRY(cand_ctx(a, 4, 2, 3, 1, nullptr, &C));
+    const auto [ci, cv, n_cand, M, rp] = C;
+    const RadTensor* gt = &a->t[0];
     /* Each entry packs a u32 id and an f32 logit in a u32 buffer, so the logit is read by bit
      * pattern (`ldt` would convert 0x40800000 to 1.08e9, not 4.0). */
     if (gt->dtype != RAD_U32 && gt->dtype != RAD_I32) return RAD_E_DTYPE;
@@ -761,8 +734,8 @@ int ref_sample_merge_topk(const RadArgs* a, RadStream) {
          * The row's own top_k is re-applied: the gather holds up to world_size * k candidates and
          * nothing later narrows them, which at top_k 1 would let sample_pick draw among several
          * instead of returning the argmax. <= 0 means the whole width. */
-        const int32_t tk = R.p[m].top_k;
-        const int64_t keep = (R.p[m].flags & RAD_SP_GREEDY) ? 0
+        const int32_t tk = rp[m].top_k;
+        const int64_t keep = (rp[m].flags & RAD_SP_GREEDY) ? 0
                            : (tk > 0 && (int64_t)tk < n_cand) ? (int64_t)tk : n_cand;
 
         float taken_v = INFINITY;

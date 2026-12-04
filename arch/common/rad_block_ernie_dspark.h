@@ -67,6 +67,7 @@
 #define RAD_BLOCK_ERNIE_DSPARK_H
 
 #include "rad_arch.h"
+#include "rad_draft_head.h"
 #include "rad_linear.h"
 #include "rad_block_glm_mhc.h"
 #include "rad_block_ernie_hca.h"
@@ -134,7 +135,8 @@ struct ErnieDspark {
                gath = 0, prev = 0, tokens = 0;
     rad_weight w_mk1 = 0, w_mk2 = 0;
     rad_op     op_mk_all = 0, op_mk_anc = 0, op_mk = 0, op_bias = 0, op_add = 0, op_mm = 0,
-               op_cast = 0, op_topk = 0, op_wgather = 0, op_pick = 0, op_prev = 0;
+               op_cast = 0, op_prev = 0;
+    DraftTopK  topk{};
 
     /* The tap op the trunk issues after layer 40, 41 or 42: the mean of the stream row `h0`
      * (rows [T, 4 * 4096]) into a [T, 4096] column slice of the taps. */
@@ -477,36 +479,9 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                                    RAD_STR("to", "bf16")),
                         RAD_NOWEIGHTS),
                  { lg }, { lgb });
-    /* Sharded, row_topk reports global ids and writes the pair plane the gather moves; whole, the
-     * optional `vocab_off` is left out (present at 0 is another declaration). */
-    op_topk = g.world > 1
-        ? rw(b,
-             RAD_OP(b, "row_topk",
-                    RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("N", Vs), RAD_INT("R", walk_r),
-                               RAD_INT("vocab_off", g.vocab_off), RAD_STR("dtype", "bf16")),
-                    RAD_NOWEIGHTS),
-             { lgb }, { tidx, tval, pairs })
-        : rw(b,
-             RAD_OP(b, "row_topk",
-                    RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("N", Vs), RAD_INT("R", walk_r),
-                               RAD_STR("dtype", "bf16")),
-                    RAD_NOWEIGHTS),
-             { lgb }, { tidx, tval, pairs });
-    if (g.world > 1)
-        op_wgather = rw(b,
-                        RAD_OP(b, "all_gather",
-                               RAD_PARAMS(RAD_INT("world_size", g.world),
-                                          RAD_INT("numel", S * walk_r * 2),
-                                          RAD_STR("dtype", "f32"), RAD_INT("row", walk_r * 2)),
-                               RAD_NOWEIGHTS),
-                        { pairs }, { gath });
+    RAD_ARCH_TRY(topk.declare_argmax(b, g, S, Vs, walk_r, "bf16", g.world > 1, true,
+                                     lgb, tidx, tval, pairs, gath, tokens));
     const int64_t n_pairs = g.world * walk_r;
-    op_pick = rw(b,
-                 RAD_OP(b, "pair_argmax",
-                        RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", n_pairs),
-                                   RAD_STR("dtype", "f32")),
-                        RAD_NOWEIGHTS),
-                 { g.world > 1 ? gath : pairs }, { tokens });
     if (g.world > 1)
         op_prev = rw(b,
                      RAD_OP(b, "pair_argmax",
@@ -515,7 +490,7 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
                             RAD_NOWEIGHTS),
                      { gath }, { prev });
     if (!op_mk_all || !op_mk_anc || !op_mk || !op_bias || !op_add || !op_mm || !op_cast ||
-        !op_topk || (g.world > 1 && (!op_wgather || !op_prev)) || !op_pick)
+        (g.world > 1 && !op_prev))
         return RAD_E_INVAL;
     /* The walk's ops are declared once and issued seven times, so every buffer they touch is live
      * to the last of them: step i + 1 reads the block's logits, and writes every plane, after
@@ -523,7 +498,8 @@ inline int ErnieDspark::declare(RadBuilder* b, Names& nm, const Geom& geom, cons
      * output under TP, is already live from op_mk to it). */
     const rad_buf live[] = { dlog, memb, e, bias, lg, lgb, tidx, tval, pairs,
                              g.world > 1 ? gath : pairs };
-    return rad_op_reads(b, op_prev ? op_prev : op_pick, live, (int)(sizeof live / sizeof live[0]));
+    return rad_op_reads(b, op_prev ? op_prev : topk.op_merge, live,
+                        (int)(sizeof live / sizeof live[0]));
 }
 
 /* ------------------------------------------------------------------------------ the context pass */
@@ -605,11 +581,10 @@ inline void ErnieDspark::step(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_add, S, bcol(dlog, i * Vs, Vs, S), brows(bias, S), brows(lg, S));
         RAD_ISSUE_N(c, op_mm, S, brows(lg, S), RAD_W(t.mm_r), RAD_W(t.mm_t), brows(lg, S));
         RAD_ISSUE_N(c, op_cast, S, brows(lg, S), brows(lgb, S));
-        RAD_ISSUE_N(c, op_topk, S, brows(lgb, S), brows(tidx, S), brows(tval, S),
-                    brows(pairs, S));
-        if (op_wgather) RAD_ISSUE(c, op_wgather, brows(pairs, S), brows(gath, S));
-        const RadOperand src = op_wgather ? brows(gath, S) : brows(pairs, S);
-        RAD_ISSUE_N(c, op_pick, S, src, bcol(tokens, i, 1, S), RAD_NONE);
+        topk.step_topk(c, S, lgb, tidx, tval, pairs);
+        if (topk.op_gather) RAD_ISSUE(c, topk.op_gather, brows(pairs, S), brows(gath, S));
+        const RadOperand src = topk.op_gather ? brows(gath, S) : brows(pairs, S);
+        RAD_ISSUE_N(c, topk.op_merge, S, src, bcol(tokens, i, 1, S), RAD_NONE);
         if (op_prev && i + 1 < kBlock) RAD_ISSUE_N(c, op_prev, S, src, brows(prev, S), RAD_NONE);
     }
 }

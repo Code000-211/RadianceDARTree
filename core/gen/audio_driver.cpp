@@ -10,59 +10,8 @@
 namespace rad {
 namespace gen {
 
-/* ================================================================== the ticket */
-void AudioTicket::push(AudioChunk&& c) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        q_.push_back(std::move(c));
-    }
-    cv_.notify_all();
-}
-
-void AudioTicket::finish(int status, const std::string& why) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (done_) return;
-        done_ = true;
-        status_ = status;
-        why_ = why;
-    }
-    cv_.notify_all();
-}
-
-bool AudioTicket::next(AudioChunk* out, int ms, bool* timed_out) {
-    std::unique_lock<std::mutex> lk(mu_);
-    if (timed_out) *timed_out = false;
-    if (q_.empty() && !done_)
-        cv_.wait_for(lk, std::chrono::milliseconds(ms), [this] { return !q_.empty() || done_; });
-    if (!q_.empty()) {
-        *out = std::move(q_.front());
-        q_.pop_front();
-        return true;
-    }
-    if (!done_ && timed_out) *timed_out = true;
-    return false;
-}
-
-bool AudioTicket::finished() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return done_ && q_.empty();
-}
-
-int AudioTicket::status() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return status_;
-}
-
-std::string AudioTicket::why() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return why_;
-}
-
 /* ================================================================== sizing */
 namespace {
-
-constexpr int64_t kAlign = 256;
 
 struct Sizes {
     int64_t T = 0, S = 0, L = 0, NB = 0;
@@ -98,7 +47,7 @@ Sizes sizes_of(const Program& prog, int64_t block_size) {
 
 /* Region offsets and sizes, in order, and the total; shared by the allocation and the VRAM budget.
  * The order is the enum's in audio_driver.h. */
-int64_t carve(const Sizes& z, int64_t (*bytes)[2], int n) {
+int64_t carve_audio(const Sizes& z, int64_t (*bytes)[2], int n) {
     const int64_t I = 4;
     const int64_t SL = std::max(z.S, z.L);
     const int64_t want[] = {
@@ -137,13 +86,7 @@ int64_t carve(const Sizes& z, int64_t (*bytes)[2], int n) {
         z.RN > 0 ? (z.RN + 1) * I : 0,   /* R_RCU */
         z.RN > 0 ? z.T * I : 0,          /* R_RFRM */
     };
-    int64_t off = 0;
-    for (int r = 0; r < n; ++r) {
-        bytes[r][0] = off;
-        bytes[r][1] = want[r];
-        off = align_up(off + want[r], kAlign);
-    }
-    return off;
+    return carve_regions(want, bytes, n);
 }
 
 }  /* namespace */
@@ -154,7 +97,7 @@ int64_t AudioDriver::device_bytes(const Program& prog) {
     if (!fg) return 0;
     const Sizes z = sizes_of(prog, prog.kv_groups[(size_t)fg].block_size);
     int64_t b[R_N][2];
-    return carve(z, b, R_N);
+    return carve_audio(z, b, R_N);
 }
 
 int AudioDriver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>& ranks) {
@@ -163,7 +106,6 @@ int AudioDriver::init(const Program& prog, IKVManager* kv, const std::vector<Ran
     decl_  = prog.audio_gen;
     name_  = prog.agen_str.name;
     kv_    = kv;
-    ranks_ = ranks;
     /* The language model's KV, every branch of every lane: one paged full-attention group, and
      * a hybrid model's linear-attention state and convolution groups beside it. */
     state_groups_.clear();
@@ -218,51 +160,26 @@ int AudioDriver::init(const Program& prog, IKVManager* kv, const std::vector<Ran
         return RAD_E_UNSUPPORTED;
     }
     int64_t b[R_N][2];
-    bytes_ = carve(z, b, R_N);
-    for (int r = 0; r < R_N; ++r) { reg_[r].off = b[r][0]; reg_[r].bytes = b[r][1]; reg_[r].used = 0; }
-
-    host_ = static_cast<char*>(rad_dev_alloc(bytes_, RAD_MEM_HOST_PINNED));
+    const int64_t total = carve_audio(z, b, R_N);
+    RAD_TRY(init_staging(b, total, ranks, "audio generator"));
     status_host_ = static_cast<int32_t*>(rad_dev_alloc(decl_.max_lanes * 4, RAD_MEM_HOST_PINNED));
     audio_bytes_ = (chunked() ? decl_.voc_chunk : win_latents(decl_.win_frames)) *
                    decl_.samples_per_latent * decl_.channels * 4;
     audio_host_ = static_cast<float*>(rad_dev_alloc(audio_bytes_, RAD_MEM_HOST_PINNED));
-    if (!host_ || !status_host_ || !audio_host_) {
-        RAD_ERR("audio generator: no pinned host memory for the pass staging (%lld + %lld bytes)",
-                (long long)bytes_, (long long)audio_bytes_);
+    if (!status_host_ || !audio_host_) {
+        RAD_ERR("audio generator: no pinned host memory for the audio outputs (%lld bytes)",
+                (long long)audio_bytes_);
         return RAD_E_NOMEM;
     }
-    std::memset(host_, 0, (size_t)bytes_);
-    dev_.assign(ranks_.size(), nullptr);
-    for (size_t r = 0; r < ranks_.size(); ++r) {
-        RAD_TRY(rad_dev_set(ranks_[r].device));
-        dev_[r] = rad_dev_alloc(bytes_, RAD_MEM_DEVICE);
-        if (!dev_[r]) {
-            RAD_ERR("audio generator: rank %zu has no room for the pass staging (%lld bytes)", r,
-                    (long long)bytes_);
-            return RAD_E_NOMEM;
-        }
-    }
-    if (!ranks_.empty()) RAD_TRY(rad_dev_set(ranks_[0].device));
-    out_.assign(ranks_.size(), RadBatch{});
     aout_.assign(ranks_.size(), RadAudioGenBatch{});
     kout_.assign(ranks_.size() * (1 + state_groups_.size()), RadKVGroupBatch{});
-    free_lanes_.clear();
-    for (int64_t i = decl_.max_lanes - 1; i >= 0; --i) free_lanes_.push_back((int32_t)i);
+    init_lanes(decl_.max_lanes);
     return RAD_OK;
 }
 
-void AudioDriver::fini() {
-    for (size_t r = 0; r < dev_.size(); ++r)
-        if (dev_[r]) {
-            if (r < ranks_.size()) rad_dev_set(ranks_[r].device);
-            rad_dev_free(dev_[r], RAD_MEM_DEVICE);
-        }
-    dev_.clear();
-    if (!ranks_.empty()) rad_dev_set(ranks_[0].device);
-    if (host_) rad_dev_free(host_, RAD_MEM_HOST_PINNED);
+void AudioDriver::fini_extra() {
     if (status_host_) rad_dev_free(status_host_, RAD_MEM_HOST_PINNED);
     if (audio_host_) rad_dev_free(audio_host_, RAD_MEM_HOST_PINNED);
-    host_ = nullptr;
     status_host_ = nullptr;
     audio_host_ = nullptr;
 }
@@ -321,44 +238,9 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
                   std::to_string(T) + "-token prompt does not fit the KV cache even when it is "
                   "empty; ask for a shorter piece");
     r->ticket->t_submit_ns = (int64_t)rad_mono_ns();
-    std::lock_guard<std::mutex> lk(mu_);
-    if (closed_) {
-        if (why) *why = closed_why_;
-        return closed_status_;
-    }
     auto j = std::make_unique<Job>();
-    j->id = next_id_++;
     j->T = T;
-    j->req = std::move(r);
-    jobs_.push_back(std::move(j));
-    return RAD_OK;
-}
-
-void AudioDriver::shutdown(const char* why, int status) {
-    std::lock_guard<std::mutex> lk(mu_);
-    closed_ = true;
-    closed_why_ = why ? why : "the engine stopped";
-    closed_status_ = status;
-    for (auto& j : jobs_) j->req->ticket->finish(status, closed_why_);
-}
-
-int64_t AudioDriver::queued() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    int64_t n = 0;
-    for (const auto& j : jobs_) if (!j->admitted) ++n;
-    return n;
-}
-
-int64_t AudioDriver::running() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    int64_t n = 0;
-    for (const auto& j : jobs_) if (j->admitted) ++n;
-    return n;
-}
-
-AudioDriver::Job* AudioDriver::job_locked(uint64_t id) {
-    for (auto& j : jobs_) if (j->id == id) return j.get();
-    return nullptr;
+    return enqueue(std::move(j), std::move(r), why);
 }
 
 void AudioDriver::release_locked(Job& j) {
@@ -368,15 +250,7 @@ void AudioDriver::release_locked(Job& j) {
             j.seq[b] = 0;
         }
     j.have_kv = false;
-    if (j.lane >= 0) {
-        free_lanes_.push_back(j.lane);
-        j.lane = -1;
-    }
-}
-
-void AudioDriver::fail_locked(Job& j, int status, const std::string& why) {
-    j.failed = true;
-    j.req->ticket->finish(status, why);
+    Base::release_locked(j);
 }
 
 /* In arrival order; a request that does not fit stops the ones behind it. */
@@ -464,17 +338,6 @@ int AudioDriver::window_last(const Job& j, int32_t k) const {
 }
 
 /* ================================================================== staging */
-int AudioDriver::upload() {
-    for (size_t r = 0; r < ranks_.size(); ++r)
-        for (int g = 0; g < R_N; ++g) {
-            if (reg_[g].used <= 0) continue;
-            const int st = rad_memcpy_async((char*)dev_[r] + reg_[g].off, host_ + reg_[g].off,
-                                            reg_[g].used, ranks_[r].stream);
-            if (st < 0) { fatal_ = st; return st; }
-        }
-    return RAD_OK;
-}
-
 void AudioDriver::base_batches(int64_t n_tok, int64_t n_seq, int32_t max_q, int32_t max_ctx,
                                int step, bool kv, int64_t bt_pitch) {
     for (size_t r = 0; r < ranks_.size(); ++r) {
@@ -578,24 +441,7 @@ static int32_t slot_of(const std::vector<int32_t>& bt, int64_t p, int64_t bs) {
 }
 
 /* ================================================================== the passes */
-const RadBatch* AudioDriver::next(int step) {
-    std::lock_guard<std::mutex> lk(mu_);
-    pass_ = Pass{};
-    rb_.clear();
-    if (closed_) return nullptr;
-    /* Retire finished, failed and cancelled jobs, returning their KV and lanes before admitting.
-     * Safe because next() runs between passes, with nothing in flight. */
-    for (auto it = jobs_.begin(); it != jobs_.end();) {
-        Job& j = **it;
-        const bool cancelled = j.req->ticket->cancel.load(std::memory_order_acquire);
-        if (!(j.failed || cancelled || j.finished)) { ++it; continue; }
-        if (cancelled && !j.failed && !j.finished)
-            j.req->ticket->finish(RAD_E_CANCELLED, "the request was cancelled");
-        release_locked(j);
-        it = jobs_.erase(it);
-    }
-    admit_locked();
-
+const RadBatch* AudioDriver::pick_pass_locked(int step) {
     /* 1. A vocode: a chunk of frames that is ready, or a finished window, once it is known
      * whether a window follows it. */
     for (auto& jp : jobs_) {
@@ -641,13 +487,8 @@ const RadBatch* AudioDriver::next(int step) {
     return nullptr;
 }
 
-const RadBatch* AudioDriver::batch_for(int rank) const {
-    if (rank < 0 || (size_t)rank >= out_.size() || pass_.kind == 0) return nullptr;
-    return &out_[(size_t)rank];
-}
-
 const RadBatch* AudioDriver::build_prompt(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     /* Each branch's rows: both whole, or the same chunk of both (their lengths are then equal). */
     const int64_t p0 = j.prompt_done;
     int64_t cb[2] = { 0, 0 };
@@ -1008,9 +849,7 @@ const RadBatch* AudioDriver::build_chunk(Job& j, int step) {
     return &out_[0];
 }
 
-int AudioDriver::done() {
-    std::lock_guard<std::mutex> lk(mu_);
-    const int64_t now = (int64_t)rad_mono_ns();
+void AudioDriver::finish_pass_locked(int64_t now) {
     switch (pass_.kind) {
     case RAD_GEN_PASS_PROMPT:
         for (size_t i = 0; i < pass_.jobs.size(); ++i) {
@@ -1090,9 +929,6 @@ int AudioDriver::done() {
     default:
         break;
     }
-    pass_ = Pass{};
-    rb_.clear();
-    return RAD_OK;
 }
 
 }  /* namespace gen */

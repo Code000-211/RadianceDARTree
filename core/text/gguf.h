@@ -79,8 +79,10 @@ public:
      * or directory is invalid. */
     int  open(const char* path);
     /* The same reader over bytes already in memory, which it takes over; `label` names them in
-     * messages. RAD_E_IO for an empty buffer, RAD_E_FORMAT as open(). */
-    int  open_memory(std::vector<uint8_t> bytes, const std::string& label);
+     * messages. RAD_E_IO for an empty buffer, RAD_E_FORMAT as open(). `require_tensor_alignment`
+     * enforces GGUF's per-tensor alignment rule (false only for callers that read via memcpy). */
+    int  open_memory(std::vector<uint8_t> bytes, const std::string& label,
+                     bool require_tensor_alignment = true);
     void close();
     bool is_open() const { return base_ != nullptr; }
 
@@ -111,7 +113,7 @@ public:
     const void* tensor_data(const GgufTensor& t) const;
 
 private:
-    int parse();             /* base_ and file_bytes_ set; closes on a refusal */
+    int parse(bool require_tensor_alignment = true);   /* base_ and file_bytes_ set; closes on a refusal */
 
     std::string path_;
     std::vector<uint8_t> owned_;     /* open_memory's bytes; empty for a mapping */

@@ -8,6 +8,7 @@
  */
 #pragma once
 #include "rad_core.h"
+#include "gen/ticket.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -27,21 +28,8 @@ struct AudioChunk {
 };
 
 /* As Ticket (gen.h) is for an image: the driver thread writes, the caller reads. */
-class AudioTicket {
+class AudioTicket : public TicketChannel<AudioChunk> {
 public:
-    /* driver side */
-    void push(AudioChunk&& c);
-    void finish(int status, const std::string& why = std::string());
-
-    /* caller side: the next chunk, or false once the request has ended and every chunk was
-     * taken. Waits at most `ms` milliseconds; `*timed_out` marks a false that was a timeout. */
-    bool next(AudioChunk* out, int ms, bool* timed_out);
-    bool finished() const;
-    int  status() const;
-    std::string why() const;
-
-    std::atomic<bool> cancel{false};
-
     /* Usage for the response, written by the driver before finish(): prompt tokens, frames made,
      * windows played and per-phase times. */
     int64_t in_tokens = 0, frames = 0, windows = 0;
@@ -49,14 +37,6 @@ public:
             t_done_ns = 0;
     /* Why the piece ended: the model ended it, or it reached the request's length. */
     bool    model_ended = false;
-
-private:
-    mutable std::mutex      mu_;
-    std::condition_variable cv_;
-    std::deque<AudioChunk>  q_;
-    bool                    done_ = false;
-    int                     status_ = RAD_OK;
-    std::string             why_;
 };
 
 struct AudioRequest {

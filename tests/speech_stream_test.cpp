@@ -17,60 +17,14 @@
 namespace {
 
 /* A WebSocket the test plays the client of: what the session sends, text and binary, in order. */
-struct Conn : WsConn {
-    std::mutex m;
-    std::condition_variable cv;
-    std::deque<std::pair<std::string, bool>> in;
-    bool hung_up = false;
-    bool closed = false;
-    int  close_code = 0;
-    std::vector<std::pair<std::string, bool>> out;   /* (message, binary) */
-
-    bool read(std::string* msg, bool* binary) override {
-        std::unique_lock<std::mutex> lk(m);
-        cv.wait(lk, [&] { return !in.empty() || hung_up || closed; });
-        if (in.empty()) return false;
-        *msg = std::move(in.front().first);
-        *binary = in.front().second;
-        in.pop_front();
-        return true;
-    }
-    bool send(const std::string& t) override { return put(t, false); }
-    bool send_binary(const std::string& b) override { return put(b, true); }
-    bool put(const std::string& t, bool binary) {
-        std::lock_guard<std::mutex> lk(m);
-        out.emplace_back(t, binary);
-        cv.notify_all();
-        return !closed;
-    }
-    void close(int code, const std::string&) override {
-        std::lock_guard<std::mutex> lk(m);
-        closed = true;
-        close_code = code;
-        cv.notify_all();
-    }
-    void client(const json& j) {
-        std::lock_guard<std::mutex> lk(m);
-        in.emplace_back(j.dump(), false);
-        cv.notify_all();
-    }
-    void client_binary(std::string b) {
-        std::lock_guard<std::mutex> lk(m);
-        in.emplace_back(std::move(b), true);
-        cv.notify_all();
-    }
-    void hangup() {
-        std::lock_guard<std::mutex> lk(m);
-        hung_up = true;
-        cv.notify_all();
-    }
+struct Conn : FakeWsConn {
     /* The `nth` event of `type` (from 0), waiting for it; null when it does not come. */
     json wait_for(const std::string& type, size_t nth = 0, int timeout_ms = 10000) {
         std::unique_lock<std::mutex> lk(m);
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         for (;;) {
             size_t seen = 0;
-            for (const auto& o : out) {
+            for (const auto& o : out_frames) {
                 if (o.second) continue;
                 json j = json::parse(o.first);
                 if (j.value("type", "") == type && seen++ == nth) return j;
@@ -86,7 +40,7 @@ struct Conn : WsConn {
     std::vector<std::string> trace() {
         std::lock_guard<std::mutex> lk(m);
         std::vector<std::string> t;
-        for (const auto& o : out)
+        for (const auto& o : out_frames)
             t.push_back(o.second ? "#" + std::to_string(o.first.size())
                                  : json::parse(o.first).value("type", ""));
         return t;
@@ -96,7 +50,7 @@ struct Conn : WsConn {
         std::lock_guard<std::mutex> lk(m);
         std::vector<std::string> f;
         bool in_k = false;
-        for (const auto& o : out) {
+        for (const auto& o : out_frames) {
             if (o.second) {
                 if (in_k) f.push_back(o.first);
                 continue;
@@ -385,8 +339,8 @@ TEST(the_speech_socket_wants_an_upgrade_and_an_audio_model) {
     (*text_model.srv->router().socket_for("/v1/audio/speech/stream"))(q, c);
     CHECK(c.closed);
     CHECK_EQ(c.close_code, 1008);
-    REQUIRE(!c.out.empty());
-    CHECK(has(c.out.front().first, "audio generation model"));
+    REQUIRE(!c.out_frames.empty());
+    CHECK(has(c.out_frames.front().first, "audio generation model"));
 }
 
 TEST(sentence_backlog_and_pending_overflow_are_bounded) {

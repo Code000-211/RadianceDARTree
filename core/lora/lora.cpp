@@ -3,6 +3,7 @@
 
 #include "../format/safetensors.h"
 #include "../format/share.h"
+#include "rad_internal.h"
 #include "rad_plugin.h"
 
 #include "util/json.h"
@@ -17,6 +18,7 @@
 #include <map>
 #include <regex>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 
 namespace rad {
@@ -25,16 +27,6 @@ namespace lora {
 namespace {
 
 using ojson = Json;
-
-std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
-std::string fmt(const char* f, ...) {
-    char buf[2048];
-    va_list ap;
-    va_start(ap, f);
-    vsnprintf(buf, sizeof buf, f, ap);
-    va_end(ap);
-    return buf;
-}
 
 int fail(std::string* err, int code, const std::string& m) {
     if (err) *err = m;
@@ -977,12 +969,22 @@ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max
     std::sort(order.begin(), order.end(),
               [](const StTensor* a, const StTensor* b) { return a->name < b->name; });
 
-    static const std::regex key_re(R"(^(.*)\.lora_([AB])\.(weight|default\.weight)$)");
+    auto parse_lora_key = [](std::string_view k, std::string_view* mod, char* ab) -> bool {
+        if (k.ends_with(".default.weight")) k.remove_suffix(15);
+        else if (k.ends_with(".weight"))    k.remove_suffix(7);
+        else return false;
+        if (k.ends_with(".lora_A"))      { *ab = 'A'; k.remove_suffix(7); }
+        else if (k.ends_with(".lora_B")) { *ab = 'B'; k.remove_suffix(7); }
+        else return false;
+        *mod = k;
+        return true;
+    };
     std::map<std::string, AdModule> mods;
     for (const StTensor* t : order) {
         const std::string& k = t->name;
-        std::smatch m;
-        if (!std::regex_match(k, m, key_re)) {
+        std::string_view mod_sv;
+        char ab = 0;
+        if (!parse_lora_key(k, &mod_sv, &ab)) {
             std::string why = "is not a linear LoRA A/B tensor";
             if (k.find("lora_embedding_") != std::string::npos) why = "is an embedding LoRA tensor";
             else if (k.ends_with(".bias")) why = "is a trained bias";
@@ -991,15 +993,15 @@ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max
             return fail(err, RAD_E_UNSUPPORTED, st_path + ": tensor " + k + " " + why +
                                                     "; only linear LoRA A/B pairs are served");
         }
-        std::string mod = m[1].str();
+        std::string mod(mod_sv);
         const size_t at = mod.find("base_model.model.");   /* the first one, as rad-export strips it */
         if (at != std::string::npos) mod.erase(at, 17);
         AdModule& am = mods[mod];
         am.name = mod;
-        const StTensor*& slot = m[2].str() == "A" ? am.A : am.B;
+        const StTensor*& slot = ab == 'A' ? am.A : am.B;
         if (slot)
             return fail(err, RAD_E_FORMAT, st_path + ": module " + mod + " has two lora_" +
-                                               m[2].str() + " tensors");
+                                               std::string(1, ab) + " tensors");
         slot = t;
     }
     if (mods.empty()) return fail(err, RAD_E_FORMAT, st_path + ": no LoRA tensors");

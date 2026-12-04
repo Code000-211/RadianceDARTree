@@ -10,9 +10,10 @@
 P="${P:-8100}"
 M="${M:-$HOME/models/rad/minicpm5-2b-iq8r.rad}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/serve-common.sh"
 BUILD="${BUILD:-$ROOT/build}"
 cd "$BUILD" || exit 1
-pkill -f "bin/radianc[e]"; while pgrep -f "bin/radianc[e]" >/dev/null; do sleep 1; done; sleep 2
+rad_stop_server 2
 env GPU_MAX_ALLOC_PERCENT=100 GPU_MAX_HEAP_SIZE=100 $EXTRA_ENV \
 nohup "$ROOT/scripts/radiance-flags" ./bin/radiance --model "$M" \
     --radiance-home radiance_home \
@@ -23,17 +24,6 @@ nohup "$ROOT/scripts/radiance-flags" ./bin/radiance --model "$M" \
     --max-num-batched-tokens ${MNBT:-512} \
     $EXTRA > "$HOME/mcserve.log" 2>&1 &
 echo "starting, log: ~/mcserve.log"
-for i in $(seq 1 150); do
-  [ "$(curl -s -m 3 -o /dev/null -w %{http_code} http://localhost:$P/health 2>/dev/null)" = 200 ] && break
-  pgrep -f "bin/radianc[e]" >/dev/null || { echo "DIED after ${i}x4s"; grep -iE "^E |error|refus" "$HOME/mcserve.log" | tail -20; exit 1; }
-  sleep 4
-done
-[ "$(curl -s -m 3 -o /dev/null -w %{http_code} http://localhost:$P/health 2>/dev/null)" = 200 ] || {
-  echo "DID NOT START in 10 min"; grep -iE "^E |error" "$HOME/mcserve.log" | tail -20; exit 1; }
-IP=$(ip -4 -o addr show scope global | awk "{split(\$4,a,\"/\"); print a[1]; exit}")
-echo "UP  pid $(pgrep -f "bin/radianc[e]" | tr "\n" " ")"
-echo "  completions  http://$IP:$P/v1/completions"
-echo "  chat         http://$IP:$P/v1/chat/completions"
-echo "  dashboard    http://$IP:$P/"
-echo "  metrics      http://$IP:$P/metrics"
+rad_wait_health "$P" "$HOME/mcserve.log" 150 4 localhost
+rad_print_endpoints "$P"
 grep -iE "serving on|listening on|KV cache|placement|budget" "$HOME/mcserve.log" | tail -10

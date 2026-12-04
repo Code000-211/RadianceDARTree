@@ -1216,44 +1216,78 @@ int Builder::declare_scores(rad_buf hidden, rad_weight table) {
     return RAD_OK;
 }
 
+namespace {
+enum { kProgLogits = 0, kProgPooled = 1, kProgImage = 2, kProgAudio = 3, kProgVideo = 4, kProgShape = 5 };
+bool has_once(const char* t, const char* k) {
+    const char* a = t ? std::strstr(t, k) : nullptr;
+    return a && !std::strstr(a + 1, k);
+}
+}  /* namespace */
+
+int Builder::check_program_kind(const char* fn, const char* nm, int self, bool dup_ok) {
+    struct Slot { bool on; const char* label; const char* name; };
+    const Slot slots[6] = {
+        { prog_.logits_buf != RAD_NULL_HANDLE, "logits",
+          prog_.logits_buf != RAD_NULL_HANDLE ? prog_.buffers[prog_.logits_buf].name.c_str() : "" },
+        { prog_.pooled_buf != RAD_NULL_HANDLE, "a pooled output",
+          prog_.pooled_buf != RAD_NULL_HANDLE ? prog_.buffers[prog_.pooled_buf].name.c_str() : "" },
+        { prog_.generator.layout != 0,  "an image generator", prog_.gen_str.name.c_str() },
+        { prog_.is_audio_generator(),   "an audio generator", prog_.agen_str.name.c_str() },
+        { prog_.is_video_generator(),   "a video generator",  prog_.vgen_str.name.c_str() },
+        { prog_.is_shape_generator(),   "a shape generator",  prog_.sgen_name.c_str() },
+    };
+    if (!dup_ok && slots[self].on) {
+        err(RAD_E_STATE, "%s: '%s' was already declared; '%s' is a second one",
+            fn, slots[self].name, nm);
+        return RAD_E_STATE;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (i == self || !slots[i].on) continue;
+        err(RAD_E_STATE, "%s '%s': this program already declared %s ('%s'); a program generates "
+                         "text, embeds, makes images, audio, video or shapes -- one of the six",
+            fn, nm, slots[i].label, slots[i].name);
+        return RAD_E_STATE;
+    }
+    return RAD_OK;
+}
+
+bool Builder::check_buf(const char* fn, const char* nm, rad_buf h, const char* what,
+                        uint32_t dtype, int64_t min_numel) {
+    if (h == RAD_NULL_HANDLE || (size_t)h >= prog_.buffers.size()) {
+        err(RAD_E_INVAL, "%s '%s': %s %u is not a declared buffer", fn, nm, what, (unsigned)h);
+        return false;
+    }
+    const RadBufDecl& ob = prog_.buffers[h].decl;
+    if (ob.dtype != dtype || ob.domain != RAD_DOMAIN_DEVICE ||
+        decl_numel(ob.rank, ob.shape) < min_numel) {
+        err(RAD_E_INVAL, "%s '%s': %s '%s' must be a device %s buffer of at least %lld elements",
+            fn, nm, what, prog_.buffers[h].name.c_str(), rad_dtype_name(dtype),
+            (long long)min_numel);
+        return false;
+    }
+    return true;
+}
+
+bool Builder::check_descending_01(const char* fn, const char* nm, const double* vals, int n,
+                                  const char* what) {
+    for (int i = 0; i < n; ++i)
+        if (!(vals[i] > 0.0 && vals[i] <= 1.0) || (i > 0 && !(vals[i] < vals[i - 1]))) {
+            err(RAD_E_INVAL, "%s '%s': %s %d (%g) is outside (0, 1] or not below the one before it",
+                fn, nm, what, i, vals[i]);
+            return false;
+        }
+    return true;
+}
+
 int Builder::declare_logits(rad_buf b) {
     if (finished_) { err(RAD_E_STATE, "declare_logits after declare finished"); return RAD_E_STATE; }
     if (b == RAD_NULL_HANDLE || (size_t)b >= prog_.buffers.size()) {
         err(RAD_E_INVAL, "declare_logits: %u is not a declared buffer", (unsigned)b);
         return RAD_E_INVAL;
     }
-    if (prog_.logits_buf != RAD_NULL_HANDLE && prog_.logits_buf != b) {
-        err(RAD_E_STATE, "declare_logits: '%s' was already named as the logits buffer; '%s' is a "
-                         "second one. A scoped sub-model's logits are its own, not the step's.",
-            prog_.buffers[prog_.logits_buf].name.c_str(), prog_.buffers[b].name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.pooled_buf != RAD_NULL_HANDLE) {
-        err(RAD_E_STATE, "declare_logits: this program already declared '%s' as its pooled "
-                         "output; a program generates or embeds, not both",
-            prog_.buffers[prog_.pooled_buf].name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.generator.layout != 0) {
-        err(RAD_E_STATE, "declare_logits: this program already declared the image generator '%s'",
-            prog_.gen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_audio_generator()) {
-        err(RAD_E_STATE, "declare_logits: this program already declared the audio generator '%s'",
-            prog_.agen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_video_generator()) {
-        err(RAD_E_STATE, "declare_logits: this program already declared the video generator '%s'",
-            prog_.vgen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_logits: this program already declared the shape generator '%s'",
-            prog_.sgen_name.c_str());
-        return RAD_E_STATE;
-    }
+    const int rc = check_program_kind("declare_logits", prog_.buffers[b].name.c_str(),
+                                      kProgLogits, prog_.logits_buf == b);
+    if (rc != RAD_OK) return rc;
     prog_.logits_buf = b;
     return RAD_OK;
 }
@@ -1267,38 +1301,9 @@ int Builder::declare_pooled(rad_buf b) {
         err(RAD_E_INVAL, "declare_pooled: %u is not a declared buffer", (unsigned)b);
         return RAD_E_INVAL;
     }
-    if (prog_.pooled_buf != RAD_NULL_HANDLE && prog_.pooled_buf != b) {
-        err(RAD_E_STATE, "declare_pooled: '%s' was already named as the pooled output; '%s' is a "
-                         "second one", prog_.buffers[prog_.pooled_buf].name.c_str(),
-            prog_.buffers[b].name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.logits_buf != RAD_NULL_HANDLE) {
-        err(RAD_E_STATE, "declare_pooled: this program already declared '%s' as its logits; a "
-                         "program generates or embeds, not both",
-            prog_.buffers[prog_.logits_buf].name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.generator.layout != 0) {
-        err(RAD_E_STATE, "declare_pooled: this program already declared the image generator '%s'",
-            prog_.gen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_audio_generator()) {
-        err(RAD_E_STATE, "declare_pooled: this program already declared the audio generator '%s'",
-            prog_.agen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_video_generator()) {
-        err(RAD_E_STATE, "declare_pooled: this program already declared the video generator '%s'",
-            prog_.vgen_str.name.c_str());
-        return RAD_E_STATE;
-    }
-    if (prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_pooled: this program already declared the shape generator '%s'",
-            prog_.sgen_name.c_str());
-        return RAD_E_STATE;
-    }
+    const int rc = check_program_kind("declare_pooled", prog_.buffers[b].name.c_str(),
+                                      kProgPooled, prog_.pooled_buf == b);
+    if (rc != RAD_OK) return rc;
     const RadBufDecl& d = prog_.buffers[b].decl;
     if (d.dtype != RAD_F32 || d.domain != RAD_DOMAIN_DEVICE || d.rank != 2 ||
         d.shape[0] < prog_.ctx.max_seqs || d.shape[1] <= 0) {
@@ -1376,21 +1381,9 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
         err(RAD_E_UNSUPPORTED, "declare_encoder '%s': typed span_rows with auxiliary outputs is not supported", nm);
         return RAD_E_UNSUPPORTED;
     }
-    if (d->out == RAD_NULL_HANDLE || (size_t)d->out >= prog_.buffers.size()) {
-        err(RAD_E_INVAL, "declare_encoder '%s': out %u is not a declared buffer", nm,
-            (unsigned)d->out);
+    const int64_t out_numel = d->max_patches / d->merge * d->n_embd;
+    if (!check_buf("declare_encoder", nm, d->out, "out", RAD_BF16, out_numel))
         return RAD_E_INVAL;
-    }
-    const RadBufDecl& ob = prog_.buffers[d->out].decl;
-    const int64_t numel = decl_numel(ob.rank, ob.shape);
-    if (ob.dtype != RAD_BF16 || ob.domain != RAD_DOMAIN_DEVICE ||
-        numel < d->max_patches / d->merge * d->n_embd) {
-        err(RAD_E_INVAL, "declare_encoder '%s': out '%s' must be a device bf16 buffer of at least "
-                         "%lld x %lld elements -- one pass's rows", nm,
-            prog_.buffers[d->out].name.c_str(), (long long)(d->max_patches / d->merge),
-            (long long)d->n_embd);
-        return RAD_E_INVAL;
-    }
     if (d->one_grid != 0 && d->one_grid != 1) {
         err(RAD_E_INVAL, "declare_encoder '%s': one_grid %d is neither 0 nor 1", nm,
             (int)d->one_grid);
@@ -1401,16 +1394,9 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
                          "encoder", nm, (int)d->bidirectional);
         return RAD_E_INVAL;
     }
-    for (int i = 0; i < d->n_aux; ++i) {
-        const rad_buf handle = d->aux_out[i];
-        if (!handle || handle >= prog_.buffers.size()) return RAD_E_INVAL;
-        const auto& output = prog_.buffers[handle].decl;
-        if (output.dtype != RAD_BF16 || output.domain != RAD_DOMAIN_DEVICE ||
-            decl_numel(output.rank, output.shape) < d->max_patches / d->merge * d->n_embd) {
-            err(RAD_E_INVAL, "declare_encoder '%s': auxiliary output %d has wrong storage", nm, i);
+    for (int i = 0; i < d->n_aux; ++i)
+        if (!check_buf("declare_encoder", nm, d->aux_out[i], "aux_out", RAD_BF16, out_numel))
             return RAD_E_INVAL;
-        }
-    }
     slot = *d;
     slot_name = nm;
     slot.name = nullptr;   /* the plugin's storage; the name is the copy */
@@ -1424,21 +1410,8 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
     if (finished_) { err(RAD_E_STATE, "declare_generator after declare finished"); return RAD_E_STATE; }
     if (!d) { err(RAD_E_INVAL, "declare_generator: null declaration"); return RAD_E_INVAL; }
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
-    if (prog_.generator.layout != 0) {
-        err(RAD_E_STATE, "declare_generator: '%s' was already declared; '%s' is a second one",
-            prog_.gen_str.name.c_str(), nm);
-        return RAD_E_STATE;
-    }
-    if (prog_.logits_buf != RAD_NULL_HANDLE || prog_.pooled_buf != RAD_NULL_HANDLE ||
-        prog_.is_audio_generator() || prog_.is_video_generator() || prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_generator '%s': this program already declared %s; a program "
-                         "generates text, embeds, makes images, audio, video or shapes -- one of "
-                         "the six", nm, prog_.logits_buf != RAD_NULL_HANDLE ? "logits"
-                : prog_.pooled_buf != RAD_NULL_HANDLE ? "a pooled output"
-                : prog_.is_audio_generator() ? "an audio generator"
-                : prog_.is_video_generator() ? "a video generator" : "a shape generator");
-        return RAD_E_STATE;
-    }
+    const int krc = check_program_kind("declare_generator", nm, kProgImage);
+    if (krc != RAD_OK) return krc;
     if (d->layout != RAD_GEN_LAYOUT_JOINT_GRID && d->layout != RAD_GEN_LAYOUT_JOINT_STEP) {
         err(RAD_E_INVAL, "declare_generator '%s': layout %d is not one this engine builds", nm,
             (int)d->layout);
@@ -1531,27 +1504,12 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
             (long long)d->cond_rows);
         return RAD_E_INVAL;
     }
-    for (int i = 0; i < d->n_sigmas; ++i)
-        if (!(d->sigmas[i] > 0.0 && d->sigmas[i] <= 1.0) ||
-            (i > 0 && !(d->sigmas[i] < d->sigmas[i - 1]))) {
-            err(RAD_E_INVAL, "declare_generator '%s': fixed sigma %d (%g) is not in (0, 1] below "
-                             "the one before it", nm, i, d->sigmas[i]);
-            return RAD_E_INVAL;
-        }
-    if (d->image_out == RAD_NULL_HANDLE || (size_t)d->image_out >= prog_.buffers.size()) {
-        err(RAD_E_INVAL, "declare_generator '%s': image_out %u is not a declared buffer", nm,
-            (unsigned)d->image_out);
+    if (!check_descending_01("declare_generator", nm, d->sigmas, d->n_sigmas, "fixed sigma"))
         return RAD_E_INVAL;
-    }
-    const RadBufDecl& ob = prog_.buffers[d->image_out].decl;
-    const int64_t numel = decl_numel(ob.rank, ob.shape);
     const int64_t px = d->max_tokens * d->latent_scale * d->latent_scale;
-    if (ob.dtype != RAD_U8 || ob.domain != RAD_DOMAIN_DEVICE || numel < px * d->pixel_channels) {
-        err(RAD_E_INVAL, "declare_generator '%s': image_out '%s' must be a device u8 buffer of at "
-                         "least %lld x %lld -- the largest image", nm,
-            prog_.buffers[d->image_out].name.c_str(), (long long)px, (long long)d->pixel_channels);
+    if (!check_buf("declare_generator", nm, d->image_out, "image_out", RAD_U8,
+                   px * d->pixel_channels))
         return RAD_E_INVAL;
-    }
     Program::GenStrings& g = prog_.gen_str;
     g.name             = nm;
     g.tmpl_text        = d->tmpl_text;
@@ -1582,22 +1540,8 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     }
     if (!d) { err(RAD_E_INVAL, "declare_audio_generator: null declaration"); return RAD_E_INVAL; }
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
-    if (prog_.is_audio_generator()) {
-        err(RAD_E_STATE, "declare_audio_generator: '%s' was already declared; '%s' is a second one",
-            prog_.agen_str.name.c_str(), nm);
-        return RAD_E_STATE;
-    }
-    if (prog_.logits_buf != RAD_NULL_HANDLE || prog_.pooled_buf != RAD_NULL_HANDLE ||
-        prog_.generator.layout != 0 || prog_.is_video_generator() || prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_audio_generator '%s': this program already declared %s; a "
-                         "program generates text, embeds, makes images, audio, video or shapes -- "
-                         "one of the six", nm,
-            prog_.logits_buf != RAD_NULL_HANDLE ? "logits"
-                : prog_.pooled_buf != RAD_NULL_HANDLE ? "a pooled output"
-                : prog_.generator.layout != 0 ? "an image generator"
-                : prog_.is_video_generator() ? "a video generator" : "a shape generator");
-        return RAD_E_STATE;
-    }
+    const int krc = check_program_kind("declare_audio_generator", nm, kProgAudio);
+    if (krc != RAD_OK) return krc;
     if (!d->tmpl && !d->tmpl_plain) {
         err(RAD_E_INVAL, "declare_audio_generator '%s': no prompt template (tmpl or tmpl_plain)",
             nm);
@@ -1617,15 +1561,11 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
      * clip, and the clips' geometry. Two branches may repeat the same reference prompt at
      * guidance 1; reference CFG would need a separate unconditional frame map and is refused. */
     if (d->tmpl_ref) {
-        auto once = [](const char* t, const char* k) {
-            const char* a = t ? std::strstr(t, k) : nullptr;
-            return a && !std::strstr(a + 1, k);
-        };
         const char* au = d->ref_item ? std::strstr(d->ref_item, "{audio}") : nullptr;
         const char* tx = d->ref_item ? std::strstr(d->ref_item, "{text}") : nullptr;
-        if (!once(d->tmpl_ref, "{references}") || !once(d->tmpl_ref, "{input}") ||
-            std::strstr(d->tmpl_ref, "{instructions}") || !once(d->ref_item, "{audio}") ||
-            !once(d->ref_item, "{text}") || !au || !tx || tx > au) {
+        if (!has_once(d->tmpl_ref, "{references}") || !has_once(d->tmpl_ref, "{input}") ||
+            std::strstr(d->tmpl_ref, "{instructions}") || !has_once(d->ref_item, "{audio}") ||
+            !has_once(d->ref_item, "{text}") || !au || !tx || tx > au) {
             err(RAD_E_INVAL, "declare_audio_generator '%s': tmpl_ref needs {references} and "
                              "{input} once each, and ref_item {text} before its one {audio}", nm);
             return RAD_E_INVAL;
@@ -1644,15 +1584,11 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
         }
     }
     if (d->tmpl_ref_instruct || d->neg_tmpl_ref) {
-        auto once = [](const char* t, const char* key) {
-            const char* p = t ? std::strstr(t, key) : nullptr;
-            return p && !std::strstr(p + 1, key);
-        };
         if (!d->tmpl_ref || !d->tmpl_ref_instruct || !d->neg_tmpl_ref || d->branches == 1 ||
-            !once(d->tmpl_ref_instruct, "{references}") ||
-            !once(d->tmpl_ref_instruct, "{input}") ||
-            !once(d->tmpl_ref_instruct, "{instructions}") ||
-            !once(d->neg_tmpl_ref, "{references}") || !once(d->neg_tmpl_ref, "{input}") ||
+            !has_once(d->tmpl_ref_instruct, "{references}") ||
+            !has_once(d->tmpl_ref_instruct, "{input}") ||
+            !has_once(d->tmpl_ref_instruct, "{instructions}") ||
+            !has_once(d->neg_tmpl_ref, "{references}") || !has_once(d->neg_tmpl_ref, "{input}") ||
             std::strstr(d->neg_tmpl_ref, "{instructions}")) {
             err(RAD_E_INVAL, "declare_audio_generator '%s': reference direction needs paired "
                              "conditional/reference-only templates with one references/input "
@@ -1726,27 +1662,12 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
                          "steps, guidance %g)", nm, (long long)d->default_steps, d->default_cfg);
         return RAD_E_INVAL;
     }
-    auto buf_ok = [&](rad_buf h, uint32_t dtype, int64_t numel, const char* what) {
-        if (h == RAD_NULL_HANDLE || (size_t)h >= prog_.buffers.size()) {
-            err(RAD_E_INVAL, "declare_audio_generator '%s': %s %u is not a declared buffer", nm,
-                what, (unsigned)h);
-            return false;
-        }
-        const RadBufDecl& ob = prog_.buffers[h].decl;
-        if (ob.dtype != dtype || ob.domain != RAD_DOMAIN_DEVICE ||
-            decl_numel(ob.rank, ob.shape) < numel) {
-            err(RAD_E_INVAL, "declare_audio_generator '%s': %s '%s' must be a device %s buffer of "
-                             "at least %lld elements", nm, what, prog_.buffers[h].name.c_str(),
-                dtype == RAD_I32 ? "i32" : "f32", (long long)numel);
-            return false;
-        }
-        return true;
-    };
     /* audio_out holds what one VOCODE pass plays: a window, or a chunk of frames. */
     const int64_t win_samples = (chunked ? d->voc_chunk : d->win_frames * d->lat_num / d->lat_den) *
                                 d->samples_per_latent;
-    if (!buf_ok(d->status, RAD_I32, d->max_lanes, "status") ||
-        !buf_ok(d->audio_out, RAD_F32, win_samples * d->channels, "audio_out"))
+    if (!check_buf("declare_audio_generator", nm, d->status, "status", RAD_I32, d->max_lanes) ||
+        !check_buf("declare_audio_generator", nm, d->audio_out, "audio_out", RAD_F32,
+                   win_samples * d->channels))
         return RAD_E_INVAL;
     prog_.agen_str.name = nm;
     prog_.agen_str.tmpl = d->tmpl ? d->tmpl : "";
@@ -1784,22 +1705,8 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
     }
     if (!d) { err(RAD_E_INVAL, "declare_video_generator: null declaration"); return RAD_E_INVAL; }
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
-    if (prog_.is_video_generator()) {
-        err(RAD_E_STATE, "declare_video_generator: '%s' was already declared; '%s' is a second one",
-            prog_.vgen_str.name.c_str(), nm);
-        return RAD_E_STATE;
-    }
-    if (prog_.logits_buf != RAD_NULL_HANDLE || prog_.pooled_buf != RAD_NULL_HANDLE ||
-        prog_.generator.layout != 0 || prog_.is_audio_generator() || prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_video_generator '%s': this program already declared %s; a "
-                         "program generates text, embeds, makes images, audio, video or shapes -- "
-                         "one of the six", nm,
-            prog_.logits_buf != RAD_NULL_HANDLE ? "logits"
-                : prog_.pooled_buf != RAD_NULL_HANDLE ? "a pooled output"
-                : prog_.generator.layout != 0 ? "an image generator"
-                : prog_.is_audio_generator() ? "an audio generator" : "a shape generator");
-        return RAD_E_STATE;
-    }
+    const int krc = check_program_kind("declare_video_generator", nm, kProgVideo);
+    if (krc != RAD_OK) return krc;
     if (!d->tmpl || !std::strstr(d->tmpl, "{prompt}") || d->max_text <= 0) {
         err(RAD_E_INVAL, "declare_video_generator '%s': tmpl needs {prompt} and max_text a "
                          "length (%lld)", nm, (long long)d->max_text);
@@ -1898,13 +1805,9 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
                          "form 1 and a latent upscaler", nm);
         return RAD_E_INVAL;
     }
-    for (int i = 0; i < d->n_refine_rungs; ++i)
-        if (!(d->refine_rungs[i] > 0.0 && d->refine_rungs[i] <= 1.0) ||
-            (i > 0 && !(d->refine_rungs[i] < d->refine_rungs[i - 1]))) {
-            err(RAD_E_INVAL, "declare_video_generator '%s': refinement rung %d (%g) is outside "
-                             "(0, 1] or not below the one before it", nm, i, d->refine_rungs[i]);
-            return RAD_E_INVAL;
-        }
+    if (!check_descending_01("declare_video_generator", nm, d->refine_rungs, d->n_refine_rungs,
+                             "refinement rung"))
+        return RAD_E_INVAL;
     if (d->step_text_rows < 0 || d->step_text_rows > d->max_text * 64 || d->image_crf < 0 ||
         d->image_crf > 51 || (d->image_cond != 0 && d->image_cond != 1) ||
         (d->guidance != 0 && d->guidance != RAD_VIDEO_GUIDANCE_FULL &&
@@ -1932,13 +1835,8 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
                                  "be finite and not negative", nm, i, d->guidance_default[i]);
                 return RAD_E_INVAL;
             }
-    for (int i = 0; i < d->n_rungs; ++i)
-        if (!(d->rungs[i] > 0.0 && d->rungs[i] <= 1.0) ||
-            (i > 0 && !(d->rungs[i] < d->rungs[i - 1]))) {
-            err(RAD_E_INVAL, "declare_video_generator '%s': rung %d (%g) is outside (0, 1] or not "
-                             "below the one before it", nm, i, d->rungs[i]);
-            return RAD_E_INVAL;
-        }
+    if (!check_descending_01("declare_video_generator", nm, d->rungs, d->n_rungs, "rung"))
+        return RAD_E_INVAL;
     /* An upscaler needs a schedule it can split: one evaluation at the small size at least, and
      * `upscale_refine` of them after it by default. */
     const int64_t def_evals = d->n_rungs > 0 ? d->n_rungs
@@ -1954,35 +1852,22 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
             (long long)def_evals, (long long)(def_evals - 1));
         return RAD_E_INVAL;
     }
-    auto buf_ok = [&](rad_buf h, uint32_t dtype, int64_t numel, const char* what) {
-        if (h == RAD_NULL_HANDLE || (size_t)h >= prog_.buffers.size()) {
-            err(RAD_E_INVAL, "declare_video_generator '%s': %s %u is not a declared buffer", nm,
-                what, (unsigned)h);
-            return false;
-        }
-        const RadBufDecl& ob = prog_.buffers[h].decl;
-        if (ob.dtype != dtype || ob.domain != RAD_DOMAIN_DEVICE ||
-            decl_numel(ob.rank, ob.shape) < numel) {
-            err(RAD_E_INVAL, "declare_video_generator '%s': %s '%s' must be a device %s buffer of "
-                             "at least %lld elements", nm, what, prog_.buffers[h].name.c_str(),
-                dtype == RAD_U8 ? "u8" : "f32", (long long)numel);
-            return false;
-        }
-        return true;
-    };
     /* frames_out holds the largest chunk at the largest area; audio_out the longest soundtrack. */
     const int64_t chunk_px = (d->frames_per_chunk + (d->max_chunks == 1 ? d->frames_tail : std::max<int64_t>(0, d->frames_tail))) * d->max_area * 3;
-    if (!buf_ok(d->frames_out, RAD_U8, chunk_px, "frames_out")) return RAD_E_INVAL;
+    if (!check_buf("declare_video_generator", nm, d->frames_out, "frames_out", RAD_U8, chunk_px))
+        return RAD_E_INVAL;
     if (has_audio) {
         const int64_t max_frames = d->frames_per_chunk * d->max_chunks + d->frames_tail;
         const int64_t max_lat = (max_frames * d->fps_den * d->audio_rate * 2 + d->fps_num) /
                                 (2 * d->fps_num) + 1;
         const int64_t max_samples = max_lat * (d->sample_rate / d->audio_rate);
-        if (!buf_ok(d->audio_out, RAD_F32, max_samples * d->audio_channels, "audio_out"))
+        if (!check_buf("declare_video_generator", nm, d->audio_out, "audio_out", RAD_F32,
+                       max_samples * d->audio_channels))
             return RAD_E_INVAL;
     }
     if (d->duration_out != RAD_NULL_HANDLE) {
-        if (!buf_ok(d->duration_out, RAD_F32, 1, "duration_out")) return RAD_E_INVAL;
+        if (!check_buf("declare_video_generator", nm, d->duration_out, "duration_out", RAD_F32, 1))
+            return RAD_E_INVAL;
         if (!(d->duration_min > 0.0 && d->duration_max > d->duration_min) ||
             !std::isfinite(d->duration_max) ||
             (d->duration_dtype != RAD_F32 && d->duration_dtype != RAD_BF16)) {
@@ -2040,22 +1925,8 @@ int Builder::declare_shape_generator(const RadShapeGenDecl* d) {
     }
     if (!d) { err(RAD_E_INVAL, "declare_shape_generator: null declaration"); return RAD_E_INVAL; }
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
-    if (prog_.is_shape_generator()) {
-        err(RAD_E_STATE, "declare_shape_generator: '%s' was already declared; '%s' is a second one",
-            prog_.sgen_name.c_str(), nm);
-        return RAD_E_STATE;
-    }
-    if (prog_.logits_buf != RAD_NULL_HANDLE || prog_.pooled_buf != RAD_NULL_HANDLE ||
-        prog_.generator.layout != 0 || prog_.is_audio_generator() || prog_.is_video_generator()) {
-        err(RAD_E_STATE, "declare_shape_generator '%s': this program already declared %s; a "
-                         "program generates text, embeds, makes images, audio, video or shapes -- "
-                         "one of the six", nm,
-            prog_.logits_buf != RAD_NULL_HANDLE ? "logits"
-                : prog_.pooled_buf != RAD_NULL_HANDLE ? "a pooled output"
-                : prog_.generator.layout != 0 ? "an image generator"
-                : prog_.is_audio_generator() ? "an audio generator" : "a video generator");
-        return RAD_E_STATE;
-    }
+    const int krc = check_program_kind("declare_shape_generator", nm, kProgShape);
+    if (krc != RAD_OK) return krc;
     if (d->canvas < 1 || d->canvas > 4096 || !(d->border_ratio >= 0.0 && d->border_ratio < 1.0) ||
         d->enc_patch < 1 || d->enc_size < d->enc_patch || d->enc_size > 4096 ||
         d->enc_size % d->enc_patch != 0) {
@@ -2110,20 +1981,8 @@ int Builder::declare_shape_generator(const RadShapeGenDecl* d) {
                          "largest is %lld", nm, (long long)prog_.ctx.max_tok, (long long)rows);
         return RAD_E_INVAL;
     }
-    const rad_buf h = d->field_out;
-    if (h == RAD_NULL_HANDLE || (size_t)h >= prog_.buffers.size()) {
-        err(RAD_E_INVAL, "declare_shape_generator '%s': field_out %u is not a declared buffer", nm,
-            (unsigned)h);
+    if (!check_buf("declare_shape_generator", nm, d->field_out, "field_out", RAD_F32, d->max_query))
         return RAD_E_INVAL;
-    }
-    const RadBufDecl& ob = prog_.buffers[h].decl;
-    if (ob.dtype != RAD_F32 || ob.domain != RAD_DOMAIN_DEVICE ||
-        decl_numel(ob.rank, ob.shape) < d->max_query) {
-        err(RAD_E_INVAL, "declare_shape_generator '%s': field_out '%s' must be a device f32 "
-                         "buffer of at least %lld elements", nm, prog_.buffers[h].name.c_str(),
-            (long long)d->max_query);
-        return RAD_E_INVAL;
-    }
     prog_.sgen_name = nm;
     prog_.shape_gen = *d;
     /* As for the other generators: the Program is moved after declare; the name lives in

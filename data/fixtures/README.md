@@ -1,0 +1,51 @@
+# Model fixtures for rad-kbench
+
+One recording per served container and KV-cache width. Each is `rad-kbench --record` run on a skeleton of the container,
+at the token counts its declare asks for. All were recorded on 2026-11-24 with this tree's rad-kbench (4258a6a20), the host
+backend and libref as the oracle. `kernels.rkb` and `kernels_moe.rkb` in `data/` are not repeated here.
+
+Where a model's two cache widths record exactly the same cases (byte-identical files), one file is kept without the
+`_kv` suffix: eg2-bf16, embeddinggemma2-bf16, hunyuan3d-2-bf16, minimax-h3-i8, qwen-image-2.1-bf16 and qwen-image-2.1-iq8r.
+
+Recording one (CPU only; a skeleton holds the tables, so a 300 GB container records in minutes):
+
+    rad-kbench -m <model.rad> --home <home> --skeleton /tmp/<model>.skel.rad
+    rad-kbench -m /tmp/<model>.skel.rad --home <home> --ref libref --max-cases 1 \
+               --kv-cache-dtype bf16|i8 [--max-tok N] --record data/fixtures/<model>_kv<dtype>.rkb
+
+- `--ref libref`: since the exl3 plugin, exl3ref also declares itself a reference. Without the flag a recording can pick it
+  and record nothing.
+- `--max-tok`: some declares need more than the default 512, and the declare says how many:
+  - breeze-tts2: 1024
+  - minimax-music3: 1380
+  - hunyuan3d-2: 32768
+  - minimax-h3-i8: 59301 (CPU reference at up to 59k tokens: about an hour)
+- `HIP_VISIBLE_DEVICES`: qwen3.8-next-flash-iqr-v4, its uncensored twin, q38-flashnext-bf16 and unlimited-ocr-bf16 need a
+  visible card for the declare (`router_gemm_topk_scatter_bf16` initialises a device instance). The reference itself still
+  runs on the host.
+
+Not recorded:
+- minicpm5-2b-bf16: `llama_dense_fp8: rad_arch_declare returned unsupported`.
+- h3-skel: a block-fp8 container this tree no longer serves.
+
+Replay: `ctest -L kbench_models` runs one `kbench_model_<file>` test per fixture (tests/CMakeLists.txt), or by hand:
+
+    rad-kbench --home <home> --max-cases 1 --no-ref --strict --fixture <home>/fixtures/<file>.rkb
+
+Some of these tests fail at 4258a6a20:
+- the i8 KV paged-attention decode/prefill rows refuse their geometry with "non-contiguous operand where contiguity is
+  required", on every *_kvi8 fixture of a model with paged attention. **This is the recorder's fault, not libr4d's.**
+  libref declines to describe an int8 cache (`ref_attn_paged_shape_impl`), libr4d's i8 rows publish no shape hook, and the
+  fallback in `tools/opshapes.cpp` (around line 269) ignores `kv_dtype` and describes a bf16 `[., 2D]` cache. libr4d's
+  `fill_paged_row` (`libr4d/r4d_attn_args.h:99-100`) needs the int8 row stride of 2*hd+4 bytes. So every *_kvi8 attention
+  case in these recordings is really bf16-cache attention. A fix exists: a RAD_FILL_KV_I8 draw law, libref describing the
+  int8 cache, opshapes honouring `kv_dtype`, and fixture format 7 (diff `kvi8.diff`, held in the cascadia project). The
+  *_kvi8 fixtures should be re-recorded once it is in;
+- attn_dense_h256_gqa4 is wrong on breeze-tts2 (rel 0.74);
+- qk_norm_rope_bf16 refuses imrope on qwen-image-2.1;
+- hc_read_e4m3 is over tolerance, and qsa_work_bf16 describes `nc` as i32[8] where the recording has i32[4], on
+  qwen3.8-next-flash;
+- attn_dense_small_h256 / h64 are wrong on three minimax cases.
+
+Coverage ratchets (`data/kbench_rows/kbench_rows_<fixture>_<library>.txt`) are not written for these fixtures yet. Write them
+with `--coverage data/kbench_rows --coverage-write` on a machine with the gfx1201 libraries once the failures above are settled.

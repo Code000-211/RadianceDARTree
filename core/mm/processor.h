@@ -349,7 +349,7 @@ struct Item {
         const int64_t m = rows_h > 0 ? grid_h / rows_h : 1;
         return patch_at(s) / (m * m);
     }
-    int64_t n_rows() const { return row_at(n_seg); }
+    int64_t n_rows() const { return types.empty() ? row_at(n_seg) : (int64_t)types.size(); }
 
     /* The tokens that replace the media marker, and where in them each segment's placeholder run
      * starts. Placeholders are the checkpoint's own pad ids, because an n-gram embedding hashes
@@ -585,7 +585,6 @@ void radio_video_size(int64_t w, int64_t h, const VisionConfig& c, int32_t* wp, 
 void resize_bicubic_aa_f32(const Frame& in, int32_t w, int32_t h, std::vector<float>* out);
 /* The Muse Glimmer reference's resize filter, torchvision's antialiased Lanczos on the uint8
  * pixels (see processor.cpp). */
-void resize_lanczos_torch(const Frame& in, int32_t w, int32_t h, Frame* out);
 /* PIL's antialiased bicubic resample of packed RGB, bit for bit: fixed-point coefficients, a
  * horizontal pass into an 8-bit intermediate and then a vertical one. */
 void resize_bicubic(const Frame& in, int32_t w, int32_t h, Frame* out);
@@ -634,7 +633,6 @@ int uocr_mode(const VisionConfig& c, const ImageMode& mode, bool* crop, int32_t*
 void mm_force_scalar(bool on);
 /* PIL's ImageOps.pad: `in` fitted inside w x h keeping its aspect (its bicubic), centred on `fill`
  * in the channels' order (127 127 127 for the reference's 0.5 mean). */
-void pad_bicubic(const Frame& in, int32_t w, int32_t h, uint8_t fill, Frame* out);
 
 }  /* namespace mm */
 }  /* namespace rad */

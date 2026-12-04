@@ -14,9 +14,7 @@ namespace {
 bool matrix(const RadTensor& t, int64_t rows, int64_t cols) {
     return t.data && t.rank == 2 && t.shape[0] == rows && t.shape[1] == cols;
 }
-}
 
-namespace {
 int64_t part_stride(int64_t hc) { return (hc * (hc + 2) + 1 + 3) / 4 * 4; }
 
 bool pre_params(const RadArgs* a, int64_t* n, int64_t* hc, int64_t* iters, float* eps,
@@ -30,15 +28,49 @@ bool pre_params(const RadArgs* a, int64_t* n, int64_t* hc, int64_t* iters, float
            std::isfinite(*heps) && *eps > 0 && *heps >= 0;
 }
 
-/* The outputs' shapes, shared by mhc_pre and mhc_pre_finish. */
+/* The outputs' shapes, shared by mhc_pre, mhc_pre_finish, and mhc_mix. */
 bool pre_outputs(const RadTensor& h, const RadTensor& scale, const RadTensor& base,
-                 const RadTensor& x, const RadTensor& post, const RadTensor& comb, int64_t rows,
-                 int64_t n, int64_t hc) {
+                 const RadTensor& out4, const RadTensor& post, const RadTensor& comb, int64_t rows,
+                 int64_t n, int64_t hc, bool mix_only = false) {
     const int64_t mix = hc * (hc + 2);
     return matrix(h, rows, hc * n) && scale.rank == 1 && scale.dtype == RAD_F32 &&
            numel(&scale) == 3 && base.rank == 1 && base.dtype == RAD_F32 && numel(&base) == mix &&
-           matrix(x, rows, n) && matrix(post, rows, hc) && matrix(comb, rows, hc * hc) &&
-           post.dtype == RAD_F32 && comb.dtype == RAD_F32;
+           (mix_only ? (matrix(out4, rows, hc) && out4.dtype == RAD_F32) : matrix(out4, rows, n)) &&
+           matrix(post, rows, hc) && matrix(comb, rows, hc * hc) && post.dtype == RAD_F32 &&
+           comb.dtype == RAD_F32;
+}
+
+float rms_inv(float sq, int64_t width, float eps, bool eps_outside) {
+    const float mean = sq / (float)width;
+    return eps_outside ? 1.0f / (std::sqrt(mean) + eps) : 1.0f / std::sqrt(mean + eps);
+}
+
+void project_rms_row(const RadTensor& h, const RadTensor& fn, int64_t r, int64_t width,
+                     int64_t rows_fn, float eps, bool eps_outside, float* out) {
+    const int64_t hb = rowoff(&h, r, width), hs = laststride(&h);
+    float sq = 0;
+    for (int64_t i = 0; i < width; ++i) {
+        const float v = ldt(&h, hb + i * hs);
+        sq += v * v;
+    }
+    const float inv = rms_inv(sq, width, eps, eps_outside);
+    for (int64_t j = 0; j < rows_fn; ++j) {
+        float dot = 0;
+        const int64_t fb = rowoff(&fn, j, width), fs = laststride(&fn);
+        for (int64_t i = 0; i < width; ++i) dot += ldt(&h, hb + i * hs) * ldt(&fn, fb + i * fs);
+        out[j] = dot * inv;
+    }
+}
+
+void collapse_row(const RadTensor& h, const float* w, const RadTensor& x, int64_t r, int64_t n,
+                  int64_t hc) {
+    const int64_t hb = rowoff(&h, r, hc * n), hs = laststride(&h);
+    const int64_t xb = rowoff(&x, r, n), xs = laststride(&x);
+    for (int64_t i = 0; i < n; ++i) {
+        float v = 0;
+        for (int64_t j = 0; j < hc; ++j) v += w[j] * ldt(&h, hb + (j * n + i) * hs);
+        stt(&x, xb + i * xs, v);
+    }
 }
 
 /* Row r from its RMS-scaled coefficients: gates, Sinkhorn mixing, and the collapse of h into `x`
@@ -48,7 +80,6 @@ void finish_row(const float* coeff, const RadTensor& h, const RadTensor& scale,
                 const RadTensor& comb, int64_t r, int64_t n, int64_t hc, int64_t iters,
                 float heps, const RadTensor* pre_out = nullptr) {
     float pre[8], c[64];
-    const int64_t hb = rowoff(&h, r, hc * n), hs = laststride(&h);
     for (int64_t j = 0; j < hc; ++j) {
         pre[j] =
             1.0f / (1.0f +
@@ -91,52 +122,35 @@ void finish_row(const float* coeff, const RadTensor& h, const RadTensor& scale,
     if (pre_out)
         for (int64_t j = 0; j < hc; ++j)
             stt(pre_out, rowoff(pre_out, r, hc) + j * laststride(pre_out), pre[j]);
-    if (!x) return;
-    const int64_t xb = rowoff(x, r, n), xs = laststride(x);
-    for (int64_t i = 0; i < n; ++i) {
-        float v = 0;
-        for (int64_t j = 0; j < hc; ++j) v += pre[j] * ldt(&h, hb + (j * n + i) * hs);
-        stt(x, xb + i * xs, v);
-    }
-}
+    if (x) collapse_row(h, pre, *x, r, n, hc);
 }
 
-int ref_mhc_pre(const RadArgs* a, RadStream) {
+int mhc_pre_or_mix(const RadArgs* a, bool mix_only) {
     if (!have(a, 7)) return RAD_E_INVAL;
     int64_t n, hc, iters;
     float eps, heps;
     if (!pre_params(a, &n, &hc, &iters, &eps, &heps)) return RAD_E_SHAPE;
     const auto &h = a->t[0], &fn = a->t[1], &scale = a->t[2], &base = a->t[3];
-    const auto &x = a->t[4], &post = a->t[5], &comb = a->t[6];
+    const auto &out4 = a->t[4], &post = a->t[5], &comb = a->t[6];
     const int64_t width = hc * n, mix = hc * (hc + 2);
-    const int64_t eps_outside = p_int(a, "eps_outside", 0);
+    const bool eps_outside = !mix_only && p_int(a, "eps_outside", 0) != 0;
     if (h.rank != 2) return RAD_E_SHAPE;
     const int64_t rows = h.shape[0];
     if (rows < 1 || !matrix(fn, mix, width) || fn.dtype != RAD_F32 ||
-        !pre_outputs(h, scale, base, x, post, comb, rows, n, hc))
+        !pre_outputs(h, scale, base, out4, post, comb, rows, n, hc, mix_only))
         return RAD_E_SHAPE;
 #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < rows; ++r) {
         float coeff[80];
-        const int64_t hb = rowoff(&h, r, width), hs = laststride(&h);
-        float sq = 0;
-        for (int64_t i = 0; i < width; ++i) {
-            const float v = ldt(&h, hb + i * hs);
-            sq += v * v;
-        }
-        const float mean = sq / (float)width;
-        const float inv = eps_outside ? 1.0f / (std::sqrt(mean) + eps)
-                                      : 1.0f / std::sqrt(mean + eps);
-        for (int64_t j = 0; j < mix; ++j) {
-            float dot = 0;
-            const int64_t fb = rowoff(&fn, j, width), fs = laststride(&fn);
-            for (int64_t i = 0; i < width; ++i) dot += ldt(&h, hb + i * hs) * ldt(&fn, fb + i * fs);
-            coeff[j] = dot * inv;
-        }
-        finish_row(coeff, h, scale, base, &x, post, comb, r, n, hc, iters, heps);
+        project_rms_row(h, fn, r, width, mix, eps, eps_outside, coeff);
+        finish_row(coeff, h, scale, base, mix_only ? nullptr : &out4, post, comb, r, n, hc, iters,
+                   heps, mix_only ? &out4 : nullptr);
     }
     return RAD_OK;
 }
+}
+
+int ref_mhc_pre(const RadArgs* a, RadStream) { return mhc_pre_or_mix(a, false); }
 
 int ref_mhc_pre_partial(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
@@ -199,9 +213,7 @@ int ref_mhc_pre_finish(const RadArgs* a, RadStream) {
         const int64_t pb = rowoff(&part, r, chunks * S), ps = laststride(&part);
         float sq = 0;
         for (int64_t c = 0; c < chunks; ++c) sq += ldt(&part, pb + (c * S + mix) * ps);
-        const float mean = sq / (float)width;
-        const float inv = eps_outside ? 1.0f / (std::sqrt(mean) + eps)
-                                      : 1.0f / std::sqrt(mean + eps);
+        const float inv = rms_inv(sq, width, eps, eps_outside != 0);
         for (int64_t j = 0; j < mix; ++j) {
             float dot = 0;
             for (int64_t c = 0; c < chunks; ++c) dot += ldt(&part, pb + (c * S + j) * ps);
@@ -263,42 +275,7 @@ int ref_mhc_contract(const RadArgs* a, RadStream) {
 /* mhc_pre without the collapse: the gates and mixing of the stream h, with `pre` written out for a
  * later collapse (mhc_collapse). DeepSeek-V4.1 collapses each sublayer's input with the pre gates
  * the PREVIOUS sublayer computed, so the two halves are separate ops there. */
-int ref_mhc_mix(const RadArgs* a, RadStream) {
-    if (!have(a, 7)) return RAD_E_INVAL;
-    int64_t n, hc, iters;
-    float eps, heps;
-    if (!pre_params(a, &n, &hc, &iters, &eps, &heps)) return RAD_E_SHAPE;
-    const auto &h = a->t[0], &fn = a->t[1], &scale = a->t[2], &base = a->t[3];
-    const auto &pre = a->t[4], &post = a->t[5], &comb = a->t[6];
-    const int64_t width = hc * n, mix = hc * (hc + 2);
-    if (h.rank != 2) return RAD_E_SHAPE;
-    const int64_t rows = h.shape[0];
-    if (rows < 1 || !matrix(fn, mix, width) || fn.dtype != RAD_F32 || !matrix(pre, rows, hc) ||
-        pre.dtype != RAD_F32 || !matrix(h, rows, width) || scale.rank != 1 ||
-        scale.dtype != RAD_F32 || numel(&scale) != 3 || base.rank != 1 ||
-        base.dtype != RAD_F32 || numel(&base) != mix || !matrix(post, rows, hc) ||
-        !matrix(comb, rows, hc * hc) || post.dtype != RAD_F32 || comb.dtype != RAD_F32)
-        return RAD_E_SHAPE;
-#pragma omp parallel for schedule(static)
-    for (int64_t r = 0; r < rows; ++r) {
-        float coeff[80];
-        const int64_t hb = rowoff(&h, r, width), hs = laststride(&h);
-        float sq = 0;
-        for (int64_t i = 0; i < width; ++i) {
-            const float v = ldt(&h, hb + i * hs);
-            sq += v * v;
-        }
-        const float inv = 1.0f / std::sqrt(sq / (float)width + eps);
-        for (int64_t j = 0; j < mix; ++j) {
-            float dot = 0;
-            const int64_t fb = rowoff(&fn, j, width), fs = laststride(&fn);
-            for (int64_t i = 0; i < width; ++i) dot += ldt(&h, hb + i * hs) * ldt(&fn, fb + i * fs);
-            coeff[j] = dot * inv;
-        }
-        finish_row(coeff, h, scale, base, nullptr, post, comb, r, n, hc, iters, heps, &pre);
-    }
-    return RAD_OK;
-}
+int ref_mhc_mix(const RadArgs* a, RadStream) { return mhc_pre_or_mix(a, true); }
 
 /* x[i] = sum over the hc streams of pre[s] * h[s, i], accumulated in f32 and rounded once. */
 int ref_mhc_collapse(const RadArgs* a, RadStream) {
@@ -342,29 +319,12 @@ int ref_mhc_head(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
 #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < rows; ++r) {
-        float p[8];
-        const int64_t hb = rowoff(&h, r, width), hs = laststride(&h);
-        float sq = 0.0f;
-        for (int64_t i = 0; i < width; ++i) {
-            const float v = ldt(&h, hb + i * hs);
-            sq += v * v;
-        }
-        const float mean = sq / (float)width;
-        const float inv = eps_outside ? 1.0f / (std::sqrt(mean) + eps)
-                                      : 1.0f / std::sqrt(mean + eps);
+        float coeff[8], p[8];
+        project_rms_row(h, fn, r, width, hc, eps, eps_outside != 0, coeff);
         const int64_t ss = laststride(&scale), bs = laststride(&base);
-        for (int64_t j = 0; j < hc; ++j) {
-            float dot = 0.0f;
-            const int64_t fb = rowoff(&fn, j, width), fs = laststride(&fn);
-            for (int64_t i = 0; i < width; ++i) dot += ldt(&h, hb + i * hs) * ldt(&fn, fb + i * fs);
-            p[j] = act_sigmoid(dot * inv * ldt(&scale, j * ss) + ldt(&base, j * bs)) + heps;
-        }
-        const int64_t xb = rowoff(&x, r, n), xs = laststride(&x);
-        for (int64_t i = 0; i < n; ++i) {
-            float v = 0.0f;
-            for (int64_t j = 0; j < hc; ++j) v += p[j] * ldt(&h, hb + (j * n + i) * hs);
-            stt(&x, xb + i * xs, v);
-        }
+        for (int64_t j = 0; j < hc; ++j)
+            p[j] = act_sigmoid(coeff[j] * ldt(&scale, j * ss) + ldt(&base, j * bs)) + heps;
+        collapse_row(h, p, x, r, n, hc);
     }
     return RAD_OK;
 }

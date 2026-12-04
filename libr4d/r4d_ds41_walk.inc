@@ -8,32 +8,11 @@
  * kernel to a host reference walk bit for bit). */
 #if defined(R4D_DS41_SPECS)
 
-static const RadParamSpec pDs41Walk[] = {
-    P_INT("M"), P_INT("step"), P_INT("steps"), P_INT("rank"), P_INT("n_vocab"), P_INT("N"),
-    P_INT("vocab_off"), P_INT("world"), P_INTO("anchor_stride"), P_STR("dtype"), P_INTO("form"),
-};
-static const RadOperandSpec oDs41Walk[] = {
-    { "logits", RAD_OPD_IN, 0 },     { "anchor", RAD_OPD_IN, 0 }, { "prev", RAD_OPD_IN, 1 },
-    { "pred", RAD_OPD_WEIGHT, 0 },   { "succ", RAD_OPD_WEIGHT, 0 }, { "keys", RAD_OPD_INOUT, 1 },
-    { "tokens", RAD_OPD_OUT, 0 },
-};
 static const RadConstraint cDs41Walk[] = {
     C_GE("M", 1), C_GE("steps", 1), C_GE("step", 0), C_GE("rank", 32), C_LE("rank", 512), C_DIV("rank", 32),
     C_GE("n_vocab", 1), C_GE("N", 0), C_GE("vocab_off", 0), C_GE("world", 1), C_LE("world", 64),
     C_IN("dtype", "f32"),
 };
-
-#elif defined(R4D_DS41_SCHEMAS)
-
-SCHEMA("dspark_walk_step", pDs41Walk, oDs41Walk,
-       "One step of DSpark's greedy Markov walk over the whole vocabulary, on one rank's vocabulary shard "
-       "[vocab_off, vocab_off + N): step l's predecessor is the max of step l-1's gathered keys `prev` "
-       "(16-byte slots, the u64 key first: an f32 [M, 4 * world] plane; the anchor at l = 0), written to tokens[s][l-1]; every "
-       "column's score logits[s * steps + l][j] + sum_r pred[prev][r] * succ[vocab_off + j][r] (fma, r "
-       "ascending) is keyed (ordered score bits << 32 | ~id: ties to the lower id, NaN never) and the shard's "
-       "best max-ed into keys[s] (the u64 of a 16-byte slot, an f32 [M, 4] plane, zeroed before). step = steps only merges the "
-       "last token. `form` (default 0) picks how a block reads succ (1: through LDS as whole lines); the bits are the "
-       "same."),
 
 #elif defined(R4D_DS41_ROWS)
 

@@ -141,7 +141,7 @@ const OpdTol g_opd_tol[] = {
 }  /* namespace */
 
 
-const char* activation_dtype(const Geometry& g) {
+static const char* activation_dtype(const Geometry& g) {
     for (const char* k : { "dtype", "q_dtype", "kv_dtype" })
         if (const char* v = g.get_s(k)) return v;
     return nullptr;
@@ -782,7 +782,7 @@ uint64_t hash_combine(uint64_t h, uint64_t v) {
     return hash64(&v, sizeof v, h ^ 0x9E3779B97F4A7C15ull);
 }
 
-uint64_t hash_str(uint64_t h, const std::string& s) {
+static uint64_t hash_str(uint64_t h, const std::string& s) {
     return hash_combine(hash64(s.data(), s.size(), h), s.size());
 }
 

@@ -192,7 +192,6 @@ int kf_draw_table(const KfOperand& d, size_t k, std::vector<uint8_t>* out, std::
 
 /* One entry of a weight table: the table's encoding and selection over its shape without the
  * leading expert dimension, as a weight operand. */
-KfOperand kf_table_entry(const KfOperand& d);
 
 /* Entry e's planes as kf_draw_table draws them. */
 void kf_draw_entry_planes(const KfOperand& d, size_t k, int64_t e,

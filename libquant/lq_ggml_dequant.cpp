@@ -45,12 +45,90 @@ inline void scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
     }
 }
 
+void dq_q4_0(const void* v, float* y, int64_t k) {
+    const block_q4_0* x = (const block_q4_0*)v;
+    const int64_t nb = k / QK4_0;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        for (int j = 0; j < QK4_0 / 2; ++j) {
+            y[i * QK4_0 + j]              = d * (float)((int)(x[i].qs[j] & 0x0F) - 8);
+            y[i * QK4_0 + j + QK4_0 / 2]  = d * (float)((int)(x[i].qs[j] >> 4)   - 8);
+        }
+    }
+}
+
+void dq_q4_1(const void* v, float* y, int64_t k) {
+    const block_q4_1* x = (const block_q4_1*)v;
+    const int64_t nb = k / QK4_1;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d), m = f16_to_f32(x[i].m);
+        for (int j = 0; j < QK4_1 / 2; ++j) {
+            y[i * QK4_1 + j]              = d * (float)(x[i].qs[j] & 0x0F) + m;
+            y[i * QK4_1 + j + QK4_1 / 2]  = d * (float)(x[i].qs[j] >> 4)   + m;
+        }
+    }
+}
+
+void dq_q5_0(const void* v, float* y, int64_t k) {
+    const block_q5_0* x = (const block_q5_0*)v;
+    const int64_t nb = k / QK5_0;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        uint32_t qh;
+        std::memcpy(&qh, x[i].qh, sizeof qh);
+        for (int j = 0; j < QK5_0 / 2; ++j) {
+            const int lo = (int)((x[i].qs[j] & 0x0F) | (((qh >> j) & 1u) << 4)) - 16;
+            const int hi = (int)((x[i].qs[j] >> 4)   | (((qh >> (j + 16)) & 1u) << 4)) - 16;
+            y[i * QK5_0 + j]              = d * (float)lo;
+            y[i * QK5_0 + j + QK5_0 / 2]  = d * (float)hi;
+        }
+    }
+}
+
+void dq_q5_1(const void* v, float* y, int64_t k) {
+    const block_q5_1* x = (const block_q5_1*)v;
+    const int64_t nb = k / QK5_1;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d), m = f16_to_f32(x[i].m);
+        uint32_t qh;
+        std::memcpy(&qh, x[i].qh, sizeof qh);
+        for (int j = 0; j < QK5_1 / 2; ++j) {
+            const int lo = (int)((x[i].qs[j] & 0x0F) | (((qh >> j) & 1u) << 4));
+            const int hi = (int)((x[i].qs[j] >> 4)   | (((qh >> (j + 16)) & 1u) << 4));
+            y[i * QK5_1 + j]              = d * (float)lo + m;
+            y[i * QK5_1 + j + QK5_1 / 2]  = d * (float)hi + m;
+        }
+    }
+}
+
 void dq_q8_0(const void* v, float* y, int64_t k) {
     const block_q8_0* x = (const block_q8_0*)v;
     const int64_t nb = k / QK8_0;
     for (int64_t i = 0; i < nb; i++) {
         const float d = f16_to_f32(x[i].d);
         for (int j = 0; j < QK8_0; ++j) y[i * QK8_0 + j] = x[i].qs[j] * d;
+    }
+}
+
+void dq_q4_K(const void* v, float* y, int64_t k) {
+    const block_q4_K* x = (const block_q4_K*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; ++i) {
+        const uint8_t* q = x[i].qs;
+        const float d = f16_to_f32(x[i].d);
+        const float min = f16_to_f32(x[i].dmin);
+        int is = 0;
+        uint8_t sc, m;
+        for (int j = 0; j < QK_K; j += 64) {
+            scale_min_k4(is + 0, x[i].scales, &sc, &m);
+            const float d1 = d * sc, m1 = min * m;
+            scale_min_k4(is + 1, x[i].scales, &sc, &m);
+            const float d2 = d * sc, m2 = min * m;
+            for (int l = 0; l < 32; ++l) *y++ = d1 * (q[l] & 0xF) - m1;
+            for (int l = 0; l < 32; ++l) *y++ = d2 * (q[l] >> 4)   - m2;
+            q += 32;
+            is += 2;
+        }
     }
 }
 
@@ -192,7 +270,12 @@ void dq_iq1_s(const void* v, float* y, int64_t k) {
 
 struct Entry { ggml_type type; DequantFn fn; };
 const Entry kDequant[] = {
+    { GGML_TYPE_Q4_0,    dq_q4_0 },
+    { GGML_TYPE_Q4_1,    dq_q4_1 },
+    { GGML_TYPE_Q5_0,    dq_q5_0 },
+    { GGML_TYPE_Q5_1,    dq_q5_1 },
     { GGML_TYPE_Q8_0,    dq_q8_0 },
+    { GGML_TYPE_Q4_K,    dq_q4_K },
     { GGML_TYPE_Q5_K,    dq_q5_K },
     { GGML_TYPE_Q6_K,    dq_q6_K },
     { GGML_TYPE_IQ4_NL,  dq_iq4_nl },

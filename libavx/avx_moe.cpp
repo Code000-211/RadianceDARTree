@@ -35,33 +35,7 @@ using namespace avx;
 
 /* ================================================================== operand readings
  * Mat, Scales, make_scales and widen_cols are avx_gemm.h's (libref/ref_gemm.h's contract);
- * `row_stride` and `grid_block` come from avx_common.h. */
-
-/* Expert e of a RAD_OPD_WTAB operand: `data` is a host array of shape[0] pointers, one per expert,
- * marked by stride[0] == 0. The stacked form, a dense rank-3 [n_expert, N, K], is also accepted
- * (what callers outside the engine, such as a checker, pass). */
-static RadTensor expert_entry(const RadTensor* w, int64_t e) {
-    RadTensor t{};
-    if (!w || !w->data || w->rank < 2 || e < 0 || e >= w->shape[0]) return t;
-    t.dtype = w->dtype;
-    t.rank = w->rank - 1;
-    for (uint32_t d = 0; d + 1 < w->rank; ++d) {
-        t.shape[d] = w->shape[d + 1];
-        t.stride[d] = w->stride[d + 1];
-    }
-    if (w->stride[0] == 0) {
-        void* const* tab = (void* const*)w->data;
-        t.data = tab[e];
-    } else {
-        /* Offset in bits, since a packed dtype's element offset can be mid-byte; a plane must
-         * start on a byte. */
-        const int64_t bits = rad_dtype_bits(w->dtype);
-        const int64_t nbits = bits * w->stride[0] * e;
-        if (bits <= 0 || (nbits & 7)) return t;      /* data stays null: unreadable */
-        t.data = (void*)((const char*)w->data + (nbits >> 3));
-    }
-    return t;
-}
+ * `row_stride`, `grid_block` and `expert_entry` come from avx_common.h (abi/rad_host_common.h). */
 
 static inline void pack_row(const Mat& m, int64_t r, int64_t K, float* dst) {
     widen_cols(m, r, 0, K, dst);

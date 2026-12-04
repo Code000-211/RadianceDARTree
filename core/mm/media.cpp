@@ -369,9 +369,9 @@ int decode_frames(Input& in, Keep&& keep, std::string* why) {
     return st;
 }
 
-}  /* namespace */
-
-int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, std::string* why) {
+template <class Out, class ConvertFn>
+int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, Out* out,
+                      std::string* why, ConvertFn&& convert) {
     std::string w;
     if (!why) why = &w;
     if (!data || n == 0) { *why = "empty"; return RAD_E_INVAL; }
@@ -388,13 +388,13 @@ int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, 
     SwsContext* sws = nullptr;
     bool got = false;
     const int s = decode_frames(in, [&](int64_t, const AVFrame* f) -> int {
-        /* The decoded frame, not the header's size, is what gets converted: a container whose
-         * bitstream disagrees with its declared dimensions must not slip past the cap. */
+        /* Re-check the decoded frame against the cap: the bitstream, not the header, decides
+         * what the converter allocates. */
         if ((int64_t)f->width * f->height > max_pixels) {
             *why = "the decoded image is larger than the server's pixel limit";
             return RAD_E_INVAL;
         }
-        const int c = to_rgb(f, &sws, out, why);
+        const int c = convert(f, &sws, out, why);
         if (c < 0) return c;
         got = true;
         return 1;
@@ -405,39 +405,15 @@ int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, 
     return RAD_OK;
 }
 
+}  /* namespace */
+
+int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, std::string* why) {
+    return decode_image_impl(data, n, max_pixels, out, why, to_rgb);
+}
+
 int decode_image_rgba(const uint8_t* data, size_t n, int64_t max_pixels, FrameRGBA* out,
                       std::string* why) {
-    std::string w;
-    if (!why) why = &w;
-    if (!data || n == 0) { *why = "empty"; return RAD_E_INVAL; }
-    Input in;
-    RAD_TRY(in.open(data, n, true, why, max_pixels));
-    const AVCodecParameters* cp = in.fmt->streams[in.stream]->codecpar;
-    const int hw = in.still ? in.still_w : cp->width, hh = in.still ? in.still_h : cp->height;
-    if (hw <= 0 || hh <= 0) { *why = "the image has no size"; return RAD_E_INVAL; }
-    if ((int64_t)hw * hh > max_pixels) {
-        *why = "the image is " + std::to_string(hw) + "x" + std::to_string(hh) +
-               ", over the server's " + std::to_string(max_pixels) + "-pixel limit for a source";
-        return RAD_E_INVAL;
-    }
-    SwsContext* sws = nullptr;
-    bool got = false;
-    const int s = decode_frames(in, [&](int64_t, const AVFrame* f) -> int {
-        /* Re-check the decoded frame against the cap, as decode_image and the video path do:
-         * the bitstream, not the header, decides what the converter allocates. */
-        if ((int64_t)f->width * f->height > max_pixels) {
-            *why = "the decoded image is larger than the server's pixel limit";
-            return RAD_E_INVAL;
-        }
-        const int c = to_rgba(f, &sws, out, why);
-        if (c < 0) return c;
-        got = true;
-        return 1;
-    }, why);
-    sws_freeContext(sws);
-    if (s < 0) return s;
-    if (!got) { *why = "the image decoded to no frame"; return RAD_E_INVAL; }
-    return RAD_OK;
+    return decode_image_impl(data, n, max_pixels, out, why, to_rgba);
 }
 
 /* One picture through one encoder: convert to the encoder's pixel format (swscale; full-range

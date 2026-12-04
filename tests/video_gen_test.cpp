@@ -130,6 +130,19 @@ int64_t fake_encode_geom(int32_t kind, const int64_t* in, int32_t* gd, int64_t c
     return need;
 }
 
+char kind_of(int gen) {
+    switch (gen) {
+    case RAD_GEN_PASS_VCOND:    return 'C';
+    case RAD_GEN_PASS_VSTEP:    return 'S';
+    case RAD_GEN_PASS_ADECODE:  return 'A';
+    case RAD_GEN_PASS_VDECODE:  return 'D';
+    case RAD_GEN_PASS_VUPSCALE: return 'U';
+    case RAD_GEN_PASS_VENCODE:  return 'E';
+    case RAD_GEN_PASS_AENCODE:  return 'g';
+    default:                    return '?';
+    }
+}
+
 struct VideoFixture {
     Program prog;
     gen::VideoDriver drv;
@@ -139,6 +152,17 @@ struct VideoFixture {
         prog.vgen_str.tmpl = "{prompt}";
         prog.ctx.max_tok = 256;
         prog.ctx.max_seqs = 1;
+    }
+    void build_upscale(double max_f = 4.0, int32_t refine = 1) {
+        build();
+        prog.video_gen.upscale_max = max_f;
+        prog.video_gen.upscale_refine = refine;
+    }
+    void disable_audio() {
+        auto& d = prog.video_gen;
+        d.sample_rate = d.audio_rate = d.audio_channels = d.audio_latent_channels = 0;
+        d.audio_out = RAD_NULL_HANDLE;
+        d.shift_audio = 0;
     }
     int start() { return drv.init(prog, fake_positions, { gen::VideoDriver::RankIO{} }); }
     /* With the reference conditioning of a container with the video VAE's encoder, and the audio
@@ -168,6 +192,18 @@ struct VideoFixture {
         r->ticket = std::make_shared<gen::VideoTicket>();
         return r;
     }
+    std::unique_ptr<gen::VideoRequest> req_up(int32_t chunks = 1, int32_t steps = 4,
+                                              double factor = 2.0, int32_t side = 64) {
+        auto r = req(chunks, steps);
+        r->width = r->height = side;
+        r->upscale = factor;
+        return r;
+    }
+    void submit_refused(std::unique_ptr<gen::VideoRequest> r, const char* what) {
+        std::string why;
+        CHECK_EQ(drv.submit(std::move(r), &why), (int)RAD_E_INVAL);
+        CHECK(has(why, what));
+    }
     /* The plugin's answer to a decode pass: each byte or sample its index plus `base`. */
     void answer(int base) {
         for (const gen::IPassDriver::Readback& rb : drv.readbacks()) {
@@ -180,18 +216,20 @@ struct VideoFixture {
             }
         }
     }
-};
-
-char kind_of(int gen) {
-    switch (gen) {
-    case RAD_GEN_PASS_VCOND:   return 'C';
-    case RAD_GEN_PASS_VSTEP:   return 'S';
-    case RAD_GEN_PASS_ADECODE: return 'A';
-    case RAD_GEN_PASS_VDECODE: return 'D';
-    case RAD_GEN_PASS_VUPSCALE: return 'U';
-    default:                   return '?';
+    template <class Fn>
+    std::string run_passes(int limit, Fn&& fn, int base_mult = 0) {
+        std::string kinds;
+        for (int i = 0; i < limit; ++i) {
+            const RadBatch* b = drv.next(i);
+            if (!b) break;
+            kinds += kind_of(b->gen);
+            fn(i, b);
+            answer(base_mult * i);
+            CHECK_OK(drv.done());
+        }
+        return kinds;
     }
-}
+};
 
 }  /* namespace */
 
@@ -288,10 +326,8 @@ TEST(a_trained_schedule_shifts_its_rungs_and_fixes_the_step_count) {
     f.prog.video_gen.rungs = nullptr;
     f.prog.vgen_str.rungs.assign(kRungs, kRungs + 8);
     CHECK_OK(f.start());
+    f.submit_refused(f.req(1, 5), "num_inference_steps must be 9");
     std::string why;
-    CHECK_EQ(f.drv.submit(f.req(1, 5), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "num_inference_steps must be 9"));
-    why.clear();
     CHECK_OK(f.drv.submit(f.req(1, 0), &why));
 }
 
@@ -309,14 +345,10 @@ TEST(a_request_runs_prompt_steps_soundtrack_and_chunks_in_order) {
     CHECK_OK(f.drv.submit(std::move(r), &why));
     CHECK_EQ(t->frames, 5);
     CHECK_EQ(t->steps, 2);
-    std::string kinds;
     std::vector<int32_t> frames_out;
-    for (int i = 0; i < 20; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
+    const std::string kinds = f.run_passes(20, [&](int, const RadBatch* b) {
         const RadVideoGenBatch* V = b->vgen_b;
         REQUIRE(V != nullptr);
-        kinds += kind_of(b->gen);
         CHECK_EQ(V->geom.n_text, 3);
         CHECK_EQ(V->geom.frames, 5);
         if (b->gen == RAD_GEN_PASS_VCOND) {
@@ -328,9 +360,7 @@ TEST(a_request_runs_prompt_steps_soundtrack_and_chunks_in_order) {
             CHECK_EQ(b->n_tok, (int64_t)50);
             frames_out.push_back(V->n_frames_out);
         }
-        f.answer(10 * i);
-        CHECK_OK(f.drv.done());
-    }
+    }, 10);
     CHECK_EQ(kinds, std::string("CSSADD"));
     CHECK(frames_out == std::vector<int32_t>({ 2, 3 }));
     std::string ev;
@@ -356,12 +386,9 @@ TEST(a_request_runs_prompt_steps_soundtrack_and_chunks_in_order) {
 TEST(a_video_only_request_finishes_without_an_audio_pass) {
     VideoFixture f;
     f.build();
-    auto& d = f.prog.video_gen;
-    d.sample_rate = d.audio_rate = d.audio_channels = d.audio_latent_channels = 0;
-    d.audio_out = RAD_NULL_HANDLE;
-    d.shift_audio = 0;
-    d.guidance = 1;
-    d.guidance_default[0] = 1.0;
+    f.disable_audio();
+    f.prog.video_gen.guidance = 1;
+    f.prog.video_gen.guidance_default[0] = 1.0;
     REQUIRE_EQ(f.start(), RAD_OK);
 
     auto r = f.req();
@@ -371,15 +398,9 @@ TEST(a_video_only_request_finishes_without_an_audio_pass) {
     CHECK_EQ(ticket->channels, 0);
     CHECK_EQ(ticket->sample_rate, 0);
 
-    std::string passes;
-    for (int i = 0; i < 10; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
-        passes += kind_of(b->gen);
+    const std::string passes = f.run_passes(10, [&](int, const RadBatch* b) {
         CHECK_EQ(b->vgen_b->geom.n_audio, 0);
-        f.answer(i);
-        CHECK_OK(f.drv.done());
-    }
+    }, 1);
     CHECK_EQ(passes, std::string("CSSDD"));
     CHECK_EQ(ticket->status(), RAD_OK);
 
@@ -402,37 +423,27 @@ TEST(a_second_request_is_conditioned_early_and_denoised_after_the_first) {
     std::string why;
     CHECK_OK(f.drv.submit(f.req(1, 2), &why));
     CHECK_OK(f.drv.submit(f.req(1, 2), &why));
-    std::string kinds;
-    for (int i = 0; i < 20; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
-        kinds += kind_of(b->gen);
-        f.answer(0);
-        CHECK_OK(f.drv.done());
-    }
-    CHECK_EQ(kinds, std::string("CCSADSAD"));
+    CHECK_EQ(f.run_passes(20, [](int, const RadBatch*) {}), std::string("CCSADSAD"));
 }
 
 /* Latent upscaling's small size: each side over the factor, rounded half up to the size multiple,
  * at least one multiple and at most the side. */
 TEST(the_small_size_is_each_side_over_the_factor_at_the_multiple) {
     const RadVideoGenDecl d = decl_small();
-    int32_t w = 0, h = 0;
-    gen::video_small_size(d, 1344, 768, 2.0, &w, &h);
-    CHECK_EQ(w, 672);
-    CHECK_EQ(h, 384);
-    gen::video_small_size(d, 1344, 768, 4.0, &w, &h);
-    CHECK_EQ(w, 352);                      /* 336 is 10.5 multiples, rounded up */
-    CHECK_EQ(h, 192);
-    gen::video_small_size(d, 1280, 768, 4.0, &w, &h);
-    CHECK_EQ(w, 320);
-    CHECK_EQ(h, 192);
-    gen::video_small_size(d, 64, 32, 4.0, &w, &h);
-    CHECK_EQ(w, 32);                       /* never below one multiple */
-    CHECK_EQ(h, 32);
-    gen::video_small_size(d, 64, 64, 1.2, &w, &h);
-    CHECK_EQ(w, 64);                       /* 1.67 multiples round back to the side */
-    CHECK_EQ(h, 64);
+    struct Case { int32_t w, h; double f; int32_t ew, eh; };
+    const Case cases[] = {
+        { 1344, 768, 2.0, 672, 384 },
+        { 1344, 768, 4.0, 352, 192 },  /* 336 is 10.5 multiples, rounded up */
+        { 1280, 768, 4.0, 320, 192 },
+        { 64,   32,  4.0, 32,  32  },  /* never below one multiple */
+        { 64,   64,  1.2, 64,  64  },  /* 1.67 multiples round back to the side */
+    };
+    for (const Case& c : cases) {
+        int32_t w = 0, h = 0;
+        gen::video_small_size(d, c.w, c.h, c.f, &w, &h);
+        CHECK_EQ(w, c.ew);
+        CHECK_EQ(h, c.eh);
+    }
 }
 
 /* An upscaled request: its first evaluations at the small size, the last of them stepping to the
@@ -440,17 +451,12 @@ TEST(the_small_size_is_each_side_over_the_factor_at_the_multiple) {
  * step's sigmas, then the full-size steps and the decodes at the full size. */
 TEST(an_upscaled_request_runs_small_steps_then_the_upscale_then_full_steps) {
     VideoFixture f;
-    f.build();
-    f.prog.video_gen.upscale_max = 4.0;
-    f.prog.video_gen.upscale_refine = 1;
+    f.build_upscale();
     CHECK_OK(f.start());
     const gen::VideoSchedule sc = gen::video_schedule(f.prog.video_gen, 4);
     REQUIRE_EQ(sc.steps, 3);
     std::string why;
-    auto r = f.req(1, 4);
-    r->width = 64;
-    r->height = 64;
-    r->upscale = 2.0;
+    auto r = f.req_up();
     auto t = r->ticket;
     CHECK_OK(f.drv.submit(std::move(r), &why));
     CHECK_EQ(t->small_width, 32);
@@ -460,14 +466,10 @@ TEST(an_upscaled_request_runs_small_steps_then_the_upscale_then_full_steps) {
     /* 3 frames: 2 latent frames, 30 soundtrack latents a channel. Small: 1 x 1 patches a frame;
      * full: 2 x 2. */
     const int64_t small_rows = 3 + 60 + 2 * 1, full_rows = 3 + 60 + 2 * 4;
-    std::string kinds;
     int steps_seen = 0;
-    for (int i = 0; i < 20; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
+    const std::string kinds = f.run_passes(20, [&](int, const RadBatch* b) {
         const RadVideoGenBatch* V = b->vgen_b;
         REQUIRE(V != nullptr);
-        kinds += kind_of(b->gen);
         if (b->gen == RAD_GEN_PASS_VSTEP) {
             const bool small = steps_seen < 2;
             CHECK_EQ(b->n_tok, small ? small_rows : full_rows);
@@ -494,9 +496,7 @@ TEST(an_upscaled_request_runs_small_steps_then_the_upscale_then_full_steps) {
         } else if (b->gen == RAD_GEN_PASS_VDECODE) {
             CHECK_EQ(V->geom.lat_h, 4);
         }
-        f.answer(0);
-        CHECK_OK(f.drv.done());
-    }
+    });
     CHECK_EQ(kinds, std::string("CSSUSAD"));
     CHECK(t->t_small_ns > 0 && t->t_upscaled_ns >= t->t_small_ns);
     CHECK_EQ(t->status(), (int)RAD_OK);
@@ -508,34 +508,23 @@ TEST(an_upscale_that_cannot_run_is_refused_at_submit) {
     VideoFixture f;
     f.build();
     CHECK_OK(f.start());
-    std::string why;
     auto r = f.req(1, 4);
     r->upscale = 2.0;
-    CHECK_EQ(f.drv.submit(std::move(r), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "no latent upscaler"));
+    f.submit_refused(std::move(r), "no latent upscaler");
 
     VideoFixture g;
-    g.build();
-    g.prog.video_gen.upscale_max = 4.0;
-    g.prog.video_gen.upscale_refine = 1;
+    g.build_upscale();
     CHECK_OK(g.start());
     auto refused = [&](double factor, int32_t refine, const char* what) {
-        auto q = g.req(1, 4);
-        q->width = 64;
-        q->height = 64;
-        q->upscale = factor;
+        auto q = g.req_up(1, 4, factor);
         q->refine = refine;
-        why.clear();
-        CHECK_EQ(g.drv.submit(std::move(q), &why), (int)RAD_E_INVAL);
-        CHECK(has(why, what));
+        g.submit_refused(std::move(q), what);
     };
     refused(5.0, 0, "at most 4");
     refused(1.2, 0, "leaves 64x64");
     refused(2.0, 3, "1..2");
-    auto ok = g.req(1, 4);
-    ok->width = 64;
-    ok->height = 64;
-    ok->upscale = 2.0;
+    std::string why;
+    auto ok = g.req_up();
     ok->refine = 2;
     CHECK_OK(g.drv.submit(std::move(ok), &why));
 }
@@ -547,33 +536,28 @@ TEST(a_request_that_cannot_run_is_refused_at_submit) {
     VideoFixture f;
     f.build();
     CHECK_OK(f.start());
-    std::string why;
-    auto refused = [&](std::unique_ptr<gen::VideoRequest> r, const char* what) {
-        why.clear();
-        CHECK_EQ(f.drv.submit(std::move(r), &why), (int)RAD_E_INVAL);
-        CHECK(has(why, what));
-    };
     auto r = f.req();
     r->tokens.clear();
-    refused(std::move(r), "prompt");
+    f.submit_refused(std::move(r), "prompt");
     r = f.req();
     r->tokens.assign(9, 1);
-    refused(std::move(r), "1..8");
+    f.submit_refused(std::move(r), "1..8");
     r = f.req();
     r->width = 48;
-    refused(std::move(r), "size");
+    f.submit_refused(std::move(r), "size");
     r = f.req();
     r->width = 96;
     r->height = 32;
-    refused(std::move(r), "size");
+    f.submit_refused(std::move(r), "size");
     r = f.req();
     r->width = 64;
     r->height = 96;
-    refused(std::move(r), "size");
-    refused(f.req(4), "chunks");
-    refused(f.req(1, 6), "num_inference_steps");
-    refused(f.req(1, 1), "num_inference_steps");
+    f.submit_refused(std::move(r), "size");
+    f.submit_refused(f.req(4), "chunks");
+    f.submit_refused(f.req(1, 6), "num_inference_steps");
+    f.submit_refused(f.req(1, 1), "num_inference_steps");
     /* No length named is the model's default. */
+    std::string why;
     auto none = f.req(0);
     gen::VideoTicket* t = none->ticket.get();
     CHECK_OK(f.drv.submit(std::move(none), &why));
@@ -591,27 +575,21 @@ TEST(the_decoder_a_request_names_reaches_its_decode_passes) {
     std::string why;
     auto r = f.req(1);
     r->decoder = 1;
-    CHECK_EQ(f.drv.submit(std::move(r), &why), (int)RAD_E_INVAL);   /* 64 x 32 over 32 x 32 */
-    CHECK(why.find("diffusion") != std::string::npos);
+    f.submit_refused(std::move(r), "diffusion");  /* 64 x 32 over 32 x 32 */
     r = f.req(1);
     r->decoder = 2;
     CHECK_EQ(f.drv.submit(std::move(r), &why), (int)RAD_E_INVAL);
     r = f.req(1);
     r->decoder = 1;
-    r->width = 32;
-    r->height = 32;
+    r->width = r->height = 32;
     CHECK_OK(f.drv.submit(std::move(r), &why));
     int decodes = 0;
-    for (int i = 0; i < 20; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
+    f.run_passes(20, [&](int, const RadBatch* b) {
         if (b->gen == RAD_GEN_PASS_VDECODE) {
             CHECK_EQ(b->vgen_b->decoder, 1);
             ++decodes;
         }
-        f.answer(0);
-        CHECK_OK(f.drv.done());
-    }
+    });
     CHECK(decodes > 0);
 }
 
@@ -744,26 +722,17 @@ TEST(a_two_stage_request_runs_the_second_stages_own_rungs_after_the_upscale) {
     f.prog.vgen_str.refine_rungs.assign(kStage2, kStage2 + 3);
     CHECK_OK(f.start());
     std::string why;
-    auto bad = f.req(1, 0);
-    bad->width = bad->height = 64;
-    bad->upscale = 2.0;
+    auto bad = f.req_up(1, 0);
     bad->refine = 2;
-    CHECK_EQ(f.drv.submit(std::move(bad), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "upscale_refine_steps must be 3"));
-    auto r = f.req(1, 0);
-    r->width = r->height = 64;
-    r->upscale = 2.0;
+    f.submit_refused(std::move(bad), "upscale_refine_steps must be 3");
+    auto r = f.req_up(1, 0);
     auto t = r->ticket;
     CHECK_OK(f.drv.submit(std::move(r), &why));
     CHECK_EQ(t->steps, 11);
     CHECK_EQ(t->refine, 3);
-    std::string kinds;
     int n = 0;
-    for (int i = 0; i < 40; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
+    const std::string kinds = f.run_passes(40, [&](int, const RadBatch* b) {
         const RadVideoGenBatch* V = b->vgen_b;
-        kinds += kind_of(b->gen);
         if (b->gen == RAD_GEN_PASS_VSTEP) {
             const float cur = n < 8 ? (float)kDistilled[n] : (float)kStage2[n - 8];
             const float nxt = n == 7 || n == 10 ? 0.0f
@@ -776,9 +745,7 @@ TEST(a_two_stage_request_runs_the_second_stages_own_rungs_after_the_upscale) {
             CHECK_EQ(V->sched[1], (float)kStage2[0]);
             CHECK_EQ(V->sched[4], (float)kStage2[0]);
         }
-        f.answer(0);
-        CHECK_OK(f.drv.done());
-    }
+    });
     CHECK_EQ(kinds, std::string("CSSSSSSSSUSSSAD"));
     CHECK_EQ(t->status(), (int)RAD_OK);
 }
@@ -844,18 +811,13 @@ TEST(guidance_and_the_negative_prompt_reach_the_passes) {
     CHECK_EQ(b->vgen_b->n_neg, 0);
 
     /* A guided request with no negative prompt cannot run; an unguided model takes no terms. */
-    auto m = g.req(1, 3);
-    why.clear();
-    CHECK_EQ(g.drv.submit(std::move(m), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "negative prompt"));
+    g.submit_refused(g.req(1, 3), "negative prompt");
     VideoFixture h;
     h.build();
     CHECK_OK(h.start());
     auto q = h.req(1, 3);
     q->guidance[2] = 2.0;
-    why.clear();
-    CHECK_EQ(h.drv.submit(std::move(q), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "no guidance"));
+    h.submit_refused(std::move(q), "no guidance");
 }
 
 /* A first frame reaches the VCOND pass as bf16 x / 255 * 2 - 1 at the size the first steps run
@@ -863,24 +825,17 @@ TEST(guidance_and_the_negative_prompt_reach_the_passes) {
  * frame of another size, is refused. */
 TEST(a_first_frame_reaches_the_prompt_pass_at_the_first_steps_size) {
     VideoFixture f;
-    f.build();
+    f.build_upscale(2.0, 1);
     f.prog.video_gen.image_cond = 1;
-    f.prog.video_gen.upscale_max = 2.0;
-    f.prog.video_gen.upscale_refine = 1;
     CHECK_OK(f.start());
     std::string why;
-    auto r = f.req(1, 3);
-    r->width = r->height = 64;
-    r->upscale = 2.0;
+    auto r = f.req_up(1, 3);
     r->image.assign(32 * 32 * 3, 0);
     r->image[0] = 255;
     r->image[1] = 128;
-    auto wrong = f.req(1, 3);
+    auto wrong = f.req_up(1, 3);
     wrong->image.assign(64 * 32 * 3, 0);
-    wrong->width = wrong->height = 64;
-    wrong->upscale = 2.0;
-    CHECK_EQ(f.drv.submit(std::move(wrong), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "32x32"));
+    f.submit_refused(std::move(wrong), "32x32");
     CHECK_OK(f.drv.submit(std::move(r), &why));
     const RadBatch* b = f.drv.next(0);
     REQUIRE(b && b->gen == RAD_GEN_PASS_VCOND);
@@ -901,24 +856,20 @@ TEST(a_first_frame_reaches_the_prompt_pass_at_the_first_steps_size) {
     CHECK_OK(g.start());
     auto q = g.req(1, 3);
     q->image.assign(64 * 32 * 3, 0);
-    why.clear();
-    CHECK_EQ(g.drv.submit(std::move(q), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "picture"));
+    g.submit_refused(std::move(q), "picture");
 }
 
 /* A left-padded encoder's prompt ends at text_left_pad - 1, the negative prompt too; one stream of
  * soundtrack rows a latent; an exact upscaler takes its factor only, over sides it divides. */
 TEST(left_padded_prompts_one_audio_stream_and_an_exact_upscaler) {
     VideoFixture f;
-    f.build();
+    f.build_upscale(2.0, 1);
     RadVideoGenDecl& d = f.prog.video_gen;
     d.guidance = 1;
     d.guidance_default[0] = 3.0;
     d.guidance_default[4] = 1.0;
     d.text_left_pad = 8;
     d.audio_streams = 1;
-    d.upscale_max = 2.0;
-    d.upscale_refine = 1;
     d.upscale_exact = 1;
     g_audio_streams = 1;
     CHECK_OK(f.start());
@@ -945,20 +896,12 @@ TEST(left_padded_prompts_one_audio_stream_and_an_exact_upscaler) {
     CHECK_OK(f.drv.done());
 
     auto u = f.req(1, 3);
-    u->width = 64;
-    u->height = 32;
     u->upscale = 2.0;
     u->neg_tokens = { 9 };
-    why.clear();
-    CHECK_EQ(f.drv.submit(std::move(u), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "multiples of 64"));
-    auto v = f.req(1, 3);
-    v->width = v->height = 64;
-    v->upscale = 1.5;
+    f.submit_refused(std::move(u), "multiples of 64");
+    auto v = f.req_up(1, 3, 1.5);
     v->neg_tokens = { 9 };
-    why.clear();
-    CHECK_EQ(f.drv.submit(std::move(v), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "exactly 2"));
+    f.submit_refused(std::move(v), "exactly 2");
     g_audio_streams = 2;
 }
 
@@ -1028,6 +971,14 @@ gen::VideoRefMedia sound(gen::VideoRefMedia::Kind kind, const char* name, int32_
     return m;
 }
 
+gen::VideoRefMedia keyframe_up(int32_t full = 64, int32_t small = 32) {
+    gen::VideoRefMedia kf = picture(gen::VideoRefMedia::FIRST_FRAME, "first_frame", 1, full, full);
+    kf.small_w = small;
+    kf.small_h = small;
+    kf.small_pixels.assign((size_t)small * small * 3, 2.0f);
+    return kf;
+}
+
 }  /* namespace */
 
 /* A reference picture: encoded first, then shown to the tower in the prompt pass, then laid by the
@@ -1044,13 +995,9 @@ TEST(a_reference_picture_is_encoded_shown_and_laid_into_the_step) {
     r->media = picture_media(6, 1);
     CHECK_OK(f.drv.submit(std::move(r), &why));
 
-    std::string kinds;
-    for (int i = 0; i < 12; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
+    const std::string kinds = f.run_passes(12, [&](int, const RadBatch* b) {
         const RadVideoGenBatch* V = b->vgen_b;
         REQUIRE(V != nullptr);
-        kinds += b->gen == RAD_GEN_PASS_VENCODE ? 'E' : kind_of(b->gen);
         if (b->gen == RAD_GEN_PASS_VENCODE) {
             CHECK_EQ(V->enc_kind, (int32_t)RAD_ENC_IMAGE);
             CHECK_EQ(V->enc_slot, 1);
@@ -1077,9 +1024,7 @@ TEST(a_reference_picture_is_encoded_shown_and_laid_into_the_step) {
             CHECK_EQ(V->lat_cu[3], 100);
             CHECK_EQ(V->pos[3 * 115 - 1], (float)(2000 + 114));
         }
-        f.answer(0);
-        CHECK_OK(f.drv.done());
-    }
+    });
     CHECK_EQ(kinds, std::string("ECSSADD"));
 }
 
@@ -1095,9 +1040,7 @@ TEST(reference_encoder_geometry_is_shared_by_host_and_device_ranks) {
     std::string why;
     CHECK_OK(f.drv.submit(std::move(r), &why));
     int encoded = 0;
-    for (int i = 0; i < 16; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
+    f.run_passes(16, [&](int, const RadBatch* b) {
         if (b->gen == RAD_GEN_PASS_VENCODE || b->gen == RAD_GEN_PASS_AENCODE) {
             const RadBatch* other = f.drv.batch_for(1);
             REQUIRE(other != nullptr);
@@ -1113,9 +1056,7 @@ TEST(reference_encoder_geometry_is_shared_by_host_and_device_ranks) {
             for (int64_t j = 0; j < n; ++j) CHECK_EQ(geometry[j], want[j]);
             ++encoded;
         }
-        f.answer(0);
-        CHECK_OK(f.drv.done());
-    }
+    });
     CHECK_EQ(encoded, 2);
 }
 
@@ -1135,9 +1076,7 @@ TEST(a_keyframe_pair_is_encoded_and_pins_both_ends) {
 
     int encodes = 0;
     bool stepped = false;
-    for (int i = 0; i < 12; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
+    f.run_passes(12, [&](int, const RadBatch* b) {
         const RadVideoGenBatch* V = b->vgen_b;
         if (b->gen == RAD_GEN_PASS_VENCODE) {
             CHECK_EQ(V->enc_kind, (int32_t)RAD_ENC_KEYFRAME);
@@ -1150,9 +1089,7 @@ TEST(a_keyframe_pair_is_encoded_and_pins_both_ends) {
             const int32_t want[8] = { 0, 2, 0, 1, 0, frames - 1, 1, 0 };
             for (int k = 0; k < 8; ++k) CHECK_EQ(V->ref_tab[k], want[k]);
         }
-        f.answer(0);
-        CHECK_OK(f.drv.done());
-    }
+    });
     CHECK_EQ(encodes, 2);
     CHECK(stepped);
 }
@@ -1160,29 +1097,20 @@ TEST(a_keyframe_pair_is_encoded_and_pins_both_ends) {
 /* References ride a latent upscale, laid out again at the small size for the steps before it. */
 TEST(references_are_laid_out_again_at_an_upscales_small_size) {
     VideoFixture f;
-    f.build();
-    f.prog.video_gen.upscale_max = 4.0;
-    f.prog.video_gen.upscale_refine = 1;
+    f.build_upscale();
     with_tower(f, 16);
     CHECK_OK(f.start_refs());
     std::string why;
-    auto r = f.req(1, 4);
+    auto r = f.req_up();
     r->tokens = { 1, 700, 701, 2, 3 };
-    r->width = 64;
-    r->height = 64;
-    r->upscale = 2.0;
     r->refs.push_back(picture(gen::VideoRefMedia::IMAGE, "ref_image_1", 1));
     r->media = picture_media(6, 1);
     CHECK_OK(f.drv.submit(std::move(r), &why));
 
     /* 5 prompt rows, 4 reference rows, 60 soundtrack rows, then a video of 2 rows small, 8 full. */
-    std::string kinds;
     int steps = 0;
-    for (int i = 0; i < 20; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
+    const std::string kinds = f.run_passes(20, [&](int, const RadBatch* b) {
         const RadVideoGenBatch* V = b->vgen_b;
-        kinds += b->gen == RAD_GEN_PASS_VENCODE ? 'E' : kind_of(b->gen);
         if (b->gen == RAD_GEN_PASS_VSTEP) {
             const int64_t rows = 5 + 4 + 60 + (steps++ < 2 ? 2 : 8);
             CHECK_EQ(b->n_tok, rows);
@@ -1192,9 +1120,7 @@ TEST(references_are_laid_out_again_at_an_upscales_small_size) {
         } else if (b->gen == RAD_GEN_PASS_VUPSCALE) {
             CHECK_EQ(V->seg_cu[3], 5 + 60 + 8);
         }
-        f.answer(10 * i);
-        CHECK_OK(f.drv.done());
-    }
+    }, 10);
     CHECK_EQ(kinds, std::string("ECSSUSAD"));
 }
 
@@ -1203,32 +1129,19 @@ TEST(references_are_laid_out_again_at_an_upscales_small_size) {
  * first full-size step. Without its small picture the request is refused. */
 TEST(a_keyframe_is_encoded_again_at_the_full_size_after_an_upscale) {
     VideoFixture f;
-    f.build();
-    f.prog.video_gen.upscale_max = 4.0;
-    f.prog.video_gen.upscale_refine = 1;
+    f.build_upscale();
     with_tower(f, 16);
     CHECK_OK(f.start_refs());
     std::string why;
-    auto r = f.req(1, 4);
-    r->width = 64;
-    r->height = 64;
-    r->upscale = 2.0;
-    gen::VideoRefMedia kf = picture(gen::VideoRefMedia::FIRST_FRAME, "first_frame", 1, 64, 64);
-    kf.small_w = 32;
-    kf.small_h = 32;
-    kf.small_pixels.assign((size_t)32 * 32 * 3, 2.0f);
-    r->refs.push_back(kf);
+    auto r = f.req_up();
+    r->refs.push_back(keyframe_up());
     const int64_t T = (int64_t)r->tokens.size();
     CHECK_OK(f.drv.submit(std::move(r), &why));
 
     /* The prompt, a keyframe's 2 rows and 60 soundtrack rows, then a video of 2 rows small, 8 full. */
-    std::string kinds;
     int steps = 0, encodes = 0;
-    for (int i = 0; i < 20; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
+    const std::string kinds = f.run_passes(20, [&](int, const RadBatch* b) {
         const RadVideoGenBatch* V = b->vgen_b;
-        kinds += b->gen == RAD_GEN_PASS_VENCODE ? 'E' : kind_of(b->gen);
         if (b->gen == RAD_GEN_PASS_VENCODE) {
             const int32_t side = encodes++ == 0 ? 32 : 64;
             CHECK_EQ(V->enc_kind, (int32_t)RAD_ENC_KEYFRAME);
@@ -1239,23 +1152,15 @@ TEST(a_keyframe_is_encoded_again_at_the_full_size_after_an_upscale) {
             CHECK_EQ(b->n_tok, T + 2 + 60 + (steps++ < 2 ? 2 : 8));
             CHECK_EQ(V->ref_tab[1], 1);
         }
-        f.answer(10 * i);
-        CHECK_OK(f.drv.done());
-    }
+    }, 10);
     CHECK_EQ(kinds, std::string("ECSSUESAD"));
 
     VideoFixture g;
-    g.build();
-    g.prog.video_gen.upscale_max = 4.0;
-    g.prog.video_gen.upscale_refine = 1;
+    g.build_upscale();
     CHECK_OK(g.start_refs());
-    r = g.req(1, 4);
-    r->width = 64;
-    r->height = 64;
-    r->upscale = 2.0;
+    r = g.req_up();
     r->refs.push_back(picture(gen::VideoRefMedia::FIRST_FRAME, "first_frame", 1, 64, 64));
-    CHECK_EQ(g.drv.submit(std::move(r), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "small size"));
+    g.submit_refused(std::move(r), "small size");
 }
 
 /* A reference video with its soundtrack and a standalone soundtrack: one encode pass each, the
@@ -1346,48 +1251,30 @@ TEST(a_song_guide_is_encoded_cut_and_pinned_as_a_keyframe) {
  * is encoded again after the upscale. */
 TEST(a_song_guide_is_encoded_once_under_an_upscale) {
     VideoFixture f;
-    f.build();
-    f.prog.video_gen.upscale_max = 4.0;
-    f.prog.video_gen.upscale_refine = 1;
+    f.build_upscale();
     CHECK_OK(f.start_refs());
     std::string why;
-    auto r = f.req(1, 4);
-    r->width = 64;
-    r->height = 64;
-    r->upscale = 2.0;
-    gen::VideoRefMedia kf = picture(gen::VideoRefMedia::FIRST_FRAME, "first_frame", 1, 64, 64);
-    kf.small_w = 32;
-    kf.small_h = 32;
-    kf.small_pixels.assign((size_t)32 * 32 * 3, 2.0f);
-    r->refs.push_back(kf);
+    auto r = f.req_up();
+    r->refs.push_back(keyframe_up());
     gen::VideoRefMedia song = sound(gen::VideoRefMedia::GUIDE_AUDIO, "guide_audio", 1, 1600);
     song.frame = 1;
     r->refs.push_back(song);
     CHECK_OK(f.drv.submit(std::move(r), &why));
 
-    std::string kinds;
-    for (int i = 0; i < 20; ++i) {
-        const RadBatch* b = f.drv.next(i);
-        if (!b) break;
-        const RadVideoGenBatch* V = b->vgen_b;
-        kinds += b->gen == RAD_GEN_PASS_VENCODE ? 'E' : b->gen == RAD_GEN_PASS_AENCODE ? 'g'
-                                                                                        : kind_of(b->gen);
+    const std::string kinds = f.run_passes(20, [&](int, const RadBatch* b) {
         if (b->gen == RAD_GEN_PASS_VSTEP) {
             /* The keyframe, then the guide: 2 latents from frame 1 of 3. */
-            CHECK_EQ(V->ref_tab[1], 2);
+            CHECK_EQ(b->vgen_b->ref_tab[1], 2);
             const int32_t want[6] = { 0, 1, 0, 1, 0, 2 };
-            for (int k = 0; k < 6; ++k) CHECK_EQ(V->ref_tab[2 + k], want[k]);
+            for (int k = 0; k < 6; ++k) CHECK_EQ(b->vgen_b->ref_tab[2 + k], want[k]);
         }
-        f.answer(10 * i);
-        CHECK_OK(f.drv.done());
-    }
+    }, 10);
     CHECK_EQ(kinds, std::string("EgCSSUESAD"));
 }
 
 /* A song guide outside the video, a second one, or one without the audio encoder is refused at
  * submit, by name. */
 TEST(a_song_guide_the_model_cannot_take_is_refused) {
-    std::string why;
     auto song = [](int32_t frame) {
         gen::VideoRefMedia m = sound(gen::VideoRefMedia::GUIDE_AUDIO, "guide_audio", 1, 800);
         m.frame = frame;
@@ -1398,37 +1285,28 @@ TEST(a_song_guide_the_model_cannot_take_is_refused) {
     CHECK_OK(f.start_refs());
     auto r = f.req(2);
     r->refs.push_back(song(5));
-    CHECK_EQ(f.drv.submit(std::move(r), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "outside the video's 5 frames"));
+    f.submit_refused(std::move(r), "outside the video's 5 frames");
     r = f.req(2);
     r->refs.push_back(song(0));
     r->refs.push_back(song(1));
-    CHECK_EQ(f.drv.submit(std::move(r), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "one song guide"));
+    f.submit_refused(std::move(r), "one song guide");
 
     VideoFixture g;
     g.build();
     CHECK_OK(g.start_refs(false));
     r = g.req(2);
     r->refs.push_back(song(0));
-    CHECK_EQ(g.drv.submit(std::move(r), &why), (int)RAD_E_INVAL);
-    CHECK(has(why, "guide_audio"));
+    g.submit_refused(std::move(r), "guide_audio");
 }
 
 /* Media the model cannot condition on are refused at submit, by name. */
 TEST(references_the_model_cannot_take_are_refused) {
-    std::string why;
-    auto refused = [&](VideoFixture& f, std::unique_ptr<gen::VideoRequest> r, const char* what) {
-        why.clear();
-        CHECK_EQ(f.drv.submit(std::move(r), &why), (int)RAD_E_INVAL);
-        CHECK(has(why, what));
-    };
     VideoFixture plain;
     plain.build();
     CHECK_OK(plain.start());
     auto r = plain.req();
     r->refs.push_back(picture(gen::VideoRefMedia::VIDEO, "ref_video_1", 1));
-    refused(plain, std::move(r), "conditions on no reference media");
+    plain.submit_refused(std::move(r), "conditions on no reference media");
 
     VideoFixture f;
     f.build();
@@ -1436,29 +1314,29 @@ TEST(references_the_model_cannot_take_are_refused) {
     CHECK_OK(f.start_refs());
     r = f.req();
     r->refs.push_back(picture(gen::VideoRefMedia::IMAGE, "ref_image_1", 1));
-    refused(f, std::move(r), "does not show it");
+    f.submit_refused(std::move(r), "does not show it");
     r = f.req();
     r->tokens = { 1, 2, 3 };
     r->refs.push_back(picture(gen::VideoRefMedia::IMAGE, "ref_image_1", 1));
     r->media = picture_media(6, 3);
-    refused(f, std::move(r), "past the end");
+    f.submit_refused(std::move(r), "past the end");
     r = f.req();
     r->refs.push_back(picture(gen::VideoRefMedia::VIDEO, "ref_video_4", 4));
-    refused(f, std::move(r), "takes 3");
+    f.submit_refused(std::move(r), "takes 3");
     r = f.req();
     r->refs.push_back(picture(gen::VideoRefMedia::IMAGE, "ref_image_1", 1, 24, 16));
     r->media = picture_media(6, 0);
-    refused(f, std::move(r), "ref_image_1");
+    f.submit_refused(std::move(r), "ref_image_1");
     r = f.req(2);
     r->refs.push_back(picture(gen::VideoRefMedia::LAST_FRAME, "last_frame", 2));
-    refused(f, std::move(r), "not the video's size");
+    f.submit_refused(std::move(r), "not the video's size");
 
     VideoFixture g;
     g.build();
     CHECK_OK(g.start_refs(false));
     r = g.req();
     r->refs.push_back(sound(gen::VideoRefMedia::AUDIO, "ref_audio_1", 1, 800));
-    refused(g, std::move(r), "ref_audio_1");
+    g.submit_refused(std::move(r), "ref_audio_1");
 
     VideoFixture h;
     h.build();
@@ -1468,16 +1346,14 @@ TEST(references_the_model_cannot_take_are_refused) {
     r->tokens = { 1, 700, 701, 2, 3 };
     r->refs.push_back(picture(gen::VideoRefMedia::IMAGE, "ref_image_1", 1));
     r->media = picture_media(6, 1);
-    refused(h, std::move(r), "at most 4");
+    h.submit_refused(std::move(r), "at most 4");
 }
 
 TEST(unipc_stages_wan_timesteps_and_coefficients_for_each_video_step) {
     VideoFixture f;
     f.build();
+    f.disable_audio();
     auto& d = f.prog.video_gen;
-    d.sample_rate = d.audio_rate = d.audio_channels = d.audio_latent_channels = 0;
-    d.audio_out = RAD_NULL_HANDLE;
-    d.shift_audio = 0;
     d.shift_video = 5;
     d.default_steps = 4;
     d.sched_kind = RAD_VIDEO_SCHEDULE_UNIPC;
@@ -1486,8 +1362,7 @@ TEST(unipc_stages_wan_timesteps_and_coefficients_for_each_video_step) {
     std::string why;
     auto euler = f.req();
     euler->sampler = RAD_SAMPLER_EULER;
-    CHECK_EQ(f.drv.submit(std::move(euler), &why), RAD_E_INVAL);
-    CHECK(why.find("sampler") != std::string::npos);
+    f.submit_refused(std::move(euler), "sampler");
     auto request = f.req();
     REQUIRE_EQ(f.drv.submit(std::move(request), &why), RAD_OK);
     const int32_t expected_times[] = { 999, 937, 833, 624 };
@@ -1537,18 +1412,14 @@ TEST(a_causal_video_decoder_can_trim_only_the_first_chunk) {
         REQUIRE_EQ(f.drv.submit(std::move(r), &why), RAD_OK);
         const int frames = 4 * chunks - 3;
         CHECK_EQ(ticket->frames, frames);
-        for (int i = 0; i < 12; ++i) {
-            const RadBatch* b = f.drv.next(i);
-            if (!b) break;
+        f.run_passes(12, [&](int, const RadBatch* b) {
             if (b->gen == RAD_GEN_PASS_VDECODE) {
                 const auto& v = *b->vgen_b;
                 CHECK_EQ(v.n_frames_out, v.chunk == 0 ? 1 : 4);
                 CHECK_EQ(v.geom_d[RAD_VGEOM_CHUNK_LAT0], v.chunk);
                 CHECK_EQ(f.drv.readbacks().front().bytes, v.n_frames_out * 64 * 32 * 3);
             }
-            f.answer(i);
-            CHECK_OK(f.drv.done());
-        }
+        }, 1);
         CHECK_EQ(ticket->status(), RAD_OK);
         gen::VideoEvent e;
         bool timeout = false;

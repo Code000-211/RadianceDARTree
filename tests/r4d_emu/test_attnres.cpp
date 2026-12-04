@@ -4,8 +4,10 @@
  * double-precision port of libref's ref_attn_res.cpp over the bf16 values the kernel reads. The
  * output is bf16, so the tolerance is one rounding of it. */
 #include "rad_abi.h"
+#include "gen_plugin.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
+#include "emu_test_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,42 +16,14 @@
 #include <string>
 #include <vector>
 
+using emu_test::Params;
+using emu_test::close;
+using emu_test::tens;
+
 static std::mt19937 rng(123);
 static float nrm() { static std::normal_distribution<float> d(0.f, 1.f); return d(rng); }
-
-static RadTensor tens(void* p, uint32_t dt, std::vector<int64_t> shape) {
-    RadTensor t{}; t.data = p; t.dtype = dt; t.rank = (uint32_t)shape.size();
-    int64_t st = 1;
-    for (int i = (int)shape.size() - 1; i >= 0; --i) { t.shape[i] = shape[i]; t.stride[i] = st; st *= shape[i]; }
-    return t;
-}
 static std::vector<uint16_t> bfv(size_t n, float sc, std::vector<float>* f) {
-    std::vector<uint16_t> b(n);
-    f->resize(n);
-    for (size_t i = 0; i < n; ++i) { b[i] = rad_f32_to_bf16(nrm() * sc); (*f)[i] = rad_bf16_to_f32(b[i]); }
-    return b;
-}
-struct Params {
-    std::vector<RadParam> p;
-    void i(const char* k, long long v) { RadParam x{}; x.key = k; x.kind = RAD_P_INT; x.ival = v; p.push_back(x); }
-    void f(const char* k, double v) { RadParam x{}; x.key = k; x.kind = RAD_P_F64; x.dval = v; p.push_back(x); }
-    void str(const char* k, const char* v) { RadParam x{}; x.key = k; x.kind = RAD_P_STR; x.sval = v; p.push_back(x); }
-};
-/* rel_l2 and the worst element relative to the reference's scale */
-static bool close(const char* what, const std::vector<double>& ref, const std::vector<float>& got, double tol) {
-    double se = 0, sr = 0, worst = 0, scale = 1e-30;
-    long nan = 0;
-    for (double r : ref) scale = std::max(scale, std::fabs(r));
-    for (size_t i = 0; i < ref.size(); ++i) {
-        if (std::isnan(got[i])) { ++nan; continue; }
-        const double e = std::fabs(got[i] - ref[i]);
-        se += e * e; sr += ref[i] * ref[i];
-        worst = std::max(worst, e / scale);
-    }
-    const double rel = std::sqrt(se / std::max(sr, 1e-30));
-    const bool ok = nan == 0 && rel < tol && worst < 8 * tol;
-    std::printf("  %-44s rel_l2 %.2e  worst %.2e  nan %ld  %s\n", what, rel, worst, nan, ok ? "PASS" : "FAIL");
-    return ok;
+    return emu_test::bfv(n, sc, f, nrm);
 }
 
 /* One configuration: states [MB, MT, n] of which the first nS planes and M rows are read. */
@@ -119,7 +93,7 @@ static int run_case(int64_t M, int64_t n, int64_t nS, int64_t nQ, bool with, con
     P.i("M", m_cap > 0 ? m_cap : M); P.i("n", n); P.i("n_state", nS); P.i("n_query", nQ); P.str("dtype", "bf16");
     P.f("eps", eps);
     RadArgs a{}; a.t = t; a.n_t = 6; a.p = P.p.data(); a.n_p = (int)P.p.size();
-    const int rc = r4d_rad_attn_res_mix(&a, nullptr);
+    const int rc = gen_rad_attn_res_mix(&a, nullptr);
     if (rc != RAD_OK) { std::printf("  %s launch %d\n", name, rc); return 1; }
     std::vector<float> got((size_t)(nQ * M * n));
     for (size_t i = 0; i < got.size(); ++i) got[i] = rad_bf16_to_f32(yb[i]);
@@ -138,7 +112,7 @@ static int run_situ(int64_t M, int64_t n, double gcap, double ucap, double sigma
     P.i("M", m_cap > 0 ? m_cap : M); P.i("n", n); P.str("dtype", "bf16"); P.f("gate_cap", gcap);
     P.f("up_cap", ucap);
     RadArgs a{}; a.t = t; a.n_t = 2; a.p = P.p.data(); a.n_p = (int)P.p.size();
-    const int rc = r4d_rad_situ_mul(&a, nullptr);
+    const int rc = gen_rad_situ_mul(&a, nullptr);
     if (rc != RAD_OK) { std::printf("  %s launch %d\n", name, rc); return 1; }
     std::vector<double> ref((size_t)(M * n));
     std::vector<float> got((size_t)(M * n));
@@ -216,7 +190,7 @@ static int run_case_bf16w(int64_t M, int64_t n, int64_t nS, bool with_add, const
     P.i("M", M); P.i("n", n); P.i("n_state", nS); P.i("n_query", 1); P.str("dtype", "bf16");
     P.f("eps", eps);
     RadArgs a{}; a.t = t; a.n_t = 6; a.p = P.p.data(); a.n_p = (int)P.p.size();
-    const int rc = r4d_rad_attn_res_mix(&a, nullptr);
+    const int rc = gen_rad_attn_res_mix(&a, nullptr);
     if (rc != RAD_OK) { std::printf("  %s launch %d\n", name, rc); return 1; }
     std::vector<float> got((size_t)(M * n));
     for (size_t i = 0; i < got.size(); ++i) got[i] = rad_bf16_to_f32(yb[i]);

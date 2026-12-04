@@ -257,61 +257,26 @@ extern "C" int halo_attn_decode_h256_gqa6_i8kv(const HaloArgs* a, hipStream_t st
 }
 
 /* ---- the plugin ABI entry points of the decode band */
+#define DEF_HDEC_SCR(name, ...)                                                                    \
+    extern "C" int64_t name(const RadArgs* a) {                                                    \
+        return decode_scratch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, HALO_D_OPT>(a, ##__VA_ARGS__);      \
+    }
+#define DEF_HDEC(name, fn, ...)                                                                    \
+    extern "C" int name(const RadArgs* a, RadStream s) {                                           \
+        if (check_dims_once() != RAD_OK) return HALO_NO(RAD_E_SHAPE);                              \
+        HaloArgs r;                                                                                \
+        const int rc = decode_common<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, HALO_D_OPT>(a, &r, ##__VA_ARGS__); \
+        return rc != RAD_OK ? rc : fn(&r, (hipStream_t)s);                                         \
+    }
 
-extern "C" int64_t halo_rad_attn_decode_h256_scratch(const RadArgs* a) {
-    return decode_scratch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, HALO_D_OPT>(a);
-}
-/* The fp8_v4 cache: a token's row is 25 * 256 / 16 = 400 bytes (E4M3 K, int4 V, f16 scales). */
-extern "C" int64_t halo_rad_attn_decode_h256_v4_scratch(const RadArgs* a) {
-    return decode_scratch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, HALO_D_OPT>(a, 400);
-}
-/* The k6_v4 cache: a token's row is 22 * 256 / 16 = 352 bytes (int6 K, int4 V, f16 scales). */
-extern "C" int64_t halo_rad_attn_decode_h256_k6_scratch(const RadArgs* a) {
-    return decode_scratch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, HALO_D_OPT>(a, 352);
-}
-/* The int8 cache: a token's row is 2 * 256 + 4 = 516 bytes. */
-extern "C" int64_t halo_rad_attn_decode_h256_i8_scratch(const RadArgs* a) {
-    return decode_scratch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, HALO_D_OPT>(a, 516);
-}
-
-extern "C" int halo_rad_attn_decode_h256_fp8(const RadArgs* a, RadStream s) {
-    if (check_dims_once() != RAD_OK) return HALO_NO(RAD_E_SHAPE);
-    HaloArgs r;
-    int rc = decode_common<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, HALO_D_OPT>(a, &r);
-    if (rc != RAD_OK) return rc;
-    /* Absent descales mean 1.0, not an error: the kernels read them that way and kv_store_fp8 at
-     * its default scale needs no descale plane. */
-    return halo_attn_decode_h256_gqa6_fp8kv(&r, (hipStream_t)s);
-}
-
-extern "C" int halo_rad_attn_decode_h256_bf16(const RadArgs* a, RadStream s) {
-    if (check_dims_once() != RAD_OK) return HALO_NO(RAD_E_SHAPE);
-    HaloArgs r;
-    int rc = decode_common<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, HALO_D_OPT>(a, &r);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa6_bf16kv(&r, (hipStream_t)s);
-}
-
-extern "C" int halo_rad_attn_decode_h256_fp8v4(const RadArgs* a, RadStream s) {
-    if (check_dims_once() != RAD_OK) return HALO_NO(RAD_E_SHAPE);
-    HaloArgs r;
-    int rc = decode_common<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, HALO_D_OPT>(a, &r, 400);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa6_fp8v4kv(&r, (hipStream_t)s);
-}
-
-extern "C" int halo_rad_attn_decode_h256_k6v4(const RadArgs* a, RadStream s) {
-    if (check_dims_once() != RAD_OK) return HALO_NO(RAD_E_SHAPE);
-    HaloArgs r;
-    int rc = decode_common<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, HALO_D_OPT>(a, &r, 352);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa6_k6v4kv(&r, (hipStream_t)s);
-}
-
-extern "C" int halo_rad_attn_decode_h256_i8(const RadArgs* a, RadStream s) {
-    if (check_dims_once() != RAD_OK) return HALO_NO(RAD_E_SHAPE);
-    HaloArgs r;
-    int rc = decode_common<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, HALO_D_OPT>(a, &r, 516);
-    if (rc != RAD_OK) return rc;
-    return halo_attn_decode_h256_gqa6_i8kv(&r, (hipStream_t)s);
-}
+DEF_HDEC_SCR(halo_rad_attn_decode_h256_scratch)
+DEF_HDEC_SCR(halo_rad_attn_decode_h256_v4_scratch, 400)
+DEF_HDEC_SCR(halo_rad_attn_decode_h256_k6_scratch, 352)
+DEF_HDEC_SCR(halo_rad_attn_decode_h256_i8_scratch, 516)
+DEF_HDEC(halo_rad_attn_decode_h256_fp8, halo_attn_decode_h256_gqa6_fp8kv)
+DEF_HDEC(halo_rad_attn_decode_h256_bf16, halo_attn_decode_h256_gqa6_bf16kv)
+DEF_HDEC(halo_rad_attn_decode_h256_fp8v4, halo_attn_decode_h256_gqa6_fp8v4kv, 400)
+DEF_HDEC(halo_rad_attn_decode_h256_k6v4, halo_attn_decode_h256_gqa6_k6v4kv, 352)
+DEF_HDEC(halo_rad_attn_decode_h256_i8, halo_attn_decode_h256_gqa6_i8kv, 516)
+#undef DEF_HDEC
+#undef DEF_HDEC_SCR

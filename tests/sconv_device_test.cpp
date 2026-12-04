@@ -11,14 +11,14 @@
  * formula over the committed history, from the bf16 values the kernel reads. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include <hip/hip_runtime.h>
+#include "device_test_util.h"
+#include "plugin_loader.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <string>
 #include <vector>
 
@@ -29,25 +29,8 @@ namespace {
 int failures = 0;
 Fn g_add = nullptr;   /* <prefix>_rad_sconv_res_add, when the library exports it */
 
-void hipcheck(hipError_t e) {
-    if (e != hipSuccess) { std::fprintf(stderr, "HIP: %s\n", hipGetErrorString(e)); std::exit(1); }
-}
-
-template <class T>
-struct Device {
-    T* p = nullptr;
-    size_t n = 0;
-    explicit Device(const std::vector<T>& v) : n(v.size()) {
-        hipcheck(hipMalloc(&p, n * sizeof(T) + 16));
-        hipcheck(hipMemcpy(p, v.data(), n * sizeof(T), hipMemcpyHostToDevice));
-    }
-    ~Device() { (void)hipFree(p); }
-    std::vector<T> get() const {
-        std::vector<T> v(n);
-        hipcheck(hipMemcpy(v.data(), p, n * sizeof(T), hipMemcpyDeviceToHost));
-        return v;
-    }
-};
+using rad_devtest::Device;
+using rad_devtest::hipcheck;
 
 RadTensor tensor(void* p, uint32_t dt, std::vector<int64_t> shape) {
     RadTensor t{};
@@ -257,24 +240,14 @@ void speculative(Fn fn, const Stream& st, const char* what) {
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s libr4d.so [prefix]\n", argv[0]); return 77; }
-    int ndev = 0;
-    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) { std::printf("no card visible: skipped\n"); return 77; }
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
-        if (std::strstr(argv[1], "libhalo") && !std::strstr(prop.gcnArchName, "gfx1151")) {
-            std::printf("card %s is not gfx1151: skipped\n", prop.gcnArchName); return 77;
-        }
-        if (std::strstr(argv[1], "libr4d") && std::strncmp(prop.gcnArchName, "gfx12", 5) != 0) {
-            std::printf("card %s is not gfx12: skipped\n", prop.gcnArchName); return 77;
-        }
-    }
+    if (int skip = rad_devtest::require_hip_device(argv[1])) return skip;
     const std::string pfx = argc > 2 ? argv[2] : "r4d";
-    void* h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!h) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    KernelPlugin plug;
+    if (!plug.open_raw(argv[1])) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
     const std::string entry = pfx + "_rad_sconv_res";
-    auto fn = reinterpret_cast<Fn>(dlsym(h, entry.c_str()));
+    auto fn = plug.sym<Fn>(entry.c_str());
     if (!fn) { std::fprintf(stderr, "dlsym %s: %s\n", entry.c_str(), dlerror()); return 1; }
-    g_add = reinterpret_cast<Fn>(dlsym(h, (entry + "_add").c_str()));
+    g_add = plug.sym<Fn>((entry + "_add").c_str());
 
     std::printf("sconv_res on the card:\n");
     /* The model's dynamic form: n 1024, 8 heads of 128, k 4. */

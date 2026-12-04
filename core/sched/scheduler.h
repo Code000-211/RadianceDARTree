@@ -23,9 +23,6 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
-#include <functional>
-#endif
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -388,8 +385,10 @@ public:
                              SessionRelease* out);
 
     /* ---------------------------------------------------------- the step path */
-    /* One decision, one batch. Null when there is nothing to run, which is not an error. */
-    const RadBatch* step();
+    /* One decision, one batch. Null when there is nothing to run, which is not an error;
+     * when `status` is given, a step-wide or device build failure writes its error code there
+     * (a per-request build failure closes the offending request and leaves *status RAD_OK). */
+    const RadBatch* step(int* status = nullptr);
 
     /* ---------------------------------------------------- the next step, before this one commits
      *
@@ -615,13 +614,6 @@ public:
     void    note_step_cost(bool chunk, double seconds);
 
 private:
-#ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
-    friend class Engine;
-    /* Test-build-only observer at the concrete rollback operation. */
-    void set_kv_rollback_test_hook(std::function<void(uint64_t, int, int, int64_t, bool)> hook) {
-        kv_rollback_test_hook_ = std::move(hook);
-    }
-#endif
     Program*      prog_ = nullptr;
     Config        cfg_{};
     ChunkGeometry geo_{};
@@ -651,9 +643,6 @@ private:
      * once, waits for a shared step rather than a spanned one. Consumed by that step. */
     bool          finished_beside_ = false;
     IKVManager*   kv_ = nullptr;
-#ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
-    std::function<void(uint64_t, int, int, int64_t, bool)> kv_rollback_test_hook_;
-#endif
     IPrefixCache* pc_ = nullptr;
 
     /* Does a prefix-cache hit leave a hole in a block drafter's own KV? Only if some paged group
@@ -1027,6 +1016,14 @@ private:
     const Request* serial_req(const SerialSeq& m) const;
     /* Both snapshots resolve the same way; the two wrappers exist because the row types differ. */
     const Request* live_req(int32_t slot, uint64_t id) const;
+    /* Shared serial/block drafter helpers (mu_ held): slot validation, eligibility/context-limit
+     * gates, and draft StepPlan / StepEntry construction. */
+    SchedReq*      draft_slot_locked(int32_t slot, uint64_t seq = 0, bool need_running = true) const;
+    bool           draft_spec_eligible(const Request& r) const;
+    bool           draft_ctx_fits(int64_t end_pos) const { return ctx_limit_ <= 0 || end_pos <= ctx_limit_; }
+    static void    init_draft_plan(StepPlan& p, int draft_pass, int tok_shift, int n_spec, size_t reserve);
+    static StepEntry make_draft_entry(const Request* rq, uint64_t seq, int32_t slot, int32_t card,
+                                      int32_t n_tokens, int32_t ctx_len);
     bool preempt_back();                                      /* true: the victim published its prefix */
     bool publish_prefix(SchedReq& s);
     /* A preempted request waits until the pool can hold its WHOLE remaining recompute, the rest

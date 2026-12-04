@@ -50,13 +50,6 @@
 #include "rad_linear.h"
 #include "rad_block_glm_router.h"
 #include "rad_device.h"
-/* EXL3-V3 experts (exl3i records; plugin/exl3i's moe_exl3_gate_up / moe_exl3_down): the encoding, the op schemas and
- * operand positions. Header-only; one copy in the tree (no vendored twin to keep equal). */
-#if __has_include("exl3i_moe_abi.h")
-#include "exl3i_moe_abi.h"
-#else
-#include "../../plugin/exl3import/include/exl3i_moe_abi.h"
-#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -286,12 +279,6 @@ struct MoeQ {
          * reads it against the rotated int8 activations (dtype `i8a8h`, libr4d's moe_gemm_iqr).
          * Set with `expert_rot`. */
         int     expert_iqr   = 0;
-        /* EXL3-V3 trellis experts (the `exl3i` encoding of plugin/exl3import: gate_up stacked with suh.1, down
-         * plain; what exl3quant / exl3import write for a trunk weight): whole experts like bf16, read by
-         * moe_exl3_gate_up / moe_exl3_down (plugin/exl3import/include/exl3i_moe_abi.h), which take the bf16
-         * activation and do the rotations and silu(gate) * up (with swiglu_limit) themselves. The rate and the
-         * codebook are each layer's and projection's own. Format 15. */
-        int     expert_exl3i = 0;
         /* Plain bf16 experts (no quantising recipe). Both GEMMs are `moe_gemm` over one table of
          * whole experts with `silu_mul` between, and the shared arm follows the trunk
          * (Geom::w_bf16). Not sliced by parity: each expert is served whole on its rank, which
@@ -567,36 +554,55 @@ struct MoeQ {
      * rotated w4nl codebook, 5 and 6 that codebook at E4M3 scales per 64 and 32 of K, 7 its
      * five-bit form per 64, 8 OCP MXFP4, 9 block fp8 at f32 scales, 10 rotated int8, 11 the rotated
      * computed trellis under one f32 scale a row (an IQR weight an expert), 12 the codebook's
-     * six-bit form per 64, 13 llama.cpp's blocks of any GGUF type moe_gemm_ggml reads,
-     * 15 EXL3-V3 trellis records (the exl3i encoding); RAD_E_DTYPE otherwise. */
+     * six-bit form per 64, 13 llama.cpp's blocks of any GGUF type moe_gemm_ggml reads; RAD_E_DTYPE
+     * otherwise. */
     static int format_of(const RadEncoding& e);
-    /* format_of's numbers as the grouped GEMMs' dtype strings against an E4M3 activation, and
-     * against an int8 one (null: the format has no such row). Int8 experts read int8 only. 13,
-     * llama.cpp's blocks, names the family: moe_gemm_ggml takes the type itself. */
-    static constexpr const char* kServed[16] = { "fp8a8", "w4a8", "w4a8h", "bf16", "w4nla8h",
-                                                 "w4nl64a8h", "w4nl32a8h", "w5nl64a8h", "mxfp4a8",
-                                                 "fp8a8f32", nullptr, nullptr, "w6nl64a8h", "ggml",
-                                                 nullptr, "exl3i" };
-    static constexpr const char* kServed8[16] = { nullptr, nullptr, "w4a8i8h", nullptr, nullptr,
-                                                 "w4nl64a8i8h", "w4nl32a8i8h", nullptr, nullptr,
-                                                 nullptr, "i8a8h", "i8a8h", nullptr, nullptr, nullptr,
-                                                 nullptr };
+    struct MoeFmtSpec {
+        const char* served;
+        const char* served8;
+        uint32_t    cdt;
+        const char* cplanes;
+        uint32_t    sdt;
+        int64_t     sgk;
+        const char* splanes;
+        uint8_t     w4, rot, i8, iqr, nl, g64, w5, w6, bf16, ggml, mx, f32_scale;
+        uint8_t     fam_fp8, fam_i8;
+        const char* label() const { return served ? served : served8; }
+    };
+    static constexpr MoeFmtSpec kMoeFmts[14] = {
+        { "fp8a8",     nullptr,       RAD_F8E4M3, "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         0,0,0,0,0,0,0,0,0,0,0,0, 0,0 },
+        { "w4a8",      nullptr,       RAD_I4,     "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         1,0,0,0,0,0,0,0,0,0,0,0, 0,0 },
+        { "w4a8h",     "w4a8i8h",     RAD_I4,     "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         1,1,0,0,0,0,0,0,0,0,0,0, 0,1 },
+        { "bf16",      nullptr,       RAD_BF16,   "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         0,0,0,0,0,0,0,0,1,0,0,0, 0,0 },
+        { "w4nla8h",   nullptr,       RAD_U4,     "codes,table",               RAD_BF16,   RAD_SCALE_GROUP, "scale",         1,1,0,0,1,0,0,0,0,0,0,0, 0,0 },
+        { "w4nl64a8h", "w4nl64a8i8h", RAD_U4,     "codes,table",               RAD_F8E4M3, 1,               "scale,scale.1", 1,1,0,0,1,2,0,0,0,0,0,0, 1,1 },
+        { "w4nl32a8h", "w4nl32a8i8h", RAD_U4,     "codes,table",               RAD_F8E4M3, 1,               "scale,scale.1", 1,1,0,0,1,4,0,0,0,0,0,0, 1,1 },
+        { "w5nl64a8h", nullptr,       RAD_U5,     "codes,table",               RAD_F8E4M3, 1,               "scale,scale.1", 1,1,0,0,1,2,1,0,0,0,0,0, 1,0 },
+        { "mxfp4a8",   nullptr,       RAD_FP4E2M1,"codes",                     RAD_E8M0,   RAD_MX_GROUP,    "scale",         0,0,0,0,0,0,0,0,0,0,1,0, 0,0 },
+        { "fp8a8f32",  nullptr,       RAD_F8E4M3, "codes",                     RAD_F32,    RAD_SCALE_GROUP, "scale",         0,0,0,0,0,0,0,0,0,0,0,1, 0,0 },
+        { nullptr,     "i8a8h",       RAD_I8,     "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         0,1,1,0,0,0,0,0,0,0,0,0, 0,1 },
+        { nullptr,     "i8a8h",       0,          "codes,trellis,trellis.mad", RAD_F32,    1,               "scale,scale.col",0,1,0,1,0,0,0,0,0,0,0,0, 0,1 },
+        { "w6nl64a8h", nullptr,       RAD_U6,     "codes,table",               RAD_F8E4M3, 1,               "scale,scale.1", 1,1,0,0,1,2,0,1,0,0,0,0, 1,0 },
+        { "ggml",      nullptr,       RAD_F8E4M3, "codes",                     RAD_BF16,   RAD_SCALE_GROUP, "scale",         0,0,0,0,0,0,0,0,0,1,0,0, 0,0 },
+    };
+    static int fmt_from_config(const Config& cfg) {
+        for (int i = 13; i >= 0; --i) {
+            const MoeFmtSpec& s = kMoeFmts[i];
+            if (cfg.expert_w4 == s.w4 && cfg.expert_rot == s.rot && cfg.expert_i8 == s.i8 &&
+                cfg.expert_iqr == s.iqr && cfg.expert_nl == s.nl && cfg.expert_g64 == s.g64 &&
+                cfg.expert_w5 == s.w5 && cfg.expert_w6 == s.w6 && cfg.expert_bf16 == s.bf16 &&
+                cfg.expert_ggml == s.ggml && cfg.expert_mx == s.mx &&
+                cfg.expert_f32_scale == s.f32_scale)
+                return i;
+        }
+        return 0;
+    }
     /* Per projection (gate_up, down), the GGUF type and its block along K of this layer's experts
      * under expert_ggml. */
     const char* ggml_ty[2] = { nullptr, nullptr };
     int64_t     ggml_blk[2] = { 0, 0 };
-    /* Per projection (gate_up, down) under expert_exl3i: the rate (m / 16, and its canonical text for the op) and
-     * the codebook's name, and the runs: one run a plane, each the even experts then the odd ones, declared in
-     * that order so a (plane, parity) table is RAD_WTAB(first, ne / 2). */
-    int         xi_m[2]  = { 0, 0 };
-    char        xi_rate[2][16] = { "", "" };
-    const char* xi_cb[2] = { nullptr, nullptr };
-    std::vector<rad_weight> xi_gu[4], xi_dn[3];
-    rad_buf     b_xih = 0;      /* gate_up's f16 h (rotated for down, h_rot 1), [rows * top_k, n_ff_exp] */
-    int declare_exl3i(RadBuilder* b, Names& nm, int l);
-    void issue_exl3i(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in, RadOperand out) const;
-    /* bf16, GGUF-block and EXL3-V3 experts all read the bf16 activation, whole on their rank. */
-    bool act_bf16() const { return c.expert_bf16 || c.expert_ggml || c.expert_exl3i; }
+    /* Both bf16 and GGUF-block experts read the bf16 activation, whole on their rank. */
+    bool act_bf16() const { return c.expert_bf16 || c.expert_ggml; }
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                  const Wire& wire, const Src& src, bool fold = false, bool add_out = true,
@@ -641,7 +647,6 @@ struct MoeQ {
 };
 
 inline int MoeQ::format_of(const RadEncoding& e) {
-    if (rad_enc_is(&e, EXL3I_SCHEME)) return 15;
     if (linear_is_mxfp4(e)) return 8;
     if (ggml_type_of(e)) return 13;
     if (rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16) return 3;
@@ -776,8 +781,7 @@ inline int MoeQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* 
                             "f32, or its 32-entry five-bit form at a 64, or OCP MXFP4 "
                             "(fp4_e2m1*e8m0[1x32]), or rotated int8 (i8*bf16[1x128]/fwht128), or "
                             "the rotated computed trellis under one f32 scale a row, or a GGUF's "
-                            "llama.cpp blocks, or EXL3-V3 trellis records (exl3i). "
-                            "Convert it with a recipe that "
+                            "llama.cpp blocks. Convert it with a recipe that "
                             "makes one of them.\n",
                     guw, en);
             return RAD_E_DTYPE;
@@ -786,19 +790,19 @@ inline int MoeQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* 
             return linear_refuse_retired(guw, f == 8 ? "MXFP4" : "block fp8");
         if (f != 3) break;
     }
-    cfg->expert_w4   = (f == 1 || f == 2 || f == 4 || f == 5 || f == 6 || f == 7 || f == 12) ? 1 : 0;
-    cfg->expert_rot  = (f == 2 || f == 4 || f == 5 || f == 6 || f == 7 || f == 10 || f == 11 || f == 12) ? 1 : 0;
-    cfg->expert_i8   = f == 10 ? 1 : 0;
-    cfg->expert_iqr  = f == 11 ? 1 : 0;
-    cfg->expert_nl   = (f == 4 || f == 5 || f == 6 || f == 7 || f == 12) ? 1 : 0;
-    cfg->expert_g64  = (f == 5 || f == 7 || f == 12) ? 2 : f == 6 ? 4 : 0;
-    cfg->expert_exl3i = f == 15 ? 1 : 0;
-    cfg->expert_w5   = f == 7 ? 1 : 0;
-    cfg->expert_w6   = f == 12 ? 1 : 0;
-    cfg->expert_bf16 = f == 3 ? 1 : 0;
-    cfg->expert_ggml = f == 13 ? 1 : 0;
-    cfg->expert_mx   = f == 8 ? 1 : 0;
-    cfg->expert_f32_scale = f == 9 ? 1 : 0;
+    const MoeFmtSpec& fs = kMoeFmts[f];
+    cfg->expert_w4        = fs.w4;
+    cfg->expert_rot       = fs.rot;
+    cfg->expert_i8        = fs.i8;
+    cfg->expert_iqr       = fs.iqr;
+    cfg->expert_nl        = fs.nl;
+    cfg->expert_g64       = fs.g64;
+    cfg->expert_w5        = fs.w5;
+    cfg->expert_w6        = fs.w6;
+    cfg->expert_bf16      = fs.bf16;
+    cfg->expert_ggml      = fs.ggml;
+    cfg->expert_mx        = fs.mx;
+    cfg->expert_f32_scale = fs.f32_scale;
     return RAD_OK;
 }
 
@@ -892,9 +896,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     ggml_ty[0] = ggml_ty[1] = nullptr;
     ggml_blk[0] = ggml_blk[1] = 0;
     {
-        const int want = c.expert_exl3i ? 15 : c.expert_ggml ? 13 : c.expert_iqr ? 11 : c.expert_i8 ? 10 : c.expert_f32_scale ? 9 : c.expert_mx ? 8 : c.expert_bf16 ? 3 : c.expert_w6 ? 12 : c.expert_w5 ? 7 : c.expert_g64 == 4 ? 6
-                       : c.expert_g64 ? 5 : c.expert_nl ? 4
-                       : c.expert_w4 ? (c.expert_rot ? 2 : 1) : 0;
+        const int want = fmt_from_config(c);
         auto fmt_of = [&](int64_t e, RadEncoding (&enc)[2], int (&fe)[2], const char* (&nmv)[2]) {
             const long long ge = gid(e);
             nmv[0] = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge);
@@ -904,17 +906,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 if (weight_enc(b, nmv[i], &enc[i])) fe[i] = format_of(enc[i]);
             }
         };
-        /* The forms that read one input may differ by layer and projection: against E4M3 codes the
-         * codebook forms at E4M3 scales (same rotated input, scale views, fixed second level,
-         * accumulators; only the GEMM's dtype differs), and against the rotated int8 pair every
-         * form with a row for it (four-bit, the codebook at a 64 or 32 of K, int8), whose views
-         * efmt_of states per projection. The layer's first non-bf16 expert decides both
-         * projections; every other must match. Outside its family a layer uses the probed
-         * layer's form. */
         const bool a8f = a8;
         auto family = [a8f](int f) {
-            return a8f ? (f == 2 || f == 5 || f == 6 || f == 10 || f == 11)
-                       : (f == 5 || f == 6 || f == 7 || f == 12);
+            return a8f ? kMoeFmts[f].fam_i8 != 0 : kMoeFmts[f].fam_fp8 != 0;
         };
         fmt[0] = fmt[1] = want;
         fenc[0] = fenc[1] = RadEncoding{};
@@ -940,34 +934,6 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             int fe[2];
             const char* names[2];
             fmt_of(e, enc, fe, names);
-            if (fe[0] == 15 && fe[1] == 15 && want == 15) {
-                /* One rate and codebook per projection across the layer's experts (a table of experts
-                 * takes one encoding); gate_up stacked (suh.1), down not. */
-                for (int i = 0; i < 2; ++i) {
-                    int m = 0, cb = 0, st = 0;
-                    int64_t er = 0, ec = 0;
-                    if (exl3i_encoding_read(&enc[i], &m, &cb, &st, &er, &ec) != RAD_OK || st != (i == 0)) {
-                        char en[256];
-                        rad_enc_format(&enc[i], en, sizeof en);
-                        fprintf(stderr, "radiance: '%s' is %s, which the EXL3-V3 expert ops do not read (a %s "
-                                        "projection in natural row order, a rate and codebook the format has)\n",
-                                names[i], en, i ? "plain down" : "stacked gate_up");
-                        return RAD_E_DTYPE;
-                    }
-                    if (!xi_m[i]) {
-                        xi_m[i] = m;
-                        xi_cb[i] = exl3i_codebook_name(cb);
-                        exl3i_rate_str(m, xi_rate[i]);
-                    } else if (m != xi_m[i] || std::strcmp(exl3i_codebook_name(cb), xi_cb[i]) != 0) {
-                        char r[16];
-                        fprintf(stderr, "radiance: '%s' is %s/k%s and the layer's first expert %s/k%s; one "
-                                        "table of experts takes one encoding\n", names[i],
-                                exl3i_codebook_name(cb), exl3i_rate_str(m, r), xi_cb[i], xi_rate[i]);
-                        return RAD_E_DTYPE;
-                    }
-                }
-                continue;
-            }
             /* One GGUF type per projection across the layer's experts: the first expert's sets it,
              * every other must match (a table of experts takes one type). */
             if (want == 13 && fe[0] == 13 && fe[1] == 13) {
@@ -992,8 +958,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                               (fmt[1] != 11 || enc[1].plane[0].dtype == fenc[1].plane[0].dtype);
             if (same) continue;
             /* A whole expert kept bf16 is served beside quantised ones, not beside llama.cpp's
-             * blocks or EXL3-V3 experts: those are one table of whole experts already. */
-            if (want != 3 && want != 13 && want != 15 && fe[0] == 3 && fe[1] == 3) {
+             * blocks: those are one table of whole experts already. */
+            if (want != 3 && want != 13 && fe[0] == 3 && fe[1] == 3) {
                 prot.push_back(e); continue;
             }
             const int i = fe[0] != fmt[0] ? 0 : 1;
@@ -1002,7 +968,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             fprintf(stderr, "radiance: '%s' is %s, and this layer's experts are served as %s -- one "
                             "table of experts takes one encoding, and only a whole expert kept "
                             "plain bf16 is served beside it.\n", names[i], en,
-                    kServed[fmt[i]] ? kServed[fmt[i]] : kServed8[fmt[i]]);
+                    kMoeFmts[fmt[i]].label());
             return RAD_E_DTYPE;
         }
     }
@@ -1206,21 +1172,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * hook. */
     struct EFmt { uint32_t cdt; const char* cplanes; uint32_t sdt; int64_t sgk; const char* splanes; };
     auto efmt_of = [](int f, const RadEncoding& fe) -> EFmt {
-        switch (f) {
-        case 12: return { RAD_U6, "codes,table", RAD_F8E4M3, 1, "scale,scale.1" };
-        /* An IQR weight: the codes at their stored width with the code's planes, and the row and
-         * block scales as one view at the weight's extents (LinearQ's views of the same form). */
-        case 11: return { fe.plane[0].dtype, "codes,trellis,trellis.mad", RAD_F32, 1,
-                          "scale,scale.col" };
-        case 10: return { RAD_I8, "codes", RAD_BF16, RAD_SCALE_GROUP, "scale" };
-        case 9:  return { RAD_F8E4M3, "codes", RAD_F32, RAD_SCALE_GROUP, "scale" };
-        case 8:  return { RAD_FP4E2M1, "codes", RAD_E8M0, RAD_MX_GROUP, "scale" };
-        case 7:  return { RAD_U5, "codes,table", RAD_F8E4M3, 1, "scale,scale.1" };
-        case 5: case 6: return { RAD_U4, "codes,table", RAD_F8E4M3, 1, "scale,scale.1" };
-        case 4:  return { RAD_U4, "codes,table", RAD_BF16, RAD_SCALE_GROUP, "scale" };
-        case 1: case 2: return { RAD_I4, "codes", RAD_BF16, RAD_SCALE_GROUP, "scale" };
-        default: return { RAD_F8E4M3, "codes", RAD_BF16, RAD_SCALE_GROUP, "scale" };
-        }
+        const MoeFmtSpec& s = kMoeFmts[f];
+        return { s.cdt ? s.cdt : fe.plane[0].dtype, s.cplanes, s.sdt, s.sgk, s.splanes };
     };
     const EFmt ef[2] = { efmt_of(fmt[0], fenc[0]), efmt_of(fmt[1], fenc[1]) };
     /* Under expert parallelism each owned expert is whole, so its weights are not sharded;
@@ -1255,20 +1208,20 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     const bool down_codebook_fp8 = a8 && fmt[0] == 11 && (fmt[1] == 7 || fmt[1] == 12);
     if (a8) {
         const bool pair = w.eff.q8 && w.eff.s8 && w.eff.q8_rot && w.eff.g8 == RAD_SCALE_GROUP;
-        const bool down_supported = down_codebook_fp8 ? (w.eff.q && w.eff.s && kServed[fmt[1]])
-                                                : kServed8[fmt[1]] != nullptr;
+        const bool down_supported = down_codebook_fp8
+            ? (w.eff.q && w.eff.s && kMoeFmts[fmt[1]].served)
+            : kMoeFmts[fmt[1]].served8 != nullptr;
         /* A clamped layer: GateQuant clamps into the bf16 plane, then quantises it into the
          * rotated codes. A codebook (W5NL, W6NL) down projection reads rotated E4M3, which no
          * clamp writes, so it is served unclamped only. */
         const bool clamp_codebook = down_codebook_fp8 && c.swiglu_limit > 0;
-        if (!pair || !c.expert_rot || !kServed8[fmt[0]] || !down_supported || c.calib ||
+        if (!pair || !c.expert_rot || !kMoeFmts[fmt[0]].served8 || !down_supported || c.calib ||
             clamp_codebook) {
             fprintf(stderr, "radiance: layer %d: int8 activations meet rotated experts (int8, "
                             "four-bit, or the codebook at E4M3 scales a 64 or 32 of K) through "
                             "rotated codes at one scale a 128 of K, outside calibration; these "
                             "are %s / %s%s%s\n", l,
-                    kServed[fmt[0]] ? kServed[fmt[0]] : kServed8[fmt[0]],
-                    kServed[fmt[1]] ? kServed[fmt[1]] : kServed8[fmt[1]],
+                    kMoeFmts[fmt[0]].label(), kMoeFmts[fmt[1]].label(),
                     pair ? "" : ", and the gated product's int8 pair is not that",
                     clamp_codebook ? ", and a W5NL or W6NL down projection is served unclamped only"
                                    : "");
@@ -1286,8 +1239,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* The dtype string per projection selects the grouped GEMM; its layout hook then accepts the
      * experts' encoding or the kernel is not a candidate. */
     gu_trellis = fmt[0] == 11;
-    const char* const edtype[2] = { a8 ? kServed8[fmt[0]] : kServed[fmt[0]],
-                                    a8 && !down_codebook_fp8 ? kServed8[fmt[1]] : kServed[fmt[1]] };
+    const char* const edtype[2] = {
+        a8 ? kMoeFmts[fmt[0]].served8 : kMoeFmts[fmt[0]].served,
+        a8 && !down_codebook_fp8 ? kMoeFmts[fmt[1]].served8 : kMoeFmts[fmt[1]].served
+    };
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit) -> int {
@@ -1295,9 +1250,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return rad_weight_shard_span(b, h, qlo[q] / unit, qhi[q] / unit);
     };
     const bool rot = c.expert_rot != 0;
-    if (c.expert_exl3i) {
-        RAD_ARCH_TRY(declare_exl3i(b, nm, l));
-    } else if (act_bf16()) {
+    if (act_bf16()) {
         /* ---- Plain bf16 experts: one table per projection of whole experts in expert order
          * (`moe_gemm`, expert e at entry e), so the two loops must not be merged. Each expert is
          * its own movement unit, and its container bytes are what the kernel reads, so the file
@@ -1566,7 +1519,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (!prot.empty()) {
         const int64_t np = (int64_t)prot.size();
         int64_t wp = c.n_ff_exp;
-        int     psh_row = RAD_SHARD_NONE, psh_col = RAD_SHARD_NONE, pparts = 0;
+        const int pparts = !ep && g.world > 1 ? (int)gu : 0;
         /* This rank's range within one plain expert, in model numbering; `phi` 0 is the even split,
          * which the loader divides itself. */
         int64_t plo = 0, phi = 0;
@@ -1581,9 +1534,6 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
              * tiles, which four ranks take as 3, 3, 2, 2 (lower ranks take the extra). Each tile
              * has one owner and the all-reduce sums the partials. An evenly divisible width uses
              * the plain even split with no span. */
-            psh_row = RAD_SHARD_ROW;
-            psh_col = RAD_SHARD_COL;
-            pparts  = (int)gu;
             if (full % g.world == 0 && (full / g.world) % 64 == 0) {
                 wp = full / g.world;
             } else if (full % 64 || full / 64 < g.world) {
@@ -1606,14 +1556,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             w_pgu[(size_t)j] = decl_w_n(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
                                                 gid(prot[(size_t)j])),
                                         RAD_BF16, {gu * wp, g.n_embd}, RAD_ACCESS_PER_TOKEN,
-                                        psh_row, grp_layer(l), 0, parts, pparts);
+                                        sh_row, grp_layer(l), 0, parts, pparts);
             if (!w_pgu[(size_t)j]) return RAD_E_INVAL;
             if (phi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w_pgu[(size_t)j], plo, phi));
         }
         for (int64_t j = 0; j < np; ++j) {
             w_pdn[(size_t)j] = decl_w(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
                                               gid(prot[(size_t)j])),
-                                      RAD_BF16, {g.n_embd, wp}, RAD_ACCESS_PER_TOKEN, psh_col,
+                                      RAD_BF16, {g.n_embd, wp}, RAD_ACCESS_PER_TOKEN, sh_col,
                                       grp_layer(l));
             if (!w_pdn[(size_t)j]) return RAD_E_INVAL;
             if (phi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w_pdn[(size_t)j], plo, phi));
@@ -1982,125 +1932,6 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     return RAD_OK;
 }
 
-/* ---- EXL3-V3 experts (expert_exl3i): plugin/exl3i's whole-expert ops over this rank's experts, the exl3i record
- * under the same op names AND the same schema as expert_exl3 (the rows apart by their constraints: the format's
- * rate in the dtype slot, codebook mad, a_rot = 0 -- a stock dtype value is refused by name).
- *
- * Every expert is whole on its rank (expert parallel, or one rank): gate_up [2 n_ff, n_embd] and down [n_embd, n_ff]
- * for every expert, in two parity tables (expert e at entry e / 2 of class e % 2). One run a plane -- gate_up's
- * record, suh, suh.1, svh; down's record, suh, svh -- each declared as the even experts then the odd ones, so a
- * (plane, class) table is RAD_WTAB(run[q * ne / 2], ne / 2). gate_up reads the bf16 normed input (one row a token)
- * and writes f16 h already rotated for down (h_rot 1, with down's suh run as its dn_suh table); down reads h in
- * the scatter's order and writes the bf16 `edn` rows the gather sums. The silu(gate) * up and the swiglu_limit
- * clamp are the op's (the shared stock schema's `limit` slot, gate_up only). */
-inline int MoeQ::declare_exl3i(RadBuilder* b, Names& nm, int l) {
-    const int64_t ne = c.n_expert;
-    const bool ep = c.n_expert != c.n_expert_all;
-    if (c.ff_hi[0] > 0 || c.ff_hi4[0] > 0 || (!ep && g.world > 1)) {
-        fprintf(stderr, "radiance: layer %d's EXL3-V3 experts are served whole on their rank (expert parallel, or "
-                        "one rank); this configuration slices every expert\n", l);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (!prot.empty() || c.calib || c.expert_rot || c.expert_w4) {
-        fprintf(stderr, "radiance: layer %d: EXL3-V3 experts take no protected bf16 experts, calibration tap or "
-                        "rotated/four-bit form\n", l);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (ne < 2 || ne % 2) {
-        fprintf(stderr, "radiance: layer %d holds %lld EXL3-V3 experts on this rank; the ops take two equal "
-                        "parity tables\n", l, (long long)ne);
-        return RAD_E_INVAL;
-    }
-    if (!xi_m[0] || !xi_m[1] || std::strcmp(xi_cb[0], xi_cb[1]) != 0) {
-        fprintf(stderr, "radiance: layer %d's EXL3-V3 experts: encodings unknown (no model behind the builder) or "
-                        "gate_up and down in different codebooks\n", l);
-        return RAD_E_DTYPE;
-    }
-    if (g.n_embd % 128 || c.n_ff_exp % 128) return RAD_E_SHAPE;
-    const int64_t half = ne / 2, D = g.n_embd, F = c.n_ff_exp;
-    static const char* const gu_role[4] = { "record", "suh", "suh.1", "svh" };
-    static const char* const dn_role[3] = { "record", "suh", "svh" };
-    for (int proj = 0; proj < 2; ++proj) {
-        const int np = proj == 0 ? 4 : 3;
-        const char* stem = proj == 0 ? "ffn_gate_up_exps" : "ffn_down_exps";
-        const int64_t R = proj == 0 ? 2 * F : D, C = proj == 0 ? D : F;
-        for (int p = 0; p < np; ++p) {
-            const char* role = proj == 0 ? gu_role[p] : dn_role[p];
-            const bool rec = p == 0, per_row = std::strcmp(role, "svh") == 0;
-            const int64_t rows = rec ? R / 16 : per_row ? R : 1;
-            const int64_t cols = rec ? exl3i_row_words(C, xi_m[proj]) : per_row ? 1 : C;
-            std::vector<rad_weight>& run = proj == 0 ? xi_gu[p] : xi_dn[p];
-            run.clear();
-            run.reserve((size_t)ne);
-            for (int q = 0; q < 2; ++q)
-                for (int64_t e = q; e < ne; e += 2) {
-                    const long long ge = (long long)(c.expert_base + e);
-                    /* the weight the planes are views OF answers the encoding; the view's own name carries the role */
-                    const std::string weight = nm.f("blk.%d.%s.%lld.weight", l, stem, ge);
-                    const rad_weight h =
-                        decl_view(b, nm.f("blk.%d.%s.%lld.weight.%s", l, stem, ge, role), weight.c_str(), role,
-                                  rec ? (uint32_t)RAD_U32 : (uint32_t)RAD_F16, {rows, cols},
-                                  RAD_ACCESS_CONDITIONAL, RAD_SHARD_NONE, grp_expert_slot(l, (int)e, proj));
-                    if (!h) return RAD_E_INVAL;
-                    run.push_back(h);
-                }
-        }
-    }
-    b_xih = decl_b(b, nm.f("blk.%d.moe_exl3i_h", l), RAD_F16, {c.rows * c.top_k, F});
-    /* the weights in each op's table-operand order: class 0's tables, then class 1's */
-    std::vector<rad_weight> tab;
-    const auto tables = [&](bool gate_up) {
-        tab.clear();
-        for (int q = 0; q < 2; ++q)
-            for (int t = 0; t < (gate_up ? 5 : 3); ++t) {
-                const std::vector<rad_weight>& run = gate_up ? (t < 4 ? xi_gu[t] : xi_dn[1]) : xi_dn[t];
-                for (int64_t i = 0; i < half; ++i) tab.push_back(run[(size_t)(q * half + i)]);
-            }
-    };
-    tables(true);
-    std::vector<RadParam> gp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", 2 * F), RAD_INT("K", D),
-                                 RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
-                                 RAD_STR("dtype", xi_rate[0]), RAD_STR("codebook", xi_cb[0]),
-                                 RAD_INT("N_odd", 2 * F), RAD_INT("K_odd", D), RAD_INT("h_rot", 1),
-                                 RAD_INT("a_rot", 0) };
-    if (c.swiglu_limit > 0) gp.push_back(RAD_F64("limit", c.swiglu_limit));
-    op_gu = rw(b, rad_decl_op(b, EXL3I_OP_MOE_GU, gp.data(), (int)gp.size(), tab.data(), (int)tab.size()),
-               {w.h.x, w.sorted, w.eoff}, {b_xih});
-    tables(false);
-    std::vector<RadParam> dp = { RAD_RANGE("M", 1, c.rows), RAD_INT("N", D), RAD_INT("K", F),
-                                 RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
-                                 RAD_STR("dtype", xi_rate[1]), RAD_STR("codebook", xi_cb[1]),
-                                 RAD_INT("N_odd", D), RAD_INT("K_odd", F), RAD_INT("h_rot", 1) };
-    op_dn = rw(b, rad_decl_op(b, EXL3I_OP_MOE_DN, dp.data(), (int)dp.size(), tab.data(), (int)tab.size()),
-               {b_xih, w.sorted, w.eoff}, {w.edn});
-    if (!op_gu || !op_dn) return RAD_E_INVAL;
-    rad_note(b, "layer %d: EXL3-V3 experts gate_up k%s / down k%s (%s), %lld a rank, swiglu limit %g", l,
-             xi_rate[0], xi_rate[1], xi_cb[0], (long long)ne, c.swiglu_limit);
-    return RAD_OK;
-}
-
-/* One EXL3-V3 op over this rank's tables, each operand where exl3i_moe_positions() puts it. */
-inline void MoeQ::issue_exl3i(RadCtx* c_, rad_op op_h, int op, int64_t rows, RadOperand in,
-                               RadOperand out) const {
-    const Exl3iMoePos& at = *exl3i_moe_positions(op);
-    static const int slot_gu[5] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SUH1, EXL3I_MP_SVH, EXL3I_MP_DN_SUH };
-    static const int slot_dn[3] = { EXL3I_MP_RECORD, EXL3I_MP_SUH, EXL3I_MP_SVH };
-    const bool gate_up = op == EXL3I_MOE_GATE_UP;
-    const int64_t ne = c.n_expert, half = ne / 2, k = c.top_k;
-    RadOperand opd[EXL3I_GU_N_OPD];
-    for (RadOperand& o : opd) o = RAD_NONE;
-    opd[at.x] = in;
-    opd[at.sorted] = brows(w.sorted, rows * k);
-    opd[at.offset] = brows(w.eoff, ne + 1);
-    opd[at.y] = out;
-    for (int q = 0; q < 2; ++q)
-        for (int t = 0; t < (gate_up ? 5 : 3); ++t) {
-            const std::vector<rad_weight>& run = gate_up ? (t < 4 ? xi_gu[t] : xi_dn[1]) : xi_dn[t];
-            opd[at.plane[q][gate_up ? slot_gu[t] : slot_dn[t]]] = RAD_WTAB(run[(size_t)(q * half)], half);
-        }
-    rad_issue(c_, op_h, opd, at.n_opd, rows);
-}
-
 /* The shared arm's first stage: its one-column gate and its gate_up over the normed input. Its
  * buffers are step-tall, so the pass offset applies as in an MlpQ slice. */
 inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
@@ -2239,10 +2070,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
-    if (c.expert_exl3i)
-        issue_exl3i(c_, op_gu, EXL3I_MOE_GATE_UP, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
-                    brows(b_xih, rows * k));
-    else if (act_bf16())
+    if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
                     brows(w.egu, rows * k));
@@ -2273,7 +2101,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
-    if (!c.expert_exl3i) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* EXL3-V3: inside gate_up */
+    gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
@@ -2288,9 +2116,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
     const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
     if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
-    if (c.expert_exl3i)
-        issue_exl3i(c_, op_dn, EXL3I_MOE_DOWN, rows, brows(b_xih, rows * k), brows(w.edn, rows * k));
-    else if (act_bf16())
+    if (act_bf16())
         RAD_ISSUE_N(c_, op_dn, rows, brows(w.eff.x, rows * k), RAD_WTAB(w_dn[0], ne),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1), brows(w.edn, rows * k));
     else if (ncls == 4) {

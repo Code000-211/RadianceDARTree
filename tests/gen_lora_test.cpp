@@ -9,6 +9,7 @@
  * weight holds -- never by anything adapter.cpp or lora.cpp computes.
  */
 #include "rad_test.h"
+#include "lora_fixture.h"
 
 #include "build/rad_build.h"
 #include "lora/adapter.h"
@@ -39,16 +40,8 @@ using ojson = Json;
 
 namespace {
 
-Registry& empty_registry() {
-    static Registry r;
-    return r;
-}
-
-float val(uint32_t seed, uint64_t i) {
-    uint64_t x = (uint64_t)seed * 0x9E3779B97F4A7C15ull + i * 0xBF58476D1CE4E5B9ull + 1;
-    x ^= x >> 31; x *= 0x94D049BB133111EBull; x ^= x >> 29;
-    return (float)((double)(x >> 11) / (double)(1ull << 53) - 0.5) * 0.5f;
-}
+using rad_loratest::empty_registry;
+using rad_loratest::val;
 
 /* ------------------------------------------------------------------ safetensors */
 struct TW {
@@ -59,30 +52,20 @@ struct TW {
 void write_st(const std::string& path, const std::vector<TW>& ts) {
     ojson h = ojson::object();
     std::vector<std::vector<uint8_t>> bytes;
+    std::vector<const std::vector<uint8_t>*> ptrs;
     uint64_t off = 0;
     for (const TW& t : ts) {
         std::vector<uint8_t> b;
         if (t.dtype == "I64") { const int64_t v = 4; b.resize(8); std::memcpy(b.data(), &v, 8); }
-        for (float f : t.v) {
-            if (t.dtype == "F32") { uint8_t x[4]; std::memcpy(x, &f, 4); b.insert(b.end(), x, x + 4); }
-            else {
-                const uint16_t u = t.dtype == "F16" ? rad_f32_to_f16(f) : rad_f32_to_bf16(f);
-                uint8_t x[2]; std::memcpy(x, &u, 2); b.insert(b.end(), x, x + 2);
-            }
-        }
+        for (float f : t.v) rad_loratest::put(&b, t.dtype, f);
         h[t.name] = { { "dtype", t.dtype }, { "shape", t.shape },
                       { "data_offsets", { off, off + b.size() } } };
         off += b.size();
         bytes.push_back(std::move(b));
     }
     h["__metadata__"] = { { "format", "pt" } };
-    std::string s = h.dump();
-    while (s.size() % 8) s += ' ';
-    std::ofstream f(path, std::ios::binary);
-    const uint64_t n = s.size();
-    f.write((const char*)&n, 8);
-    f.write(s.data(), (std::streamsize)s.size());
-    for (const auto& b : bytes) f.write((const char*)b.data(), (std::streamsize)b.size());
+    for (const auto& b : bytes) ptrs.push_back(&b);
+    rad_loratest::write_safetensors_raw(path, h, ptrs);
 }
 /* A tensor of seeded values, and the values as the file holds them. */
 TW tensor(const std::string& name, const std::string& dt, std::vector<int64_t> shape, uint32_t seed,

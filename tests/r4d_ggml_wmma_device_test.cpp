@@ -11,7 +11,8 @@
 #include "rad_abi.h"
 #include "rad_device.h"
 #include "rad_plugin.h"
-#include <dlfcn.h>
+#include "plugin_loader.h"
+#include "rad_dev_buf.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -28,44 +29,6 @@
          if (rc_ != RAD_OK) throw std::runtime_error(#expr " = " + std::to_string(rc_)); } while (0)
 
 namespace {
-
-struct Library {
-    void* h;
-    explicit Library(const char* name) {
-        const char* home = std::getenv("RADIANCE_HOME");
-        h = dlopen((std::string(home ? home : "") + "/kernels/" + name + ".so").c_str(),
-                   RTLD_NOW | RTLD_LOCAL);
-        if (!h) throw std::runtime_error(dlerror());
-    }
-    ~Library() { dlclose(h); }
-    const RadKernelInfo* row(const char* name) {
-        auto count = (int (*)())dlsym(h, "rad_kernel_count");
-        auto at = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
-        for (int i = 0; i < count(); ++i)
-            if (!std::strcmp(at(i)->name, name)) return at(i);
-        throw std::runtime_error(std::string("missing row ") + name);
-    }
-};
-
-RadParam pi(const char* k, long long v) {
-    RadParam p{};
-    p.key = k;
-    p.kind = RAD_P_INT;
-    p.ival = v;
-    return p;
-}
-RadParam ps(const char* k, const char* v) {
-    RadParam p{};
-    p.key = k;
-    p.kind = RAD_P_STR;
-    p.sval = v;
-    return p;
-}
-
-bool device() {
-    RadDeviceProps p{};
-    return rad_dev_props(0, &p) == RAD_OK && !p.is_host_backend && rad_dev_set(0) == RAD_OK;
-}
 
 /* llama.cpp's iq2xxs_grid (ggml-common.h): 256 rows of 8 bytes, each byte 8, 25 or 43. */
 const uint64_t kGrid[256] = {
@@ -180,29 +143,7 @@ struct Weight {
     }
 };
 
-struct Dev {
-    std::vector<void*> alloc;
-    void* put(const void* host, size_t bytes, RadStream s) {
-        void* d = rad_dev_alloc(bytes ? bytes : 1, RAD_MEM_DEVICE);
-        if (!d) throw std::runtime_error("rad_dev_alloc failed");
-        alloc.push_back(d);
-        if (host && bytes) ENSURE_OK(rad_memcpy_async(d, host, bytes, s));
-        return d;
-    }
-    ~Dev() { for (void* p : alloc) rad_dev_free(p, RAD_MEM_DEVICE); }
-};
-
-RadTensor tensor(void* d, int dtype, long long r, long long c) {
-    RadTensor t{};
-    t.data = d;
-    t.dtype = dtype;
-    t.rank = 2;
-    t.shape[0] = r;
-    t.shape[1] = c;
-    t.stride[0] = c;
-    t.stride[1] = 1;
-    return t;
-}
+using Dev = RadDevPool;
 
 /* gemm_nt_ggml (bf16 out) or logits_gemm_ggml (f32 out) at M rows; returns the output bits. */
 std::vector<uint8_t> gemm(const RadKernelInfo* kg, const Weight& W, const std::vector<uint16_t>& x,
@@ -212,12 +153,12 @@ std::vector<uint8_t> gemm(const RadKernelInfo* kg, const Weight& W, const std::v
     void* dw = d.put(W.w.data(), W.w.size(), s);
     void* dx = d.put(x.data(), (size_t)M * K * 2, s);
     void* dy = d.put(nullptr, (size_t)M * N * ob, s);
-    RadTensor t[3] = { tensor(dx, RAD_BF16, M, K), tensor(dw, RAD_U8, N, W.rb),
-                       tensor(dy, logits ? RAD_F32 : RAD_BF16, M, N) };
-    std::vector<RadParam> p = { ps("type", W.iq2 ? "iq2_xxs" : "q8_0"), pi("M", M) };
-    if (logits) { p.push_back(pi("n_vocab", N)); p.push_back(pi("n_embd", K)); }
-    else { p.push_back(pi("N", N)); p.push_back(pi("K", K)); }
-    p.push_back(ps("dtype", "bf16"));
+    RadTensor t[3] = { rad_tensor_2d(dx, RAD_BF16, M, K), rad_tensor_2d(dw, RAD_U8, N, W.rb),
+                       rad_tensor_2d(dy, logits ? RAD_F32 : RAD_BF16, M, N) };
+    std::vector<RadParam> p = { RAD_STR("type", W.iq2 ? "iq2_xxs" : "q8_0"), RAD_INT("M", M) };
+    if (logits) { p.push_back(RAD_INT("n_vocab", N)); p.push_back(RAD_INT("n_embd", K)); }
+    else { p.push_back(RAD_INT("N", N)); p.push_back(RAD_INT("K", K)); }
+    p.push_back(RAD_STR("dtype", "bf16"));
     RadArgs a{};
     a.t = t;
     a.n_t = 3;
@@ -320,9 +261,10 @@ void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStre
     RadTensor so{}, of{};
     so.data = dso; so.dtype = RAD_I32; so.rank = 1; so.shape[0] = T; so.stride[0] = 1;
     of.data = dof; of.dtype = RAD_I32; of.rank = 1; of.shape[0] = ne + 1; of.stride[0] = 1;
-    RadTensor t[5] = { tensor(dx, RAD_BF16, tok, K), W, so, of, tensor(dy, RAD_BF16, T, N) };
-    std::vector<RadParam> p = { ps("type", "iq2_xxs"), pi("N", N), pi("K", K), pi("n_expert", ne),
-                                pi("top_k", top_k), ps("a_order", "token"), ps("dtype", "bf16") };
+    RadTensor t[5] = { rad_tensor_2d(dx, RAD_BF16, tok, K), W, so, of, rad_tensor_2d(dy, RAD_BF16, T, N) };
+    std::vector<RadParam> p = { RAD_STR("type", "iq2_xxs"), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_INT("n_expert", ne), RAD_INT("top_k", top_k),
+                                RAD_STR("a_order", "token"), RAD_STR("dtype", "bf16") };
     RadArgs a{};
     a.t = t;
     a.n_t = 5;
@@ -353,14 +295,14 @@ void moe(const RadKernelInfo* km, const RadKernelInfo* kg, int N, int K, RadStre
 }  // namespace
 
 TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
-    if (!device()) SKIP("explicit R9700 card run required");
-    Library lib("libr4d");
-    auto* g256 = lib.row("gemm_nt_ggml_qk256_gemv");
-    auto* g32 = lib.row("gemm_nt_ggml_qk32_gemv");
-    auto* l32 = lib.row("logits_gemm_ggml_qk32_gemv");
-    auto* m256 = lib.row("moe_gemm_ggml_qk256_gemv");
-    RadStream s = nullptr;
-    REQUIRE_OK(rad_stream_create(&s, 0));
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    auto* g256 = lib.row_or_throw("gemm_nt_ggml_qk256_gemv");
+    auto* g32 = lib.row_or_throw("gemm_nt_ggml_qk32_gemv");
+    auto* l32 = lib.row_or_throw("logits_gemm_ggml_qk32_gemv");
+    auto* m256 = lib.row_or_throw("moe_gemm_ggml_qk256_gemv");
+    RadStreamGuard s;
     /* Nemotron-3.5-Bolt-74B's shapes: the IQ2_XXS shared experts and a short-K expert, the Q8_0
      * latent projections and attention, and a Q8_0 head. */
     band(g256, Weight(true, 5376, 4096, 1), false, s);
@@ -373,7 +315,6 @@ TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
     band(l32, Weight(false, 8192, 4096, 8), true, s);
     moe(m256, g256, 1024, 2560, s);
     moe(m256, g256, 2560, 1024, s);
-    rad_stream_destroy(s);
 }
 
 RAD_TEST_MAIN()

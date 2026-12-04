@@ -4,8 +4,10 @@
  * the bound is a bf16 ulp of the reference. The reference is computed before the launch, since an
  * in-place launch overwrites x. */
 #include "rad_abi.h"
+#include "gen_plugin.h"
 #include "rad_plugin.h"
 #include "r4d_plugin.h"
+#include "emu_test_util.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,21 +16,8 @@
 
 namespace {
 
-struct Params {
-    std::vector<RadParam> p;
-    void i(const char* k, long long v) { RadParam x{}; x.key = k; x.kind = RAD_P_INT; x.ival = v; p.push_back(x); }
-    void d(const char* k, double v) { RadParam x{}; x.key = k; x.kind = RAD_P_F64; x.dval = v; p.push_back(x); }
-    void str(const char* k, const char* v) { RadParam x{}; x.key = k; x.kind = RAD_P_STR; x.sval = v; p.push_back(x); }
-};
-
-RadTensor tens(void* p, uint32_t dt, std::vector<int64_t> shape, std::vector<int64_t> stride) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = dt;
-    t.rank = (uint32_t)shape.size();
-    for (size_t i = 0; i < shape.size(); ++i) { t.shape[i] = shape[i]; t.stride[i] = stride[i]; }
-    return t;
-}
+using emu_test::Params;
+using emu_test::tens;
 
 int failures = 0;
 const double kThr = 1.5, kFloor = 2.0, kAlpha = 0.3;
@@ -75,7 +64,7 @@ void check(const char* what, int64_t M, int64_t n, int64_t g, int64_t P, bool ha
     prm.i("M", M); prm.i("n", n); prm.i("group", g); prm.d("threshold", kThr); prm.str("dtype", "bf16");
     prm.d("floor", kFloor); prm.d("alpha", kAlpha);
     RadArgs a{}; a.t = ts; a.n_t = 4; a.p = prm.p.data(); a.n_p = (int)prm.p.size();
-    const int rc = r4d_rad_l2_clip(&a, nullptr);
+    const int rc = gen_rad_l2_clip(&a, nullptr);
     if (rc != RAD_OK) { std::printf("  %-40s launch %d\n", what, rc); ++failures; return; }
 
     const std::vector<uint16_t>& out = inplace ? xb : yb;

@@ -1,6 +1,6 @@
 #include "server/nemotron35.h"
 #include "rad_plugin.h"
-#include "llama/src/unicode.h"
+#include "text/utf8_unicode.h"
 #include <cstring>
 
 namespace rad::server {
@@ -82,13 +82,7 @@ int nemotron35_rerank_format(const json& messages, std::vector<Nemotron35Piece>*
     if (!image.is_null()) {
         /* Jinja's Python trim includes Unicode whitespace. The fixed image/query prefix has
          * no leading whitespace; only the rendered text's trailing edge can be trimmed. */
-        auto cps = unicode_cpts_from_utf8(rendered);
-        while (!cps.empty() && (unicode_cpt_flags_from_cpt(cps.back()).is_whitespace ||
-                                (cps.back() >= 0x1c && cps.back() <= 0x1f)))
-            cps.pop_back();
-        rendered.clear();
-        for (auto cp : cps)
-            rendered += unicode_cpt_to_utf8(cp);
+        rendered = rad::utf8_trim_unicode(rendered);
         Nemotron35Piece p;
         p.image = true;
         p.content = std::move(image);

@@ -171,6 +171,9 @@ inline int InkDflash2::declare(RadBuilder* b, Names& nm, const RadModelMeta* met
     dc.vocab_real = vocab_real;
     RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
     dc.fc_mapped = true;
+    /* Windowed decode scratch refuses max_ctx=0 (e.g. rad-tune on a container with no context
+     * length); bound the drafter's context at its window when no context was supplied. */
+    if (dg.max_ctx <= 0 && dc.window > 0) dg.max_ctx = dc.window;
 
     RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &kv));
 

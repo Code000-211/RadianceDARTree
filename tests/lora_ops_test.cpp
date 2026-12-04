@@ -15,59 +15,55 @@
  */
 #include "rad_test.h"
 #include "rad_abi.h"
+#include "plugin_loader.h"
 #include "r4d_emu/lora_cases.h"
 
 #include <cstdlib>
-#include <dlfcn.h>
 #include <string>
 #include <vector>
 
 namespace {
 
 struct Lib {
-    void* h = nullptr;
+    KernelPlugin plug;
     lora_cases::LaunchFn shrink = nullptr, expand = nullptr;
     int (*isa_force)(int) = nullptr;
     const char* (*isa_name)(int) = nullptr;
-};
 
-Lib open_lib(const char* so) {
-    Lib L;
-    std::vector<std::string> paths;
-    if (const char* home = std::getenv("RADIANCE_HOME"))
-        paths.push_back(std::string(home) + "/kernels/" + so);
-    paths.push_back(std::string("radiance_home/kernels/") + so);
-    paths.push_back(std::string("build/radiance_home/kernels/") + so);
-    for (auto& p : paths) {
-        L.h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (L.h) break;
+    void open(const char* so) {
+        std::vector<std::string> paths;
+        if (const char* home = std::getenv("RADIANCE_HOME"))
+            paths.push_back(std::string(home) + "/kernels/" + so);
+        paths.push_back(std::string("radiance_home/kernels/") + so);
+        paths.push_back(std::string("build/radiance_home/kernels/") + so);
+        for (auto& p : paths)
+            if (plug.open(p.c_str(), false)) break;
+        if (!plug.handle) return;
+        /* As the loader does: libavx builds its fp8 decode table here, and a launch before it reads
+         * every scalar-path fp8 code as 0. */
+        auto open_fn = plug.sym<int (*)(void)>("rad_plugin_open");
+        if (open_fn && open_fn() < 0) return;
+        isa_force = plug.sym<int (*)(int)>("avx_isa_force");
+        isa_name = plug.sym<const char* (*)(int)>("avx_isa_name");
+        if (const auto* k = plug.find_if([](const RadKernelInfo* r) {
+                return r->op && !std::strcmp(r->op, "lora_shrink");
+            }))
+            shrink = k->launch;
+        if (const auto* k = plug.find_if([](const RadKernelInfo* r) {
+                return r->op && !std::strcmp(r->op, "lora_expand");
+            }))
+            expand = k->launch;
     }
-    if (!L.h) return L;
-    /* As the loader does: libavx builds its fp8 decode table here, and a launch before it reads
-     * every scalar-path fp8 code as 0. */
-    auto open = (int (*)(void))dlsym(L.h, "rad_plugin_open");
-    if (open && open() < 0) return L;
-    auto cnt = (int (*)(void))dlsym(L.h, "rad_kernel_count");
-    auto at = (const RadKernelInfo* (*)(int))dlsym(L.h, "rad_kernel_at");
-    L.isa_force = (int (*)(int))dlsym(L.h, "avx_isa_force");
-    L.isa_name = (const char* (*)(int))dlsym(L.h, "avx_isa_name");
-    if (!cnt || !at) return L;
-    for (int i = 0; i < cnt(); ++i) {
-        const RadKernelInfo* k = at(i);
-        if (!k || !k->op) continue;
-        if (!std::strcmp(k->op, "lora_shrink")) L.shrink = k->launch;
-        if (!std::strcmp(k->op, "lora_expand")) L.expand = k->launch;
-    }
-    return L;
-}
+};
 
 }  /* namespace */
 
 TEST(lora_libref_and_libavx_over_the_matrix) {
-    const Lib ref = open_lib("libref.so");
+    Lib ref, avx;
+    ref.open("libref.so");
     REQUIRE(ref.shrink != nullptr);
     REQUIRE(ref.expand != nullptr);
-    const Lib avx = open_lib("libavx.so");
+    avx.open("libavx.so");
     REQUIRE(avx.shrink != nullptr);
     REQUIRE(avx.expand != nullptr);
     /* Every ISA level the machine executes; a level the CPU lacks is clamped by avx_isa_force and

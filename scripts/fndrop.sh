@@ -22,15 +22,13 @@
 P="${P:-8100}"
 H="${H:-127.0.0.1}"
 ROOT="${ROOT:-$(dirname "$0")/..}"
+. "$ROOT/scripts/serve-common.sh"
 URL="http://$H:$P"
 C=/dev/shm/fndrop-corpus.txt
 BPT=3
 LONG="${LONG:-20000}"                  # tokens of prompt, so prefill is a measurable slice
 GEN="${GEN:-3000}"                     # tokens of generation, so decode is a long one too
-want=$((LONG * BPT + 8192))
-touch "$C"
-[ "$(wc -c < "$C")" -ge "$want" ] || { : > "$C"
-    while [ "$(wc -c < "$C")" -lt "$want" ]; do cat "$ROOT"/spec.md "$ROOT"/docs/*.md >> "$C" 2>/dev/null || exit 1; done; }
+rad_build_corpus "$C" $((LONG * BPT + 8192))
 
 alive()   { pgrep -f "bin/radianc[e]" >/dev/null && echo ALIVE || echo DEAD; }
 healthy() { curl -s -m 5 "$URL/health" >/dev/null 2>&1 && echo ok || echo unreachable; }

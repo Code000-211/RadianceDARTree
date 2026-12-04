@@ -132,6 +132,67 @@ static inline void tile_prefetch(const void* p, int64_t bytes) {
     for (uintptr_t q = a & ~(uintptr_t)63; q < e; q += 64) __builtin_prefetch((const void*)q, 0, 3);
 }
 
+/* A job's task layout, fixed before the parallel region. */
+struct TilePlan {
+    int64_t np, sub, nsub, pg, ngr, t0, KC;
+    bool dot;
+};
+
+static inline int64_t find_job(const std::vector<TilePlan>& plan, int64_t t) {
+    int64_t ji = 0;
+    for (int64_t lo = 0, hi = (int64_t)plan.size() - 1; lo <= hi;) {
+        const int64_t mid = (lo + hi) / 2;
+        if (plan[(size_t)mid].t0 <= t) { ji = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return ji;
+}
+
+static inline void scale_span(float* d, int64_t k0, int64_t k1, float s) {
+    const vf vs = vf_set1(s);
+    int64_t k = k0;
+    for (; k + VF_N <= k1; k += VF_N) vf_storeu(d + k, vf_mul(vf_loadu(d + k), vs));
+    for (; k < k1; ++k) d[k] *= s;
+}
+
+#if AVX_LEVEL == 3
+/* r[j] <- column j of the 16 x 16 matrix of 32-bit elements whose row i is r[i]. */
+static inline void tr16(__m512i r[16]) {
+    __m512i t[16], u[16], v[16];
+    for (int i = 0; i < 8; ++i) {
+        t[2 * i] = _mm512_unpacklo_epi32(r[2 * i], r[2 * i + 1]);
+        t[2 * i + 1] = _mm512_unpackhi_epi32(r[2 * i], r[2 * i + 1]);
+    }
+    /* u[4q + c], 128-bit lane L: column 4L + c of rows 4q .. 4q + 3. */
+    for (int q = 0; q < 4; ++q) {
+        u[4 * q + 0] = _mm512_unpacklo_epi64(t[4 * q], t[4 * q + 2]);
+        u[4 * q + 1] = _mm512_unpackhi_epi64(t[4 * q], t[4 * q + 2]);
+        u[4 * q + 2] = _mm512_unpacklo_epi64(t[4 * q + 1], t[4 * q + 3]);
+        u[4 * q + 3] = _mm512_unpackhi_epi64(t[4 * q + 1], t[4 * q + 3]);
+    }
+    for (int c = 0; c < 4; ++c) {
+        v[c] = _mm512_shuffle_i32x4(u[c], u[4 + c], 0x88);
+        v[4 + c] = _mm512_shuffle_i32x4(u[c], u[4 + c], 0xdd);
+        v[8 + c] = _mm512_shuffle_i32x4(u[8 + c], u[12 + c], 0x88);
+        v[12 + c] = _mm512_shuffle_i32x4(u[8 + c], u[12 + c], 0xdd);
+    }
+    for (int c = 0; c < 4; ++c) {
+        r[c] = _mm512_shuffle_i32x4(v[c], v[8 + c], 0x88);
+        r[8 + c] = _mm512_shuffle_i32x4(v[c], v[8 + c], 0xdd);
+        r[4 + c] = _mm512_shuffle_i32x4(v[4 + c], v[12 + c], 0x88);
+        r[12 + c] = _mm512_shuffle_i32x4(v[4 + c], v[12 + c], 0xdd);
+    }
+}
+
+static inline __m256i qb_unpack_u4(const uint8_t* src, int64_t left) {
+    const int64_t nb = left >= 32 ? 16 : left <= 0 ? 0 : (left + 1) / 2;
+    const __m128i b = _mm_maskz_loadu_epi8((__mmask16)((1u << nb) - 1u), src);
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    const __m128i lo = _mm_and_si128(b, m4);
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), m4);
+    return _mm256_set_m128i(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+}
+#endif
+
 }  /* namespace */
 
 /* ================================================================== the bf16 grouped driver */
@@ -235,12 +296,7 @@ AVX_QB_TARGET static void qb_codes(const QbTab& q, const uint8_t* src, int64_t n
             x = left >= 32 ? _mm256_loadu_si256((const __m256i*)(src + i))
                            : _mm256_maskz_loadu_epi8(keep, src + i);
         } else {
-            const int64_t nb = left >= 32 ? 16 : left <= 0 ? 0 : (left + 1) / 2;
-            const __m128i b = _mm_maskz_loadu_epi8((__mmask16)((1u << nb) - 1u), src + i / 2);
-            const __m128i m4 = _mm_set1_epi8(0x0f);
-            const __m128i lo = _mm_and_si128(b, m4);
-            const __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), m4);
-            x = _mm256_set_m128i(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+            x = qb_unpack_u4(src + i / 2, left);
         }
         __m512i v = qb_pick(q, _mm512_cvtepu8_epi16(x));
         if (ex) {
@@ -272,12 +328,7 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16,bmi2"))) static void
                              : left <= 0 ? (__mmask32)0 : (__mmask32)((1u << left) - 1u);
         __m256i x;
         if (bits == 4) {
-            const int64_t nb = left >= 32 ? 16 : left <= 0 ? 0 : (left + 1) / 2;
-            const __m128i b = _mm_maskz_loadu_epi8((__mmask16)((1u << nb) - 1u), row + i / 2);
-            const __m128i m4 = _mm_set1_epi8(0x0f);
-            const __m128i lo = _mm_and_si128(b, m4);
-            const __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), m4);
-            x = _mm256_set_m128i(_mm_unpackhi_epi8(lo, hi), _mm_unpacklo_epi8(lo, hi));
+            x = qb_unpack_u4(row + i / 2, left);
         } else {
             /* Four runs of eight codes, 5 bytes each; only the bytes the row holds are read. */
             const int64_t nb = left >= 32 ? 20 : left <= 0 ? 0 : (left * 5 + 7) / 8;
@@ -306,34 +357,6 @@ static inline bool qb_foldable(const uint8_t* ex, int64_t n) {
     for (int64_t i = 0; i < n; ++i)
         if ((ex[i] < 2 || ex[i] > 252) && ex[i] != 0xff) return false;
     return true;
-}
-
-/* r[j] <- column j of the 16 x 16 matrix of 32-bit elements whose row i is r[i]. */
-AVX_QB_TARGET static inline void tr16(__m512i r[16]) {
-    __m512i t[16], u[16], v[16];
-    for (int i = 0; i < 8; ++i) {
-        t[2 * i] = _mm512_unpacklo_epi32(r[2 * i], r[2 * i + 1]);
-        t[2 * i + 1] = _mm512_unpackhi_epi32(r[2 * i], r[2 * i + 1]);
-    }
-    /* u[4q + c], 128-bit lane L: column 4L + c of rows 4q .. 4q + 3. */
-    for (int q = 0; q < 4; ++q) {
-        u[4 * q + 0] = _mm512_unpacklo_epi64(t[4 * q], t[4 * q + 2]);
-        u[4 * q + 1] = _mm512_unpackhi_epi64(t[4 * q], t[4 * q + 2]);
-        u[4 * q + 2] = _mm512_unpacklo_epi64(t[4 * q + 1], t[4 * q + 3]);
-        u[4 * q + 3] = _mm512_unpackhi_epi64(t[4 * q + 1], t[4 * q + 3]);
-    }
-    for (int c = 0; c < 4; ++c) {
-        v[c] = _mm512_shuffle_i32x4(u[c], u[4 + c], 0x88);
-        v[4 + c] = _mm512_shuffle_i32x4(u[c], u[4 + c], 0xdd);
-        v[8 + c] = _mm512_shuffle_i32x4(u[8 + c], u[12 + c], 0x88);
-        v[12 + c] = _mm512_shuffle_i32x4(u[8 + c], u[12 + c], 0xdd);
-    }
-    for (int c = 0; c < 4; ++c) {
-        r[c] = _mm512_shuffle_i32x4(v[c], v[8 + c], 0x88);
-        r[8 + c] = _mm512_shuffle_i32x4(v[c], v[8 + c], 0xdd);
-        r[4 + c] = _mm512_shuffle_i32x4(v[4 + c], v[12 + c], 0x88);
-        r[12 + c] = _mm512_shuffle_i32x4(v[4 + c], v[12 + c], 0xdd);
-    }
 }
 
 /* MR rows of A against a packed chunk: per group, the sub-sums of 48 columns over its k pairs,
@@ -398,11 +421,6 @@ static bool qb_weight(uint32_t dt) {
 
 }  /* namespace */
 
-/* A job's task layout, fixed before the parallel region. */
-struct QbPlan {
-    int64_t np, sub, nsub, pg, ngr, t0, KC;
-};
-
 /* The batch (avx_gemm.h: TileJob) on the bf16 grouped driver. Batch row r is A's row arow[r], or
  * abase + r unmapped; `ycols` is Y's logical width, for its row pitch. */
 AVX_QB_TARGET static bool qb_core(const Mat& ma, int64_t abase, const int64_t* arow, int64_t arows,
@@ -455,11 +473,11 @@ AVX_QB_TARGET static bool qb_core(const Mat& ma, int64_t abase, const int64_t* a
                       (!sa_on || (Gf % G == 0 && QB_KC % Gf == 0));
 
     const int nth = tile_team();
-    std::vector<QbPlan> plan((size_t)njobs);
+    std::vector<TilePlan> plan((size_t)njobs);
     int64_t tasks = 0, sub_max = 0, KC_max = 0, work = 0;
     for (int64_t j = 0; j < njobs; ++j) {
         const TileJob& jb = jobs[j];
-        QbPlan& pl = plan[(size_t)j];
+        TilePlan& pl = plan[(size_t)j];
         const int64_t kc_want = jb.M <= QB_FEW_ROWS ? QB_KC_FEW : QB_KC;
         pl.KC = G >= kc_want ? G : kc_want / G * G;
         pl.np = (jb.N + QB_COLS - 1) / QB_COLS;
@@ -528,13 +546,9 @@ AVX_QB_TARGET static bool qb_core(const Mat& ma, int64_t abase, const int64_t* a
 #pragma omp for schedule(runtime)
 #endif
         for (int64_t t = 0; t < tasks; ++t) {
-            int64_t ji = 0;
-            for (int64_t lo = 0, hi = njobs - 1; lo <= hi;) {
-                const int64_t mid = (lo + hi) / 2;
-                if (plan[(size_t)mid].t0 <= t) { ji = mid; lo = mid + 1; } else hi = mid - 1;
-            }
+            const int64_t ji = find_job(plan, t);
             const TileJob& jb = jobs[ji];
-            const QbPlan& pl = plan[(size_t)ji];
+            const TilePlan& pl = plan[(size_t)ji];
             const int64_t tl = t - pl.t0, N = jb.N, K = jb.K, KC = pl.KC, sub = pl.sub;
             const int64_t s = tl / pl.ngr, pe = std::min(pl.np, (tl % pl.ngr) * pl.pg + pl.pg);
             const int64_t r0 = s * sub, r1 = std::min(jb.M, r0 + sub);
@@ -787,30 +801,7 @@ static void tf_transpose(const float* src, int64_t ld, int64_t kn, float* dst) {
             __m512i r[16];
             for (int i = 0; i < 16; ++i)
                 r[i] = _mm512_castps_si512(_mm512_loadu_ps(src + (c0 + i) * ld + k));
-            /* The same 16 x 16 transpose as the bf16 driver's, on f32 bits. */
-            __m512i t[16], u[16], v[16];
-            for (int i = 0; i < 8; ++i) {
-                t[2 * i] = _mm512_unpacklo_epi32(r[2 * i], r[2 * i + 1]);
-                t[2 * i + 1] = _mm512_unpackhi_epi32(r[2 * i], r[2 * i + 1]);
-            }
-            for (int q = 0; q < 4; ++q) {
-                u[4 * q + 0] = _mm512_unpacklo_epi64(t[4 * q], t[4 * q + 2]);
-                u[4 * q + 1] = _mm512_unpackhi_epi64(t[4 * q], t[4 * q + 2]);
-                u[4 * q + 2] = _mm512_unpacklo_epi64(t[4 * q + 1], t[4 * q + 3]);
-                u[4 * q + 3] = _mm512_unpackhi_epi64(t[4 * q + 1], t[4 * q + 3]);
-            }
-            for (int c = 0; c < 4; ++c) {
-                v[c] = _mm512_shuffle_i32x4(u[c], u[4 + c], 0x88);
-                v[4 + c] = _mm512_shuffle_i32x4(u[c], u[4 + c], 0xdd);
-                v[8 + c] = _mm512_shuffle_i32x4(u[8 + c], u[12 + c], 0x88);
-                v[12 + c] = _mm512_shuffle_i32x4(u[8 + c], u[12 + c], 0xdd);
-            }
-            for (int c = 0; c < 4; ++c) {
-                r[c] = _mm512_shuffle_i32x4(v[c], v[8 + c], 0x88);
-                r[8 + c] = _mm512_shuffle_i32x4(v[c], v[8 + c], 0xdd);
-                r[4 + c] = _mm512_shuffle_i32x4(v[4 + c], v[12 + c], 0x88);
-                r[12 + c] = _mm512_shuffle_i32x4(v[4 + c], v[12 + c], 0xdd);
-            }
+            tr16(r);
             for (int j = 0; j < 16; ++j)
                 _mm512_store_ps(dst + (k + j) * TF_NR + c0, _mm512_castsi512_ps(r[j]));
         }
@@ -877,12 +868,6 @@ constexpr int TD_MR = 2;
 
 }  /* namespace */
 
-/* A job's task layout, fixed before the parallel region. */
-struct TfPlan {
-    int64_t np, sub, nsub, pg, ngr, t0, KC;
-    bool dot;
-};
-
 /* The batch (avx_gemm.h: TileJob) on the f32 driver, as qb_core's. */
 static bool tf_core(const Mat& ma, int64_t abase, const int64_t* arow, int64_t arows,
                     const Scales* SA, const TileJob* jobs, int64_t njobs, const RadTensor* Y,
@@ -906,11 +891,11 @@ static bool tf_core(const Mat& ma, int64_t abase, const int64_t* arow, int64_t a
     const int64_t ys_r = row_stride(Y, ycols), ys_c = Y->rank >= 2 ? Y->stride[Y->rank - 1] : 1;
     const int nth = tile_team();
 
-    std::vector<TfPlan> plan((size_t)njobs);
+    std::vector<TilePlan> plan((size_t)njobs);
     int64_t tasks = 0, sub_max = 0, kpad = 0, ng_max = 0, work = 0;
     for (int64_t j = 0; j < njobs; ++j) {
         const TileJob& jb = jobs[j];
-        TfPlan& pl = plan[(size_t)j];
+        TilePlan& pl = plan[(size_t)j];
         pl.dot = jb.M <= TF_DOT_ROWS;
         /* The chunk is whole decoder spans (a joined head's scale block, a grid's group) and
          * starts on a byte of any packed code; the dot-product form's lanes start each chunk on a
@@ -963,14 +948,8 @@ static bool tf_core(const Mat& ma, int64_t abase, const int64_t* arow, int64_t a
                 else widen_cols(ma, m, 0, Kmax, d);
                 for (int64_t k = Kmax; k < lda; ++k) d[k] = 0.0f;
                 if (!sa_on) continue;
-                for (int64_t k0 = 0; k0 < Kmax; k0 += sag) {
-                    const float s = SA->grp(m, k0 / sag);
-                    const int64_t k1 = std::min(Kmax, k0 + sag);
-                    const vf vs = vf_set1(s);
-                    int64_t k = k0;
-                    for (; k + VF_N <= k1; k += VF_N) vf_storeu(d + k, vf_mul(vf_loadu(d + k), vs));
-                    for (; k < k1; ++k) d[k] *= s;
-                }
+                for (int64_t k0 = 0; k0 < Kmax; k0 += sag)
+                    scale_span(d, k0, std::min(Kmax, k0 + sag), SA->grp(m, k0 / sag));
             }
         }
 
@@ -978,13 +957,9 @@ static bool tf_core(const Mat& ma, int64_t abase, const int64_t* arow, int64_t a
 #pragma omp for schedule(runtime)
 #endif
         for (int64_t t = 0; t < tasks; ++t) {
-            int64_t ji = 0;
-            for (int64_t lo = 0, hi = njobs - 1; lo <= hi;) {
-                const int64_t mid = (lo + hi) / 2;
-                if (plan[(size_t)mid].t0 <= t) { ji = mid; lo = mid + 1; } else hi = mid - 1;
-            }
+            const int64_t ji = find_job(plan, t);
             const TileJob& jb = jobs[ji];
-            const TfPlan& pl = plan[(size_t)ji];
+            const TilePlan& pl = plan[(size_t)ji];
             const Mat& mb = jb.mb;
             const int64_t tl = t - pl.t0, N = jb.N, K = jb.K, KC = pl.KC, sub = pl.sub;
             const bool dot = pl.dot;
@@ -1036,15 +1011,9 @@ static bool tf_core(const Mat& ma, int64_t abase, const int64_t* arow, int64_t a
                             for (int64_t g = 0; g <= g1 - g0; ++g)
                                 if (gs[g] >= 0x1p126f)
                                     unfoldable.store(true, std::memory_order_relaxed);
-                        for (int64_t g = g0; g <= g1; ++g) {
-                            const int64_t a0 = std::max(k0, g * gb) - k0;
-                            const int64_t a1 = std::min(k1, (g + 1) * gb) - k0;
-                            const vf vs = vf_set1(gs[g - g0]);
-                            int64_t k = a0;
-                            for (; k + VF_N <= a1; k += VF_N)
-                                vf_storeu(tr + k, vf_mul(vf_loadu(tr + k), vs));
-                            for (; k < a1; ++k) tr[k] *= gs[g - g0];
-                        }
+                        for (int64_t g = g0; g <= g1; ++g)
+                            scale_span(tr, std::max(k0, g * gb) - k0,
+                                       std::min(k1, (g + 1) * gb) - k0, gs[g - g0]);
                     }
                     if (dot) {
                         const int64_t kv = (kc + VF_N - 1) / VF_N * VF_N;

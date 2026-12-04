@@ -10,7 +10,11 @@
  * signed gates, at world sizes where every rank has rows and where the last ranks have none. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include "r4d_plugin.h"
+#include "emu_backend.h"
+#include "emu_test_util.h"
+
+extern "C" int64_t gen_rad_qsa_select_scratch(const RadArgs*);
+extern "C" int gen_rad_qsa_select(const RadArgs*, RadStream);
 
 #include <algorithm>
 #include <cmath>
@@ -21,21 +25,10 @@
 
 namespace {
 
-constexpr int kHeads = 32, kN = 128, kRatio = 4, kPitch = 136;
+using emu_test::pint;
+using emu_test::tens;
 
-RadTensor tens(void* p, uint32_t dt, std::vector<int64_t> shape) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = dt;
-    t.rank = (uint32_t)shape.size();
-    int64_t st = 1;
-    for (int i = (int)shape.size() - 1; i >= 0; --i) {
-        t.shape[i] = shape[i];
-        t.stride[i] = st;
-        st *= shape[i];
-    }
-    return t;
-}
+constexpr int kHeads = 32, kN = 128, kRatio = 4, kPitch = 136;
 
 struct Fix {
     int S = 0, M = 0, nb = 0, pages = 0, topk = 0;
@@ -97,8 +90,6 @@ Fix make(uint32_t seed, int decode, int chunk, int start, int topk) {
     return f;
 }
 
-RadParam pint(const char* k, long long v) { return { k, RAD_P_INT, v, 0, nullptr }; }
-
 /* Scores `rows` score rows from step row `part * rows` (part < 0: the whole step, no row_part). */
 int score(const Fix& f, const uint8_t* q, const float* qs, const float* gate, int64_t qrows,
           int part, int rows, float* out, int32_t* cu_part) {
@@ -123,7 +114,7 @@ int score(const Fix& f, const uint8_t* q, const float* qs, const float* gate, in
     a.n_t = 10;
     a.p = p;
     a.n_p = part < 0 ? 6 : 7;
-    return r4d_rad_dsa_score(&a, nullptr);
+    return EMU_RAD(dsa_score)(&a, nullptr);
 }
 
 int select(const Fix& f, const float* sc, int rows, const int32_t* pos, const int32_t* cu,
@@ -145,11 +136,11 @@ int select(const Fix& f, const float* sc, int rows, const int32_t* pos, const in
     a.n_t = 8;
     a.p = p;
     a.n_p = 6;
-    const int64_t need = r4d_rad_qsa_select_scratch(&a);
+    const int64_t need = gen_rad_qsa_select_scratch(&a);
     std::vector<uint32_t> scratch((size_t)(need / 4 + 1), 0xA5A5A5A5u);
     a.scratch = scratch.data();
     a.scratch_bytes = need;
-    return r4d_rad_qsa_select(&a, nullptr);
+    return gen_rad_qsa_select(&a, nullptr);
 }
 
 int check(const char* name, const Fix& f) {

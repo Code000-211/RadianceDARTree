@@ -42,6 +42,7 @@
  * docs/OPS.md). Pass it when compiling these sources by hand. */
 
 #include "rad_abi.h"
+#include "rad_host_common.h"
 #include "rad_plugin.h"
 
 #include <cstdint>
@@ -51,6 +52,33 @@
 #include <vector>
 
 namespace ref {
+
+/* Shared host helpers (abi/rad_host_common.h): addressing, packed codes, lax parameter readers,
+ * integer element access and step-order helpers. */
+using rad_host::numel;
+using rad_host::laststride;
+using rad_host::offlin;
+using rad_host::rowoff;
+using rad_host::rows_of;
+using rad_host::band_rows;
+using rad_host::grid_block;
+using rad_host::row_stride;
+using rad_host::expert_entry;
+using rad_host::mxfp4_elem_to_f32;
+using rad_host::w4_code;
+using rad_host::w2_code;
+using rad_host::mxfp4_code;
+using rad_host::st_packed;
+using rad_host::e2m1_code;
+using rad_host::i8_step_pos;
+using rad_host::i8_steps_dtype;
+using rad_host::p_find;
+using rad_host::p_int;
+using rad_host::p_str;
+using rad_host::p_f32;
+using rad_host::p_enum;
+using rad_host::ld_int;
+using rad_host::st_int;
 
 /* ================================================================== narrowing conversions
  *
@@ -75,49 +103,10 @@ struct Fp8Table {
 inline const Fp8Table kFp8Table;
 static inline float fp8e4m3_lut(uint8_t b) { return kFp8Table.v[b]; }
 
-/* OCP MXFP4 element (e2m1): sign in bit 3, exponent in 2:1, mantissa in bit 0. Eight magnitudes;
- * no infinity or NaN. */
-static inline float mxfp4_elem_to_f32(uint8_t nib) {
-    static const float kMag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
-    float v = kMag[nib & 0x7u];
-    return (nib & 0x8u) ? -v : v;
-}
-
 /* OCP e8m0 block scale: a raw exponent byte, value 2^(e-127). 255 is NaN by definition. */
 static inline float e8m0_to_f32(uint8_t e) {
     if (e == 0xff) return std::nanf("");
     return std::ldexp(1.0f, (int)e - 127);
-}
-
-/* ================================================================== packed weight codes
- * The canonical planes a container stores (abi/rad_encoding.h): sub-byte codes are a bit stream
- * along the row, lowest bits first, and integer codes are two's complement (abi/rad_types.h).
- * libref rearranges no plane (its relayouts only join whole planes, ref_planes.h), so it reads
- * these bytes as stored; the op oracle compares a device kernel that relayouts a weight at load
- * after RadUnrelayoutFn restores this form.
- *
- *   RAD_I4  two nibbles per byte, element 2i in the low nibble; two's-complement code,
- *           value = (n ^ 8) - 8, so 0..15 maps to -8..7.
- *   RAD_I2  four codes per byte, element 4i in the low two bits; value = (c ^ 2) - 2, so 0..3 maps
- *           to -2..1.
- *   RAD_FP4E2M1 two e2m1 nibbles per byte, element 2i low, with one e8m0 scale per 32 elements in a
- *           separate stream (the `b_scale` operand).
- *
- * All three return the raw code's value; the caller applies the group scale, since only it knows
- * where the scale stream is. */
-static inline float w4_code(const void* p, int64_t i) {
-    uint8_t b = ((const uint8_t*)p)[i >> 1];
-    uint8_t n = (i & 1) ? (uint8_t)(b >> 4) : (uint8_t)(b & 0xf);
-    return (float)((int)(n ^ 0x8u) - 8);
-}
-static inline float w2_code(const void* p, int64_t i) {
-    uint8_t b = ((const uint8_t*)p)[i >> 2];
-    uint8_t c = (uint8_t)((b >> (2 * (i & 3))) & 0x3u);
-    return (float)((int)(c ^ 0x2u) - 2);
-}
-static inline float mxfp4_code(const void* p, int64_t i) {
-    uint8_t b = ((const uint8_t*)p)[i >> 1];
-    return mxfp4_elem_to_f32((i & 1) ? (uint8_t)(b >> 4) : (uint8_t)(b & 0xf));
 }
 
 /* ================================================================== element access
@@ -148,32 +137,6 @@ static inline float ld_dt(uint32_t dt, const void* p, int64_t i) {
          * (ref_registry.cpp, ref_check_dtypes). */
         default:         return 0.0f;
     }
-}
-
-/* A packed code's bits `c` (already masked to `bits`) into element `i` of a bit stream, lowest
- * bits first. The two atomics touch only this element's bits, so rows written by different threads
- * may share a byte. */
-static inline void st_packed(void* p, int64_t i, int bits, unsigned c) {
-    const int per = 8 / bits;
-    uint8_t* b = (uint8_t*)p + i / per;
-    const int sh = (int)(i % per) * bits;
-    const uint8_t mask = (uint8_t)(((1u << bits) - 1u) << sh);
-    __atomic_fetch_and(b, (uint8_t)~mask, __ATOMIC_RELAXED);
-    __atomic_fetch_or(b, (uint8_t)((c << sh) & mask), __ATOMIC_RELAXED);
-}
-
-/* The e2m1 code nearest `v` (ties to the even code), saturating at 6; NaN is +0. */
-static inline unsigned e2m1_code(float v) {
-    static const float kMag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
-    if (v != v) return 0u;
-    const unsigned sign = std::signbit(v) ? 8u : 0u;
-    const float a = std::fabs(v);
-    unsigned best = 0;
-    for (unsigned c = 1; c < 8; ++c) {
-        const float d = std::fabs(kMag[c] - a), db = std::fabs(kMag[best] - a);
-        if (d < db || (d == db && (c & 1u) == 0u)) best = c;
-    }
-    return sign | best;
 }
 
 /* `v` rounded to nearest even and clamped to [lo, hi]; NaN is 0. */
@@ -223,34 +186,6 @@ static inline void st_dt(uint32_t dt, void* p, int64_t i, float v) {
         case RAD_I2:     st_packed(p, i, 2, (unsigned)(int)sat_round(v, -2.0f, 1.0f) & 0x3u); break;
         case RAD_FP4E2M1: st_packed(p, i, 4, e2m1_code(v)); break;
         default:         break;   /* refused at launch, as in ld_dt */
-    }
-}
-
-/* Integer reads that must not go through f32, where an id above 2^24 (token, slot, block) would
- * be rounded. Index tensors are read with this, never with ld_dt. */
-static inline int64_t ld_int(uint32_t dt, const void* p, int64_t i) {
-    switch (dt) {
-        case RAD_I32:  return (int64_t)((const int32_t*)p)[i];
-        case RAD_U32:  return (int64_t)((const uint32_t*)p)[i];
-        case RAD_I64:  return ((const int64_t*)p)[i];
-        case RAD_I16:  return (int64_t)((const int16_t*)p)[i];
-        case RAD_I8:   return (int64_t)((const int8_t*)p)[i];
-        case RAD_U8:   return (int64_t)((const uint8_t*)p)[i];
-        case RAD_BOOL: return ((const uint8_t*)p)[i] ? 1 : 0;
-        case RAD_F32:  return (int64_t)((const float*)p)[i];
-        default:       return 0;
-    }
-}
-
-static inline void st_int(uint32_t dt, void* p, int64_t i, int64_t v) {
-    switch (dt) {
-        case RAD_I32: ((int32_t*)p)[i] = (int32_t)v; break;
-        case RAD_U32: ((uint32_t*)p)[i] = (uint32_t)v; break;
-        case RAD_I64: ((int64_t*)p)[i] = v; break;
-        case RAD_I16: ((int16_t*)p)[i] = (int16_t)v; break;
-        case RAD_I8:  ((int8_t*)p)[i]  = (int8_t)v; break;
-        case RAD_U8:  ((uint8_t*)p)[i] = (uint8_t)v; break;
-        default:      st_dt(dt, p, i, (float)v); break;
     }
 }
 
@@ -304,78 +239,7 @@ template <> struct Cvt<RAD_FP4E2M1> {
     }
 };
 
-/* ------------------------------------------------------------------ the ranged key
- *
- * A ranged parameter names the band; the operand names the call. Every kernel that wants a row
- * count reads it from the operand.
- *
- * `M`, `numel` and `q_len` are declared RAD_RANGE, and the core freezes the band's upper bound
- * (max_tok, max_seqs, the whole residual stream) into the geometry. That is what the selector
- * matched and what persistent buffers are sized from, not this issue's extent: a decode step
- * presents a few rows of a max_tok buffer. Reading the parameter as the length would refuse the
- * call or walk unwritten rows and report a false mismatch. The engine binds every operand with its
- * real shape at issue, and libr4d reads the operand too (its all-reduce uses `numel` only to size
- * peer scratch at init).
- *
- * The parameter stays a ceiling where one is stated: a call above the band was resolved against
- * constraints it does not satisfy, a caller bug worth refusing. */
-static inline int64_t band_rows(int64_t from_operand, int64_t band) {
-    if (from_operand <= 0) return 0;
-    return (band > 0 && from_operand > band) ? 0 : from_operand;
-}
-
 /* ================================================================== tensors */
-static inline int64_t numel(const RadTensor* t) {
-    if (!t || !t->data || t->rank == 0) return 0;
-    int64_t n = 1;
-    for (uint32_t i = 0; i < t->rank; ++i) n *= t->shape[i];
-    return n;
-}
-
-/* Element offset of the `lin`-th element in row-major logical order. Contiguous costs nothing; a
- * strided view (a slice of a wider projection, as the GDN block passes its conv) costs a
- * decomposition. Strides are supported because the reference has no geometry constraints. */
-static inline int64_t offlin(const RadTensor* t, int64_t lin) {
-    if (t->rank == 0) return lin;
-    int64_t acc = 1;
-    bool c = true;
-    for (int i = (int)t->rank - 1; i >= 0; --i) {
-        if (t->shape[i] != 1 && t->stride[i] != acc) { c = false; break; }
-        acc *= t->shape[i];
-    }
-    if (c) return lin;
-    int64_t off = 0;
-    for (int i = (int)t->rank - 1; i >= 0; --i) {
-        int64_t s = t->shape[i];
-        if (s <= 0) return 0;
-        off += (lin % s) * t->stride[i];
-        lin /= s;
-    }
-    return off;
-}
-
-/* Element offset of logical row `r` when a tensor is read as [rows, cols], cols being the last
- * dimension and rows everything before it. Most ops here use this view. */
-static inline int64_t rowoff(const RadTensor* t, int64_t r, int64_t cols) {
-    if (t->rank >= 2 && t->shape[t->rank - 1] == cols) {
-        /* Walk the leading dimensions with their own strides, so a [T,H,V] tensor read as
-         * [T*H, V] is correct even when H's stride is not V. */
-        int64_t off = 0;
-        for (int i = (int)t->rank - 2; i >= 0; --i) {
-            int64_t s = t->shape[i];
-            if (s <= 0) return 0;
-            off += (r % s) * t->stride[i];
-            r /= s;
-        }
-        return off;
-    }
-    return r * cols;
-}
-
-static inline int64_t laststride(const RadTensor* t) {
-    return t->rank ? t->stride[t->rank - 1] : 1;
-}
-
 static inline float ldt(const RadTensor* t, int64_t off) { return ld_dt(t->dtype, t->data, off); }
 static inline void  stt(const RadTensor* t, int64_t off, float v) {
     st_dt(t->dtype, t->data, off, v);
@@ -389,10 +253,6 @@ static inline float round_dt(uint32_t dt, float v) {
     return ld_dt(dt, &buf, 0);
 }
 
-/* Rows of a tensor read as [rows, n]: `n` is a parameter, the row count comes from the operand
- * (ref_ops.h). */
-static inline int64_t rows_of(const RadTensor* t, int64_t n) { return n > 0 ? numel(t) / n : 0; }
-
 /* Entry `i` of a cu_seqlens operand. */
 static inline int64_t cu_at(const RadTensor* cu, int64_t i) {
     return ld_int(cu->dtype, cu->data, offlin(cu, i));
@@ -403,64 +263,6 @@ static inline int64_t seq_of(const RadTensor* cu, int64_t n_seq, int64_t r) {
     int64_t s = 0;
     while (s + 1 < n_seq && cu_at(cu, s + 1) <= r) ++s;
     return s;
-}
-
-/* ================================================================== parameters
- *
- * p_find forwards to the ABI's lookup. That is safe because the rad_args_* helpers are `static
- * inline` in the headers, so this .so has no undefined symbol from rad_abi.h. A kernel plugin links
- * only the ABI (spec 18); referencing an engine symbol would break dlopen unless the host exported
- * its static core.
- *
- * The getters are ref's own and deliberately laxer than the ABI's: they accept a RANGE and a string
- * spelling of an int, since a tool or test may call a kernel directly with no declare to enforce
- * the type. */
-static inline const RadParam* p_find(const RadArgs* a, const char* k) {
-    return a ? rad_param_find(a->p, a->n_p, k) : nullptr;
-}
-
-static inline long long p_int(const RadArgs* a, const char* k, long long dflt) {
-    const RadParam* p = p_find(a, k);
-    if (!p) return dflt;
-    if (p->kind == RAD_P_INT)   return p->ival;
-    if (p->kind == RAD_P_RANGE) return p->ihi;      /* the band's ceiling; see band_rows */
-    if (p->kind == RAD_P_STR && p->sval) return std::strtoll(p->sval, nullptr, 10);
-    return dflt;
-}
-
-static inline const char* p_str(const RadArgs* a, const char* k, const char* dflt) {
-    const RadParam* p = p_find(a, k);
-    if (!p) return dflt;
-    if (p->kind == RAD_P_STR && p->sval) return p->sval;
-    return dflt;
-}
-
-/* A real-valued parameter. The schema types these RAD_P_F64 (docs/OPS.md) and declare refuses any
- * other spelling, so `dval` is what normally arrives. Other kinds are still accepted for direct
- * callers (tools, tests) with no declare in front. */
-static inline float p_f32(const RadArgs* a, const char* k, float dflt) {
-    const RadParam* p = p_find(a, k);
-    if (!p) return dflt;
-    if (p->kind == RAD_P_F64)   return (float)p->dval;
-    if (p->kind == RAD_P_STR && p->sval) return (float)std::strtod(p->sval, nullptr);
-    if (p->kind == RAD_P_INT)   return (float)p->ival;
-    if (p->kind == RAD_P_RANGE) return (float)p->ihi;
-    return dflt;
-}
-
-/* An enumerated parameter spelled either way, act="silu" or act=0. Names win; the integer form
- * follows libr4d's ordering. An unknown name is -1, for the caller to refuse. */
-static inline int p_enum(const RadArgs* a, const char* k, const char* const* names, int n,
-                         int dflt) {
-    const RadParam* p = p_find(a, k);
-    if (!p) return dflt;
-    if (p->kind == RAD_P_STR && p->sval) {
-        for (int i = 0; i < n; ++i)
-            if (names[i] && std::strcmp(names[i], p->sval) == 0) return i;
-        return -1;
-    }
-    if (p->kind == RAD_P_INT) return (int)p->ival;
-    return dflt;
 }
 
 /* ================================================================== operand checks */
@@ -536,21 +338,15 @@ static inline bool topk_next(const RadTensor* x, int64_t base, int64_t st, int64
 }
 
 /* ================================================================== small maths
- * Every transcendental is evaluated in double and rounded once to float. glibc's float routines
- * are not the same function from one release to the next (2.41 made log1pf, tanhf, erff and
- * others correctly rounded), so a float call answers differently on two hosts and an oracle held
- * to its recordings exactly would fail on the one that did not record them. The double routines
- * have been stable for many releases and are accurate to well under a ULP of double, so the
- * rounded float is the same everywhere but for a double-rounding tie. A device kernel's __expf is
- * further off; rad-kbench's tolerance covers that gap. */
-static inline float ref_exp(float x)   { return (float)std::exp((double)x); }
-static inline float ref_log(float x)   { return (float)std::log((double)x); }
-static inline float ref_log1p(float x) { return (float)std::log1p((double)x); }
-static inline float ref_erf(float x)   { return (float)std::erf((double)x); }
-static inline float ref_tanh(float x)  { return (float)std::tanh((double)x); }
-static inline float ref_sin(float x)   { return (float)std::sin((double)x); }
-static inline float ref_cos(float x)   { return (float)std::cos((double)x); }
-static inline float ref_pow(float b, float e) { return (float)std::pow((double)b, (double)e); }
+ * Every transcendental is evaluated in double and rounded once to float (abi/rad_host_common.h). */
+static inline float ref_exp(float x)   { return rad_host::exp(x); }
+static inline float ref_log(float x)   { return rad_host::log(x); }
+static inline float ref_log1p(float x) { return rad_host::log1p(x); }
+static inline float ref_erf(float x)   { return rad_host::erf(x); }
+static inline float ref_tanh(float x)  { return rad_host::tanh(x); }
+static inline float ref_sin(float x)   { return rad_host::sin(x); }
+static inline float ref_cos(float x)   { return rad_host::cos(x); }
+static inline float ref_pow(float b, float e) { return rad_host::pow(b, e); }
 static inline float ref_abs(float x)   { return std::fabs(x); }
 static inline float act_sigmoid(float x) { return 1.0f / (1.0f + ref_exp(-x)); }
 static inline float act_silu(float x) { return x * act_sigmoid(x); }
@@ -638,21 +434,6 @@ static inline float q8_group(const V& v, int64_t n, float top, const RadTensor* 
         st_dt(q->dtype, q->data, qb + i * qs, c);
     }
     return sc;
-}
-
-/* ================================================================== the int8 step order
- * quant_act_i8 stores a row's codes in the order libr4d's int8 WMMA reads an A fragment: within
- * each sixteen-byte step the middle two dwords are exchanged, so column c sits at byte
- * i8_step_pos(c) (bits 2 and 3 of c swapped). The map is its own inverse. gemm_nt_q reads its
- * activation in this order at the dtypes i8_steps_dtype names. */
-static inline int64_t i8_step_pos(int64_t c) {
-    return (c & ~(int64_t)12) | ((c & 4) << 1) | ((c & 8) >> 1);
-}
-static inline bool i8_steps_dtype(const char* dt) {
-    static const char* const kDtypes[] = { "w4a8", "w4a8_asym", "w8a8", "w2a8" };
-    for (const char* d : kDtypes)
-        if (dt && std::strcmp(dt, d) == 0) return true;
-    return false;
 }
 
 }  /* namespace ref */

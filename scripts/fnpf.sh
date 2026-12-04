@@ -26,19 +26,14 @@ N="${N:-8000}"
 REPS="${REPS:-3}"
 BPT="${BPT:-4}"                 # bytes of this corpus per token, measured at about 4.0
 ROOT="${ROOT:-$(dirname "$0")/..}"
+. "$ROOT/scripts/serve-common.sh"
 URL="http://$H:$P"
 CORPUS="${CORPUS:-/dev/shm/fnpf-corpus.txt}"
 
 # One corpus, built once and reused, so successive runs prefill the same bytes. It is grown when a
 # run needs more: `head -c` on a short corpus silently returns less, and the run would report a
 # rate for a shorter prompt than intended.
-want=$((N * BPT + 4096))
-if [ "$(wc -c < "$CORPUS" 2>/dev/null || echo 0)" -lt "$want" ]; then
-    : > "$CORPUS"
-    while [ "$(wc -c < "$CORPUS")" -lt "$want" ]; do
-        cat "$ROOT"/spec.md "$ROOT"/docs/*.md >> "$CORPUS" 2>/dev/null || exit 1
-    done
-fi
+rad_build_corpus "$CORPUS" $((N * BPT + 4096))
 
 card() {
     rocm-smi --showtemp --showclocks --csv 2>/dev/null |

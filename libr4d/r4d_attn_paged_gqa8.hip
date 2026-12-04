@@ -57,9 +57,15 @@ using std::max;
 #ifndef R4D_ATTN_H256
 #define R4D_ATTN_H256 1
 #endif
-#define GQ_JOIN_(a, b, c) a##b##c
-#define GQ_JOIN(a, b, c)  GQ_JOIN_(a, b, c)
-#define GQ_SYM(pre, suf)  GQ_JOIN(pre, R4D_ATTN_GQA, suf)
+/* A unit that instantiates a ratio a second time at another page size tags its entry points
+ * (`_bs4`: r4d_rad_attn_decode_h256_gqa4_bs4_bf16), so the two units link side by side. Empty by
+ * default: every other unit's names are unchanged. */
+#ifndef G8_SYM_TAG
+#define G8_SYM_TAG
+#endif
+#define GQ_JOIN_(a, b, c, d) a##b##c##d
+#define GQ_JOIN(a, b, c, d)  GQ_JOIN_(a, b, c, d)
+#define GQ_SYM(pre, suf)     GQ_JOIN(pre, R4D_ATTN_GQA, G8_SYM_TAG, suf)
 
 #define G8_GQA         R4D_ATTN_GQA
 /* KV page size in tokens; the kernel body is generic in it, so an including unit may override.
@@ -298,8 +304,8 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     }
 #endif
 
-    /* `a->chain`: the chained forms (r4d_chain.h) of the attention kernel and of the merge
-     * without a gate; the merge with a gate and quantiser has none. */
+    /* `a->chain`: the chained forms (r4d_chain.h) of the attention kernel and of the merge,
+     * including the gated merge under R4D_ATTN_GQ_CHAIN=1. */
 #define G8_LAUNCH_K(K_, NW, OPT_)                                                              \
     emit_rc = R4D_EMIT(stream, (K_<NW, G8_D_TILE, HEAD_DIM, G8_GQA, G8_BLOCK_SIZE, KVP,        \
                                    G8_D_OPT | OPT_ | XOPT>),                                   \
@@ -331,16 +337,27 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     // segment count fits a wave, else the general LDS-tree form. Both give identical bytes.
     const int jobs3 = r4d_q_total(*a) * a->q_heads;
     if (gq) {
-        /* GQ 3: rotated int8 codes, GQ 2: int8 codes, GQ 1: E4M3; see R4DGateQuant. */
+        /* GQ 3: rotated int8 codes, GQ 2: int8 codes, GQ 1: E4M3; see R4DGateQuant. `a->chain`
+         * (the gated rows chain only under R4D_ATTN_GQ_CHAIN=1, r4d_rows.cpp): the chained forms
+         * over the same bodies. */
 #define G8_GQ_VEC(PF, GQV)                                                                     \
-        R4D_EMIT(stream,                                                                       \
-                 (r4d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF, G8_D_JPB, 0, GQV, ROT>), \
-                 dim3((jobs3 + G8_D_JPB - 1) / G8_D_JPB), dim3(32 * G8_D_JPB), 0, *a, splits,   \
-                 G8_D_TILE, *gq)
+        (a->chain                                                                              \
+         ? R4D_EMIT(stream,                                                                    \
+                    (r4dchain_attn_splitkv_combine_vec_gq<HEAD_DIM, 4, PF, G8_D_JPB, 0, GQV, ROT>), \
+                    dim3((jobs3 + G8_D_JPB - 1) / G8_D_JPB), dim3(32 * G8_D_JPB), 0, *a, splits, \
+                    G8_D_TILE, *gq)                                                            \
+         : R4D_EMIT(stream,                                                                    \
+                    (r4d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF, G8_D_JPB, 0, GQV, ROT>), \
+                    dim3((jobs3 + G8_D_JPB - 1) / G8_D_JPB), dim3(32 * G8_D_JPB), 0, *a, splits, \
+                    G8_D_TILE, *gq))
 #define G8_GQ_GEN(PF, GQV)                                                                     \
-        R4D_EMIT(stream, (r4d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF, 0, GQV, ROT>),    \
-                 dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE,   \
-                 *gq)
+        (a->chain                                                                              \
+         ? R4D_EMIT(stream, (r4dchain_attn_splitkv_combine_gq<HEAD_DIM, 4, PF, 0, GQV, ROT>),   \
+                    dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE, \
+                    *gq)                                                                       \
+         : R4D_EMIT(stream, (r4d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF, 0, GQV, ROT>), \
+                    dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE, \
+                    *gq))
         const bool i8 = gq->i8 != 0, rot = gq->rot != 0;
         if (splits <= 64 && jobs3 >= G8_D_VECMIN) {
             if (G8_D_OPT & 32)

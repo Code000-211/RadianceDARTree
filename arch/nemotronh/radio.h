@@ -32,6 +32,7 @@
 #define NEMOTRONH_RADIO_H
 
 #include <arch/rad_arch.h>
+#include <arch/rad_block_vit.h>
 
 #include <cmath>
 #include <cstdio>
@@ -48,13 +49,7 @@ struct Radio {
     float   eps = 1e-6f;
     bool    on = false;
 
-    struct Layer {
-        rad_weight n1w = 0, n1b = 0, n2w = 0, n2b = 0;
-        rad_weight qkv_w = 0, qkv_b = 0, out_w = 0, out_b = 0;
-        rad_weight up_w = 0, up_b = 0, down_w = 0, down_b = 0;
-        rad_op ln1 = 0, qkv = 0, attn = 0, proj = 0, ln2 = 0, up = 0, down = 0;
-    };
-    std::vector<Layer> L;
+    VitStack stack{};
     rad_weight w_patch = 0, w_pos = 0, w_pre = 0, mn_w = 0, m1_w = 0, m2_w = 0;
     rad_op op_patch = 0, op_pos = 0, op_seq = 0, op_gather = 0, op_mln = 0, op_m1 = 0;
     rad_op op_act = 0, op_m2 = 0;
@@ -163,28 +158,9 @@ inline int Radio::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCt
     w_pos = bw(nm.f("v.pos.weight"), nm.ckpt("%spos_embed", pg), { side * side, width }, grp_model());
     w_pre = bw(nm.f("v.prefix.weight"), nm.ckpt("%scls_token.token", pg), { npre, width },
                grp_model());
-    L.assign((size_t)depth, Layer{});
-    for (int64_t i = 0; i < depth; ++i) {
-        Layer& l = L[(size_t)i];
-        const RadWeightGroup g = grp_layer(first_group + (int)i);
-        const int li = (int)i;
-        const char* e = "vision_model.radio_model.model.blocks.%d.%s";
-        l.n1w    = bw(nm.f("v.blk.%d.norm1.weight", li), nm.ckpt(e, li, "norm1.weight"), { width }, g);
-        l.n1b    = bw(nm.f("v.blk.%d.norm1.bias", li),   nm.ckpt(e, li, "norm1.bias"),   { width }, g);
-        l.qkv_w  = bw(nm.f("v.blk.%d.qkv.weight", li),   nm.ckpt(e, li, "attn.qkv.weight"), { 3 * width, width }, g);
-        l.qkv_b  = bw(nm.f("v.blk.%d.qkv.bias", li),     nm.ckpt(e, li, "attn.qkv.bias"),   { 3 * width }, g);
-        l.out_w  = bw(nm.f("v.blk.%d.proj.weight", li),  nm.ckpt(e, li, "attn.proj.weight"), { width, width }, g);
-        l.out_b  = bw(nm.f("v.blk.%d.proj.bias", li),    nm.ckpt(e, li, "attn.proj.bias"),   { width }, g);
-        l.n2w    = bw(nm.f("v.blk.%d.norm2.weight", li), nm.ckpt(e, li, "norm2.weight"), { width }, g);
-        l.n2b    = bw(nm.f("v.blk.%d.norm2.bias", li),   nm.ckpt(e, li, "norm2.bias"),   { width }, g);
-        l.up_w   = bw(nm.f("v.blk.%d.fc1.weight", li),   nm.ckpt(e, li, "mlp.fc1.weight"), { ff, width }, g);
-        l.up_b   = bw(nm.f("v.blk.%d.fc1.bias", li),     nm.ckpt(e, li, "mlp.fc1.bias"),   { ff }, g);
-        l.down_w = bw(nm.f("v.blk.%d.fc2.weight", li),   nm.ckpt(e, li, "mlp.fc2.weight"), { width, ff }, g);
-        l.down_b = bw(nm.f("v.blk.%d.fc2.bias", li),     nm.ckpt(e, li, "mlp.fc2.bias"),   { width }, g);
-        if (!l.n1w || !l.n1b || !l.n2w || !l.n2b || !l.qkv_w || !l.qkv_b || !l.out_w ||
-            !l.out_b || !l.up_w || !l.up_b || !l.down_w || !l.down_b)
-            return RAD_E_INVAL;
-    }
+    VitStack::Layout slay{};
+    slay.blk_fmt = "vision_model.radio_model.model.blocks.%d.%s";
+    RAD_ARCH_TRY(stack.declare_weights(b, nm, depth, width, ff, first_group, slay));
     mn_w = bw(nm.f("v.proj.norm.weight"), nm.ckpt("mlp1.0.weight"), { mw }, grp_model());
     m1_w = bw(nm.f("v.proj.fc1.weight"),  nm.ckpt("mlp1.1.weight"), { proj_hidden, mw }, grp_model());
     m2_w = bw(nm.f("v.proj.fc2.weight"),  nm.ckpt("mlp1.3.weight"), { n_embd, proj_hidden }, grp_model());
@@ -207,24 +183,11 @@ inline int Radio::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCt
         !b_out)
         return RAD_E_INVAL;
 
-    auto gemm_b = [&](int64_t rows, int64_t N, int64_t K, const char* a, rad_weight w,
-                      rad_weight bias) -> rad_op {
-        return RAD_OP(b, "gemm_nt_bias",
-                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", N), RAD_INT("K", K),
-                                 RAD_STR("dtype", "bf16"), RAD_STR("act", a)),
-                      RAD_WEIGHTS(w, bias));
-    };
     auto gemm = [&](int64_t rows, int64_t N, int64_t K, rad_weight w) -> rad_op {
         return RAD_OP(b, "gemm_nt",
                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", N), RAD_INT("K", K),
                                  RAD_STR("dtype", "bf16")),
                       RAD_WEIGHTS(w));
-    };
-    auto lnorm = [&](int64_t rows, rad_weight w, rad_weight bias) -> rad_op {
-        return RAD_OP(b, "layernorm",
-                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", width),
-                                 RAD_F64("eps", eps), RAD_STR("dtype", "bf16")),
-                      RAD_WEIGHTS(w, bias));
     };
 
     op_patch = rw(b, gemm(P, width, patch_dim, w_patch), {}, { b_x });
@@ -238,22 +201,8 @@ inline int Radio::declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCt
                           RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("start", 0), RAD_INT("step", 1)),
                           RAD_NOWEIGHTS),
                 {}, { b_seq });
-    for (Layer& l : L) {
-        l.ln1  = rw(b, lnorm(P, l.n1w, l.n1b), { b_x }, { b_h });
-        l.qkv  = rw(b, gemm_b(P, 3 * width, width, "none", l.qkv_w, l.qkv_b), { b_h }, { b_qkv });
-        l.attn = rw(b, RAD_OP(b, "attn_dense",
-                              RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("head_dim", head_dim),
-                                         RAD_INT("gqa", 1), RAD_INT("causal", 0),
-                                         RAD_STR("dtype", "bf16"),
-                                         RAD_F64("scale", 1.0 / std::sqrt((double)head_dim)),
-                                         RAD_INT("max_seqlen", max_seg)),
-                              RAD_NOWEIGHTS),
-                    { b_qkv }, { b_att });
-        l.proj = rw(b, gemm_b(P, width, width, "none", l.out_w, l.out_b), { b_att, b_x }, { b_x });
-        l.ln2  = rw(b, lnorm(P, l.n2w, l.n2b), { b_x }, { b_h });
-        l.up   = rw(b, gemm_b(P, ff, width, "gelu", l.up_w, l.up_b), { b_h }, { b_ff });
-        l.down = rw(b, gemm_b(P, width, ff, "none", l.down_w, l.down_b), { b_ff, b_x }, { b_x });
-    }
+    stack.declare_ops(b, P, width, head_dim, ff, eps, max_seg, "gelu", b_x, b_h, b_qkv,
+                      b_att, b_ff);
     op_gather = rw(b, RAD_OP(b, "gather_rows",
                              RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),
                                         RAD_STR("dtype", "bf16")),
@@ -316,21 +265,7 @@ inline void Radio::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_patch, Pn, pix, RAD_W(w_patch), brows(b_x, Pn));
     RAD_ISSUE_N(c, op_pos, Pn, brows(b_x, Pn), RAD_W(w_pos), crd, RAD_W(w_pre));
     RAD_ISSUE_N(c, op_seq, Pn, brows(b_seq, Pn));
-    for (const Layer& l : L) {
-        RAD_ISSUE_N(c, l.ln1, Pn, brows(b_x, Pn), RAD_W(l.n1w), RAD_W(l.n1b), brows(b_h, Pn));
-        RAD_ISSUE_N(c, l.qkv, Pn, brows(b_h, Pn), RAD_W(l.qkv_w), RAD_W(l.qkv_b), RAD_NONE,
-                    brows(b_qkv, Pn));
-        RAD_ISSUE_N(c, l.attn, Pn,
-                    bcol(b_qkv, 0, width, Pn), bcol(b_qkv, width, width, Pn),
-                    bcol(b_qkv, 2 * width, width, Pn), cu, brows(b_att, Pn));
-        RAD_ISSUE_N(c, l.proj, Pn, brows(b_att, Pn), RAD_W(l.out_w), RAD_W(l.out_b),
-                    brows(b_x, Pn), brows(b_x, Pn));
-        RAD_ISSUE_N(c, l.ln2, Pn, brows(b_x, Pn), RAD_W(l.n2w), RAD_W(l.n2b), brows(b_h, Pn));
-        RAD_ISSUE_N(c, l.up, Pn, brows(b_h, Pn), RAD_W(l.up_w), RAD_W(l.up_b), RAD_NONE,
-                    brows(b_ff, Pn));
-        RAD_ISSUE_N(c, l.down, Pn, brows(b_ff, Pn), RAD_W(l.down_w), RAD_W(l.down_b),
-                    brows(b_x, Pn), brows(b_x, Pn));
-    }
+    stack.step(c, Pn, width, b_x, b_h, b_qkv, b_att, b_ff, cu);
     /* Each segment's patch rows, behind its prefix rows, into `g` at width: segment s's are rows
      * [s * seg + npre, (s + 1) * seg) of x, which the identity index names by a slice. */
     const int64_t hw = gh * gw;

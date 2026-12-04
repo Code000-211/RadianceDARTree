@@ -40,11 +40,11 @@
  * and the q/k head norms, which this model does not have.
  */
 #include <arch/rad_arch.h>
-#include <arch/rad_block_mlp.h>
+#include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_moe_q.h>
 #include <arch/rad_block_sam.h>
 
-#include "attn_llama.h"
+#include <arch/rad_block_attn_q.h>
 
 #include <vector>
 
@@ -54,8 +54,8 @@ using namespace rad::arch;
 
 struct Layer {
     int      dense = 0;        /* 1 = the first_k_dense layer, plain SwiGLU */
-    AttnLlamaBF16 attn;
-    MlpBF16  mlp;              /* dense layers */
+    AttnQ    attn;
+    MlpQ     mlp;              /* dense layers */
     MoeQ   moe;              /* routed layers */
     /* The routed layer's external norm and the plugin-owned shared arm: the gain, the two dense
      * linears' weights, and the ops. Per layer -- the ACTIVATION buffers are shared across the
@@ -375,13 +375,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_NOWEIGHTS),
                      {m.b_x}, {m.b_x});
 
-    AttnLlamaBF16::Wire aw{};
-    aw.x = m.b_x; aw.h = m.b_h; aw.q = m.b_qkv; aw.k = m.b_qkv; aw.v = m.b_qkv;
-    aw.qs = m.b_qs;
-    aw.attn = m.b_attn;
+    AttnQ::Wire aw{};
+    aw.x = m.b_x; aw.h.x = m.b_h; aw.qkv = m.b_qkv;
+    aw.q = m.b_qs;
+    aw.attn.x = m.b_attn;
 
-    MlpBF16::Wire mw{};
-    mw.x = m.b_x; mw.h = m.b_h; mw.gate_up = m.b_gate_up; mw.ffn = m.b_ffn;
+    MlpQ::Wire mw{};
+    mw.x = m.b_x; mw.h.x = m.b_h; mw.gate_up = m.b_gate_up; mw.ffn.x = m.b_ffn;
 
     MoeQ::Wire fw{};
     fw.x = m.b_x;
@@ -397,7 +397,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         Layer& lay = m.layers[(size_t)l];
         lay.dense = (l < m.first_dense) ? 1 : 0;
 
-        AttnLlamaBF16::Src as{};
+        AttnQ::Src as{};
         as.norm = nm.ckpt("model.layers.%lld.input_layernorm.weight", (long long)l);
         as.q    = nm.ckpt("model.layers.%lld.self_attn.q_proj.weight", (long long)l);
         as.k    = nm.ckpt("model.layers.%lld.self_attn.k_proj.weight", (long long)l);
@@ -407,7 +407,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv, m.n_rot, aw, as));
 
         if (lay.dense) {
-            MlpBF16::Src ms{};
+            MlpQ::Src ms{};
             ms.norm = nm.ckpt("model.layers.%lld.post_attention_layernorm.weight", (long long)l);
             ms.gate = nm.ckpt("model.layers.%lld.mlp.gate_proj.weight", (long long)l);
             ms.up   = nm.ckpt("model.layers.%lld.mlp.up_proj.weight", (long long)l);

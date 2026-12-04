@@ -91,40 +91,88 @@ AVX_KERNEL(gemm_nt_f32) {
     return RAD_OK;
 }
 
+namespace {
+enum class Score { Sigmoid, SqrtSoftplus, Softmax };
+float softplus20(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
+
+bool router_valid(const RadTensor& lg, const RadTensor& bias, const RadTensor& ids,
+                  const RadTensor& w, int64_t ne, int64_t k, float factor) {
+    return ne >= 1 && ne <= 512 && k >= 1 && k <= ne && std::isfinite(factor) && factor > 0 &&
+           lg.rank == 2 && lg.shape[0] >= 1 && lg.shape[1] == ne && bias.rank == 1 &&
+           bias.shape[0] == ne && bias.dtype == RAD_F32 && ids.dtype == RAD_I32 &&
+           matrix(ids, lg.shape[0], k) && matrix(w, lg.shape[0], k) && lg.data && bias.data;
+}
+
+void router_sigmoid_scores(const RadTensor& lg, const RadTensor& bias, int64_t r, int64_t ne,
+                           float* prob, float* ranked) {
+    for (int64_t e = 0; e < ne; ++e) {
+        prob[e] = 1.0f / (1.0f + std::exp(-ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg))));
+        ranked[e] = prob[e] + ldt(&bias, e * laststride(&bias));
+    }
+}
+
+bool router_select_emit(const float* scores, float* ranked, const bool* kept, int64_t ne,
+                        int64_t k, bool norm, float factor, const RadTensor& ids,
+                        const RadTensor& w, int64_t r) {
+    float chosen[512], total = 0;
+    int index[512];
+    for (int64_t j = 0; j < k; ++j) {
+        int winner = -1;
+        for (int64_t e = 0; e < ne; ++e)
+            if ((!kept || kept[e]) && ranked[e] > -INFINITY &&
+                (winner < 0 || ranked[e] > ranked[winner]))
+                winner = (int)e;
+        if (winner < 0) return false;
+        index[j] = winner;
+        chosen[j] = scores[winner];
+        total += chosen[j];
+        ranked[winner] = -INFINITY;
+    }
+    const float mult = norm ? factor / (total + 1e-20f) : factor;
+    for (int64_t j = 0; j < k; ++j) {
+        st_int_dt(ids.dtype, ids.data, rowoff(&ids, r, k) + j * laststride(&ids), index[j]);
+        stt(&w, rowoff(&w, r, k) + j * laststride(&w), chosen[j] * mult);
+    }
+    return true;
+}
+
+int swiglu_lim(const RadArgs* a, bool post_clamp) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const auto &gu = a->t[0], &y = a->t[1];
+    const int64_t n = p_int(a, "n", 0);
+    const float limit = p_f32(a, "limit", 0);
+    if (n < 1 || !std::isfinite(limit) || limit <= 0 || gu.rank != 2 || y.rank != 2 || !gu.data ||
+        !y.data || y.shape[0] < 1 || gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n ||
+        y.shape[1] != n)
+        return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(y.shape[0] * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < y.shape[0]; ++r) {
+        const int64_t b = rowoff(&gu, r, 2 * n), s = laststride(&gu);
+        const int64_t yb = rowoff(&y, r, n), ys = laststride(&y);
+        for (int64_t i = 0; i < n; ++i) {
+            const float x = ldt(&gu, b + i * s);
+            const float g = post_clamp ? std::min(x / (1.0f + std::exp(-x)), limit)
+                                       : std::min(x, limit);
+            const float u = std::clamp(ldt(&gu, b + (n + i) * s), -limit, limit);
+            stt(&y, yb + i * ys, (post_clamp ? g : g / (1.0f + std::exp(-g))) * u);
+        }
+    }
+    return RAD_OK;
+}
+}
+
 AVX_KERNEL(router_sigmoid_topk) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
     const int64_t ne = p_int(a, "n_expert", 0), k = p_int(a, "top_k", 0);
     const float factor = p_f32(a, "route_scale", 0);
-    if (ne < 1 || ne > 512 || k < 1 || k > ne || !std::isfinite(factor) || factor <= 0 ||
-        lg.rank != 2 || lg.shape[0] < 1 || lg.shape[1] != ne || bias.rank != 1 ||
-        bias.shape[0] != ne || bias.dtype != RAD_F32 || ids.dtype != RAD_I32 ||
-        !matrix(ids, lg.shape[0], k) || !matrix(w, lg.shape[0], k) || !lg.data || !bias.data)
-        return RAD_E_SHAPE;
+    const bool norm = p_int(a, "norm", 0) != 0;
+    if (!router_valid(lg, bias, ids, w, ne, k, factor)) return RAD_E_SHAPE;
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
-        float prob[512], ranked[512], chosen[512];
-        int index[512];
-        for (int64_t e = 0; e < ne; ++e) {
-            prob[e] = 1.0f / (1.0f + std::exp(-ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg))));
-            ranked[e] = prob[e] + ldt(&bias, e * laststride(&bias));
-        }
-        float total = 0;
-        for (int64_t j = 0; j < k; ++j) {
-            int winner = -1;
-            for (int64_t e = 0; e < ne; ++e)
-                if (ranked[e] > -INFINITY && (winner < 0 || ranked[e] > ranked[winner]))
-                    winner = (int)e;
-            if (winner < 0) return RAD_E_SHAPE;
-            index[j] = winner;
-            chosen[j] = prob[winner];
-            total += chosen[j];
-            ranked[winner] = -INFINITY;
-        }
-        const float mult = p_int(a, "norm", 0) ? factor / (total + 1e-20f) : factor;
-        for (int64_t j = 0; j < k; ++j) {
-            st_int_dt(ids.dtype, ids.data, rowoff(&ids, r, k) + j * laststride(&ids), index[j]);
-            stt(&w, rowoff(&w, r, k) + j * laststride(&w), chosen[j] * mult);
-        }
+        float prob[512], ranked[512];
+        router_sigmoid_scores(lg, bias, r, ne, prob, ranked);
+        if (!router_select_emit(prob, ranked, nullptr, ne, k, norm, factor, ids, w, r))
+            return RAD_E_SHAPE;
     }
     return RAD_OK;
 }
@@ -133,11 +181,6 @@ AVX_KERNEL(router_sigmoid_topk) {
  * "sqrtsoftplus" (sqrt(softplus(logit)), softplus linear above 20) or "softmax" over all n_expert
  * logits. The scores are libref's expressions, transcendentals included, so the biased ranking and
  * the ids are libref's exactly. */
-namespace {
-enum class Score { Sigmoid, SqrtSoftplus, Softmax };
-float softplus20(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
-}
-
 AVX_KERNEL(router_scored_topk) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const char* name = p_str(a, "score", "");
@@ -150,16 +193,11 @@ AVX_KERNEL(router_scored_topk) {
     const int64_t ne = p_int(a, "n_expert", 0), k = p_int(a, "top_k", 0);
     const float factor = p_f32(a, "route_scale", 0);
     const bool norm = p_int(a, "norm", 0) != 0;
-    if (ne < 1 || ne > 512 || k < 1 || k > ne || !std::isfinite(factor) || factor <= 0 ||
-        lg.rank != 2 || lg.shape[0] < 1 || lg.shape[1] != ne || bias.rank != 1 ||
-        bias.shape[0] != ne || bias.dtype != RAD_F32 || ids.dtype != RAD_I32 ||
-        !matrix(ids, lg.shape[0], k) || !matrix(w, lg.shape[0], k) || !lg.data || !bias.data)
-        return RAD_E_SHAPE;
+    if (!router_valid(lg, bias, ids, w, ne, k, factor)) return RAD_E_SHAPE;
     /* Serial, as router_sigmoid_topk: a row with fewer than top_k rankable experts refuses the
      * call where libref does, after the rows before it. */
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
-        float scores[512], ranked[512], chosen[512];
-        int index[512];
+        float scores[512], ranked[512];
         float mx = -INFINITY, den = 0;
         for (int64_t e = 0; e < ne; ++e) {
             scores[e] = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
@@ -174,69 +212,15 @@ AVX_KERNEL(router_scored_topk) {
             if (score == Score::Softmax) scores[e] /= den;
             ranked[e] = scores[e] + ldt(&bias, e * laststride(&bias));
         }
-        float total = 0;
-        for (int64_t j = 0; j < k; ++j) {
-            int winner = -1;
-            for (int64_t e = 0; e < ne; ++e)
-                if (ranked[e] > -INFINITY && (winner < 0 || ranked[e] > ranked[winner]))
-                    winner = (int)e;
-            if (winner < 0) return RAD_E_SHAPE;
-            index[j] = winner;
-            chosen[j] = scores[winner];
-            total += chosen[j];
-            ranked[winner] = -INFINITY;
-        }
-        const float mult = norm ? factor / (total + 1e-20f) : factor;
-        for (int64_t j = 0; j < k; ++j) {
-            st_int_dt(ids.dtype, ids.data, rowoff(&ids, r, k) + j * laststride(&ids), index[j]);
-            stt(&w, rowoff(&w, r, k) + j * laststride(&w), chosen[j] * mult);
-        }
+        if (!router_select_emit(scores, ranked, nullptr, ne, k, norm, factor, ids, w, r))
+            return RAD_E_SHAPE;
     }
     return RAD_OK;
 }
 
-AVX_KERNEL(swiglu_clamped) {
-    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
-    const auto &gu = a->t[0], &y = a->t[1];
-    const int64_t n = p_int(a, "n", 0);
-    const float limit = p_f32(a, "limit", 0);
-    if (n < 1 || !std::isfinite(limit) || limit <= 0 || gu.rank != 2 || y.rank != 2 || !gu.data ||
-        !y.data || y.shape[0] < 1 || gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n ||
-        y.shape[1] != n)
-        return RAD_E_SHAPE;
-    AVX_PARALLEL_FOR_IF(y.shape[0] * n >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < y.shape[0]; ++r) {
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t b = rowoff(&gu, r, 2 * n), s = laststride(&gu);
-            const float g = std::min(ldt(&gu, b + i * s), limit);
-            const float u = std::clamp(ldt(&gu, b + (n + i) * s), -limit, limit);
-            stt(&y, rowoff(&y, r, n) + i * laststride(&y), (g / (1.0f + std::exp(-g))) * u);
-        }
-    }
-    return RAD_OK;
-}
+AVX_KERNEL(swiglu_clamped) { return swiglu_lim(a, false); }
 
-AVX_KERNEL(swiglu_step) {
-    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
-    const auto &gu = a->t[0], &y = a->t[1];
-    const int64_t n = p_int(a, "n", 0);
-    const float limit = p_f32(a, "limit", 0);
-    if (n < 1 || !std::isfinite(limit) || limit <= 0 || gu.rank != 2 || y.rank != 2 || !gu.data ||
-        !y.data || y.shape[0] < 1 || gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n ||
-        y.shape[1] != n)
-        return RAD_E_SHAPE;
-    AVX_PARALLEL_FOR_IF(y.shape[0] * n >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < y.shape[0]; ++r) {
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t b = rowoff(&gu, r, 2 * n), s = laststride(&gu);
-            const float x = ldt(&gu, b + i * s);
-            const float g = std::min(x / (1.0f + std::exp(-x)), limit);
-            const float u = std::clamp(ldt(&gu, b + (n + i) * s), -limit, limit);
-            stt(&y, rowoff(&y, r, n) + i * laststride(&y), g * u);
-        }
-    }
-    return RAD_OK;
-}
+AVX_KERNEL(swiglu_step) { return swiglu_lim(a, true); }
 
 AVX_KERNEL(router_sigmoid_group_topk) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
@@ -244,21 +228,15 @@ AVX_KERNEL(router_sigmoid_group_topk) {
     const int64_t ne = p_int(a, "n_expert", 0), k = p_int(a, "top_k", 0),
                   ng = p_int(a, "n_group", 0), kg = p_int(a, "topk_group", 0);
     const float factor = p_f32(a, "route_scale", 0);
-    if (ne < 1 || ne > 512 || k < 1 || ng < 1 || ne % ng || ne / ng < 2 || kg < 1 || kg > ng ||
-        k > kg * (ne / ng) || !std::isfinite(factor) || factor <= 0 || lg.rank != 2 ||
-        lg.shape[0] < 1 || lg.shape[1] != ne || bias.rank != 1 || bias.shape[0] != ne ||
-        bias.dtype != RAD_F32 || ids.dtype != RAD_I32 || !matrix(ids, lg.shape[0], k) ||
-        !matrix(w, lg.shape[0], k) || !lg.data || !bias.data)
+    const bool norm = p_int(a, "norm", 0) != 0;
+    if (ng < 1 || ne % ng || ne / ng < 2 || kg < 1 || kg > ng || k > kg * (ne / ng) ||
+        !router_valid(lg, bias, ids, w, ne, k, factor))
         return RAD_E_SHAPE;
     const int64_t gs = ne / ng;
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
-        float prob[512], ranked[512], chosen[512], group[512];
-        int index[512];
+        float prob[512], ranked[512], group[512];
         bool kept[512] = {};
-        for (int64_t e = 0; e < ne; ++e) {
-            prob[e] = 1.0f / (1.0f + std::exp(-ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg))));
-            ranked[e] = prob[e] + ldt(&bias, e * laststride(&bias));
-        }
+        router_sigmoid_scores(lg, bias, r, ne, prob, ranked);
         for (int64_t gi = 0; gi < ng; ++gi) {
             float t0 = -INFINITY, t1 = -INFINITY;
             for (int64_t e = gi * gs; e < (gi + 1) * gs; ++e) {
@@ -276,23 +254,8 @@ AVX_KERNEL(router_sigmoid_group_topk) {
             for (int64_t e = winner * gs; e < (winner + 1) * gs; ++e) kept[e] = true;
             group[winner] = -INFINITY;
         }
-        float total = 0;
-        for (int64_t j = 0; j < k; ++j) {
-            int winner = -1;
-            for (int64_t e = 0; e < ne; ++e)
-                if (kept[e] && ranked[e] > -INFINITY && (winner < 0 || ranked[e] > ranked[winner]))
-                    winner = (int)e;
-            if (winner < 0) return RAD_E_SHAPE;
-            index[j] = winner;
-            chosen[j] = prob[winner];
-            total += chosen[j];
-            ranked[winner] = -INFINITY;
-        }
-        const float mult = p_int(a, "norm", 0) ? factor / (total + 1e-20f) : factor;
-        for (int64_t j = 0; j < k; ++j) {
-            st_int_dt(ids.dtype, ids.data, rowoff(&ids, r, k) + j * laststride(&ids), index[j]);
-            stt(&w, rowoff(&w, r, k) + j * laststride(&w), chosen[j] * mult);
-        }
+        if (!router_select_emit(prob, ranked, kept, ne, k, norm, factor, ids, w, r))
+            return RAD_E_SHAPE;
     }
     return RAD_OK;
 }
@@ -361,21 +324,22 @@ float fn_dot(const float* hv, const RadTensor& fn, int64_t j, int64_t width, int
 void widen(const RadTensor& h, int64_t r, int64_t width, float* hv) {
     for (int64_t i = 0; i < width; ++i) hv[i] = ldt(&h, rowoff(&h, r, width) + i * laststride(&h));
 }
-}
-
-AVX_KERNEL(mhc_pre) {
+int mhc_pre_or_mix(const RadArgs* a, bool collapse) {
     if (!rad_args_have(a, 7)) return RAD_E_INVAL;
     int64_t n, hc, iters;
     float eps, heps;
     if (!pre_params(a, &n, &hc, &iters, &eps, &heps)) return RAD_E_SHAPE;
     /* 1 normalises by 1 / (sqrt(mean x^2) + eps), libref's ERNIE-5.5 form. */
-    const bool eps_outside = p_int(a, "eps_outside", 0) != 0;
+    const bool eps_outside = collapse && p_int(a, "eps_outside", 0) != 0;
     const auto &h = a->t[0], &fn = a->t[1], &scale = a->t[2], &base = a->t[3];
-    const auto &x = a->t[4], &post = a->t[5], &comb = a->t[6];
+    const auto &t4 = a->t[4], &post = a->t[5], &comb = a->t[6];
     if (h.rank != 2) return RAD_E_SHAPE;
     const int64_t rows = h.shape[0], width = hc * n, mix = hc * (hc + 2);
-    if (rows < 1 || !matrix(fn, mix, width) || fn.dtype != RAD_F32 ||
-        !pre_outputs(h, scale, base, x, post, comb, rows, n, hc))
+    if (rows < 1 || !matrix(fn, mix, width) || fn.dtype != RAD_F32 || !matrix(h, rows, width) ||
+        scale.rank != 1 || scale.dtype != RAD_F32 || numel(&scale) != 3 || base.rank != 1 ||
+        base.dtype != RAD_F32 || numel(&base) != mix || !matrix(post, rows, hc) ||
+        !matrix(comb, rows, hc * hc) || post.dtype != RAD_F32 || comb.dtype != RAD_F32 ||
+        (collapse ? !matrix(t4, rows, n) : (!matrix(t4, rows, hc) || t4.dtype != RAD_F32)))
         return RAD_E_SHAPE;
     AVX_PARALLEL_FOR_IF(rows * width * mix >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -388,10 +352,14 @@ AVX_KERNEL(mhc_pre) {
                                        : 1.0f / std::sqrt(mean + eps);
         float coeff[80];
         for (int64_t j = 0; j < mix; ++j) coeff[j] = fn_dot(hv, fn, j, width, 0, width, fw) * norm;
-        finish_row(coeff, hv, scale, base, &x, post, comb, r, n, hc, iters, heps);
+        finish_row(coeff, hv, scale, base, collapse ? &t4 : nullptr, post, comb, r, n, hc, iters,
+                   heps, collapse ? nullptr : &t4);
     }
     return RAD_OK;
 }
+}
+
+AVX_KERNEL(mhc_pre) { return mhc_pre_or_mix(a, true); }
 
 AVX_KERNEL(mhc_pre_partial) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
@@ -511,34 +479,7 @@ AVX_KERNEL(mhc_contract) {
 
 /* mhc_pre without the collapse (libref's mhc_mix): the gates and the Sinkhorn mixing of h, with
  * the pre gates written to `pre` for a later mhc_collapse. */
-AVX_KERNEL(mhc_mix) {
-    if (!rad_args_have(a, 7)) return RAD_E_INVAL;
-    int64_t n, hc, iters;
-    float eps, heps;
-    if (!pre_params(a, &n, &hc, &iters, &eps, &heps)) return RAD_E_SHAPE;
-    const auto &h = a->t[0], &fn = a->t[1], &scale = a->t[2], &base = a->t[3];
-    const auto &pre = a->t[4], &post = a->t[5], &comb = a->t[6];
-    if (h.rank != 2) return RAD_E_SHAPE;
-    const int64_t rows = h.shape[0], width = hc * n, mix = hc * (hc + 2);
-    if (rows < 1 || !matrix(fn, mix, width) || fn.dtype != RAD_F32 || !matrix(pre, rows, hc) ||
-        pre.dtype != RAD_F32 || !matrix(h, rows, width) || scale.rank != 1 ||
-        scale.dtype != RAD_F32 || numel(&scale) != 3 || base.rank != 1 ||
-        base.dtype != RAD_F32 || numel(&base) != mix || !matrix(post, rows, hc) ||
-        !matrix(comb, rows, hc * hc) || post.dtype != RAD_F32 || comb.dtype != RAD_F32)
-        return RAD_E_SHAPE;
-    AVX_PARALLEL_FOR_IF(rows * width * mix >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < rows; ++r) {
-        float* scratch = scratch_f32((size_t)(2 * width));
-        float* hv = scratch;
-        float* fw = hv + width;
-        widen(h, r, width, hv);
-        const float norm = 1.0f / std::sqrt(dot(hv, hv, width) / (float)width + eps);
-        float coeff[80];
-        for (int64_t j = 0; j < mix; ++j) coeff[j] = fn_dot(hv, fn, j, width, 0, width, fw) * norm;
-        finish_row(coeff, hv, scale, base, nullptr, post, comb, r, n, hc, iters, heps, &pre);
-    }
-    return RAD_OK;
-}
+AVX_KERNEL(mhc_mix) { return mhc_pre_or_mix(a, false); }
 
 /* x[i] = sum over the hc streams of pre[s] h[s, i] (libref's mhc_collapse), the streams in order,
  * eight or sixteen columns at a time. */

@@ -128,7 +128,8 @@ TEST(plain_norm_cannot_drop_a_folded_residual_or_collective) {
                              RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
     ActQ act{}; act.x = decl_b(&b, "output", RAD_BF16, {g.max_tok, g.n_embd});
     NormQuant norm;
-    CHECK_EQ(norm.declare(&b, g, gain, input, act, g.n_embd, input), (int)RAD_E_INVAL);
+    CHECK_EQ(norm.declare(&b, g, gain, input, act, g.n_embd, input), (int)RAD_OK);
+    CHECK(norm.op_add != 0);
     CHECK_EQ(norm.declare(&b, g, gain, input, act, g.n_embd, 0, 0, kArExact), (int)RAD_E_INVAL);
     CHECK_EQ(norm.declare(&b, g, gain, input, act, g.n_embd), (int)RAD_OK);
 }

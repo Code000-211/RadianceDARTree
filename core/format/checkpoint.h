@@ -114,8 +114,6 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out);
 /* quantization_config's quant_method and fmt as the plugin descriptor ("fp8_e4m3"), "" without. */
 std::string quant_descriptor(const MetaOwn& m);
 int meta_merge_config_json(const std::string& dir, const std::string& prefix, MetaOwn* out);
-int meta_merge_generation_config(const std::string& dir, MetaOwn* out);
-int meta_merge_preprocessor_configs(const std::string& dir, MetaOwn* out);
 int meta_from_gguf(GgufFile& g, MetaOwn* out);
 
 /* ================================================================== the checkpoint */
@@ -355,7 +353,7 @@ struct CkptWeight {
     bool        paro = false;
     std::vector<const SrcTensor*> pq_pairs, pq_theta, pq_scale, pq_meta;
     /* GGUF Q8_0, Q4_K or Q6_K blocks (also `imported`): ckpt_plane_rows splits each row's blocks
-     * into the planes of `enc` (ggml_planes.h), and ckpt_rows_f32 dequantises them. */
+     * into the planes of `enc` (lq_ggml_planes.h), and ckpt_rows_f32 dequantises them. */
     bool        ggml_blocks = false;
     /* A weight-normalised tensor (RAD_MAP_WNORM): `pieces` is its direction v alone, and every
      * element of v with first index i reads times wnorm_scale[i] = g_i / ||v_i||. Not trivial

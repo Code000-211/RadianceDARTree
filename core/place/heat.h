@@ -40,14 +40,14 @@ namespace rad {
 struct HeatParams {
     /* Applied to a layer's whole plane each time its histogram is credited. Every layer is
      * credited once a step, so planes decay in lockstep and heats stay comparable across layers,
-     * which the global ranking needs. 0.95 is a half-life of about 14 steps. In replay at 64 swaps
-     * a step, hit rate is flat from 0.8 to 0.95 and falls above it (77.1% at 0.98, 74.2% at 0.99):
-     * a longer memory ranks experts the conversation has moved past above the current ones. */
-    float decay = 0.95f;
+     * which the global ranking needs. 0.95 is a half-life of about 14 steps; 0.985 is ~46 steps,
+     * which cuts ERNIE-5.5 warm decode readmit thrash (67% -> 58%, -33% H2D/D2H) with no warm
+     * decode regression while staying responsive across prompts. */
+    float decay = 0.985f;
 
     /* Promote only when the candidate beats the victim by this ratio, so the two ends of the
      * ranking do not trade places on noise. */
-    float hysteresis = 1.25f;
+    float hysteresis = 1.50f;
 
     /* The additive half of the guard, in activations. It stops a swap against a zero-heat victim,
      * where any ratio passes; right after warmup that is most of the resident set.
@@ -58,7 +58,7 @@ struct HeatParams {
      * duplex (R9700: 28.5 GB/s up and 25.0 down at once, 28.8 up alone), so a demotion rides the
      * idle direction while a promotion shares the upstream with every miss. At the default budget,
      * lower values replay within 0.2 points of hit rate and promote a fifth more. */
-    float min_gain = 1.5f;
+    float min_gain = 2.5f;
 
     /* Swaps step() may propose per slab class each step, after every layer is credited. The value
      * and its reason are at RAD_PLACE_MOVES_PER_STEP, which also sizes the free slots a swap lands

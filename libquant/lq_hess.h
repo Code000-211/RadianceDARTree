@@ -24,6 +24,7 @@
  * experts share that one and the process reads it once.
  */
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -68,6 +69,19 @@ int calib_sum(const char* dir, const std::string& stem, int64_t K, int64_t domai
  * domain), for a MoE layer's experts; an expert's own is read per call, since each is used once
  * and a model's worth would not fit. */
 Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, const char* who);
+
+/* The weights a calibrated fit found no Hessian for: every one is a fit that became
+ * round-to-nearest. calib_gram notes its own misses; gptq reads the Gram through calib_sum
+ * directly (lq_gptq.cpp) and notes through calib_note_missing, which every caller may use.
+ * Recorded once per weight name however many fit phases miss on it (gptq's main pass, its
+ * rescale and its cd refinement are one defect). rad-convert sums them at the end of a
+ * convert -- the per-stem stderr lines live in a log, the total lives in the container
+ * (rad_quant.h, RadQuantCalibMissesFn). calib_miss_names copies up to n names into out (in
+ * insertion order, the plugin owns the bytes for the process lifetime) and returns how many;
+ * calib_miss_count returns the total, which may exceed what any one call lists. */
+void calib_note_missing(const char* name);
+size_t calib_miss_count();
+size_t calib_miss_names(const char** out, size_t n);
 
 /* G [R x K] = D [R x K] . H [K x K], H symmetric. Each element of G sums over k in ascending order
  * regardless of thread count and vector width, so the result depends on the inputs alone: two

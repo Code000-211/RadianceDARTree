@@ -46,6 +46,7 @@
  */
 #include "ref_common.h"
 #include "ref_ops.h"
+#include "rad_gdn_anchor.h"
 
 #include <algorithm>
 
@@ -689,12 +690,11 @@ int ref_gdn_chunk_scan(const RadArgs* a, RadStream) {
  * it. A smaller head's block holds fewer tokens' factors (a 16 x 16 head: 7), so `tmax` is as many
  * as fit before the stamp; a step, or an accepted prefix, longer than that is refused. */
 struct AnchorLayout {
-    static constexpr int64_t kTmax = 16;
     int64_t groups, fstr, vb, gb, tmax, mark;
     AnchorLayout(int64_t K, int64_t V)
-        : groups((V + 31) / 32), fstr(groups * K + V + 2 * groups), vb(groups * K),
-          gb(groups * K + V), tmax(std::min<int64_t>(kTmax, (V * K - 1) / fstr)),
-          mark(tmax * fstr) {}
+        : groups(rad_gdn_anchor_groups(V)), fstr(rad_gdn_anchor_fstr(K, V)), vb(groups * K),
+          gb(groups * K + V), tmax(rad_gdn_anchor_tmax(K, V)),
+          mark(rad_gdn_anchor_mark(K, V)) {}
     /* The anchor's column, from the stamp at the factor block's `mark`. */
     int anchor_col(const RadTensor* st, int64_t fb) const {
         const int m = (int)(ldt(st, fb + mark) + 0.5f) - 1;

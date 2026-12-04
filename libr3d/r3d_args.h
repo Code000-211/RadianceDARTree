@@ -119,6 +119,19 @@ static inline int r3d_rows_of(const RadTensor* t, long long* M, long long* K) {
     return (*M >= 1 && *K >= 1) ? RAD_OK : RAD_E_SHAPE;
 }
 
+/* r3d_rows_of for an op whose row width is its `n` parameter: a producer's x may be a rank-3 view
+ * ([M, heads, head_dim]) whose last axis is not the row, so the width comes from `n` when the
+ * element count is a whole number of rows of it (the declare-time constraints are on `n`). */
+static inline int r3d_rows_of_n(const RadTensor* t, const RadArgs* a, long long* M, long long* K) {
+    const long long n = r3d_geti_or(a, "n", 0);
+    if (t && n > 0) {
+        long long e = 1;
+        for (uint32_t i = 0; i < t->rank; ++i) e *= t->shape[i];
+        if (e >= n && e % n == 0) { *K = n; *M = e / n; return RAD_OK; }
+    }
+    return r3d_rows_of(t, M, K);
+}
+
 /* Dense row-major over the whole tensor. Entry points take at most one pitch, so everything else
  * must be tight, and the shim checks it: per spec §2.1 the constraint table settles geometry while
  * contiguity is a property of the call. */
@@ -302,6 +315,7 @@ void r3d_cfg_moe  (const RadArgs*, struct R3dMoeCfg*);
 void r3d_cfg_moe_q(const RadArgs*, struct R3dMoeQCfg*);
 void r3d_cfg_split(const RadArgs*, struct R3dSplitCfg*);
 void r3d_cfg_topk (const RadArgs*, struct R3dTopkCfg*);
+int  r3d_cfg_prefetch_nb(const RadArgs*);
 /* the 16x128 block's launcher with the register budget and accumulator passed through (the e4m3
  * row's impl 2 arm reads them from its own tune, not the bf16 row's) */
 int r3d_moe_gemm_fp8_f32scale_run(const RadArgs*, RadStream, int vgpr, int acc);

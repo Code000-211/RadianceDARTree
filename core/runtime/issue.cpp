@@ -305,10 +305,6 @@ int Ctx::bind_weight_tables() {
 }
 
 static const bool g_dbg_issue = std::getenv("RADIANCE_DEBUG_ISSUE") != nullptr;
-/* RADIANCE_DEBUG_ISSUE: entries walked and wall time spent in weight-table refreshes, reported
- * separately from the rest of `own`. */
-static double g_wtab_us = 0.0, g_wtab_us_p = 0.0;
-static long   g_wtab_e  = 0,   g_wtab_e_p  = 0;
 
 int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n,
                               RadTensor* out) {
@@ -452,9 +448,9 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
     t.full = false;
     t.pend.clear();
     if (wt_time) {
-        g_wtab_us += std::chrono::duration<double, std::micro>(
-                         std::chrono::steady_clock::now() - t_wt0).count();
-        g_wtab_e  += walked;
+        dbg_wtab_us_ += std::chrono::duration<double, std::micro>(
+                            std::chrono::steady_clock::now() - t_wt0).count();
+        dbg_wtab_e_  += walked;
     }
     return RAD_OK;
 }
@@ -529,12 +525,7 @@ void Ctx::free_weight_tables() {
  * is the plugin shim plus HIP. Costs two clock reads (~50 ns) per issue when enabled.
  *
  * Reported per window, not as a running mean, so load and the first prefill do not dominate, and
- * per op, so host launch time is charged to the op that spent it. */
-struct IssOp { double lau = 0.0, own = 0.0; long n = 0; };
-static std::unordered_map<uint32_t, IssOp> g_iss_by_op;
-static double g_iss_own = 0.0, g_iss_lau = 0.0;
-static double g_iss_own_p = 0.0, g_iss_lau_p = 0.0;
-static long   g_iss_n   = 0;
+ * per op, so host launch time is charged to the op that spent it. Accumulators live on Ctx. */
 
 /* Wraps issue_body with the stager's calls on a pass it armed for. before_op runs before the
  * op's tables are resolved, followed by sync_residency if the stager changed the residency table.
@@ -1230,40 +1221,42 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
             prof_overflowed_ = true;
             s = ip.launch(la, cur_stream());
         }
-    /* Rank 0 only: these file-scope accumulators (including an unordered_map) are not
-     * thread-safe, and every rank thread runs this. */
+    /* Rank 0 only: per-Ctx accumulators avoid cross-context races, and reporting only on rank 0
+     * keeps tensor-parallel ranks from duplicating stderr output. */
     } else if (g_dbg_issue && rank() == 0) {
         const auto ta = std::chrono::steady_clock::now();
         s = ip.launch(la, cur_stream());
         const auto tb = std::chrono::steady_clock::now();
         using us = std::chrono::duration<double, std::micro>;
-        g_iss_own += us(ta - t_iss0).count();
-        g_iss_lau += us(tb - ta).count();
-        IssOp& io = g_iss_by_op[(uint32_t)h];
+        dbg_iss_own_ += us(ta - t_iss0).count();
+        dbg_iss_lau_ += us(tb - ta).count();
+        IssOp& io = dbg_iss_by_op_[(uint32_t)h];
         io.own += us(ta - t_iss0).count();
         io.lau += us(tb - ta).count();
         ++io.n;
-        if (++g_iss_n % 200000 == 0) {
+        if (++dbg_iss_n_ % 200000 == 0) {
             const double w = 200000.0;
             std::fprintf(stderr, "D issue: %ld issues -- this window: own %.3f us, launch %.3f us "
                                  "an issue (%.3f total)\n",
-                         g_iss_n, (g_iss_own - g_iss_own_p) / w, (g_iss_lau - g_iss_lau_p) / w,
-                         (g_iss_own - g_iss_own_p + g_iss_lau - g_iss_lau_p) / w);
+                         dbg_iss_n_, (dbg_iss_own_ - dbg_iss_own_p_) / w,
+                         (dbg_iss_lau_ - dbg_iss_lau_p_) / w,
+                         (dbg_iss_own_ - dbg_iss_own_p_ + dbg_iss_lau_ - dbg_iss_lau_p_) / w);
             /* The table walk is part of `own`. */
             std::fprintf(stderr, "D issue:   of which weight tables: %.3f us an issue over "
                                  "%.1f entries (%.1f ns an entry)\n",
-                         (g_wtab_us - g_wtab_us_p) / w,
-                         (double)(g_wtab_e - g_wtab_e_p) / w,
-                         (g_wtab_e - g_wtab_e_p) > 0
-                             ? (g_wtab_us - g_wtab_us_p) * 1000.0 / (double)(g_wtab_e - g_wtab_e_p)
+                         (dbg_wtab_us_ - dbg_wtab_us_p_) / w,
+                         (double)(dbg_wtab_e_ - dbg_wtab_e_p_) / w,
+                         (dbg_wtab_e_ - dbg_wtab_e_p_) > 0
+                             ? (dbg_wtab_us_ - dbg_wtab_us_p_) * 1000.0 /
+                                   (double)(dbg_wtab_e_ - dbg_wtab_e_p_)
                              : 0.0);
             /* Top ops by total host launch time, with the per-issue mean beside it. */
             std::vector<std::pair<double, uint32_t>> ord;
-            ord.reserve(g_iss_by_op.size());
-            for (const auto& kv : g_iss_by_op) ord.push_back({kv.second.lau, kv.first});
+            ord.reserve(dbg_iss_by_op_.size());
+            for (const auto& kv : dbg_iss_by_op_) ord.push_back({kv.second.lau, kv.first});
             std::sort(ord.begin(), ord.end(), std::greater<>());
             for (size_t i = 0; i < ord.size() && i < 12; ++i) {
-                const IssOp& io = g_iss_by_op[ord[i].second];
+                const IssOp& io = dbg_iss_by_op_[ord[i].second];
                 const OpInfo* oi = (size_t)ord[i].second < plans_.size()
                                        ? plans_[ord[i].second].info : nullptr;
                 std::fprintf(stderr,
@@ -1272,11 +1265,11 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                              oi ? oi->op.c_str() : "<?>", io.n, io.lau / (double)io.n,
                              io.own / (double)io.n, io.lau);
             }
-            g_iss_by_op.clear();
-            g_wtab_us_p = g_wtab_us;
-            g_wtab_e_p  = g_wtab_e;
-            g_iss_own_p = g_iss_own;
-            g_iss_lau_p = g_iss_lau;
+            dbg_iss_by_op_.clear();
+            dbg_wtab_us_p_ = dbg_wtab_us_;
+            dbg_wtab_e_p_  = dbg_wtab_e_;
+            dbg_iss_own_p_ = dbg_iss_own_;
+            dbg_iss_lau_p_ = dbg_iss_lau_;
         }
     } else {
         s = ip.launch(la, cur_stream());

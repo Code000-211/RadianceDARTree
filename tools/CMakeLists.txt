@@ -7,25 +7,25 @@
 # iface.cpp is the seam onto core/plugin and core/build and the flag parsing every tool shares,
 # opshapes.cpp the operand sizing shared by rad-kbench and rad-tune, kfixture.cpp the recorded
 # kernel fixture and its input draw, and kbench_core.cpp rad-kbench's rules (comparison,
-# tolerances, keys, the reference cache). They are compiled into each tool; a library target is not
-# worth it for four files.
-
-set(RAD_TOOL_SHARED
+# tolerances, keys, the reference cache). Built once as a static library so the tools and tests
+# sharing them do not recompile them per target.
+add_library(rad_tool_shared STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/iface.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/opshapes.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/kfixture.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/kbench_core.cpp)
+target_link_libraries(rad_tool_shared PUBLIC rad_core)
+target_include_directories(rad_tool_shared PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_SOURCE_DIR}/core
+  ${CMAKE_SOURCE_DIR}/abi)
 
 function(rad_add_tool name src)
-  add_executable(${name} ${src} ${RAD_TOOL_SHARED})
+  add_executable(${name} ${src})
   # WHOLE_ARCHIVE: a host that dlopens a plugin must present the whole plugin-facing ABI, declare
   # and run phase alike. A plain archive link drops objects the tool does not reference (e.g.
   # rad-convert never calls rad_issue), and the architecture plugin then fails to load.
-  target_link_libraries(${name} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
-  target_include_directories(${name} PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/core
-    ${CMAKE_SOURCE_DIR}/abi)
+  target_link_libraries(${name} PRIVATE rad_tool_shared "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
   # No home definition here: rad_abi carries RAD_DEFAULT_HOME to the engine and tools alike, and
   # iface.cpp's rad_home() reads it, so there is one default home.
   #
@@ -34,7 +34,8 @@ function(rad_add_tool name src)
   # plugins only export, so rad-schemas and r4d_selftest do not need it.
   set_target_properties(${name} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
-    ENABLE_EXPORTS ON)
+    ENABLE_EXPORTS ON
+    LINK_LIBRARY_OVERRIDE_rad_core WHOLE_ARCHIVE)
 endfunction()
 
 rad_add_tool(rad-info     rad_info.cpp)
@@ -46,8 +47,8 @@ target_link_libraries(rad_tokref PUBLIC rad_core)
 target_include_directories(rad_tokref PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/core)
 
 # rad-tokcheck needs neither plugins nor the declare phase, so it links the core plainly.
-add_executable(rad-tokcheck rad_tokcheck.cpp ${CMAKE_CURRENT_SOURCE_DIR}/iface.cpp)
-target_link_libraries(rad-tokcheck PRIVATE rad_tokref rad_core)
+add_executable(rad-tokcheck rad_tokcheck.cpp)
+target_link_libraries(rad-tokcheck PRIVATE rad_tokref rad_tool_shared rad_core)
 set_target_properties(rad-tokcheck PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # rad-yaml writes a command line as the YAML configuration; it parses flags and nothing else.
@@ -80,13 +81,12 @@ rad_add_tool(rad-tune     rad_tune.cpp)
 # GBNF mask engine acceptance run: tests/gbnf_test.cpp's differential and latency suite against a
 # real tokenizer.json and chat template. It loads no plugin, and is not installed because it
 # compiles in test code (tests/gbnf_oracle.cpp, upstream's candidate walk) as its oracle.
-add_executable(rad-gbnf-check rad_gbnf_check.cpp ${CMAKE_SOURCE_DIR}/tests/gbnf_oracle.cpp
-                              ${CMAKE_CURRENT_SOURCE_DIR}/iface.cpp)
-target_link_libraries(rad-gbnf-check PRIVATE rad_core)
-target_include_directories(rad-gbnf-check PRIVATE
-  ${CMAKE_SOURCE_DIR}/core ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/tests
-  ${CMAKE_CURRENT_SOURCE_DIR})
-set_target_properties(rad-gbnf-check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+if(RAD_BUILD_TESTS)
+  add_executable(rad-gbnf-check rad_gbnf_check.cpp ${CMAKE_SOURCE_DIR}/tests/gbnf_oracle.cpp)
+  target_link_libraries(rad-gbnf-check PRIVATE rad_tool_shared rad_core)
+  target_include_directories(rad-gbnf-check PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+  set_target_properties(rad-gbnf-check PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+endif()
 
 # rad-schemas matters most in an installed prefix: it needs only the four exports every kernel
 # plugin has, so it can debug an out-of-tree plugin the engine cannot load.
@@ -102,13 +102,11 @@ if(RAD_BUILD_TESTS)
   # The legacy parser's sources are compiled in rather than linked as rad_legacy_toolparse, which
   # links rad_core without that feature.
   add_executable(rad-chatparse rad_chatparse.cpp chatparse_serve.cpp
-                               ${CMAKE_CURRENT_SOURCE_DIR}/iface.cpp
                                ${CMAKE_SOURCE_DIR}/tests/legacy/toolparse_legacy.cpp
                                ${CMAKE_SOURCE_DIR}/tests/legacy/chatdiff.cpp)
-  target_link_libraries(rad-chatparse PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
-  target_include_directories(rad-chatparse PRIVATE ${CMAKE_SOURCE_DIR}/core ${CMAKE_SOURCE_DIR}/abi
-                                                   ${CMAKE_CURRENT_SOURCE_DIR}
-                                                   ${CMAKE_SOURCE_DIR}/tests/legacy)
+  target_link_libraries(rad-chatparse PRIVATE rad_tool_shared "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
+  target_include_directories(rad-chatparse PRIVATE ${CMAKE_SOURCE_DIR}/tests/legacy)
   set_target_properties(rad-chatparse PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
-                                                 ENABLE_EXPORTS ON)
+                                                 ENABLE_EXPORTS ON
+                                                 LINK_LIBRARY_OVERRIDE_rad_core WHOLE_ARCHIVE)
 endif()

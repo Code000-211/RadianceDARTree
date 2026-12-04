@@ -204,6 +204,11 @@ private:
      * `return err(...)` and yield a null handle. */
     uint32_t err(int code, const char* f, ...) __attribute__((format(printf, 3, 4)));
     std::string scoped(const char* name) const;
+    int  check_program_kind(const char* fn, const char* nm, int self, bool dup_ok = false);
+    bool check_buf(const char* fn, const char* nm, rad_buf h, const char* what,
+                   uint32_t dtype, int64_t min_numel);
+    bool check_descending_01(const char* fn, const char* nm, const double* vals, int n,
+                             const char* what);
 
     void resolve_bands(OpInfo& oi);
     void record_tune_request(const Resolved& r);

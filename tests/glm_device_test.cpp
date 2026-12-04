@@ -30,7 +30,12 @@
 #include <string>
 #include <vector>
 
+#include "plugin_loader.h"
+#include "rad_dev_buf.h"
+
 namespace {
+using Plugin = KernelPlugin;
+using Buf    = RadDevBuf;
 
 #ifndef RAD_R4D_LIB
 #define RAD_R4D_LIB ""
@@ -46,53 +51,6 @@ const char* lib(const char* env, const char* dflt) {
     return o && *o ? o : dflt;
 }
 
-struct Plugin {
-    void* handle = nullptr;
-    int (*count)() = nullptr;
-    const RadKernelInfo* (*at)(int) = nullptr;
-    bool open(const char* path) {
-        if (!path) return false;
-        handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!handle) return false;
-        count = (int (*)())dlsym(handle, "rad_kernel_count");
-        at = (const RadKernelInfo* (*)(int))dlsym(handle, "rad_kernel_at");
-        return count && at;
-    }
-    const RadKernelInfo* row(const char* name) const {
-        for (int i = 0; i < count(); ++i) {
-            const RadKernelInfo* r = at(i);
-            if (r && r->name && std::string(r->name) == name) return r;
-        }
-        return nullptr;
-    }
-    ~Plugin() { if (handle) dlclose(handle); }
-};
-
-struct Buf {
-    std::vector<uint8_t> host;
-    void* dev = nullptr;
-    RadTensor t{};
-    Buf(uint32_t dtype, int64_t rows, int64_t cols, size_t elem) {
-        t.dtype = dtype;
-        t.rank = 2;
-        t.shape[0] = rows;
-        t.shape[1] = cols;
-        t.stride[1] = 1;
-        t.stride[0] = cols;
-        host.assign((size_t)(rows * cols) * elem, 0);
-    }
-    ~Buf() { if (dev) rad_dev_free(dev, RAD_MEM_DEVICE); }
-    RadTensor up(RadStream s) {
-        if (!dev) dev = rad_dev_alloc((int64_t)host.size(), RAD_MEM_DEVICE);
-        rad_memcpy_async(dev, host.data(), (int64_t)host.size(), s);
-        RadTensor x = t;
-        x.data = dev;
-        return x;
-    }
-    RadTensor on_host() { RadTensor x = t; x.data = host.data(); return x; }
-    void down(RadStream s) { rad_memcpy_async(host.data(), dev, (int64_t)host.size(), s); }
-};
-
 uint32_t g_seed = 20261119;
 uint32_t rnd() { g_seed = g_seed * 1664525u + 1013904223u; return g_seed >> 8; }
 
@@ -107,12 +65,7 @@ uint16_t draw(float sigma) {
 }
 
 int launch(const RadKernelInfo* k, std::vector<RadTensor> t, std::vector<RadParam> p, RadStream s) {
-    RadArgs a{};
-    a.t = t.data();
-    a.n_t = (int)t.size();
-    a.p = p.data();
-    a.n_p = (int)p.size();
-    return k->launch(&a, s);
+    return rad_launch(k->launch, std::move(t), std::move(p), s);
 }
 
 bool have_card() {

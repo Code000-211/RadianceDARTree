@@ -1006,6 +1006,18 @@ void r4d_attn_splitkv_combine_vec_gq_kernel(const R4DArgs a, int splits, int til
 {
     splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, GQ, 0, ROT>(a, splits, tile, gq);
 }
+/* The gated merge's chained form (R4D_ATTN_GQ_CHAIN=1, r4d_rows.cpp): the plain body bracketed by
+ * the wait and the completion. The full acquire (scalar data cache included): the gate and the
+ * quantiser's operands are read behind it and no audit has cleared this body of scalar loads. */
+template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int GQ = 1, int ROT = 0>
+__global__ __launch_bounds__(32 * JPB)
+void r4dchain_attn_splitkv_combine_vec_gq(const R4DArgs a, int splits, int tile,
+                                          const R4DGateQuant gq)
+{
+    r4d_chain_wait();
+    splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, GQ, 0, ROT>(a, splits, tile, gq);
+    r4d_chain_done();
+}
 
 // Merge. PF16=1 reads normalised f16 partials and folds l into the weight; PF16=0 reads
 // unnormalised f32 partials with l summed separately. Both walk segments in fixed index order so
@@ -1186,6 +1198,15 @@ void r4d_attn_splitkv_combine_gq_kernel(const R4DArgs a, int splits, int tile,
                                         const R4DGateQuant gq)
 {
     splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, GQ, 0, ROT>(a, splits, tile, gq);
+}
+template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int GQ = 1, int ROT = 0>
+__global__ __launch_bounds__(HEAD_DIM)
+void r4dchain_attn_splitkv_combine_gq(const R4DArgs a, int splits, int tile,
+                                      const R4DGateQuant gq)
+{
+    r4d_chain_wait();
+    splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, GQ, 0, ROT>(a, splits, tile, gq);
+    r4d_chain_done();
 }
 
 // ---- host helpers shared by the paged decode dispatches -----------------------------------------

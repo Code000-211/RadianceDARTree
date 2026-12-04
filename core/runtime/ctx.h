@@ -949,6 +949,16 @@ private:
      * for wall time the ops' own times do not cover. */
     std::vector<double>   prof_wait_ms_;
 
+    /* RADIANCE_DEBUG_ISSUE: per-Ctx host issue/launch cost accumulators (issue.cpp). Kept on Ctx
+     * rather than file-scope globals so concurrent rank-0 contexts never race. */
+    struct IssOp { double lau = 0.0, own = 0.0; long n = 0; };
+    std::unordered_map<uint32_t, IssOp> dbg_iss_by_op_;
+    double dbg_iss_own_ = 0.0, dbg_iss_lau_ = 0.0;
+    double dbg_iss_own_p_ = 0.0, dbg_iss_lau_p_ = 0.0;
+    long   dbg_iss_n_ = 0;
+    double dbg_wtab_us_ = 0.0, dbg_wtab_us_p_ = 0.0;
+    long   dbg_wtab_e_ = 0, dbg_wtab_e_p_ = 0;
+
     int         step_status_ = RAD_OK;
     std::string step_fail_;
 

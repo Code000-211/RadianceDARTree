@@ -66,17 +66,8 @@ int r3d_mul_f32(long a, long b, long y, int M, int n, int a_ld, int b_ld, int y_
  * widens to f32 and narrows once on the store. */
 int r3d_cast(long x, long y, int M, int n, int x_ld, int y_ld, int from_dt, int to_dt, long stream);
 
-/* Unary activations computed in f32 and narrowed once by the store: silu x*sigmoid(x), gelu
- * 0.5x(1+erf(x/sqrt2)), sigmoid 1/(1+exp(-x)). */
-int r3d_silu_bf16(long x, long y, int M, int n, int x_ld, int y_ld, long stream);
-int r3d_gelu_bf16(long x, long y, int M, int n, int x_ld, int y_ld, long stream);
+/* Unary sigmoid computed in f32 and narrowed once by the store: 1/(1+exp(-x)). */
 int r3d_sigmoid_bf16(long x, long y, int M, int n, int x_ld, int y_ld, long stream);
-int r3d_silu_f32(long x, long y, int M, int n, int x_ld, int y_ld, long stream);
-
-/* y = act(gate) * up, `act` R3D_ACT_SILU, R3D_ACT_GELU (the exact erf form) or R3D_ACT_SIGMOID.
- * The two inputs are the halves of a fused [M, 2n] projection, so their pitches are separate. */
-int r3d_act_mul_bf16(long gate, long up, long y, int M, int n, int g_ld, int u_ld, int y_ld,
-                     int act, long stream);
 
 /* y[i] = silu(gate_up[i]) * gate_up[n + i]: the llama MLP's gated product over one fused plane,
  * gate in the first half (rad-convert's fusion order). The activation is not narrowed before the
@@ -99,11 +90,15 @@ int r3d_fill(long y, int M, int n, int y_ld, int dt, float v, long stream);
 
 /* In-place rotary on a fused qkv row: q, then k; v is untouched. `mode` is R3D_ROPE_NEOX or
  * R3D_ROPE_GPTJ; `rot` the rotary width (<= head_dim, even). `scale` divides the position: the
- * angle of pair i is (pos / scale) * theta^-i, as in ref_rope. YaRN's magnitude (`yarn_factor`) is not
- * implemented. `pos` is M i32 positions, one per row. `den` is the width the ladder is measured in:
- * rot (or 0) for ref's `rotary` ladder, head_dim for its proportional `head` ladder. */
+ * angle of pair i is (pos / scale) * theta^-i, as in ref_rope. YaRN (`yf`, `yl`, `yh`, `ym` =
+ * factor, low, high, magnitude; yf 0 is off) rescales the ladder per pair and multiplies cos and
+ * sin by `ym`; ref refuses YaRN with a `scale` other than 1. `pos` is M i32 positions, one per
+ * row. `den` is the width the ladder is measured in: rot (or 0) for ref's `rotary` ladder,
+ * head_dim for its proportional `head` ladder. */
 int r3d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_head, int n_head_kv, float theta,
-                  float scale, int mode, int rot, int den, int qkv_ld, long stream);
+                  float scale, int mode, int rot, int den, int qkv_ld, long stream, long scratch,
+                  long inst, float yf, float yl, float yh, float ym);
+int r3d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_head, int n_head_kv, float theta, float scale, int mode, int rot, int den, int qkv_ld, int plane, int s0, int s1, int s2, long stream, long scratch, long inst);
 
 /* K and V into a paged cache at slot_mapping's slots. The cache is [blocks, kv_heads, block_size,
  * 2*head_dim] with the strides the shim reads off the operand (sb/sh/so/sd). A negative slot is
@@ -144,8 +139,6 @@ int r3d_scatter_rows(long v, long idx, long x, int M, int n, int v_ld, int x_ld,
  * gets scale 1. */
 int r3d_quant_act_fp8(long x, long q, long s, int M, int n, int group, int x_ld, int s_ld,
                       long stream);
-int r3d_quant_act_i8(long x, long q, long s, long asum, int M, int n, int group, int x_ld, int s_ld,
-                     long stream);
 
 /* The same int8 code at `group` granularity (amax / 127 per (row, group), 1 for an all-zero
  * group), stored row-major. This is the plane libr3d's i8a8 GEMM reads; `quant_act_i8` above is the
@@ -316,9 +309,6 @@ int r3d_sample_penalties(long lg, long params, long hist, int M, int n_vocab, lo
                          long long hist_ld, int vocab_off, long stream);
 int r3d_sample_dry(long lg, long params, long hist, long breakers, int M, int n_vocab,
                    long long lg_ld, long long hist_ld, int vocab_off, long stream);
-int r3d_sample_ngram_ban(long lg, long params, long hist, long ngram, long whitelist, int M,
-                         int n_vocab, long long lg_ld, long long hist_ld, int vocab_off,
-                         long stream);
 int r3d_sample_mask(long lg, long params, long bitmask, int M, int n_vocab, long long lg_ld,
                     int mask_rows, long stream);
 /* The gated MLP GEMM: b is E4M3 codes of N = 2n rows (gate rows [0,n), up rows [n,N)), b_scale one
@@ -338,13 +328,6 @@ int r3d_gemm_nt_q_gated_ex(long a, long a_scale, long b, long b_scale, long q, l
                            int a_ld, int q_ld, int y_ld, int sk, int nt, long scratch,
                            int bs_dt, long stream);
 
-/* DFlash2's greedy walk over the candidate lattice. `hp` may be 0, meaning the plane of ones the
- * reference uses when the operand is absent. cand, unary and tokens have M * steps rows ordered
- * (sequence, step); `anchor` is a row of M * anchor_stride ids. */
-int r3d_dflash_select(long cand, long unary, long hp, long anchor, long pred, long succ,
-                      long tokens, int M, int steps, int top_k, int rank, int n_vocab,
-                      int anchor_stride, long long cand_ld, long long un_ld, long long hp_ld,
-                      long long pred_ld, long long succ_ld, long long tok_ld, long stream);
 int r3d_sample_logprobs(long lg, long params, long stats, int M, int n_vocab, int k,
                         long long lg_ld, long long stats_ld, int vocab_off, long stream);
 

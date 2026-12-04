@@ -17,7 +17,7 @@
 
 namespace rad {
 
-const char* xs_kind_name(int kind) {
+static const char* xs_kind_name(int kind) {
     switch (kind) {
         case kXsPrefill: return "prefill";
         case kXsDecode:  return "decode";

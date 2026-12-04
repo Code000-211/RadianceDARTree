@@ -34,25 +34,67 @@
  */
 #pragma once
 #include "audio.h"
-#include "pass.h"
-#include "device/device.h"
-
-#include <mutex>
+#include "driver_base.h"
 
 namespace rad {
 struct IKVManager;
 namespace gen {
 
-class AudioDriver final : public IPassDriver {
-public:
-    struct RankIO {
-        int       device = 0;
-        RadStream stream = nullptr;
-    };
+namespace detail {
+enum { A_TOK, A_POS, A_CU, A_SLOT, A_BT, A_USED, A_LANE, A_LAST, A_FRAME, A_SEED,
+       A_T, A_TN, A_CFG, A_PAIR, A_WLANE, A_FLAGS, A_WIDX, A_WF0, A_WNF, A_LCU, A_LSRC,
+       A_ESLOT, A_LROW, A_PREFIX, A_CTX, A_ACC, A_SBT, A_SIDX, A_PSLOT, A_PPOS, A_PUSED,
+       A_RAUD, A_RCU, A_RFRM, A_REG_N };
 
+struct AudioJob {
+    uint64_t id = 0;
+    std::unique_ptr<AudioRequest> req;
+    int32_t  lane = -1;
+    uint64_t seq[2] = { 0, 0 };
+    bool     have_kv = false;
+    bool     admitted = false;
+    bool     failed = false;
+    int64_t  T = 0;               /* prompt tokens */
+    std::vector<int32_t> neg;     /* the unconditional prompt */
+    int64_t  Tn = 0;              /* its tokens */
+    int64_t  prompt_done = 0;     /* prompt rows in the KV */
+    /* The autoregressive stage: the next frame to make, the frames kept, and whether it is
+     * over (the model ended the piece, or it reached max_frames). */
+    int32_t  frame = 0;
+    int64_t  kept = 0;
+    bool     ar_done = false;
+    /* The windows: the one being stepped (or next to start), its step, and the one owed a
+     * vocode pass (-1 none). */
+    int32_t  win = 0;
+    int32_t  win_step = 0;
+    int32_t  steps = 0;
+    float    cfg = 1.0f;
+    int32_t  voc_due = -1;
+    int32_t  windows_played = 0;
+    /* A vocoder playing frames as they are made: the kept frames played so far. */
+    int64_t  played = 0;
+    bool     finished = false;
+};
+
+struct AudioPass {
+    int      kind = 0;
+    std::vector<uint64_t> jobs;   /* PROMPT, FRAME, WINDOW: one per lane or window */
+    std::vector<int64_t>  rows;   /* PROMPT: the chunk each job's branches advanced */
+    uint64_t voc_job = 0;
+    int32_t  voc_window = -1;
+    int64_t  voc_samples = 0;
+    int64_t  voc_frames = 0;      /* a chunk's frames played */
+};
+}  /* namespace detail */
+
+class AudioDriver final
+    : public DriverBase<AudioDriver, detail::AudioJob, AudioRequest, detail::AudioPass, detail::A_REG_N> {
+    using Base = DriverBase<AudioDriver, detail::AudioJob, AudioRequest, detail::AudioPass, detail::A_REG_N>;
+    friend Base;
+
+public:
     /* `kv` is rank 0's KV manager: one block table serves every rank. */
     int  init(const Program& prog, IKVManager* kv, const std::vector<RankIO>& ranks);
-    void fini();
     ~AudioDriver() override { fini(); }
 
     /* The bytes init() allocates on each rank's card, for the VRAM budget. */
@@ -64,87 +106,40 @@ public:
      * speculation asks for (RadKVGroupBatch::state_index_pitch), which a generator never runs. */
     static constexpr int64_t kMaxStateWidth = 8;
 
-    /* ---------------------------------------------------------- HTTP threads */
     /* Queue a request, refused at once with `why` when it can never run. */
     int  submit(std::unique_ptr<AudioRequest> r, std::string* why);
     const RadAudioGenDecl& decl() const { return decl_; }
-    void shutdown(const char* why, int status) override;
-
-    /* ---------------------------------------------------------- the engine thread */
-    const RadBatch* next(int step) override;
-    const RadBatch* batch_for(int rank) const override;
-    const std::vector<Readback>& readbacks() const override { return rb_; }
-    int  done() override;
-
-    int64_t queued() const override;
-    int64_t running() const override;
 
 private:
-    struct Job {
-        uint64_t id = 0;
-        std::unique_ptr<AudioRequest> req;
-        int32_t  lane = -1;
-        uint64_t seq[2] = { 0, 0 };
-        bool     have_kv = false;
-        bool     admitted = false;
-        bool     failed = false;
-        int64_t  T = 0;               /* prompt tokens */
-        std::vector<int32_t> neg;     /* the unconditional prompt */
-        int64_t  Tn = 0;              /* its tokens */
-        int64_t  prompt_done = 0;     /* prompt rows in the KV */
-        /* The autoregressive stage: the next frame to make, the frames kept, and whether it is
-         * over (the model ended the piece, or it reached max_frames). */
-        int32_t  frame = 0;
-        int64_t  kept = 0;
-        bool     ar_done = false;
-        /* The windows: the one being stepped (or next to start), its step, and the one owed a
-         * vocode pass (-1 none). */
-        int32_t  win = 0;
-        int32_t  win_step = 0;
-        int32_t  steps = 0;
-        float    cfg = 1.0f;
-        int32_t  voc_due = -1;
-        int32_t  windows_played = 0;
-        /* A vocoder playing frames as they are made: the kept frames played so far. */
-        int64_t  played = 0;
-        bool     finished = false;
-    };
-    /* The pass in flight, for done(). */
-    struct Pass {
-        int      kind = 0;
-        std::vector<uint64_t> jobs;   /* PROMPT, FRAME, WINDOW: one per lane or window */
-        std::vector<int64_t>  rows;   /* PROMPT: the chunk each job's branches advanced */
-        uint64_t voc_job = 0;
-        int32_t  voc_window = -1;
-        int64_t  voc_samples = 0;
-        int64_t  voc_frames = 0;      /* a chunk's frames played */
-    };
-
-    /* Staging regions: their offsets in the host span and every rank's slab. */
-    struct Region { int64_t off = 0, bytes = 0, used = 0; };
-    enum { R_TOK, R_POS, R_CU, R_SLOT, R_BT, R_USED, R_LANE, R_LAST, R_FRAME, R_SEED,
-           R_T, R_TN, R_CFG, R_PAIR, R_WLANE, R_FLAGS, R_WIDX, R_WF0, R_WNF, R_LCU, R_LSRC,
-           R_ESLOT, R_LROW, R_PREFIX, R_CTX, R_ACC, R_SBT, R_SIDX, R_PSLOT, R_PPOS, R_PUSED,
-           R_RAUD, R_RCU, R_RFRM, R_N };
+    using Job = detail::AudioJob;
+    using Pass = detail::AudioPass;
+    enum { R_TOK = detail::A_TOK, R_POS = detail::A_POS, R_CU = detail::A_CU,
+           R_SLOT = detail::A_SLOT, R_BT = detail::A_BT, R_USED = detail::A_USED,
+           R_LANE = detail::A_LANE, R_LAST = detail::A_LAST, R_FRAME = detail::A_FRAME,
+           R_SEED = detail::A_SEED, R_T = detail::A_T, R_TN = detail::A_TN,
+           R_CFG = detail::A_CFG, R_PAIR = detail::A_PAIR, R_WLANE = detail::A_WLANE,
+           R_FLAGS = detail::A_FLAGS, R_WIDX = detail::A_WIDX, R_WF0 = detail::A_WF0,
+           R_WNF = detail::A_WNF, R_LCU = detail::A_LCU, R_LSRC = detail::A_LSRC,
+           R_ESLOT = detail::A_ESLOT, R_LROW = detail::A_LROW, R_PREFIX = detail::A_PREFIX,
+           R_CTX = detail::A_CTX, R_ACC = detail::A_ACC, R_SBT = detail::A_SBT,
+           R_SIDX = detail::A_SIDX, R_PSLOT = detail::A_PSLOT, R_PPOS = detail::A_PPOS,
+           R_PUSED = detail::A_PUSED, R_RAUD = detail::A_RAUD, R_RCU = detail::A_RCU,
+           R_RFRM = detail::A_RFRM, R_N = detail::A_REG_N };
     /* A hybrid model's stateful groups (linear-attention state, convolution history), each staged
      * as one block-table word a sequence (its slot) and its state_index row. */
     struct StateGroup { int32_t g = 0; int64_t width = 1; };
 
-    template <class T> T* hptr(int r) const { return reinterpret_cast<T*>(host_ + reg_[r].off); }
-    template <class T> T* dptr(int rank, int r) const {
-        return reinterpret_cast<T*>((char*)dev_[(size_t)rank] + reg_[r].off);
-    }
-    int  upload();
+    void fini_extra();
+    int  admit_locked();
+    void release_locked(Job& j);
+    const RadBatch* pick_pass_locked(int step);
+    void finish_pass_locked(int64_t now);
+
     void base_batches(int64_t n_tok, int64_t n_seq, int32_t max_q, int32_t max_ctx, int step,
                       bool kv, int64_t bt_pitch);
     /* The stateful groups' rows for the entries of a PROMPT or FRAME pass, entry e being `seq[e]`,
      * with each entry's context before the pass (ctx_lens). */
     void stage_state(const std::vector<uint64_t>& seqs, const std::vector<int32_t>& ctx);
-
-    int  admit_locked();
-    void release_locked(Job& j);
-    void fail_locked(Job& j, int status, const std::string& why);
-    Job* job_locked(uint64_t id);
 
     /* Window geometry: window k's first frame and frames once the piece has `n` frames (or
      * at least `n`, with `ended` false), whether it exists, and whether it is the last. */
@@ -171,35 +166,19 @@ private:
     std::vector<StateGroup> state_groups_;
     int                 nb_ = 2;            /* sequences a request: RadAudioGenDecl::branches */
     bool                neg_own_ = false;   /* the unconditional prompt is the request's own */
-    std::vector<RankIO> ranks_;
     IKVManager*         kv_ = nullptr;
 
-    char*               host_ = nullptr;   /* pinned, same layout as each slab */
-    int64_t             bytes_ = 0;
-    std::vector<void*>  dev_;
-    Region              reg_[R_N];
     int32_t*            status_host_ = nullptr;
     float*              audio_host_ = nullptr;
     int64_t             audio_bytes_ = 0;
-    std::vector<Readback> rb_;
 
-    std::vector<RadBatch>         out_;      /* one per rank */
     std::vector<RadAudioGenBatch> aout_;
     std::vector<RadKVGroupBatch>  kout_;    /* [rank][1 + state groups] */
-    Pass                          pass_;
     bool                          frame_turn_ = true;   /* FRAME goes first when both are due */
     /* Host arrays a pass's plugin reads on the host (the _h fields), for the life of the pass. */
     std::vector<int32_t>          h_lane_, h_last_, h_frame_, h_wlane_, h_flags_, h_widx_,
                                   h_wf0_, h_wnf_, h_lcu_, h_rcu_, h_rfrm_;
-
-    mutable std::mutex              mu_;
-    std::deque<std::unique_ptr<Job>> jobs_;  /* arrival order */
-    std::vector<int32_t>            free_lanes_;
-    uint64_t                        next_id_ = 1;
-    uint64_t                        next_seq_ = 1;
-    bool                            closed_ = false;
-    std::string                     closed_why_;
-    int                             closed_status_ = RAD_E_STATE;
+    uint64_t                      next_seq_ = 1;
 };
 
 }  /* namespace gen */

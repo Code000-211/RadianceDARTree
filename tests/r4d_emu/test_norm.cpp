@@ -13,8 +13,10 @@
  * encoder every fp8 cast here uses. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include "r4d_plugin.h"
+#include "gen_plugin.h"
+#include "emu_backend.h"
 #include "ref_host.h"
+#include "emu_test_util.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -52,14 +54,8 @@ static std::vector<float> chain_norm(const std::vector<float>& v, const float* g
     return y;
 }
 
-static RadTensor rows(void* p, uint32_t dt, int64_t M, int64_t n, int64_t ld) {
-    RadTensor t{}; t.data = p; t.dtype = dt; t.rank = 2; t.shape[0] = M; t.shape[1] = n; t.stride[0] = ld; t.stride[1] = 1;
-    return t;
-}
-static RadTensor vec(void* p, uint32_t dt, int64_t n) {
-    RadTensor t{}; t.data = p; t.dtype = dt; t.rank = 1; t.shape[0] = n; t.stride[0] = 1;
-    return t;
-}
+using emu_test::rows;
+using emu_test::vec;
 static std::vector<uint16_t> randb(size_t k, float sd) {
     std::normal_distribution<float> d(0.f, sd);
     std::vector<uint16_t> v(k);
@@ -104,7 +100,7 @@ static int case_nan(int M, int n, int pad, int extra_rows) {
     RadParam p[4]{}; p[0] = {"M", RAD_P_INT, M}; p[1] = {"n", RAD_P_INT, n};
     p[2].key = "eps"; p[2].kind = RAD_P_F64; p[2].dval = eps; p[3].key = "dtype"; p[3].kind = RAD_P_STR; p[3].sval = "bf16";
     RadArgs ar{}; ar.t = t; ar.n_t = 5; ar.p = p; ar.n_p = 4;
-    if (r4d_rad_norm_add_norm_bf16(&ar, nullptr) != RAD_OK) { std::puts("norm_add_norm: device launch failed"); return 1; }
+    if (gen_rad_norm_add_norm_bf16(&ar, nullptr) != RAD_OK) { std::puts("norm_add_norm: device launch failed"); return 1; }
     t[2].data = xh.data(); t[4].data = yh.data();
     if (host_norm_add_norm(&ar) != RAD_OK) { std::puts("norm_add_norm: host launch failed"); return 1; }
     Tally tx, ty;
@@ -156,7 +152,7 @@ static int case_route(int M, int n, int pad, int extra_rows, bool zero_group = f
     p[2].key = "eps"; p[2].kind = RAD_P_F64; p[2].dval = eps; p[3].key = "dtype"; p[3].kind = RAD_P_STR; p[3].sval = "bf16";
     p[4].key = "mult"; p[4].kind = RAD_P_F64; p[4].dval = mult; p[5] = {"group", RAD_P_INT, 128};
     RadArgs ar{}; ar.t = t; ar.n_t = 10; ar.p = p; ar.n_p = 6;
-    if ((i8 ? r4d_rad_norm_add_norm_route_i8g_bf16(&ar, nullptr) : r4d_rad_norm_add_norm_route_bf16(&ar, nullptr)) != RAD_OK) { std::puts("norm_add_norm_route: device launch failed"); return 1; }
+    if ((i8 ? gen_rad_norm_add_norm_route_i8g_bf16(&ar, nullptr) : gen_rad_norm_add_norm_route_bf16(&ar, nullptr)) != RAD_OK) { std::puts("norm_add_norm_route: device launch failed"); return 1; }
     t[2].data = xh.data(); t[4].data = yh.data(); t[6].data = rh.data(); t[8].data = qh.data(); t[9].data = sh.data();
     if (host_norm_add_norm_route(&ar) != RAD_OK) { std::puts("norm_add_norm_route: host launch failed"); return 1; }
     Tally tx, ty, tr;
@@ -241,7 +237,7 @@ static int case_jas(int M, int n, int pad, int extra_rows, bool next = false) {
     RadParam p[4]{}; p[0] = {"M", RAD_P_INT, M}; p[1] = {"n", RAD_P_INT, n};
     p[2].key = "eps"; p[2].kind = RAD_P_F64; p[2].dval = eps; p[3].key = "dtype"; p[3].kind = RAD_P_STR; p[3].sval = "bf16";
     RadArgs ar{}; ar.t = t; ar.n_t = next ? 9 : 7; ar.p = p; ar.n_p = 4;
-    if (r4d_rad_join_add_scale_bf16(&ar, nullptr) != RAD_OK) { std::puts("join_add_scale: device launch failed"); return 1; }
+    if (gen_rad_join_add_scale_bf16(&ar, nullptr) != RAD_OK) { std::puts("join_add_scale: device launch failed"); return 1; }
     t[5].data = xh.data(); t[8].data = yh.data();
     if (host_join_add_scale(&ar) != RAD_OK) { std::puts("join_add_scale: host launch failed"); return 1; }
     Tally tx, ty;

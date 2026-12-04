@@ -9,9 +9,10 @@ M="${M:-$HOME/models/rad/minicpm5-2b-dspark.v2.rad}"
 N="${N:-140}"
 OUT="${OUT:-$HOME/traces/mc}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/serve-common.sh"
 BUILD="${BUILD:-$ROOT/build}"
 cd "$BUILD" || exit 1
-pkill -f "bin/radianc[e]"; while pgrep -f "bin/radianc[e]" >/dev/null; do sleep 1; done; sleep 2
+rad_stop_server 2
 rm -rf "$OUT"; mkdir -p "$OUT"
 env GPU_MAX_ALLOC_PERCENT=100 GPU_MAX_HEAP_SIZE=100 $EXTRA_ENV \
   "$ROOT/libr4d/isa/trace.sh" "$OUT" -- \
@@ -20,11 +21,7 @@ env GPU_MAX_ALLOC_PERCENT=100 GPU_MAX_HEAP_SIZE=100 $EXTRA_ENV \
     --max-num-seqs 8 --max-model-len 16384 --tp 2 \
     --gpu-headroom-mib 160 --kv-cache-dtype i8 --max-num-batched-tokens 512 \
     $EXTRA --port $P > "$HOME/mctrace.log" 2>&1 &
-for i in $(seq 1 90); do
-  [ "$(curl -s -m 3 -o /dev/null -w %{http_code} http://localhost:$P/health 2>/dev/null)" = 200 ] && break
-  pgrep -f "bin/radianc[e]" >/dev/null || { echo DIED; tail -5 "$HOME/mctrace.log"; exit 1; }
-  sleep 2
-done
+rad_wait_health "$P" "$HOME/mctrace.log" 90 2 localhost "" 5
 curl -s -m 900 http://localhost:$P/v1/completions -H "Content-Type: application/json" \
   -d "{\"model\":\"m\",\"prompt\":\"Write a long essay about the sea.\",\"max_tokens\":$N,\"temperature\":0,\"ignore_eos\":true}" -o "$WORK/mct.out"
 echo "completion=$(jq -r .usage.completion_tokens "$WORK/mct.out" 2>/dev/null)"

@@ -10,55 +10,6 @@
 namespace rad {
 namespace gen {
 
-/* ================================================================== the ticket */
-void Ticket::push(Image&& im) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        q_.push_back(std::move(im));
-    }
-    cv_.notify_all();
-}
-
-void Ticket::finish(int status, const std::string& why) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (done_) return;
-        done_ = true;
-        status_ = status;
-        why_ = why;
-    }
-    cv_.notify_all();
-}
-
-bool Ticket::next(Image* out, int ms, bool* timed_out) {
-    std::unique_lock<std::mutex> lk(mu_);
-    if (timed_out) *timed_out = false;
-    if (q_.empty() && !done_)
-        cv_.wait_for(lk, std::chrono::milliseconds(ms), [this] { return !q_.empty() || done_; });
-    if (!q_.empty()) {
-        *out = std::move(q_.front());
-        q_.pop_front();
-        return true;
-    }
-    if (!done_ && timed_out) *timed_out = true;
-    return false;
-}
-
-bool Ticket::finished() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return done_ && q_.empty();
-}
-
-int Ticket::status() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return status_;
-}
-
-std::string Ticket::why() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return why_;
-}
-
 /* ================================================================== the schedule */
 /* diffusers' FlowMatchEulerDiscreteScheduler.set_timesteps with explicit sigmas, as the pipeline
  * calls it and at its precision: the sigmas are f32 and every shift is numpy f32 arithmetic, with

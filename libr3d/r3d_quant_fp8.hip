@@ -48,13 +48,6 @@ enum : uint32_t {
 constexpr float kTopE4M3 = 448.0f;
 constexpr float kTopI8   = 127.0f;
 
-/* The floor quant_act_i8's amax is raised to before it divides by 127. quant_act_fp8 multiplies by
- * a reciprocal instead, so the two can round one ulp apart; both follow libref. */
-constexpr float kI8Floor = 1e-8f;
-
-/* The LDS code-sum accumulator's width, in groups, as in libr4d's r4d_quant_act_i8. */
-enum : uint32_t { kI8MaxGroups = 256 };
-
 /* A bf16 element of a row: a whole-register 16-bit load (r3d_common.h) widened by a shift. */
 __device__ __forceinline__ float ld_bf(const uint16_t* p, uint32_t i) {
     return bf16_to_f32((uint16_t)ldg_u16(p + i));
@@ -89,27 +82,6 @@ __device__ __forceinline__ uint32_t i8_codes4(const float* v, float inv) {
  * per-row quant_act_i8 divides, which is why it is a separate body. */
 __device__ __forceinline__ float group_scale(float am, float top) {
     return am > 0.0f ? am * (1.0f / top) : 1.0f;
-}
-
-/* libref's map from column c to its position in the step-ordered int8 plane: bits 2 and 3 of c
- * exchanged, i.e. the middle two dwords of every 16-byte step swapped, the order the int8 WMMA
- * reads an A fragment. It is its own inverse and preserves c % 4, so a lane's store stays one
- * dword. */
-__device__ __forceinline__ uint32_t i8_step_pos(uint32_t c) {
-    return (c & ~12u) | ((c & 4u) << 1) | ((c & 8u) >> 1);
-}
-
-/* block_sum's (r3d_common.h) twin for a maximum. A max is exact, so the wave partials combine in
- * any order. `lds` holds kWaves floats. */
-__device__ __forceinline__ float block_max(float v, float* lds) {
-    const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
-    v = wave_max(v);
-    if (lane == 0) lds[wave] = v;
-    __syncthreads();
-    float t = lds[0];
-#pragma unroll
-    for (uint32_t w = 1; w < kWaves; ++w) t = fmaxf(t, lds[w]);
-    return t;
 }
 
 /* ================================================================== quant_act_fp8
@@ -271,116 +243,6 @@ extern "C" int r3d_quant_act_fp8(long x, long q, long s, int M, int n, int group
         default:  return -2;
     }
 #undef R3D_QAF
-    return hipGetLastError() == hipSuccess ? 0 : -4;
-}
-
-namespace {
-
-/* ================================================================== quant_act_i8
- *
- * The activation of the w4a8, w8a8 and w2a8 GEMMs: one scale per row, max(amax, 1e-8) / 127,
- * codes x * (1/scale) rounded to nearest even by the int8 codec.
- *
- * The codes are stored in libref's step order (`i8_step_pos`), hence n % 16 == 0. That order is
- * the op's contract (those GEMMs read it and kbench compares the plane element-wise), so it is
- * kept on a card without WMMA; the row-major plane is quant_act_i8g.
- *
- * libref reduces with std::max and this with fmaxf. Both drop a NaN operand, so they agree on
- * every input; an all-NaN row has amax 0 and scale 1e-8/127 in both.
- *
- * ASUM also writes each row's code sums per `group` columns, group-major [n/group][Mpad] with
- * Mpad = ceil(M/16)*16: an asymmetric weight grid subtracts z_g * sum_k a_k once per group instead
- * of N times, and reads whole 16-row tiles. The sums are integers, so the LDS atomics are exact in
- * any order. Rows M..Mpad-1 are not written; the caller zeroes them, as libref does.
- */
-template <bool ASUM>
-__global__ __launch_bounds__(kThreads) R3D_WAVES(8) void quant_act_i8_kernel(
-    const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
-    float* __restrict__ asum, uint32_t n, uint32_t group, uint32_t x_ld, uint32_t s_ld,
-    uint32_t mpad) {
-    __shared__ float red[kWaves];
-    __shared__ int gs[kI8MaxGroups];
-
-    const uint32_t row = blockIdx.x;
-    const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
-    uint8_t* __restrict__ qr = q + (size_t)row * n;
-    const uint32_t ngrp = ASUM ? n / group : 0;
-
-    float am = 0.0f;
-    for (uint32_t c = threadIdx.x * kColsPerLane; c < n; c += kThreads * kColsPerLane) {
-#pragma unroll
-        for (int j = 0; j < kColsPerLane; ++j) {
-            const uint32_t cc = c + (uint32_t)j;
-            if (cc < n) am = fmaxf(am, fabsf(ld_bf(xr, cc)));
-        }
-    }
-    const float scale = fmaxf(block_max(am, red), kI8Floor) / kTopI8;
-    const float inv = 1.0f / scale;
-    if (threadIdx.x == 0) s[(size_t)row * s_ld] = scale;
-    if (ASUM) {
-        for (uint32_t g = threadIdx.x; g < ngrp; g += kThreads) gs[g] = 0;
-        __syncthreads();                    /* the zeroing has to land before the atomics */
-    }
-
-    for (uint32_t c = threadIdx.x * kColsPerLane; c < n; c += kThreads * kColsPerLane) {
-        uint32_t w = 0;
-#pragma unroll
-        for (int j = 0; j < kColsPerLane; ++j) {
-            const uint32_t cc = c + (uint32_t)j;
-            const int8_t code = (cc < n) ? f32_to_i8_rtne(ld_bf(xr, cc) * inv) : (int8_t)0;
-            w |= (uint32_t)(uint8_t)code << (8 * j);
-            /* n % group == 0 and group % 4 == 0, so a lane's four columns are in one group. Sums
-             * are over logical columns, which equals libref reading qr[i8_step_pos(i)] since the
-             * map is its own inverse. */
-            if (ASUM && cc < n) atomicAdd(&gs[cc / group], (int)code);
-        }
-        *(uint32_t*)(qr + i8_step_pos(c)) = w;      /* the step order, one dword a lane */
-    }
-    if (ASUM) {
-        __syncthreads();
-        for (uint32_t g = threadIdx.x; g < ngrp; g += kThreads)
-            asum[(size_t)g * mpad + row] = (float)gs[g];
-    }
-}
-
-}  /* namespace */
-
-/*   x     [M][n]              bf16, `x_ld` elements a row (0 = n)
- *   q      [M][n]             i8, dense, in libref's step order (i8_step_pos), n % 16 == 0
- *   s      [M]                f32, one scale a row at element pitch `s_ld` (0 = 1). A larger
- *                             plane is legal and filled as libref fills it: the row's scale at
- *                             s[r], the tail left to the caller.
- *   asum   [n/group][Mpad]    f32, optional, group-major, Mpad = ceil(M/16)*16
- *
- * `group` is the width of the code sums, not of the scale, and is ignored without asum (as in
- * libref). */
-extern "C" int r3d_quant_act_i8(long x, long q, long s, long asum, int M, int n, int group,
-                                int x_ld, int s_ld, long stream) {
-    if (!x || !q || !s) return -1;
-    if (M <= 0 || n <= 0) return -2;
-    if (n % 16) return -3;                         /* a whole 16-byte step; see i8_step_pos */
-    uint32_t mpad = 0;
-    if (asum) {
-        if (group < (int)kColsPerLane || group % (int)kColsPerLane || n % group) return -2;
-        if (n / group > (int)kI8MaxGroups) return -2;
-        mpad = (uint32_t)((M + 15) / 16 * 16);
-    } else {
-        group = n;
-    }
-    if (!x_ld) x_ld = n;
-    if (!s_ld) s_ld = 1;
-    if (x_ld < n || s_ld < 1) return -3;
-
-    const hipStream_t st = (hipStream_t)(uintptr_t)stream;
-    const dim3 grid((unsigned)M), block(kThreads);
-    if (asum)
-        R3D_KLAUNCH(R3D_KNAME(quant_act_i8_kernel<true>), grid, block, st, (const uint16_t*)x,
-                    (uint8_t*)q, (float*)s, (float*)asum, (uint32_t)n, (uint32_t)group,
-                    (uint32_t)x_ld, (uint32_t)s_ld, mpad);
-    else
-        R3D_KLAUNCH(R3D_KNAME(quant_act_i8_kernel<false>), grid, block, st, (const uint16_t*)x,
-                    (uint8_t*)q, (float*)s, (float*)nullptr, (uint32_t)n, (uint32_t)group,
-                    (uint32_t)x_ld, (uint32_t)s_ld, mpad);
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
@@ -689,56 +551,6 @@ extern "C" int r3d_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
     return r3d_launch_status(r3d_quant_act_fp8(r3d_addr(x), r3d_addr(q), r3d_addr(sc), (int)rows,
                                               (int)n, group, (int)x_ld, (int)s_ld,
                                               (long)(uintptr_t)stream));
-}
-
-/* ------------------------------------------------------------------ quant_act_i8 */
-
-enum { QAI_X = 0, QAI_Q, QAI_S, QAI_ASUM };
-
-extern "C" int r3d_rad_quant_act_i8(const RadArgs* a, RadStream stream) {
-    const RadTensor* x  = r3d_opt(a, QAI_X);
-    const RadTensor* q  = r3d_opt(a, QAI_Q);
-    const RadTensor* sc = r3d_opt(a, QAI_S);
-    const RadTensor* as = r3d_opt(a, QAI_ASUM);      /* the asymmetric grid's code sums */
-    if (!x || !q || !sc) return R3D_NO(RAD_E_INVAL);
-    R3D_NEED(dt_bf16(x));
-    R3D_NEED(dt_i8(q));
-    R3D_NEED(dt_f32(sc));
-    if (r3d_has(as)) R3D_NEED(dt_f32(as));   /* a slot with no bytes is an absent operand */
-
-    const long long n = r3d_geti_or(a, "n", r3d_dim(x, (int)x->rank - 1));
-    if (n <= 0 || n % 16) return R3D_NO(RAD_E_SHAPE);   /* a whole 16-byte step: see i8_step_pos */
-
-    /* One scale a row, a flat stream at element pitch 1 as libref writes it (`group` is the
-     * width of the row sums, not the scale). A larger plane, such as the [M, ceil(n/group)] one
-     * the row's operand description may give, is accepted: libref requires only
-     * numel(s) >= rows, writes s[r] and leaves the rest untouched. */
-
-    long long rows = 0, qrows = 0, srows = 0;
-    const long long x_ld = r3d_rows_pitch(x, n, &rows);
-    const long long q_ld = r3d_rows_pitch(q, n, &qrows);
-    const long long s_ld = r3d_rows_pitch(sc, 1, &srows);
-    if (x_ld < 0 || s_ld < 0) return R3D_NO(RAD_E_STRIDE);
-    if (rows <= 0 || rows > 0x7fffffffLL || n > 0x7fffffffLL) return R3D_NO(RAD_E_SHAPE);
-    if (q_ld != n || qrows < rows || r3d_numel(q) < rows * n) return R3D_NO(RAD_E_SHAPE);
-    if (srows < rows || r3d_numel(sc) < rows) return R3D_NO(RAD_E_SHAPE);
-    if (!r3d_aligned(r3d_p(q), 4) || !r3d_aligned(r3d_p(sc), 4)) return R3D_NO(RAD_E_ALIGN);
-
-    /* `group` sizes asum only. n % group == 0, and the LDS accumulator is kI8MaxGroups wide. */
-    int group = 0;
-    if (as) {
-        group = (int)r3d_geti_or(a, "group", R3D_W8_GROUP);
-        if (group < (int)kColsPerLane || group % kColsPerLane || n % group)
-            return R3D_NO(RAD_E_SHAPE);
-        if (n / group > (long long)kI8MaxGroups) return R3D_NO(RAD_E_SHAPE);
-        if (!r3d_contig(as)) return R3D_NO(RAD_E_STRIDE);
-        const long long mpad = ((rows + 15) / 16) * 16;
-        if (r3d_numel(as) < (n / group) * mpad) return R3D_NO(RAD_E_SHAPE);
-    }
-
-    return r3d_launch_status(r3d_quant_act_i8(
-        r3d_addr(x), r3d_addr(q), r3d_addr(sc), r3d_addr(as), (int)rows, (int)n, group, (int)x_ld,
-        (int)s_ld, (long)(uintptr_t)stream));
 }
 
 /* ------------------------------------------------------------------ quant_act_i8g */

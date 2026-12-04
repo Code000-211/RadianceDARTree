@@ -175,11 +175,15 @@ int accept_impl(const GbnfGrammar& g, int32_t token, GbnfStacks* out, PartialUtf
             current.push_back(stack);
         }
     }
-    for (auto it = cps.begin(), end = cps.end() - 1; it != end && !current.empty(); ++it) {
-        GbnfStacks next;
-        SetBuild   next_set(work);
-        for (const auto& cs : current) accept_chr(rules, cs, *it, next, next_set);
-        current = std::move(next);
+    if (decoded.second.n_remain < 0) {
+        current.clear();
+    } else {
+        for (auto it = cps.begin(), end = cps.end() - 1; it != end && !current.empty(); ++it) {
+            GbnfStacks next;
+            SetBuild   next_set(work);
+            for (const auto& cs : current) accept_chr(rules, cs, *it, next, next_set);
+            current = std::move(next);
+        }
     }
     for (auto& s : current) new_set.insert(new_stacks, std::move(s));
     std::sort(new_stacks.begin(), new_stacks.end());

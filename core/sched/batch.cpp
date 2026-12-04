@@ -623,7 +623,11 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
         const mm::RopeLayout::Run* run = pm.rope.run_at(ti);
         if (!run) { ++j; continue; }
         if (run->item < 0 || (size_t)run->item >= pm.items.size() ||
-            !pm.items[(size_t)run->item].item) return RAD_E_STATE;
+            !pm.items[(size_t)run->item].item) {
+            RAD_ERR("step batch: request %llu media run references missing item %d (have %zu)",
+                    (unsigned long long)e.seq, (int)run->item, pm.items.size());
+            return RAD_E_STATE;
+        }
         const mm::Item& it = *pm.items[(size_t)run->item].item;
         if (!it.encoded || n_embd_ <= 0 || it.n_rows() < 0 ||
             (uint64_t)it.n_rows() > it.embd.size() / (uint64_t)n_embd_) {
@@ -636,8 +640,14 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
         take = std::min<int64_t>(take, prompt - ti);
         const int64_t row = (int64_t)run->row0 + (ti - run->tok);
         if (row < 0 || take <= 0 || row > it.n_rows() || take > it.n_rows() - row ||
-            n_rows < 0 || added > max_tok_ - n_rows || take > max_tok_ - n_rows - added)
+            n_rows < 0 || added > max_tok_ - n_rows || take > max_tok_ - n_rows - added) {
+            RAD_ERR("step batch: request %llu media item %d row range [%lld, %lld) exceeds "
+                    "encoded rows (%lld) or staging capacity (%lld / %lld)",
+                    (unsigned long long)e.seq, (int)run->item, (long long)row,
+                    (long long)(row + take), (long long)it.n_rows(),
+                    (long long)(n_rows + added), (long long)max_tok_);
             return RAD_E_STATE;
+        }
         std::memcpy(mm_host_ + (n_rows + added) * n_embd_, it.embd.data() + row * n_embd_,
                     (size_t)(take * n_embd_) * sizeof(uint16_t));
         if (!it.types.empty() && vl) {
@@ -647,13 +657,24 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
             if (vl_rows) *vl_rows = 1;
         }
         const auto& encoder = it.kind == mm::Kind::Audio ? prog_->audio_encoder : prog_->encoder;
-        if ((int)it.aux_embd.size() != encoder.n_aux) return RAD_E_STATE;
+        if ((int)it.aux_embd.size() != encoder.n_aux) {
+            RAD_ERR("step batch: request %llu media item %d has %zu aux planes, encoder expects %d",
+                    (unsigned long long)e.seq, (int)run->item, it.aux_embd.size(), encoder.n_aux);
+            return RAD_E_STATE;
+        }
         for (int tap = 0; tap < mm_aux_count_; ++tap) {
             auto* target = mm_host_ + ((int64_t)(tap + 1) * max_tok_ + n_rows + added) * n_embd_;
             if (tap < encoder.n_aux) {
                 const auto& plane = it.aux_embd[(size_t)tap];
                 if (row < 0 || take < 0 || row + take > it.n_rows() ||
-                    plane.size() != it.embd.size()) return RAD_E_STATE;
+                    plane.size() != it.embd.size()) {
+                    RAD_ERR("step batch: request %llu media item %d aux plane %d size %zu "
+                            "disagrees with embedding size %zu (rows [%lld, %lld) / %lld)",
+                            (unsigned long long)e.seq, (int)run->item, tap, plane.size(),
+                            it.embd.size(), (long long)row, (long long)(row + take),
+                            (long long)it.n_rows());
+                    return RAD_E_STATE;
+                }
                 std::memcpy(target, plane.data() + row * n_embd_,
                             (size_t)(take * n_embd_) * sizeof(uint16_t));
             } else std::memset(target, 0, (size_t)(take * n_embd_) * sizeof(uint16_t));
@@ -732,7 +753,8 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
 }
 
 /* ------------------------------------------------------------------ per-group fill */
-int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o) {
+int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o,
+                               uint64_t* bad_seq) {
     const int64_t n_seq = (int64_t)plan.e.size();
     int32_t* const pay = s.bt_h0;   /* payload: the table entries this build restages */
     int64_t np = 0;
@@ -867,6 +889,7 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
                     (L.kind == RAD_KV_CONV || L.kind == RAD_KV_LINEAR)) {
                     RAD_ERR("step plan row %lld: sequence %llu holds no state slot in KV group %d",
                             (long long)i, (unsigned long long)e.seq, (int)gi);
+                    if (bad_seq) *bad_seq = e.seq;
                     return RAD_E_STATE;
                 }
                 std::fill(g.h_slot + t, g.h_slot + t + e.n_tokens, st);
@@ -969,13 +992,19 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
 }
 
 /* ------------------------------------------------------------------ build */
-const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, int step) {
+const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, int step,
+                                    BuildFault* fault) {
+    if (fault) *fault = BuildFault{};
+    auto fail = [&](int st, uint64_t seq = 0, const char* why = nullptr) -> const RadBatch* {
+        if (fault) *fault = BuildFault{ st < 0 ? st : RAD_E_STATE, seq, why };
+        return nullptr;
+    };
     if (plan.e.empty()) return nullptr;
     if ((int64_t)plan.e.size() > max_seqs_ || plan.n_tok > max_tok_) {
         RAD_ERR("step plan of %d sequences / %lld tokens exceeds the pools sized at %lld / %lld",
                 (int)plan.e.size(), (long long)plan.n_tok,
                 (long long)max_seqs_, (long long)max_tok_);
-        return nullptr;
+        return fail(RAD_E_INVAL, 0, "step plan exceeds pool capacity");
     }
     Set& s = set_;
     const int64_t n_seq = (int64_t)plan.e.size();
@@ -1021,7 +1050,10 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     int64_t off = 0;
     const int64_t need = align_up(s.bt_base + align_up(pay_need, 16) +
                                   max_ranges * (int64_t)sizeof(RadCopyRange), k_carve_align);
-    RAD_TRY_NULL(reserve(need, &off));
+    if (const int st = reserve(need, &off); st < 0) {
+        RAD_ERR("step batch: reserve -> %s", rad_strerror(st));
+        return fail(st, 0, "step staging reserve failed");
+    }
     carve(s, ring_.host + off);
     Out& o = out_[out_next_];
     o.has_seqs = true;
@@ -1061,7 +1093,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             RAD_ERR("step plan row %lld: sequence %llu has card index %d, outside the %lld step "
                     "slots", (long long)i, (unsigned long long)e.seq, (int)e.card,
                     (long long)max_seqs_);
-            return nullptr;
+            return fail(RAD_E_STATE, e.seq, "step batch: invalid card slot");
         }
         /* Token shift (StepPlan::tok_shift): the MTP head pairs hidden state i with the token
          * at i + 1 and predicts i + 2 (rad_block_mtp_q.h). Applied only here, so no kernel or
@@ -1127,11 +1159,16 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             if (e.req && e.req->media && !e.req->media->items.empty()) {
                 /* Wait until the last upload from the staging has run. */
                 if (mm_ev_live_) {
-                    for (RadEvent event : mm_ev_) if (rad_event_sync(event) < 0) return nullptr;
+                    for (RadEvent event : mm_ev_) {
+                        if (const int st = rad_event_sync(event); st < 0) {
+                            RAD_ERR("step batch: media staging sync -> %s", rad_strerror(st));
+                            return fail(st, 0, "media staging sync failed");
+                        }
+                    }
                     mm_ev_live_ = false;
                 }
                 const int64_t got = stage_mm_rows(e, k, shift, n_mm, s.h_mmrow, s.h_vl, &vl_rows);
-                if (got < 0) return nullptr;
+                if (got < 0) return fail((int)got, e.seq, "media staging failed");
                 n_mm += got;
             }
         }
@@ -1218,7 +1255,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
                     RAD_ERR("step batch: sequence %llu carries %zu words for the plugin, past the "
                             "%lld it declared", (unsigned long long)e.seq, w.size(),
                             (long long)pw_cap_);
-                    return nullptr;
+                    return fail(RAD_E_INVAL, e.seq, "plugin words exceed capacity");
                 }
                 std::memcpy(s.h_pw + n_pw, w.data(), w.size() * sizeof(int32_t));
                 s.h_pw[n_pw] = (int32_t)n_out;
@@ -1259,7 +1296,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     if (k != n_tok) {
         RAD_ERR("step plan token count %lld does not match its entries (%lld)",
                 (long long)n_tok, (long long)k);
-        return nullptr;
+        return fail(RAD_E_STATE, 0, "step plan token count mismatch");
     }
     /* The two pieces' bounds of a checkpoint inside the step. */
     s.h_ckcu[0] = 0;
@@ -1281,7 +1318,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         if (n_out > max_tok_ + max_seqs_) {
             RAD_ERR("step batch: %lld logits rows past the %lld the KL mode sized for",
                     (long long)n_out, (long long)(max_tok_ + max_seqs_));
-            return nullptr;
+            return fail(RAD_E_STATE, 0, "logits rows exceed capacity");
         }
     }
 
@@ -1303,10 +1340,11 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
 
     /* build_groups consumes the manager's change marks, so any failure before every rank's
      * upload is issued must forget_tables(). */
-    if (int st = build_groups(plan, kv, s, o); st < 0) {
+    uint64_t bad_seq = 0;
+    if (int st = build_groups(plan, kv, s, o, &bad_seq); st < 0) {
         forget_tables();
         RAD_ERR("step batch: build_groups -> %s", rad_strerror(st));
-        return nullptr;
+        return fail(st, bad_seq, "kv group staging failed");
     }
     const int64_t rng_at = s.bt_base + align_up(pay_words_ * (int64_t)sizeof(int32_t), 16);
     const int n_rng = (int)ranges_.size();
@@ -1314,7 +1352,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         forget_tables();
         RAD_ERR("step batch: %d upload ranges past the bound of %lld", n_rng,
                 (long long)max_ranges);
-        return nullptr;
+        return fail(RAD_E_STATE, 0, "upload ranges exceed bound");
     }
     RadCopyRange* const rng = reinterpret_cast<RadCopyRange*>(ring_.host + off + rng_at);
     if (n_rng > 0) std::memcpy(rng, ranges_.data(), (size_t)n_rng * sizeof(RadCopyRange));
@@ -1338,12 +1376,15 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         if (st < 0) {
             forget_tables();
             RAD_ERR("step batch: rank %zu's upload -> %s", r, rad_strerror(st));
-            return nullptr;
+            return fail(st, 0, "step slab upload failed");
         }
     }
 
     /* Derivations read the host staging: after the fills, before the event. */
-    RAD_TRY_NULL(run_derivations(plan, s));
+    if (const int st = run_derivations(plan, s); st < 0) {
+        RAD_ERR("step batch: run_derivations -> %s", rad_strerror(st));
+        return fail(st, 0, "step derivations failed");
+    }
 
     /* ---------------------------------------------------------- encoder rows
      * Behind the slab on every rank's stream. Rank 0 gets the staged rows, the others zeros, so the
@@ -1353,7 +1394,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
          * submission or event record fails, drain every rank before returning;
          * an unproven completion cannot authorize staging reuse. */
         mm_ev_live_ = true;
-        auto fail_upload = [&]() -> const RadBatch* {
+        auto fail_upload = [&](int err) -> const RadBatch* {
             int status = RAD_OK;
             for (const auto& rank : ranks_) {
                 const int st = rad_stream_sync(rank.stream);
@@ -1361,7 +1402,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             }
             if (status < 0) fatal("media upload failed without proven completion");
             mm_ev_live_ = false;
-            return nullptr;
+            return fail(err, 0, "media upload failed");
         };
         const int64_t bytes = n_mm * n_embd_ * (int64_t)sizeof(uint16_t);
         const int64_t plane_bytes = max_tok_ * n_embd_ * (int64_t)sizeof(uint16_t);
@@ -1370,16 +1411,19 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
                                   : rad_memset_async(mm_dev_[r], 0, bytes, ranks_[r].stream);
             if (st < 0) {
                 RAD_ERR("step batch: rank %zu's encoder rows -> %s", r, rad_strerror(st));
-                return fail_upload();
+                return fail_upload(st);
             }
             for (int tap = 0; tap < mm_aux_count_; ++tap) {
                 const int64_t offset = (int64_t)(tap + 1) * plane_bytes;
-                if (rad_memcpy_async(static_cast<char*>(mm_dev_[r]) + offset,
-                                     reinterpret_cast<char*>(mm_host_) + offset,
-                                     bytes, ranks_[r].stream) < 0) return fail_upload();
+                if (const int ast = rad_memcpy_async(static_cast<char*>(mm_dev_[r]) + offset,
+                                                     reinterpret_cast<char*>(mm_host_) + offset,
+                                                     bytes, ranks_[r].stream);
+                    ast < 0) return fail_upload(ast);
             }
-            if (r < mm_ev_.size() && rad_event_record(mm_ev_[r], ranks_[r].stream) < 0)
-                return fail_upload();
+            if (r < mm_ev_.size()) {
+                if (const int est = rad_event_record(mm_ev_[r], ranks_[r].stream); est < 0)
+                    return fail_upload(est);
+            }
         }
     }
 
@@ -1484,10 +1528,10 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     const int ev = ev_free_.back();
     ev_free_.pop_back();
     for (size_t r = 0; r < ranks_.size(); ++r) {
-        if (rad_event_record(ev_[(size_t)ev][r], ranks_[r].stream) < 0) {
+        if (const int st = rad_event_record(ev_[(size_t)ev][r], ranks_[r].stream); st < 0) {
             RAD_ERR("step batch: could not record rank %zu's staging event", r);
             ev_free_.push_back(ev);
-            return nullptr;
+            return fail(st, 0, "staging event record failed");
         }
     }
     ring_.fifo[(ring_.first + ring_.live) % kFlights] = Flight{ off, off + used, ev };

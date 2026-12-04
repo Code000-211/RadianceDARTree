@@ -1,0 +1,24 @@
+# Companion to the Qwen4-35B-A3B target recipes (qwen4-35b-a3b-iq8r.recipe or a one-card IQR one):
+# RadixArk/Qwen4-35B-A3B-Dflash2 under `draft.`, given first so its rules decide the drafter's
+# weights and the target recipe decides everything else.
+#
+#   rad-convert <Qwen4-35B-A3B bf16 checkpoint> --draft-model <RadixArk/Qwen4-35B-A3B-Dflash2> \
+#       --tokenizer <tokenizer-compat>/tokenizer.json --chat-template <tokenizer-compat>/chat_template.jinja \
+#       --recipe data/recipes/qwen4-35b-a3b-df2.recipe --recipe <target recipe> -o <out.rad>
+#
+# To add the drafter to a container converted earlier from the same checkpoint and target recipe,
+# pass that container with --reuse: every trunk weight is copied, and only the drafter's weights
+# and `dflash.draft_head.weight` (a 2-bit copy of lm_head.weight) are written.
+#
+# The drafter's linears are rotated int8 like the trunk's (it reads them whole every decode step;
+# 0.4 GiB at int8). Its selector codebooks, convolutions and norms stay bf16. The container then
+# carries no `mtp.` head: a deployment drafts with one of the two. Its windowed attention (head_dim
+# 128, 16 query heads over 2) runs on libr4d's attn_*_h128_gqa8w rows.
+dflash.draft_head.weight             rtn  codes=u2 zero=u8 group=128 scale=f16 rule=search
+dflash.fc.weight                     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_q.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_k.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_v.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_output.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_gate_up.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_down.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search

@@ -74,195 +74,10 @@ struct ClassGeom {
     int64_t gqa()    const { return n_head / n_head_kv; }
 };
 
-/* ---- one linear: gemma4_bf16's G4Linear (plain bf16, or w4a8/w8a8 over a per-row int8
- * activation), plus two formats whose activation scale is per 128 columns, not per row.
- *
- * Gemma 3's activations carry a few channels hundreds of times the rest, and one int8 scale a row
- * spends its codes on them: on TranslateGemma 27B w8a8 alone measured KL 0.097 against bf16
- * where int8 weights alone cost 0.003. So `i8g`: int8 codes with a bf16 scale per [1 x 128]
- * (libquant `codes=i8 group=128 scale=bf16`), gemm_nt_q at i8a8 over quant_act_i8g's codes, an
- * f32 scale per (row, 128). The i8g grid takes the `_i8g` twins of the fused junction and of the
- * GELU quantiser, as gemma4_bf16's does. */
-struct G3Linear {
-    rad_weight w = 0, ws = 0;
-    rad_op     op = 0, op_q = 0;
-    rad_buf    q8 = 0, s8 = 0;   /* the activation's code and scale planes, whatever the format */
-    int64_t    N = 0, K = 0;
-    bool       quant = false;    /* w4a8 / w8a8 over a per-row int8 activation */
-    bool       i8g = false;
-    bool       a4 = false;       /* asymmetric int4 over the per-(row, 128) int8 activation */
-    /* a4 at decode heights, as LinearQ's w4 (rad_linear.h): up to kA4Split rows the bf16 input is
-     * cast to f16 (`a16`) for w4a16_asym's skinny kernel; w4a8i8_asym has only a prefill kernel,
-     * which at one row does 16 times the matrix work. */
-    static constexpr int64_t kA4Split = 64;
-    int64_t    a4_split = 0;
-    rad_buf    a16 = 0;
-    rad_op     op_a16 = 0, op_dec = 0;
-    bool       shared_in = false;
-
-    int  declare(RadBuilder* b, Names& nm, const Geom& g, const char* base,
-                 std::initializer_list<const char*> src,
-                 int64_t n_out, int64_t n_in, int shard, RadWeightGroup grp,
-                 rad_buf a, rad_buf y,
-                 std::initializer_list<int64_t> row_parts = {},
-                 const G3Linear* in_from = nullptr);
-    void step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const;
-    void gemm(RadCtx* c, rad_buf y, int64_t T) const;
-};
-
-inline int G3Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char* base,
-                             std::initializer_list<const char*> src,
-                             int64_t n_out, int64_t n_in, int shard, RadWeightGroup grp,
-                             rad_buf a, rad_buf y,
-                             std::initializer_list<int64_t> row_parts,
-                             const G3Linear* in_from) {
-    N = n_out; K = n_in;
-    if (N <= 0 || K <= 0 || src.size() == 0) return RAD_E_INVAL;
-    const char* wn = nm.f("%s.weight", base);
-    if (src.size() == 1) RAD_ARCH_TRY(map_copy(b, wn, *src.begin()));
-    else                RAD_ARCH_TRY(map_concat(b, wn, src, 0));
-    RadEncoding enc{};
-    const bool known = weight_enc(b, wn, &enc);
-    const bool plain = !known || (rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
-                                  enc.plane[0].dtype == RAD_BF16);
-    int64_t parts[RAD_MAX_ROW_PARTS] = {0};
-    int np = 0;
-    for (int64_t p : row_parts) if (np < RAD_MAX_ROW_PARTS) parts[np++] = p;
-
-    if (plain) {
-        w = decl_w(b, wn, RAD_BF16, { N, K }, RAD_ACCESS_PER_TOKEN, shard, grp, 0, row_parts);
-        if (!w) return RAD_E_INVAL;
-        op = decl_gemm_nt(b, g, N, K, w, a, y);
-        return op ? RAD_OK : RAD_E_INVAL;
-    }
-
-    const uint32_t cdt = known && enc.n_planes > 0 ? enc.plane[0].dtype : 0;
-    const bool w4 = known && linear_is_grid_w4(enc);
-    if (w4) {
-        if (N % 16 || K % 128) {
-            fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; a w4 weight takes rows in "
-                            "16s and K in whole 128-column scale groups.\n", base,
-                    (long long)N, (long long)K);
-            return RAD_E_INVAL;
-        }
-        const char* sn = nm.f("%s.scale", base);
-        w  = decl_view(b, wn, nullptr, "codes", cdt, { N, K }, RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
-        ws = decl_view(b, sn, wn, "scale", RAD_F16, { N, K / 128 }, RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
-        if (!w || !ws) return RAD_E_INVAL;
-        if (in_from && in_from->quant && in_from->q8 && in_from->K == K) {
-            q8 = in_from->q8;
-            s8 = in_from->s8;
-            shared_in = true;
-        } else {
-            q8 = decl_b(b, nm.f("%s.q8", base), RAD_I8,  { g.max_tok, K });
-            s8 = decl_b(b, nm.f("%s.s8", base), RAD_F32, { g.max_tok, 1 });
-        }
-        if (!q8 || !s8) return RAD_E_INVAL;
-        if (!shared_in)
-            op_q = decl_quant_act(b, "quant_act_i8", g.max_tok, K, 128, a, q8, s8);
-        op = decl_gemm_q(b, g.max_tok, N, K, 128, cdt == RAD_I8 ? "w8a8" : "w4a8", w, ws,
-                         { q8, s8 }, y);
-        quant = true;
-        return ((op_q || shared_in) && op) ? RAD_OK : RAD_E_INVAL;
-    }
-
-    i8g = known && linear_is_w8(enc);
-    if (known && linear_is_mxfp4(enc)) return linear_refuse_retired(wn, "MXFP4");
-    /* Asymmetric int4 (libquant `codes=u4 zero=u8 group=128 scale=f16`), unrotated: gemm_nt_q at
-     * w4a8i8_asym over the same per-(row, 128) int8 activation as i8g. LinearQ serves this grid
-     * only under ParoQuant's rotation, which a tensor-parallel shard cannot cut; unrotated it shards
-     * like any row- or column-split weight. */
-    a4 = known && linear_is_asym(enc, RAD_U4);
-    if (a4) {
-        if (N % 16 || K % RAD_SCALE_GROUP) {
-            fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; an asymmetric int4 weight takes "
-                            "rows in 16s and K in whole 128s\n", base, (long long)N, (long long)K);
-            return RAD_E_INVAL;
-        }
-        w  = decl_view(b, wn, nullptr, "codes", RAD_U4, { N, K }, RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
-        ws = decl_view(b, nm.f("%s.scale", base), wn, "scale,zero", RAD_F16, { N, K },
-                       RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
-        if (!w || !ws) return RAD_E_INVAL;
-        /* not an a4 linear's pair: below its decode band it writes none */
-        if (in_from && in_from->i8g && in_from->q8 && in_from->K == K) {
-            q8 = in_from->q8;
-            s8 = in_from->s8;
-            shared_in = true;
-        } else {
-            q8 = decl_b(b, nm.f("%s.q8", base), RAD_I8, { g.max_tok, K });
-            s8 = decl_b(b, nm.f("%s.s8", base), RAD_F32, { g.max_tok, K / RAD_SCALE_GROUP });
-            if (!q8 || !s8) return RAD_E_INVAL;
-            op_q = decl_quant_act(b, "quant_act_i8g", g.max_tok, K, RAD_SCALE_GROUP, a, q8, s8);
-            if (!op_q) return RAD_E_INVAL;
-        }
-        op = decl_gemm_q(b, g.max_tok, N, K, RAD_SCALE_GROUP, "w4a8i8_asym", w, ws, { q8, s8 }, y);
-        if (!op) return RAD_E_INVAL;
-        a4_split = std::min<int64_t>(kA4Split, g.max_tok);
-        a16 = decl_b(b, nm.f("%s.a16", base), RAD_F16, { a4_split, K });
-        if (!a16) return RAD_E_INVAL;
-        op_a16 = cast_op(b, a4_split, K, g.dtype, "f16", a, a16);
-        op_dec = decl_gemm_q(b, a4_split, N, K, RAD_SCALE_GROUP, "w4a16_asym", w, ws, { a16 }, y);
-        return (op_a16 && op_dec) ? RAD_OK : RAD_E_INVAL;
-    }
-    if (i8g) {
-        if (N % 16 || K % RAD_SCALE_GROUP) {
-            fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; it takes rows in 16s and K in "
-                            "whole %d-column activation scale groups\n", base, (long long)N,
-                    (long long)K, RAD_SCALE_GROUP);
-            return RAD_E_INVAL;
-        }
-        const char* sn = nm.f("%s.scale", base);
-        w  = decl_view(b, wn, nullptr, "codes", RAD_I8, { N, K }, RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
-        ws = decl_view(b, sn, wn, "scale", RAD_BF16, { N, K / RAD_SCALE_GROUP }, RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
-        if (!w || !ws) return RAD_E_INVAL;
-        if (in_from && in_from->i8g && !in_from->a4 && in_from->q8 && in_from->K == K) {
-            q8 = in_from->q8;
-            s8 = in_from->s8;
-            shared_in = true;
-        } else {
-            q8 = decl_b(b, nm.f("%s.q8", base), RAD_I8, { g.max_tok, K });
-            s8 = decl_b(b, nm.f("%s.s8", base), RAD_F32, { g.max_tok, K / RAD_SCALE_GROUP });
-            if (!q8 || !s8) return RAD_E_INVAL;
-            op_q = rw(b, RAD_OP(b, "quant_act_i8g",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", K),
-                                   RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16")),
-                        RAD_NOWEIGHTS),
-                    { a }, { q8, s8 });
-            if (!op_q) return RAD_E_INVAL;
-        }
-        op = decl_gemm_q(b, g.max_tok, N, K, RAD_SCALE_GROUP, "i8a8", w, ws, { q8, s8 }, y);
-        return op ? RAD_OK : RAD_E_INVAL;
-    }
-
-    char en[256];
-    rad_enc_format(&enc, en, sizeof en);
-    fprintf(stderr, "radiance: '%s' is %s, and this model's linears are plain bf16, w4a8, w8a8, "
-                    "or int8 a 128 (i8a8) -- none matches\n", wn, en);
-    return RAD_E_DTYPE;
-}
-
-inline void G3Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const {
-    if (quant) {
-        if (!shared_in)
-            RAD_ISSUE_N(c, op_q, T, brows(a, T), brows(q8, T), brows(s8, T), RAD_NONE);
-        gemm(c, y, T);
-    } else if (a4 && T <= a4_split) {
-        RAD_ISSUE_N(c, op_a16, T, brows(a, T), brows(a16, T));
-        RAD_ISSUE_N(c, op_dec, T, brows(a16, T), RAD_NONE, RAD_W(w), RAD_W(ws), brows(y, T),
-                    RAD_NONE, RAD_NONE);
-    } else if (i8g || a4) {
-        /* quant_act_i8g takes x, q, scale: no optional `asum`. */
-        if (!shared_in)
-            RAD_ISSUE_N(c, op_q, T, brows(a, T), brows(q8, T), brows(s8, T));
-        gemm(c, y, T);
-    } else
-        RAD_ISSUE(c, op, brows(a, T), RAD_W(w), brows(y, T));
-}
-
-inline void G3Linear::gemm(RadCtx* c, rad_buf y, int64_t T) const {
-    RAD_ISSUE_N(c, op, T, brows(q8, T), brows(s8, T), RAD_W(w), RAD_W(ws),
-                brows(y, T), RAD_NONE, RAD_NONE);
-}
+/* ---- one linear: shared encoding-aware projection block (arch/common/rad_gemma_linear.h).
+ * Plain bf16, symmetric w4a8/w8a8, int8 a 128 (i8a8), or asymmetric int4/int5 a 128. */
+#include <arch/rad_gemma_linear.h>
+using G3Linear = G4Linear;
 
 /* ---- one attention block, parameterised by class. */
 struct Gemma3Attn {
@@ -673,130 +488,25 @@ static Model g_model[MAX_SLOTS];
  * NeMo's trainer captures as HF's hidden_states[i + 1]. */
 static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                            Model& m, int base_layer, const char* ck_embd) {
-    Names& nm = m.nm;
-    Geom   dg{};
-    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "gemma3 DFlash2"));
-
-    Dflash2::Config dc{};
-    dc.short_block = 1;   /* rad_drafter_short_block below */
-    dc.prefetch    = kPrefetchBytes;   /* reads beside the drafter's all-reduces (at tp > 1) */
-    dc.n_taps   = m.n_taps;
-    dc.block    = ctx->max_spec + 1;
-    dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
-    dc.group    = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
-    dc.sel_rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
-    dc.sel_topk = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 0);
-    dc.causal   = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
-    if (rad_meta_geti(meta, "draft.use_sliding_window", 0))
-        dc.window = rad_meta_geti(meta, "draft.sliding_window", 0);
-    dc.escale   = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
-    if (dc.sel_rank <= 0 || dc.sel_topk <= 0) {
-        fprintf(stderr, "radiance: gemma3: the DFlash2 drafter states no selector geometry\n");
-        return RAD_E_INVAL;
-    }
-    const long long trained = rad_meta_geti(meta, "draft.dflash_config.block_size", 0);
-    if (dc.block < 2 || (dc.block & (dc.block - 1))) {
-        fprintf(stderr, "radiance: gemma3: DFlash2's query block has to be a power of two; this "
-                        "serve asks for %d draft tokens (trained at %lld)\n", ctx->max_spec, trained - 1);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (trained > 0 && trained != dc.block)
-        rad_note(b, "DFlash2 was trained at block_size %lld and runs at %lld", trained,
-                 (long long)dc.block);
-    const double omul = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
-    const double scap = rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0);
-    if (omul != 1.0 || scap != 0.0) {
-        fprintf(stderr, "radiance: gemma3: the drafter multiplies (%g) or soft-caps (%g) its logits, "
-                        "which is not implemented\n", omul, scap);
-        return RAD_E_UNSUPPORTED;
-    }
-    const double emult = rad_bf16_to_f32(rad_f32_to_bf16((float)std::sqrt((double)m.g.n_embd)));
-    if (dc.escale != 1.0 && std::fabs(dc.escale - emult) > 1e-3)
-        rad_note(b, "the drafter's input_embedding_scale %g is not the trunk's %g", dc.escale, emult);
-
-    RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &m.kv_draft));
-
-    const int64_t qd  = dg.n_head * dg.head_dim;
-    const int64_t kvd = dg.n_head_kv * dg.head_dim;
-    int64_t qr = dg.max_seqs * dc.block;
-    if (qr > dg.max_tok) qr = dg.max_tok;
-    const int64_t sr   = dg.max_seqs * dc.steps();
-    const int64_t spad = ((sr + 15) / 16) * 16;
-
-    Dflash2::Wire& dw = m.dfw;
-    dw.src     = m.b_dfsrc;
-    dw.c       = decl_b(b, nm.f("df_c"),    dg.act_dtype, {dg.max_tok, dg.n_embd});
-    dw.ck      = decl_b(b, nm.f("df_ck"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.cv      = decl_b(b, nm.f("df_cv"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.x       = decl_b(b, nm.f("df_x"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h       = decl_b(b, nm.f("df_h"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h2      = decl_b(b, nm.f("df_h2"),   dg.act_dtype, {qr, dg.n_embd});
-    dw.coef    = decl_b(b, nm.f("df_coef"), dg.act_dtype, {qr, dc.coef_dim(dg.n_embd)});
-    dw.q       = decl_b(b, nm.f("df_q"),    dg.act_dtype, {qr, qd});
-    dw.k       = decl_b(b, nm.f("df_k"),    dg.act_dtype, {qr, kvd});
-    dw.v       = decl_b(b, nm.f("df_v"),    dg.act_dtype, {qr, kvd});
-    dw.attn    = decl_b(b, nm.f("df_attn"), dg.act_dtype, {qr, qd});
-    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
-    dw.ffn     = decl_b(b, nm.f("df_ffn"),  dg.act_dtype, {qr, dg.n_ff});
-    dw.srcq    = decl_b(b, nm.f("df_srcq"), RAD_F8E4M3, {dg.max_tok, dc.n_taps * dg.n_embd});
-    dw.srcs    = decl_b(b, nm.f("df_srcs"), RAD_F32,    {dg.max_tok, scale_groups(dc.n_taps * dg.n_embd)});
-    dw.cq      = decl_b(b, nm.f("df_cq"),   RAD_F8E4M3, {dg.max_tok, dg.n_embd});
-    dw.cs      = decl_b(b, nm.f("df_cs"),   RAD_F32,    {dg.max_tok, scale_groups(dg.n_embd)});
-    dw.h2q     = decl_b(b, nm.f("df_h2q"),  RAD_F8E4M3, {qr, dg.n_embd});
-    dw.h2s     = decl_b(b, nm.f("df_h2s"),  RAD_F32,    {qr, scale_groups(dg.n_embd)});
-    dw.atq     = decl_b(b, nm.f("df_atq"),  RAD_F8E4M3, {qr, qd});
-    dw.ats     = decl_b(b, nm.f("df_ats"),  RAD_F32,    {qr, scale_groups(qd)});
-    dw.ffq     = decl_b(b, nm.f("df_ffq"),  RAD_F8E4M3, {qr, dg.n_ff});
-    dw.ffs     = decl_b(b, nm.f("df_ffs"),  RAD_F32,    {qr, scale_groups(dg.n_ff)});
-    dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
-    dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
-    dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
-    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
-    dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    /* Candidates are rescored against the trunk's head when logit_rerank can read its rows (fp8
-     * or int8) and every candidate a rank proposes is one it owns; the planes are then kRerankR
-     * wide and the selector reads the first sel_topk. */
-    {
-        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
-        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
-            m.df.w_lm  = m.w_lm;
-            m.df.top_w = Dflash2::kRerankR;
-        }
-    }
-    const int64_t tw = m.df.w_lm ? m.df.top_w : dc.sel_topk;
-    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
-    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
-    if (Dflash2::head_sharded(dg)) {
-        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
-        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
-    }
-    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
-
-    RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
-                              nm.ckpt("%s", ck_embd), dw));
+    Dflash2MetaOpts o{};
+    o.tag          = "gemma3 DFlash2";
+    o.log_prefix   = "radiance: gemma3";
+    o.ck_head      = ck_embd;
+    o.base_layer   = base_layer;
+    o.n_taps       = m.n_taps;
+    o.prefetch     = kPrefetchBytes;
+    o.src_buf      = m.b_dfsrc;
+    o.tok_embd     = m.w_tok;
+    o.head_w       = m.w_lm;
+    o.short_block  = true;
+    o.probe_i8     = false;
+    o.allow_escale = true;
+    RAD_ARCH_TRY(declare_dflash2_from_meta(b, m.nm, meta, ctx, m.g, o, &m.df, &m.dfw, &m.kv_draft));
     m.have_df = true;
-
-    RadDrafterDecl drf{};
-    drf.name           = "dflash2";
-    drf.kind           = RAD_DRAFT_BLOCK;
-    drf.depth          = ctx->max_spec;
-    drf.block          = dc.block;
-    drf.proposal       = dw.tokens;
-    drf.proposal_pitch = dc.steps();
-    drf.window         = dc.window;
-    drf.mask_token     = (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id", -1);
-    if (drf.mask_token < 0) {
-        fprintf(stderr, "radiance: gemma3: the DFlash2 checkpoint declares no mask_token_id\n");
-        return RAD_E_FORMAT;
-    }
-    RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
-    if (m.df.block_lo > 0) RAD_ARCH_TRY(rad_drafter_short_block(b, m.df.block_lo));
-    rad_note(b, "DFlash2 drafter: %lld layers at absolute %d.., %lld heads / %lld kv x %lld, ffn %lld, "
-                "%s attention with a %lld-token window, %d trunk taps, embedding x %g, %s head",
-             (long long)dg.n_layer, base_layer, (long long)dg.n_head, (long long)dg.n_head_kv,
-             (long long)dg.head_dim, (long long)dg.n_ff, dc.causal ? "causal" : "non-causal",
-             (long long)dc.window, m.n_taps, dc.escale, m.df.w_lm ? "reranked 2-bit" : "2-bit");
+    const double emult = rad_bf16_to_f32(rad_f32_to_bf16((float)std::sqrt((double)m.g.n_embd)));
+    if (m.df.cfg.escale != 1.0 && std::fabs(m.df.cfg.escale - emult) > 1e-3)
+        rad_note(b, "the drafter's input_embedding_scale %g is not the trunk's %g",
+                 m.df.cfg.escale, emult);
     return RAD_OK;
 }
 

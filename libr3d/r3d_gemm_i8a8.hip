@@ -48,6 +48,7 @@
 #include "r3d_launch.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace {
 
@@ -70,14 +71,14 @@ __device__ __forceinline__ r3d_u32x4 ldw(const uint8_t* p)
 /* y[M,N] = a[M,K] @ b[N,K]^T, MT 16-row tiles a wave, one 16-column tile a wave, one scale
  * group a k tile. The dot2 arm's contract: K a multiple of the group, the group term the
  * reference's, in ascending group order. */
-template <bool NT, int MT>
+template <bool NT, int MT, int SB>
 __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_i8a8_wmma_kernel(
     const int8_t* __restrict__ a, const float* __restrict__ sa, int sa_rb,
     const uint8_t* __restrict__ B, int b_rb, const uint16_t* __restrict__ sb,
     int sb_rb, uint16_t* __restrict__ Y,
     int M, int N, int K, int a_ld, int y_ld)
 {
-    __shared__ __align__(16) uint32_t s_a[MT * 16 * kPitch];
+    __shared__ __align__(16) uint32_t s_a[MT * 16 * (SB / 4 + 1)];
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & (kWave - 1);
@@ -93,25 +94,25 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_i8a8_wmma_ker
     #pragma unroll
     for (int i = 0; i < MT; ++i) acc[i] = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
 
-    for (int g = 0; g < K / kGroup; ++g) {
-        const int kt = g * kGroup;
+    for (int g = 0; g < K / SB; ++g) {
+        const int kt = g * SB;
 
         /* Stage MT*16 rows x 128 i8, row-major as the quantiser stored them. A row past M
          * re-reads the last real row, whose products the store drops. */
-        for (int i = (int)tid; i < MT * 16 * (kGroup / 4); i += kBlockThreads) {
-            const int row = i / (kGroup / 4), d = i % (kGroup / 4);
+        for (int i = (int)tid; i < MT * 16 * (SB / 4); i += kBlockThreads) {
+            const int row = i / (SB / 4), d = i % (SB / 4);
             const int rr = mbase + row;
             const uint32_t src =
                 *(const uint32_t*)(a + (size_t)(rr < M ? rr : M - 1) * a_ld + kt + 4 * d);
-            s_a[(size_t)row * kPitch + d] = src;
+            s_a[(size_t)row * (SB / 4 + 1) + d] = src;
         }
         group_barrier();
 
         #pragma unroll
         for (int i = 0; i < MT; ++i) {
-            const uint32_t* ap = s_a + (size_t)(i * 16 + r) * kPitch;
+            const uint32_t* ap = s_a + (size_t)(i * 16 + r) * (SB / 4 + 1);
             v8int sub = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
-            for (int k = 0; k < kGroup; k += 16) {
+            for (int k = 0; k < SB; k += 16) {
                 const r3d_u32x4 aq = *(const r3d_u32x4*)(ap + k / 4);
                 // The group's k-base enters once (kt); the row base carries none.
                 const r3d_u32x4 bq = ldw<NT>(w + kt + k);
@@ -215,7 +216,7 @@ __device__ __forceinline__ uint32_t lds_base(uint32_t v)
     return v;
 }
 
-template <bool NT>
+template <bool NT, int SB>
 __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(4) void gemm_i8a8_tile_kernel(
     const int8_t* __restrict__ a, const float* __restrict__ sa, int sa_rb,
     const uint8_t* __restrict__ B, int b_rb, const uint16_t* __restrict__ sb,
@@ -251,48 +252,107 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(4) void gemm_i8a8_tile_ker
     const uint32_t bo = lds_base((wave * 16 + r) * kPitch);
     const uint32_t so = lds_base(lane >> 4);
 
-    for (int g = 0; g < K / kGroup; ++g) {
-        const int kt = g * kGroup;
+    if constexpr (SB == 128) {
+        for (int g = 0; g < K / kGroup; ++g) {
+            const int kt = g * kGroup;
 
-        /* Stage the group: 16 bytes a thread a turn, the weight straight from its stored rows. */
-        for (int i = (int)tid; i < kTM * (kGD / 4); i += kBlockThreads) {
-            const int row = i / (kGD / 4), q = i % (kGD / 4);
-            const int rr = m0 + row;
-            const r3d_u32x4 v = *(const r3d_u32x4_a4*)(a + (size_t)(rr < M ? rr : M - 1) * a_ld + kt + 16 * q);
-            uint32_t* d = s_a + (size_t)row * kPitch + 4 * q;
-            d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
-        }
-        for (int i = (int)tid; i < kTN * (kGD / 4); i += kBlockThreads) {
-            const int col = i / (kGD / 4), q = i % (kGD / 4);
-            const int nn = nb + col;
-            const r3d_u32x4 v = ldw<NT>(B + (size_t)(nn < N ? nn : N - 1) * b_rb + kt + 16 * q);
-            uint32_t* d = s_b + (size_t)col * kPitch + 4 * q;
-            d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
-        }
-        if (tid < (uint32_t)kTM) {
-            const int rr = m0 + (int)tid;
-            s_sa[tid] = ldg_f32(sa + (size_t)(rr < M ? rr : M - 1) * sa_rb + g);
-        }
-        group_barrier();
-
-        const float sbv = bf16_to_f32((uint16_t)ldg_u16(sb + (size_t)n_real * sb_rb + g));
-        const uint32_t* bp = s_b + bo;
-        const float* sp = s_sa + so;
-        #pragma unroll
-        for (int rb = 0; rb < kTM / 16; ++rb) {
-            const uint32_t* ap = s_a + ao[rb];
-            v8int sub = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
-            #pragma unroll
-            for (int k = 0; k < kGD; k += 4)
-                sub = wmma_i8(v4int{ (int)ap[k], (int)ap[k + 1], (int)ap[k + 2], (int)ap[k + 3] },
-                              v4int{ (int)bp[k], (int)bp[k + 1], (int)bp[k + 2], (int)bp[k + 3] }, sub);
-            #pragma unroll
-            for (int g2 = 0; g2 < 8; ++g2) {
-                const float t = (float)sub[g2] * sp[rb * 16 + g2 * 2];
-                acc[rb][g2] = acc[rb][g2] + t * sbv;
+            /* Stage the group: 16 bytes a thread a turn, the weight straight from its stored rows. */
+            for (int i = (int)tid; i < kTM * (kGD / 4); i += kBlockThreads) {
+                const int row = i / (kGD / 4), q = i % (kGD / 4);
+                const int rr = m0 + row;
+                const r3d_u32x4 v = *(const r3d_u32x4_a4*)(a + (size_t)(rr < M ? rr : M - 1) * a_ld + kt + 16 * q);
+                uint32_t* d = s_a + (size_t)row * kPitch + 4 * q;
+                d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
             }
+            for (int i = (int)tid; i < kTN * (kGD / 4); i += kBlockThreads) {
+                const int col = i / (kGD / 4), q = i % (kGD / 4);
+                const int nn = nb + col;
+                const r3d_u32x4 v = ldw<NT>(B + (size_t)(nn < N ? nn : N - 1) * b_rb + kt + 16 * q);
+                uint32_t* d = s_b + (size_t)col * kPitch + 4 * q;
+                d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
+            }
+            if (tid < (uint32_t)kTM) {
+                const int rr = m0 + (int)tid;
+                s_sa[tid] = ldg_f32(sa + (size_t)(rr < M ? rr : M - 1) * sa_rb + g);
+            }
+            group_barrier();
+
+            const float sbv = bf16_to_f32((uint16_t)ldg_u16(sb + (size_t)n_real * sb_rb + g));
+            const uint32_t* bp = s_b + bo;
+            const float* sp = s_sa + so;
+            #pragma unroll
+            for (int rb = 0; rb < kTM / 16; ++rb) {
+                const uint32_t* ap = s_a + ao[rb];
+                v8int sub = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+                #pragma unroll
+                for (int k = 0; k < kGD; k += 4)
+                    sub = wmma_i8(v4int{ (int)ap[k], (int)ap[k + 1], (int)ap[k + 2], (int)ap[k + 3] },
+                                  v4int{ (int)bp[k], (int)bp[k + 1], (int)bp[k + 2], (int)bp[k + 3] }, sub);
+                #pragma unroll
+                for (int g2 = 0; g2 < 8; ++g2) {
+                    const float t = (float)sub[g2] * sp[rb * 16 + g2 * 2];
+                    acc[rb][g2] = acc[rb][g2] + t * sbv;
+                }
+            }
+            group_barrier();                  // the next group's stage must not race these reads
         }
-        group_barrier();                      // the next group's stage must not race these reads
+    } else {
+        /* Group 256 at a 128-K LDS tile: the two halves' int32 sub-sums are added (exactly, in
+         * int32) before the group's one fold, because the scales are per 256 of K. The eight
+         * sub-sums stay live across the second half's stage, 64 registers the tile kernel's
+         * 163 already leave room for under R3D_WAVES(4). */
+        v8int sub[kTM / 16];
+        const uint32_t* bp = s_b + bo;
+        for (int g = 0; g < K / SB; ++g) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int kt = g * SB + h * 128;
+
+                /* Stage one 128-K half: as above. */
+                for (int i = (int)tid; i < kTM * (kGD / 4); i += kBlockThreads) {
+                    const int row = i / (kGD / 4), q = i % (kGD / 4);
+                    const int rr = m0 + row;
+                    const r3d_u32x4 v = *(const r3d_u32x4_a4*)(a + (size_t)(rr < M ? rr : M - 1) * a_ld + kt + 16 * q);
+                    uint32_t* d = s_a + (size_t)row * kPitch + 4 * q;
+                    d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
+                }
+                for (int i = (int)tid; i < kTN * (kGD / 4); i += kBlockThreads) {
+                    const int col = i / (kGD / 4), q = i % (kGD / 4);
+                    const int nn = nb + col;
+                    const r3d_u32x4 v = ldw<NT>(B + (size_t)(nn < N ? nn : N - 1) * b_rb + kt + 16 * q);
+                    uint32_t* d = s_b + (size_t)col * kPitch + 4 * q;
+                    d[0] = v.x; d[1] = v.y; d[2] = v.z; d[3] = v.w;
+                }
+                if (h == 0 && tid < (uint32_t)kTM) {
+                    const int rr = m0 + (int)tid;
+                    s_sa[tid] = ldg_f32(sa + (size_t)(rr < M ? rr : M - 1) * sa_rb + g);
+                }
+                group_barrier();
+
+                #pragma unroll
+                for (int rb = 0; rb < kTM / 16; ++rb) {
+                    if (h == 0) sub[rb] = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+                    const uint32_t* ap = s_a + ao[rb];
+                    #pragma unroll
+                    for (int k = 0; k < kGD; k += 4)
+                        sub[rb] = wmma_i8(v4int{ (int)ap[k], (int)ap[k + 1], (int)ap[k + 2], (int)ap[k + 3] },
+                                          v4int{ (int)bp[k], (int)bp[k + 1], (int)bp[k + 2], (int)bp[k + 3] }, sub[rb]);
+                }
+                group_barrier();              // the next half's stage must not race these reads
+            }
+
+            const float sbv = bf16_to_f32((uint16_t)ldg_u16(sb + (size_t)n_real * sb_rb + g));
+            const float* sp = s_sa + so;
+            #pragma unroll
+            for (int rb = 0; rb < kTM / 16; ++rb) {
+                #pragma unroll
+                for (int g2 = 0; g2 < 8; ++g2) {
+                    const float t = (float)sub[rb][g2] * sp[rb * 16 + g2 * 2];
+                    acc[rb][g2] = acc[rb][g2] + t * sbv;
+                }
+            }
+            group_barrier();                  // the next group's s_sa store must not race this fold
+        }
     }
 
     if (n0 >= (uint32_t)N) return;
@@ -316,7 +376,9 @@ extern "C" int r3d_rad_gemm_nt_q_i8a8(const RadArgs* a, RadStream s)
     const char* dt = r3d_gets(a, "dtype");
     if (!dt || (std::strcmp(dt, "i8a8") != 0 && std::strcmp(dt, "i8a8h") != 0))
         return R3D_NO(RAD_E_DTYPE);
-    if (r3d_geti_or(a, "group", kGroup) != kGroup) return R3D_NO(RAD_E_SHAPE);
+    const long long grp = r3d_geti_or(a, "group", kGroup);
+    if (grp != kGroup && grp != 256) return R3D_NO(RAD_E_SHAPE);
+    if (grp == 256 && std::strcmp(dt, "i8a8h") != 0) return R3D_NO(RAD_E_DTYPE);
 
     const RadTensor* A = r3d_opt(a, 0);
     const RadTensor* AS = r3d_opt(a, 1);
@@ -337,8 +399,8 @@ extern "C" int r3d_rad_gemm_nt_q_i8a8(const RadArgs* a, RadStream s)
 
     const long long N = r3d_geti_or(a, "N", 0), K = r3d_geti_or(a, "K", 0);
     if (N < 1 || K < 1) return R3D_NO(RAD_E_SHAPE);
-    if (K % kGroup) return R3D_NO(RAD_E_SHAPE);
-    const long long G = K / kGroup;
+    if (K % grp) return R3D_NO(RAD_E_SHAPE);
+    const long long G = K / grp;
 
     const long long ynel = r3d_numel(Y);
     if (ynel % N) return R3D_NO(RAD_E_SHAPE);
@@ -368,25 +430,31 @@ extern "C" int r3d_rad_gemm_nt_q_i8a8(const RadArgs* a, RadStream s)
     const dim3 block(kBlockThreads);
     if (M >= kTM) {
         const dim3 tgrid((unsigned)((N + kTN - 1) / kTN), (unsigned)((M + kTM - 1) / kTM));
-#define R3D_I8A8T(NTV)                                                                            \
-    R3D_KLAUNCH((gemm_i8a8_tile_kernel<NTV>), tgrid, block, (hipStream_t)s,                       \
+#define R3D_I8A8T(NTV, SBV)                                                                       \
+    R3D_KLAUNCH((gemm_i8a8_tile_kernel<NTV, SBV>), tgrid, block, (hipStream_t)s,                  \
                 (const int8_t*)r3d_p(A), (const float*)r3d_p(AS), (int)asp,                       \
                 (const uint8_t*)r3d_p(B), (int)bp, (const uint16_t*)r3d_p(BS), (int)bsp,          \
                 (uint16_t*)r3d_wp(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp)
-        if (c.nt) R3D_I8A8T(true); else R3D_I8A8T(false);
+        if (grp == 256) { if (c.nt) R3D_I8A8T(true, 256); else R3D_I8A8T(false, 256); }
+        else            { if (c.nt) R3D_I8A8T(true, 128); else R3D_I8A8T(false, 128); }
 #undef R3D_I8A8T
         return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
     }
     const int mt = M <= 16 ? 1 : 2;
     const dim3 grid((unsigned)((N + kWaves * 16 - 1) / (kWaves * 16)),
                     (unsigned)((M + mt * 16 - 1) / (mt * 16)));
-#define R3D_I8A8(NTV, MTV)                                                                        \
-    R3D_KLAUNCH((gemm_i8a8_wmma_kernel<NTV, MTV>), grid, block, (hipStream_t)s,                   \
+#define R3D_I8A8(NTV, MTV, SBV)                                                                   \
+    R3D_KLAUNCH((gemm_i8a8_wmma_kernel<NTV, MTV, SBV>), grid, block, (hipStream_t)s,              \
                 (const int8_t*)r3d_p(A), (const float*)r3d_p(AS), (int)asp,                       \
                 (const uint8_t*)r3d_p(B), (int)bp, (const uint16_t*)r3d_p(BS), (int)bsp,          \
                 (uint16_t*)r3d_wp(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp)
-    if (c.nt) { if (mt == 1) R3D_I8A8(true, 1); else R3D_I8A8(true, 2); }
-    else      { if (mt == 1) R3D_I8A8(false, 1); else R3D_I8A8(false, 2); }
+#define R3D_I8A8S(SBV)                                                                         \
+    if (c.nt) { if (mt == 1) R3D_I8A8(true, 1, SBV); else R3D_I8A8(true, 2, SBV); }            \
+    else      { if (mt == 1) R3D_I8A8(false, 1, SBV); else R3D_I8A8(false, 2, SBV); }
+    if (grp == 256) { R3D_I8A8S(256) } else { R3D_I8A8S(128) }
+#undef R3D_I8A8S
 #undef R3D_I8A8
     return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
+
+

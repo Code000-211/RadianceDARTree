@@ -174,6 +174,10 @@ int Registry::stage_(const std::string& path, Staged* out) {
     out->name = out->info->name && out->info->name[0] ? out->info->name : out->file;
     if (auto ref = dl_fn<RadPluginReferenceFn>(out->handle, "rad_plugin_reference"))
         out->reference = out->info->kind == RAD_PLUGIN_KERNEL && ref() != 0;
+    if (auto gen = dl_fn<RadPluginGenericFn>(out->handle, "rad_plugin_generic"))
+        out->generic = out->info->kind == RAD_PLUGIN_KERNEL && gen() != 0;
+    if (auto ug = dl_fn<RadPluginUsesGenericFn>(out->handle, "rad_plugin_uses_generic"))
+        out->uses_generic = out->info->kind == RAD_PLUGIN_KERNEL && ug() != 0;
     return RAD_OK;
 }
 
@@ -214,31 +218,67 @@ int Registry::commit_(Staged& s, int order) {
     int n_declared_schemas = 0;
 
     if (p.kind == RAD_PLUGIN_ARCH) {
-        auto id_fn = dl_fn<const char* (*)(void)>(s.handle, "rad_arch_id");
+        auto claims_fn = dl_fn<const RadArchClaim* (*)(int*)>(s.handle, "rad_arch_claims");
+        auto id_fn     = dl_fn<const char* (*)(void)>(s.handle, "rad_arch_id");
         p.arch_declare = dl_fn<int (*)(RadBuilder*, const RadModelMeta*, const RadBuildCtx*)>(
                              s.handle, "rad_arch_declare");
         p.arch_step = dl_fn<void (*)(RadCtx*, const RadBatch*)>(s.handle, "rad_arch_step");
         p.arch_pass_key = dl_fn<uint64_t (*)(RadCtx*, const RadBatch*, const int32_t*)>(
                               s.handle, "rad_arch_pass_key");
-        if (!id_fn || !p.arch_declare || !p.arch_step) {
-            err_("architecture plugin '%s' is missing rad_arch_id, rad_arch_declare or "
-                 "rad_arch_step", p.name.c_str());
+        if ((!claims_fn && !id_fn) || !p.arch_declare || !p.arch_step) {
+            err_("architecture plugin '%s' is missing rad_arch_claims/rad_arch_id, "
+                 "rad_arch_declare or rad_arch_step", p.name.c_str());
             unstage_(s);
             return RAD_E_INVAL;
         }
-        p.arch_id = or_empty(id_fn());
-        if (p.arch_id.empty()) {
-            err_("architecture plugin '%s' returns an empty architecture id", p.name.c_str());
-            unstage_(s);
-            return RAD_E_INVAL;
+        if (claims_fn) {
+            int n_claims = 0;
+            const RadArchClaim* claims = claims_fn(&n_claims);
+            if (!claims || n_claims <= 0) {
+                err_("architecture plugin '%s' returned no claims from rad_arch_claims",
+                     p.name.c_str());
+                unstage_(s);
+                return RAD_E_INVAL;
+            }
+            for (int i = 0; i < n_claims; ++i) {
+                Plugin::ArchClaim c;
+                c.arch_id        = or_empty(claims[i].arch_id);
+                c.quant          = or_empty(claims[i].quant);
+                c.serves_imports = (claims[i].flags & RAD_ARCH_CLAIM_NO_IMPORTS) == 0;
+                if (c.arch_id.empty()) {
+                    err_("architecture plugin '%s' has an empty architecture id at claim %d",
+                         p.name.c_str(), i);
+                    unstage_(s);
+                    return RAD_E_INVAL;
+                }
+                for (const Plugin::ArchClaim& prev : p.arch_claims) {
+                    if (prev.arch_id == c.arch_id && prev.quant == c.quant) {
+                        err_("architecture plugin '%s' claims ('%s', '%s') more than once",
+                             p.name.c_str(), c.arch_id.c_str(),
+                             c.quant.empty() ? "(unquantised)" : c.quant.c_str());
+                        unstage_(s);
+                        return RAD_E_DUPLICATE;
+                    }
+                }
+                p.arch_claims.push_back(std::move(c));
+            }
+        } else {
+            Plugin::ArchClaim c;
+            c.arch_id = or_empty(id_fn());
+            if (c.arch_id.empty()) {
+                err_("architecture plugin '%s' returns an empty architecture id", p.name.c_str());
+                unstage_(s);
+                return RAD_E_INVAL;
+            }
+            /* The second half of the key. Optional: a plugin without it serves an unquantised
+             * container, which "" means. */
+            if (auto q_fn = dl_fn<const char* (*)(void)>(s.handle, "rad_arch_quant"))
+                c.quant = or_empty(q_fn());
+            /* Optional: absent means the plugin may serve an imported quantisation (startup.h). */
+            if (auto i_fn = dl_fn<int (*)(void)>(s.handle, "rad_arch_serves_imports"))
+                c.serves_imports = i_fn() != 0;
+            p.arch_claims.push_back(std::move(c));
         }
-        /* The second half of the key. Optional: a plugin without it serves an unquantised
-         * container, which "" means. */
-        if (auto q_fn = dl_fn<const char* (*)(void)>(s.handle, "rad_arch_quant"))
-            p.arch_quant = or_empty(q_fn());
-        /* Optional: absent means the plugin may serve an imported quantisation (startup.h). */
-        if (auto i_fn = dl_fn<int (*)(void)>(s.handle, "rad_arch_serves_imports"))
-            p.arch_serves_imports = i_fn() != 0;
         /* Optional: absent means one engine at a time (rad_engine_claim). */
         if (auto m_fn = dl_fn<int (*)(void)>(s.handle, "rad_arch_multi_instance"))
             p.arch_multi_instance = m_fn() != 0;
@@ -270,13 +310,17 @@ int Registry::commit_(Staged& s, int order) {
          * the same pair (§2.4). Sharing an id at different quantisations is normal (qwen35_bf16
          * and qwen35_fp8). */
         for (const Plugin& q : set_->plugins) {
-            if (q.arch_id == p.arch_id && q.arch_quant == p.arch_quant) {
-                err_("architecture id '%s' at quantisation '%s' is claimed by both '%s' and '%s' "
-                     "-- refusing the second", p.arch_id.c_str(),
-                     p.arch_quant.empty() ? "(unquantised)" : p.arch_quant.c_str(),
-                     q.name.c_str(), p.name.c_str());
-                unstage_(s);
-                return RAD_E_DUPLICATE;
+            for (const Plugin::ArchClaim& qc : q.arch_claims) {
+                for (const Plugin::ArchClaim& pc : p.arch_claims) {
+                    if (qc.arch_id == pc.arch_id && qc.quant == pc.quant) {
+                        err_("architecture id '%s' at quantisation '%s' is claimed by both '%s' "
+                             "and '%s' -- refusing the second", pc.arch_id.c_str(),
+                             pc.quant.empty() ? "(unquantised)" : pc.quant.c_str(),
+                             q.name.c_str(), p.name.c_str());
+                        unstage_(s);
+                        return RAD_E_DUPLICATE;
+                    }
+                }
             }
         }
     } else if (p.kind == RAD_PLUGIN_KERNEL) {
@@ -676,9 +720,22 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
 
     /* A non-empty hierarchy is exclusive. Ordering alone cannot keep a library out: selection
      * runs per domain, so an op the named library has no device row for would fall to an unnamed
-     * one. Unnamed kernel libraries are closed before registering anything. Architecture and
-     * quantiser plugins are never ranked. */
+     * one. Unnamed kernel libraries are closed before registering anything, except a generic GPU
+     * library (`rad_plugin_generic`) when a named library imports from it
+     * (`rad_plugin_uses_generic`). Architecture and quantiser plugins are never ranked. */
+    bool auto_generic = false;
     if (!hierarchy.empty()) {
+        bool any_uses_generic = false, any_generic_named = false;
+        for (const Staged& s : staged) {
+            if (!s.info || s.info->kind != RAD_PLUGIN_KERNEL) continue;
+            const bool named = std::find_if(hierarchy.begin(), hierarchy.end(),
+                                            [&](const std::string& h) {
+                                                return names(h, s);
+                                            }) != hierarchy.end();
+            if (named && s.uses_generic) any_uses_generic = true;
+            if (named && s.generic) any_generic_named = true;
+        }
+        auto_generic = any_uses_generic && !any_generic_named;
         std::vector<Staged> kept;
         std::string left_out;
         for (Staged& s : staged) {
@@ -687,7 +744,7 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
                                             [&](const std::string& h) {
                                                 return names(h, s);
                                             }) != hierarchy.end();
-            if (!kernel || named) {
+            if (!kernel || named || (auto_generic && s.generic)) {
                 kept.push_back(s);
                 continue;
             }
@@ -700,19 +757,27 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
                      "does not name, and so not loaded: %s", left_out.c_str());
     }
 
-    /* A named library takes its position in the list; unnamed ones follow. A reference library
-     * (RadPluginReferenceFn) is pinned below every other unnamed plugin, because it matches every
-     * op it declares and would make anything behind it unreachable. Naming it places it where
-     * named, e.g. ahead of a library to compare against. */
-    const size_t kUnnamed = (size_t)INT_MAX - 1;
-    std::vector<size_t> rank(staged.size());
-    for (size_t i = 0; i < staged.size(); ++i)
-        rank[i] = staged[i].reference ? (size_t)INT_MAX : kUnnamed;
+    /* A named library takes its position in the list; unnamed ones follow. A generic GPU library
+     * (`rad_plugin_generic`) ranks after chip-specific unnamed libraries and before reference
+     * libraries (or immediately after the last importing library when auto-included under
+     * --kernels). A reference library (RadPluginReferenceFn) is pinned below every other unnamed
+     * plugin. */
+    const size_t kUnnamed = (size_t)INT_MAX - 2;
+    const size_t kGeneric = (size_t)INT_MAX - 1;
+    std::vector<std::pair<size_t, int>> rank(staged.size());
+    for (size_t i = 0; i < staged.size(); ++i) {
+        const size_t r = staged[i].reference ? (size_t)INT_MAX
+                       : staged[i].generic   ? kGeneric
+                                             : kUnnamed;
+        rank[i] = { r, 0 };
+    }
+    size_t last_importer = 0;
     for (size_t h = 0; h < hierarchy.size(); ++h) {
         bool hit = false;
         for (size_t i = 0; i < staged.size(); ++i) {
             if (names(hierarchy[h], staged[i])) {
-                rank[i] = h;
+                rank[i] = { h, 0 };
+                if (staged[i].uses_generic) last_importer = h;
                 hit = true;
             }
         }
@@ -721,6 +786,10 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
             RAD_WARN("--kernels (or RADIANCE_KERNELS) names '%s', which is no kernel library in "
                      "%s, so nothing loads in its place; the kernel libraries there are: %s",
                      hierarchy[h].c_str(), where.c_str(), found.empty() ? "none" : found.c_str());
+    }
+    if (auto_generic) {
+        for (size_t i = 0; i < staged.size(); ++i)
+            if (staged[i].generic) rank[i] = { last_importer, 1 };
     }
     std::vector<size_t> idx(staged.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;

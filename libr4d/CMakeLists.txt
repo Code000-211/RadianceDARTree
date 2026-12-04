@@ -46,6 +46,9 @@ set(R4D_UNITS
   "r4d_attn_paged_h256_gqa2|"
   # Gemma 3 sliding window: head_dim 128, 2 queries per KV head, windowed decode and prefill.
   "r4d_attn_paged_h128_gqa2w|"
+  # A DFlash2 drafter's sliding window at head_dim 128, 8 queries per KV head (Qwen4-35B-A3B's,
+  # 16 over 2), windowed decode and prefill.
+  "r4d_attn_paged_h128_gqa8w|"
   # One query head per KV head at 128 wide: plain MHA, the Unlimited-OCR decoder (10 over 10).
   # Both legs, prefill and decode; see the file's header for why it is not a drafter-shaped unit.
   "r4d_attn_paged_h128_gqa1|"
@@ -60,6 +63,10 @@ set(R4D_UNITS
   # gqa6, head_dim 256, 4-token page: the same QSA layers at four ranks, each KV head replicated
   # across a rank pair.
   "r4d_attn_paged_h256_gqa6_bs4|"
+  # gqa4 and gqa8, head_dim 256, 4-token page: Qwen4-35B-A3B's QSA layers at four ranks and at
+  # one or two (16 query heads over 2).
+  "r4d_attn_paged_h256_gqa4_bs4|"
+  "r4d_attn_paged_h256_gqa8_bs4|"
   # head_dim 128/256 and 512 at 1, 2, 4 or 8 queries per KV head with any window: Gemma 4's sliding
   # (h256/gqa2, window 1024) and full (h512, gqa 8 at TP1/TP2) layers and Unlimited-OCR's h128 MHA
   # decoder. One kernel per geometry covers every q_len and reads q at any row pitch
@@ -79,21 +86,15 @@ set(R4D_UNITS
   "r4d_attn_dense_bf16|"
   # Unlimited-OCR's SAM tower: windowed attention with decomposed relative position.
   "r4d_sam_attn_bf16|"
-  "r4d_encoder_bf16|"
   "r4d_nemotron_bf16|"
   # The image generator: attention over a paged prefix plus the pass's own rows, the causal
   # head_dim-128 dense form and the 1152-wide decoder head; plus the sampler, adaptive norm,
   # implicit-GEMM convolution and pixel ops.
   "r4d_attn_gen|"
-  "r4d_gen|"
+  "r4d_conv2d_nhwc|"
   # The audio generator: a vocoder's 1-D convolutions and snake activation, the guided top-k
   # sampler for a frame's codes, the frame and window ops, and a depth decoder's short attention.
   "r4d_audio|"
-  # The video generator: a diffusion transformer's modulated RMS norm and sampler step, the video
-  # decoder's patch unfold, tiles, stitch and rotary positions, and the soundtrack decoder's
-  # alias-free SnakeBeta.
-  "r4d_video|"
-  "r4d_ltx|"
   # A video latent upscaler: the 3x3x3 convolution as an implicit GEMM over voxel rows, the group
   # norm, the temporal depthwise convolution, the per-frame bilinear resize, the patch fold and the
   # re-noise.
@@ -104,35 +105,18 @@ set(R4D_UNITS
   # Vision tower ops: layer norm, the learned-grid position embedding, and the biased GEMM with
   # activation and residual fused into its store.
   "r4d_vit_bf16|"
-  # Muse Glimmer's vision-tower coordinate ops: grid_embed_pad, window_order.
-  "r4d_vit_muse|"
-  # The position table resampled to a grid as a table of its own (the vision tower's grid change).
-  "r4d_posemb|"
-  # The same biased GEMM over f32 operands (a diffusion transformer's patch projections and heads,
-  # a video decoder's 1x1 projections), on the f32 FMA tile r4d_audio's f32 convolutions share.
-  "r4d_gemm_f32_nt_bias|"
   "r4d_gdn_chunk_scan_k128_v128_c64_bf16|-mcumode"
-  "r4d_gdn_conv_w4_h128_bf16|"
   "r4d_gdn_kkt_solve_k128_c64_bf16|"
   "r4d_gdn_recurrent_update_k128_v128_bf16_fp32state|"
-  "r4d_gdn_gated_rmsnorm_h128_bf16|"
   # The hyper-connection gated residual (in place of pre-norm plus residual add). hc_read is two
   # launches behind one entry point: the mix depends on every column of the low-rank waist, so it
   # needs a grid-wide barrier.
   "r4d_hc_bf16|"
-  "r4d_mhc|"
-  "r4d_glm|"
   "r4d_dsa|"
   "r4d_mla|"
   "r4d_hca|"
   "r4d_ernie_dsa|"
-  "r4d_kda|"
   # Mamba-2's selective state update (Nemotron-H), the KDA kernel's register layout.
-  "r4d_ssd|"
-  "r4d_ngram_ids|"
-  "r4d_ple_gate_bf16|"
-  "r4d_ple_conv_bf16|"
-  "r4d_l2_clip_bf16|"
   # The all-reduce kernels share one instance (peer scratch, IPC-equivalent pointers, per-block
   # flags, device sequence counters) set up by one rendezvous across ranks, so all entry points
   # live in r4d_ar_entry. Spreading them across the kernel units would give each its own copy.
@@ -151,15 +135,11 @@ set(R4D_UNITS
   # r4d_gemm_bf16_nt_tiled.
   "r4d_gemm_bf16x12_nt_m64|"
   "r4d_gemm_bf16_nt_tiled|"
-  "r4d_gemm_w4a16_nt_m64|"
-  "r4d_gemm_w5a16_nt_m64|"
+  "r4d_gemm_wa16_nt_m64|"
   "r4d_gemm_wpa8i8_tiled|"
-  "r4d_gemm_w8a16_nt_m64|"
   "r4d_gemm_w2a8_nt|"
-  "r4d_gemm_w4a8_nt_m64|"
-  "r4d_gemm_w8a8_nt_m64|"
-  "r4d_gemm_w8a8_tiled|"
-  "r4d_gemm_w4a8_tiled|"
+  "r4d_gemm_wa8_nt_m64|"
+  "r4d_gemm_wa8_tiled|"
   "r4d_gemm_w4a8_prefill|"
   "r4d_gemm_mxfp4a8_nt_m64|"
   "r4d_gemm_mxfp4a8_tiled|"
@@ -176,60 +156,27 @@ set(R4D_UNITS
   "r4d_gemm_iqr_p3|"
   "r4d_moe_iqr|"
   "r4d_moe_mxfp4|"
-  "r4d_iqr_embed|"
   "r4d_logits_vocab|"
   "r4d_quant_act_fp8|"
   "r4d_fused_quant|"
   "r4d_gram_accum|"
-  "r4d_qsa_block_key_bf16|"
   "r4d_qsa_score_bf16|"
-  "r4d_qsa_select_bf16|"
-  "r4d_kv_resolve|"
-  "r4d_qsa_tail_store_bf16|"
-  "r4d_qsa_work_bf16|"
-  "r4d_sample_chain_f32|"
   "r4d_model_bf16|"
-  "r4d_sample_stages_f32|"
   # The windowed no-repeat-ngram ban: one block a row over the row's history.
-  "r4d_sample_ngram_f32|"
-  "r4d_quant_act_i8|"
   "r4d_rmsnorm_quant_i8|"
   "r4d_ar_mhc_pcn|"
-  "r4d_qkv_norm_rope|"
   # A batch's context lengths less a runtime trim (the 31B's per-slice prefill attention).
-  "r4d_kv_len_trim|"
   # A weight read into the on-die cache beside a collective (the prefetch op).
   "r4d_prefetch|"
-  "r4d_gelu_mul_quant_i8|"
-  "r4d_had_quant_act_i8|"
-  "r4d_rmsnorm_had_quant_i8|"
   "r4d_ar_ln_had_quant_i8|"
-  "r4d_gated_had_quant_i8|"
   "r4d_qk_norm_rope_gate|"
-  "r4d_gdn_gated_norm_had_quant_i8|"
-  "r4d_dequant_w4_bf16|"
-  "r4d_rowtopk_bf16|"
   # The vocab-sharded draft head's cross-rank top-1, one id a row.
-  "r4d_pair_argmax_f32|"
   # LiLiCorr's correlator: candidates, lattice attention, factor input, walk.
-  "r4d_lili|"
   # Inkling 2's attention (attn_paged_rel): the relative-position bias and the row sinks at head_dim
   # 128, any gqa, a plain kernel for every band.
   "r4d_attn_rel|"
-  # Block attention residuals (Inkling 2): a softmax over depth, one workgroup a row.
-  "r4d_attn_res|"
-  # SiTU, Inkling 2's expert activation over a fused gate_up.
-  "r4d_situ|"
-  # Gemma 4's sandwich-norm joins (norm_add_norm, norm_add_norm_route, join_add_scale) and
-  # expert_scale, each one kernel for a chain of small ones.
-  "r4d_norm_join_bf16|"
-  "r4d_expert_scale_bf16|"
   # Runtime LoRA's two halves (lora_shrink, lora_expand), per-row adapter slot: scalar and tiled rows.
   "r4d_lora_bf16|"
-  "r4d_dflash_conv_t2_g16_bf16|"
-  "r4d_dflash_select_bf16|"
-  "r4d_dflash_markov_bf16|"
-  "r4d_dflash_tree_bf16|"
   # Routed MoE: router, scatter, the grouped expert GEMM and gather, in one unit because
   # the other three only feed the GEMM.
   "r4d_moe|"
@@ -247,10 +194,8 @@ set(R4D_UNITS
   "r4d_ds41_elem|"
   "r4d_ds41_sparse|"
   # gemm_nt_ggml / logits_gemm_ggml's decode band in the multi-row form (every weight block dequantised once for
-  # all the call's rows, the stock kernel's bits), taken at the shapes of the measured table where it is faster; the
-  # wave64 unit is the same source compiled -mwavefrontsize64, reached only through its bench pin.
+  # all the call's rows, the stock kernel's bits), taken at the shapes of the measured table where it is faster.
   "r4d_ds41_ggml_mr|"
-  "r4d_ds41_ggml_mr64|-mwavefrontsize64"
   # The DSpark Markov walk over the whole vocabulary, a step on a vocabulary shard (dspark_walk_step); declared by
   # deepseek41 only with the `dspark-walk` setting on.
   "r4d_ds41_walk|"
@@ -300,6 +245,7 @@ rad_add_plugin(libr4d kernels
   HIP_SOURCES ${R4D_SRC}
   GPU_TARGETS ${R4D_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(libr4d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
 if(R4D_HAVE_GGML)
   target_compile_definitions(libr4d PRIVATE R4D_HAVE_GGML=1)
   target_include_directories(libr4d PRIVATE ${R4D_GGML_DIR})

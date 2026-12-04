@@ -847,8 +847,8 @@ const int32_t* Ctx::route_counts_device(int layer, int64_t* n_expert) const {
         if (!route_transient_noted_) {
             route_transient_noted_ = true;
             RAD_WARN("rank %d: layer %d reports its routing counts in a transient buffer, so the "
-                     "file stager reads its routed experts whole; declare the counts "
-                     "RAD_BUF_PERSIST", rank_, layer);
+                     "file stager reads every routed layer's file-tier experts whole, on every "
+                     "step, decode included; declare the counts RAD_BUF_PERSIST", rank_, layer);
         }
         return nullptr;
     }

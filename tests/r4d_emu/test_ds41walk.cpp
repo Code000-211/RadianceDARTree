@@ -36,6 +36,7 @@
 #include "r4d_plugin.h"
 #include "ref_host.h"
 #include "r4d_ar_gather_admit.h"
+#include "emu_test_util.h"
 #include "../../arch/deepseek41/ds41_walk_geom.h"
 #include <algorithm>
 #include <cmath>
@@ -99,27 +100,9 @@ std::vector<int32_t> ref_walk(const Walk& w) {
     return out;
 }
 
-RadTensor mat(void* d, uint32_t dt, int64_t r, int64_t c, int64_t pitch) {
-    RadTensor t{};
-    t.data = d;
-    t.dtype = dt;
-    t.rank = 2;
-    t.shape[0] = r;
-    t.shape[1] = c;
-    t.stride[0] = pitch;
-    t.stride[1] = 1;
-    return t;
-}
-RadTensor vec(void* d, uint32_t dt, int64_t n) {
-    RadTensor t{};
-    t.data = d;
-    t.dtype = dt;
-    t.rank = 1;
-    t.shape[0] = n;
-    t.stride[0] = 1;
-    return t;
-}
-RadParam pint(const char* k, int64_t v) { RadParam p{}; p.key = k; p.kind = RAD_P_INT; p.ival = v; return p; }
+using emu_test::mat;
+using emu_test::pint;
+using emu_test::vec;
 
 /* The sharded walk over W ranks as deepseek41 issues it; every rank's tokens (pitch steps + 2, padding
  * sentinel -77) into `tok[w]`. Returns false on a refused launch. */

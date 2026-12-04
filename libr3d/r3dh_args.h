@@ -194,15 +194,15 @@ static inline int r3dh_aligned(const void* p, unsigned bytes) {
  *
  * A shim refuses in many places with the same few codes, so the engine's report names the kernel
  * and geometry but not the failing condition. R3DH_NO() wraps a refusal and prints its own line
- * when RAD_HALO_TRACE is set; otherwise it is the bare return plus one cached-flag load on a path
+ * when RAD_R3D_TRACE is set; otherwise it is the bare return plus one cached-flag load on a path
  * that is failing anyway. */
 static inline int r3dh_trace_on(void) {
     static int on = -1;
-    if (on < 0) { const char* e = std::getenv("RAD_HALO_TRACE"); on = (e && *e && *e != '0'); }
+    if (on < 0) { const char* e = std::getenv("RAD_R3D_TRACE"); on = (e && *e && *e != '0'); }
     return on;
 }
 static inline int r3dh_refused(int code, const char* file, int line) {
-    if (r3dh_trace_on()) std::fprintf(stderr, "[r4d] %s:%d refused -> %d\n", file, line, code);
+    if (r3dh_trace_on()) std::fprintf(stderr, "[r3d] %s:%d refused -> %d\n", file, line, code);
     return code;
 }
 #define R3DH_NO(code) r3dh_refused((code), __FILE__, __LINE__)
@@ -242,6 +242,10 @@ enum {
      * cannot be static_asserted against `r3dh_gemm_fp8a8_block()` (a function, not a macro), so
      * r3dh_gemm_fp8a8.hip checks it at launch. */
     R3DH_FP8_BLOCK = 128,
+    /* IQR's 8-bit format (IQ8R): int8 codes rotated 128 wide, one bf16 scale per row per 256 of K
+     * against an int8 activation with one f32 scale per (token, 256). Twice the int8 block, so a
+     * fold covers two 128-wide rotation blocks. */
+    R3DH_I8_GROUP_WIDE = 256,
     R3DH_WAVE     = 32,
     R3DH_NTILE    = 16     /* output rows per WMMA n-tile                          */
 };

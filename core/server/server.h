@@ -342,6 +342,9 @@ private:
     HttpResponse handle_clef(const HttpRequest& req);
     HttpResponse handle_laya(const HttpRequest& req);
     HttpResponse handle_mica(const HttpRequest& req);
+    std::optional<HttpResponse> run_scoring_requests(
+        const HttpRequest& req, std::vector<Request>& rqs, const std::vector<std::string>& names,
+        bool two_stage, const std::function<void(const std::vector<Generation>&)>& extract = nullptr);
     std::optional<HttpResponse> score_prompts(
         const HttpRequest& req, const char* label, const std::vector<std::vector<int32_t>>& prompts,
         const std::vector<std::vector<int32_t>>& candidates, const std::vector<std::string>& names,
@@ -474,6 +477,17 @@ private:
     std::optional<HttpResponse> admit(int64_t n, const std::string& peer,
                                       ApiShape shape = ApiShape::OpenAI, const char* field = "n");
     void  release(int64_t n);
+    /* RAII guard for admitted queue places; call release() to hand ownership off to a streaming
+     * response or background worker. */
+    struct AdmissionGuard {
+        Server* s = nullptr;
+        int64_t n = 1;
+        explicit AdmissionGuard(Server* srv, int64_t places = 1) : s(srv), n(places) {}
+        ~AdmissionGuard() { if (s) s->release(n); }
+        AdmissionGuard(const AdmissionGuard&) = delete;
+        AdmissionGuard& operator=(const AdmissionGuard&) = delete;
+        void release() { s = nullptr; }
+    };
     void  sweep_abandoned();
     /* Wait, bounded, for the scheduler to finish everything it was told to cancel. */
     void  drain_graveyard(int timeout_ms);

@@ -40,28 +40,21 @@ static void widen_gain(const RadTensor* w, int64_t n, float wadd, float* out) {
     }
 }
 
-/* ------------------------------------------------------------------ rmsnorm */
-/* y = x * rsqrt(mean(x^2) + eps) * (w + wadd) */
-AVX_KERNEL(rmsnorm) {
-    if (!a || a->n_t < 3 || !a->t[0].data || !a->t[2].data) return RAD_E_INVAL;
-    const RadTensor *x = &a->t[0], *y = &a->t[2];
-    /* An absent gain is 1 (as in libref); `wadd` requires a gain. */
-    const RadTensor* w = a->t[1].data ? &a->t[1] : nullptr;
-    const int64_t n = p_int(a, "n", w && w->rank ? w->shape[w->rank - 1] : 0);
-    const float eps  = p_f32(a, "eps", 1e-6f);
-    const float wadd = p_f32(a, "wadd", 0.0f);
+/* ------------------------------------------------------------------ rmsnorm / rmsnorm_p */
+static int rms_rows(const RadTensor* x, const RadTensor* w, const RadTensor* y, int64_t n,
+                    float eps, float wadd, float mult) {
     if (n <= 0) return RAD_E_SHAPE;
-    if (!w && wadd != 0.0f) return RAD_E_INVAL;
     const int64_t rows = rows_of(x, n);
     if (rows <= 0 || numel(y) < rows * n || (w && numel(w) < n)) return RAD_E_SHAPE;
 
-    float* gain = (float*)scratch_raw((size_t)n * sizeof(float));
-    if (w) widen_gain(w, n, wadd, gain);
-    else   for (int64_t i = 0; i < n; ++i) gain[i] = 1.0f;
-    /* `mult` is folded into the gain, so the row is scaled before its single rounding. */
-    const float mult = p_f32(a, "mult", 1.0f);
-    if (mult != 1.0f)
-        for (int64_t i = 0; i < n; ++i) gain[i] *= mult;
+    float* gain = nullptr;
+    if (w || mult != 1.0f) {
+        gain = (float*)scratch_raw((size_t)n * sizeof(float));
+        if (w) widen_gain(w, n, wadd, gain);
+        else   for (int64_t i = 0; i < n; ++i) gain[i] = 1.0f;
+        if (mult != 1.0f)
+            for (int64_t i = 0; i < n; ++i) gain[i] *= mult;
+    }
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -72,40 +65,33 @@ AVX_KERNEL(rmsnorm) {
         const float s = 1.0f / std::sqrt(ss / (float)n + eps);
         const vf vs = vf_set1(s);
         int64_t i = 0;
-        for (; i + VF_N <= n; i += VF_N)
-            vf_storeu(sy + i, vf_mul(vf_mul(vf_loadu(v + i), vs), vf_loadu(gain + i)));
-        for (; i < n; ++i) sy[i] = v[i] * s * gain[i];
+        if (gain) {
+            for (; i + VF_N <= n; i += VF_N)
+                vf_storeu(sy + i, vf_mul(vf_mul(vf_loadu(v + i), vs), vf_loadu(gain + i)));
+            for (; i < n; ++i) sy[i] = v[i] * s * gain[i];
+        } else {
+            for (; i + VF_N <= n; i += VF_N)
+                vf_storeu(sy + i, vf_mul(vf_loadu(v + i), vs));
+            for (; i < n; ++i) sy[i] = v[i] * s;
+        }
         out_row(y, rowoff(y, r, n), n, sy);
     }
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ rmsnorm_p */
-/* y = x * rsqrt(mean(x^2) + eps): rmsnorm without a gain operand. */
+AVX_KERNEL(rmsnorm) {
+    if (!a || a->n_t < 3 || !a->t[0].data || !a->t[2].data) return RAD_E_INVAL;
+    const RadTensor* w = a->t[1].data ? &a->t[1] : nullptr;
+    const float wadd = p_f32(a, "wadd", 0.0f);
+    if (!w && wadd != 0.0f) return RAD_E_INVAL;
+    return rms_rows(&a->t[0], w, &a->t[2], p_int(a, "n", w && w->rank ? w->shape[w->rank - 1] : 0),
+                    p_f32(a, "eps", 1e-6f), wadd, p_f32(a, "mult", 1.0f));
+}
+
 AVX_KERNEL(rmsnorm_p) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
-    const RadTensor *x = &a->t[0], *y = &a->t[1];
-    const int64_t n = p_int(a, "n", 0);
-    const float eps  = p_f32(a, "eps", 1e-6f);
-    if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || numel(y) < rows * n) return RAD_E_SHAPE;
-
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < rows; ++r) {
-        float* sx = scratch_f32((size_t)n);
-        float* sy = scratch_f32_b((size_t)n);
-        const float* v = in_row(x, rowoff(x, r, n), n, sx);
-        const float ss = row_sumsq(v, n);
-        const float s = 1.0f / std::sqrt(ss / (float)n + eps);
-        const vf vs = vf_set1(s);
-        int64_t i = 0;
-        for (; i + VF_N <= n; i += VF_N)
-            vf_storeu(sy + i, vf_mul(vf_loadu(v + i), vs));
-        for (; i < n; ++i) sy[i] = v[i] * s;
-        out_row(y, rowoff(y, r, n), n, sy);
-    }
-    return RAD_OK;
+    return rms_rows(&a->t[0], nullptr, &a->t[1], p_int(a, "n", 0),
+                    p_f32(a, "eps", 1e-6f), 0.0f, 1.0f);
 }
 
 /* ------------------------------------------------------------------ rmsnorm_add */
@@ -191,11 +177,7 @@ AVX_KERNEL(layernorm) {
     float* gain = gb;
     float* bias = gb + n;
     widen_gain(w, n, 0.0f, gain);
-    if (b) {
-        const int64_t bs = laststride(b);
-        if (bs == 1) row_to_f32(b->dtype, b->data, bias, n);
-        else for (int64_t i = 0; i < n; ++i) bias[i] = ldt(b, i * bs);
-    }
+    if (b) widen_gain(b, n, 0.0f, bias);
     const bool has_b = b != nullptr;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
@@ -244,105 +226,82 @@ static inline float round_act(uint32_t dt, float v) {
     return v;
 }
 
-/* Adds a learned side x side position table, resampled bilinearly to each row's grid (corners
- * aligned, edge taps clamped). Matches libref's grid_embed operation for operation: four taps
- * summed in f32 in the same order, rounded to x's dtype, then added and rounded again. One row per
- * vision-tower patch, off the step path, so it is scalar. */
-AVX_KERNEL(grid_embed) {
-    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *x = &a->t[0], *tab = &a->t[1], *crd = &a->t[2];
-    const int64_t n = p_int(a, "n", tab->rank ? tab->shape[tab->rank - 1] : 0);
-    const int64_t side = p_int(a, "side", 0);
-    if (n <= 0 || side <= 0 || numel(tab) < side * side * n) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < rows)
-        return RAD_E_SHAPE;
-    const int64_t cs = crd->stride[0], ms = crd->stride[1];
-    const int64_t ts = laststride(tab);
+struct GridEmbedCtx {
+    const RadTensor *x, *tab, *crd;
+    int64_t n, side, rows, cs, ms, ts;
+};
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < rows; ++r) {
-        int64_t g[4];
-        for (int c = 0; c < 4; ++c) g[c] = ldi(crd, c * cs + r * ms);
-        int64_t th[2], tw[2];
-        float wh[2], ww[2];
-        auto axis = [&](int64_t idx, int64_t size, int64_t* t, float* w) {
-            const float src = (float)idx * (float)(side - 1) / (float)(size - 1 > 1 ? size - 1 : 1);
-            const float fl = std::floor(src);
-            for (int k = 0; k < 2; ++k) {
-                const int64_t tap = (int64_t)fl + k;
-                t[k] = tap < 0 ? 0 : (tap > side - 1 ? side - 1 : tap);
-                const float d = std::fabs(src - fl - (float)k);
-                w[k] = 1.0f - d > 0.0f ? 1.0f - d : 0.0f;
-            }
-        };
-        axis(g[0], g[2], th, wh);
-        axis(g[1], g[3], tw, ww);
-        const int64_t xb = rowoff(x, r, n), xs = laststride(x);
-        for (int64_t i = 0; i < n; ++i) {
-            float acc = 0.0f;
-            for (int ki = 0; ki < 2; ++ki)
-                for (int kj = 0; kj < 2; ++kj)
-                    acc += ldt(tab, rowoff(tab, th[ki] * side + tw[kj], n) + i * ts) *
-                           (wh[ki] * ww[kj]);
-            const float pe = round_act(x->dtype, acc);
-            stt(x, xb + i * xs, ldt(x, xb + i * xs) + pe);
-        }
-    }
+static int grid_embed_init(const RadArgs* a, GridEmbedCtx* c) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    c->x = &a->t[0];
+    c->tab = &a->t[1];
+    c->crd = &a->t[2];
+    c->n = p_int(a, "n", c->tab->rank ? c->tab->shape[c->tab->rank - 1] : 0);
+    c->side = p_int(a, "side", 0);
+    if (c->n <= 0 || c->side <= 0 || numel(c->tab) < c->side * c->side * c->n) return RAD_E_SHAPE;
+    c->rows = rows_of(c->x, c->n);
+    if (c->rows <= 0 || c->crd->rank != 2 || c->crd->shape[0] < 4 || c->crd->shape[1] < c->rows)
+        return RAD_E_SHAPE;
+    c->cs = c->crd->stride[0];
+    c->ms = c->crd->stride[1];
+    c->ts = laststride(c->tab);
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ grid_embed_pad */
-/* grid_embed with the half-pixel-centre resample (align_corners=False) and grid_sample's
- * padding_mode="zeros": a tap whose UNCLAMPED index falls outside [0, side) carries weight zero
- * instead of reading the clamped edge. Matches libref's grid_embed_pad operation: four taps in
- * f32 in the same order, rounded to x's dtype, then added and rounded again. Scalar, one row per
- * vision-tower patch, as grid_embed's is. */
-AVX_KERNEL(grid_embed_pad) {
-    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *x = &a->t[0], *tab = &a->t[1], *crd = &a->t[2];
-    const int64_t n = p_int(a, "n", tab->rank ? tab->shape[tab->rank - 1] : 0);
-    const int64_t side = p_int(a, "side", 0);
-    if (n <= 0 || side <= 0 || numel(tab) < side * side * n) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < rows)
-        return RAD_E_SHAPE;
-    const int64_t cs = crd->stride[0], ms = crd->stride[1];
-    const int64_t ts = laststride(tab);
+static inline void grid_load_crd(const GridEmbedCtx& c, int64_t r, int64_t g[4]) {
+    for (int k = 0; k < 4; ++k) g[k] = ldi(c.crd, k * c.cs + r * c.ms);
+}
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < rows; ++r) {
-        int64_t g[4];
-        for (int c = 0; c < 4; ++c) g[c] = ldi(crd, c * cs + r * ms);
-        int64_t th[2], tw[2];
+/* Adds a learned side x side position table, resampled bilinearly to each row's grid.
+ * `pad == false`: corners aligned, edge taps clamped (grid_embed).
+ * `pad == true`: half-pixel-centre resample with padding_mode="zeros" (grid_embed_pad).
+ * Matches libref operation for operation: four taps summed in f32 in the same order, rounded to
+ * x's dtype, then added and rounded again. */
+static int grid_embed_2x2(const RadArgs* a, bool pad) {
+    GridEmbedCtx c;
+    if (int rc = grid_embed_init(a, &c)) return rc;
+
+    AVX_PARALLEL_FOR_IF(c.rows * c.n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < c.rows; ++r) {
+        int64_t g[4], th[2], tw[2];
         float wh[2], ww[2];
+        grid_load_crd(c, r, g);
         auto axis = [&](int64_t idx, int64_t size, int64_t* t, float* w) {
-            if (size < 1) size = 1;
-            const float src = (float)side / (float)size * ((float)idx + 0.5f) - 0.5f;
+            float src;
+            if (pad) {
+                if (size < 1) size = 1;
+                src = (float)c.side / (float)size * ((float)idx + 0.5f) - 0.5f;
+            } else {
+                src = (float)idx * (float)(c.side - 1) / (float)(size - 1 > 1 ? size - 1 : 1);
+            }
             const float fl = std::floor(src);
             for (int k = 0; k < 2; ++k) {
                 const int64_t raw = (int64_t)fl + k;
-                t[k] = raw < 0 ? 0 : (raw > side - 1 ? side - 1 : raw);
+                t[k] = raw < 0 ? 0 : (raw > c.side - 1 ? c.side - 1 : raw);
                 const float d = std::fabs(src - fl - (float)k);
                 const float u = 1.0f - d > 0.0f ? 1.0f - d : 0.0f;
-                w[k] = raw >= 0 && raw <= side - 1 ? u : 0.0f;
+                w[k] = (!pad || (raw >= 0 && raw <= c.side - 1)) ? u : 0.0f;
             }
         };
         axis(g[0], g[2], th, wh);
         axis(g[1], g[3], tw, ww);
-        const int64_t xb = rowoff(x, r, n), xs = laststride(x);
-        for (int64_t i = 0; i < n; ++i) {
+        const int64_t xb = rowoff(c.x, r, c.n), xs = laststride(c.x);
+        for (int64_t i = 0; i < c.n; ++i) {
             float acc = 0.0f;
             for (int ki = 0; ki < 2; ++ki)
                 for (int kj = 0; kj < 2; ++kj)
-                    acc += ldt(tab, rowoff(tab, th[ki] * side + tw[kj], n) + i * ts) *
+                    acc += ldt(c.tab, rowoff(c.tab, th[ki] * c.side + tw[kj], c.n) + i * c.ts) *
                            (wh[ki] * ww[kj]);
-            const float pe = round_act(x->dtype, acc);
-            stt(x, xb + i * xs, ldt(x, xb + i * xs) + pe);
+            const float pe = round_act(c.x->dtype, acc);
+            stt(c.x, xb + i * xs, ldt(c.x, xb + i * xs) + pe);
         }
     }
     return RAD_OK;
 }
+
+AVX_KERNEL(grid_embed) { return grid_embed_2x2(a, false); }
+
+AVX_KERNEL(grid_embed_pad) { return grid_embed_2x2(a, true); }
 
 /* ------------------------------------------------------------------ window_order */
 /* The window-attention permutation of one pass from the coordinate planes alone (libref's
@@ -472,37 +431,30 @@ static void aa_taps(int64_t at, int64_t size, int64_t side, float* w, int64_t* l
 }
 
 AVX_KERNEL(grid_embed_aa) {
-    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *x = &a->t[0], *tab = &a->t[1], *crd = &a->t[2];
-    const int64_t n = p_int(a, "n", tab->rank ? tab->shape[tab->rank - 1] : 0);
-    const int64_t side = p_int(a, "side", 0);
-    if (n <= 0 || side <= 0 || numel(tab) < side * side * n) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < rows)
-        return RAD_E_SHAPE;
-    const int64_t cs = crd->stride[0], ms = crd->stride[1];
-    const int64_t ts = laststride(tab);
+    GridEmbedCtx c;
+    if (int rc = grid_embed_init(a, &c)) return rc;
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < rows; ++r) {
+    AVX_PARALLEL_FOR_IF(c.rows * c.n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < c.rows; ++r) {
         int64_t g[4];
-        for (int c = 0; c < 4; ++c) g[c] = ldi(crd, c * cs + r * ms);
-        float* wh = scratch_f32((size_t)(2 * side));
-        float* ww = wh + side;
+        grid_load_crd(c, r, g);
+        float* wh = scratch_f32((size_t)(2 * c.side));
+        float* ww = wh + c.side;
         int64_t h0 = 0, nh = 0, w0 = 0, nw = 0;
-        aa_taps(g[0], g[2], side, wh, &h0, &nh);
-        aa_taps(g[1], g[3], side, ww, &w0, &nw);
-        const int64_t xb = rowoff(x, r, n), xs = laststride(x);
-        for (int64_t i = 0; i < n; ++i) {
+        aa_taps(g[0], g[2], c.side, wh, &h0, &nh);
+        aa_taps(g[1], g[3], c.side, ww, &w0, &nw);
+        const int64_t xb = rowoff(c.x, r, c.n), xs = laststride(c.x);
+        for (int64_t i = 0; i < c.n; ++i) {
             float acc = 0.0f;
             for (int64_t y = 0; y < nh; ++y) {
                 float row = 0.0f;
-                for (int64_t c = 0; c < nw; ++c)
-                    row += ldt(tab, rowoff(tab, (h0 + y) * side + w0 + c, n) + i * ts) * ww[c];
+                for (int64_t k = 0; k < nw; ++k)
+                    row += ldt(c.tab, rowoff(c.tab, (h0 + y) * c.side + w0 + k, c.n) + i * c.ts) *
+                           ww[k];
                 acc += row * wh[y];
             }
-            const float pe = round_act(x->dtype, acc);
-            stt(x, xb + i * xs, ldt(x, xb + i * xs) + pe);
+            const float pe = round_act(c.x->dtype, acc);
+            stt(c.x, xb + i * xs, ldt(c.x, xb + i * xs) + pe);
         }
     }
     return RAD_OK;
@@ -528,51 +480,42 @@ static void cpe_taps(int64_t at, int64_t d, int64_t side, int64_t t[2], float w[
 /* grid_embed_cpe and grid_embed_hw differ only in each axis's target: the square of the grid's
  * larger side (cropped), or the grid's own height and width. */
 static int grid_embed_bilinear(const RadArgs* a, bool square) {
-    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *x = &a->t[0], *tab = &a->t[1], *crd = &a->t[2];
-    const int64_t n = p_int(a, "n", tab->rank ? tab->shape[tab->rank - 1] : 0);
-    const int64_t side = p_int(a, "side", 0);
-    if (n <= 0 || side <= 0 || numel(tab) < side * side * n) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(x, n);
-    if (rows <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < rows)
-        return RAD_E_SHAPE;
-    const int64_t cs = crd->stride[0], ms = crd->stride[1];
-    const int64_t ts = laststride(tab);
+    GridEmbedCtx c;
+    if (int rc = grid_embed_init(a, &c)) return rc;
 
     /* The prefix rows, when n_prefix names some; without it the operand is not read. */
     const int64_t npre = p_int(a, "n_prefix", 0);
     const RadTensor* pre = npre > 0 && a->n_t > 3 && a->t[3].data ? &a->t[3] : nullptr;
-    if (npre > 0 && (!pre || numel(pre) < npre * n)) return RAD_E_SHAPE;
+    if (npre > 0 && (!pre || numel(pre) < npre * c.n)) return RAD_E_SHAPE;
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < rows; ++r) {
+    AVX_PARALLEL_FOR_IF(c.rows * c.n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < c.rows; ++r) {
         int64_t g[4];
-        for (int c = 0; c < 4; ++c) g[c] = ldi(crd, c * cs + r * ms);
+        grid_load_crd(c, r, g);
+        const int64_t xb = rowoff(c.x, r, c.n), xs = laststride(c.x);
         if (g[0] < 0) {
             /* A row ahead of its segment's patches: the learned row its column names. */
             const int64_t k = g[1] < 0 ? 0 : (g[1] >= npre ? npre - 1 : g[1]);
-            const int64_t xb0 = rowoff(x, r, n), xs0 = laststride(x);
-            for (int64_t i = 0; npre > 0 && i < n; ++i) {
-                const float pe = round_act(x->dtype,
-                                           ldt(pre, rowoff(pre, k, n) + i * laststride(pre)));
-                stt(x, xb0 + i * xs0, ldt(x, xb0 + i * xs0) + pe);
+            for (int64_t i = 0; npre > 0 && i < c.n; ++i) {
+                const float pe = round_act(c.x->dtype,
+                                           ldt(pre, rowoff(pre, k, c.n) + i * laststride(pre)));
+                stt(c.x, xb + i * xs, ldt(c.x, xb + i * xs) + pe);
             }
             continue;
         }
         const int64_t d = g[2] > g[3] ? g[2] : g[3];
         int64_t th[2], tw[2];
         float wh[2], ww[2];
-        cpe_taps(g[0], square ? d : g[2], side, th, wh);
-        cpe_taps(g[1], square ? d : g[3], side, tw, ww);
-        const int64_t xb = rowoff(x, r, n), xs = laststride(x);
-        auto at = [&](int64_t y, int64_t c, int64_t i) {
-            return ldt(tab, rowoff(tab, y * side + c, n) + i * ts);
+        cpe_taps(g[0], square ? d : g[2], c.side, th, wh);
+        cpe_taps(g[1], square ? d : g[3], c.side, tw, ww);
+        auto at = [&](int64_t y, int64_t col, int64_t i) {
+            return ldt(c.tab, rowoff(c.tab, y * c.side + col, c.n) + i * c.ts);
         };
-        for (int64_t i = 0; i < n; ++i) {
+        for (int64_t i = 0; i < c.n; ++i) {
             const float r0 = ww[0] * at(th[0], tw[0], i) + ww[1] * at(th[0], tw[1], i);
             const float r1 = ww[0] * at(th[1], tw[0], i) + ww[1] * at(th[1], tw[1], i);
-            const float pe = round_act(x->dtype, wh[0] * r0 + wh[1] * r1);
-            stt(x, xb + i * xs, ldt(x, xb + i * xs) + pe);
+            const float pe = round_act(c.x->dtype, wh[0] * r0 + wh[1] * r1);
+            stt(c.x, xb + i * xs, ldt(c.x, xb + i * xs) + pe);
         }
     }
     return RAD_OK;

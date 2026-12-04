@@ -10,7 +10,7 @@
 #include "server/oai.h"
 #include "text/tokenizer.h"
 #include "util/json.h"
-#include <dlfcn.h>
+#include "plugin_loader.h"
 #include <fstream>
 #include <stdexcept>
 
@@ -57,23 +57,16 @@ MetaKV meta(bool real = false) {
 }
 
 struct Kernels {
-    void* handle;
-    std::vector<const RadKernelInfo*> rows;
+    KernelPlugin plug;
     explicit Kernels(const char* lib) {
-        const std::string path = home() + "/kernels/" + lib + ".so";
-        handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!handle) throw std::runtime_error(path + ": " + dlerror());
-        const auto count = (int (*)())dlsym(handle, "rad_kernel_count");
-        const auto at = (const RadKernelInfo* (*)(int))dlsym(handle, "rad_kernel_at");
-        if (!count || !at) throw std::runtime_error("kernel exports missing");
-        for (int i = 0; i < count(); ++i)
-            rows.push_back(at(i));
+        plug.open_or_throw((home() + "/kernels/" + lib + ".so").c_str(), false);
     }
-    ~Kernels() { dlclose(handle); }
     const RadKernelInfo* get(const std::string& op) const {
-        for (const auto* k : rows)
-            if (k->op && op == k->op) return k;
-        throw std::runtime_error("no host kernel for " + op);
+        const RadKernelInfo* k = plug.find_if([&op](const RadKernelInfo* r) {
+            return r->op && op == r->op;
+        });
+        if (!k) throw std::runtime_error("no host kernel for " + op);
+        return k;
     }
 };
 

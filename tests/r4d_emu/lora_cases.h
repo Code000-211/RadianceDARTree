@@ -32,6 +32,7 @@
 
 #include "rad_abi.h"
 #include "rad_plugin.h"
+#include "emu_test_util.h"
 
 #include <cmath>
 #include <cstdio>
@@ -113,10 +114,7 @@ static inline bool coded(uint32_t dt) {
 
 static inline RadTensor mk(void* data, uint32_t dt, std::vector<int64_t> shape,
                            std::vector<int64_t> stride) {
-    RadTensor t{};
-    t.data = data; t.dtype = dt; t.rank = (uint32_t)shape.size();
-    for (size_t i = 0; i < shape.size(); ++i) { t.shape[i] = shape[i]; t.stride[i] = stride[i]; }
-    return t;
+    return emu_test::view(data, dt, std::move(shape), std::move(stride));
 }
 
 struct Params {

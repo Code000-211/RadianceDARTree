@@ -9,6 +9,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 
 namespace lq {
 
@@ -155,6 +156,28 @@ struct GramCache {
 GramCache& gram_cache() {
     static GramCache c;
     return c;
+}
+
+/* Every weight a calibrated fit found no Hessian for, once per name in insertion order: the fit
+ * became round-to-nearest, and rad-convert reports the total at the end of a convert (lq_hess.h,
+ * calib_miss_count). A deque keeps earlier names' bytes stable as later ones arrive; the lock is
+ * needed because rad-convert quantises several weights at once. */
+struct MissRecord {
+    std::mutex mu;
+    std::deque<std::string> names;
+    std::set<std::string> seen;      /* gptq misses the same weight in up to three phases */
+};
+
+MissRecord& misses() {
+    static MissRecord m;
+    return m;
+}
+
+void note_miss(const char* name) {
+    MissRecord& m = misses();
+    std::lock_guard<std::mutex> lk(m.mu);
+    if (!m.seen.insert(name).second) return;
+    m.names.emplace_back(name);
 }
 
 /* A panel is CB columns of H over all K rows, packed into a K x CB buffer so each k step reads one
@@ -358,6 +381,7 @@ Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, co
         std::vector<double> acc;
         found = calib_sum(dir, stem, K, domain, &acc);
         if (!found) {
+            note_miss(name);
             std::fprintf(stderr, "libquant: no calibration for '%s' in %s (looked for "
                                  "gram.r*.%s.bin); %s rounds it to nearest\n", name, dir,
                          stem.c_str(), who);
@@ -374,7 +398,11 @@ Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, co
     GramCache& c = gram_cache();
     std::lock_guard<std::mutex> lk(c.mu);
     auto it = c.g.find(key);
-    if (it != c.g.end()) return it->second;
+    if (it != c.g.end()) {
+        if (!it->second) note_miss(name);   /* the stderr line was written once per stem; this
+                                               weight's fit is missing too, per weight */
+        return it->second;
+    }
     Gram h = read();
     if (h)
         std::fprintf(stderr, "libquant: %s reads '%s' against %d calibration file(s), K=%lld\n",
@@ -386,6 +414,26 @@ Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, co
     c.g.emplace(key, h);
     c.order.push_back(key);
     return h;
+}
+
+void calib_note_missing(const char* name) { note_miss(name); }
+
+size_t calib_miss_count() {
+    MissRecord& m = misses();
+    std::lock_guard<std::mutex> lk(m.mu);
+    return m.names.size();
+}
+
+size_t calib_miss_names(const char** out, size_t n) {
+    if (!out || !n) return 0;
+    MissRecord& m = misses();
+    std::lock_guard<std::mutex> lk(m.mu);
+    size_t i = 0;
+    for (const std::string& s : m.names) {
+        if (i == n) break;
+        out[i++] = s.c_str();
+    }
+    return i;
 }
 
 void mat_hess(const float* D, int64_t R, int64_t K, const float* H, float* G) {

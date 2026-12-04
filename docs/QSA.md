@@ -354,7 +354,7 @@ the live context separately (launch geometry comes from the declaration, work fr
   `1 + n_spec` rows at depth 3; a tile straddling two sequences is processed per part.
 - `qsa_select` splits the block list into chunks that each find a local top-k, exact because a
   chunk's local top-k contains every global top-k member in it. The proof and the tie rule are in
-  `libr4d/r4d_qsa_select_bf16.hip`.
+  `libgeneric/gen_qsa_select_bf16.hip`.
 - Wave reductions use DPP (`row_xmask` for XOR offsets 8..1, `v_permlanex16_b32` across rows), not
   `__shfl_xor`, which lowers to `ds_bpermute_b32` and queues on the LDS pipe. Same lanes and add
   order, so bit-identical (`libr4d/r4d_common.h`, `r4d_wave_sum`).

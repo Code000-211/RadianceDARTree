@@ -13,55 +13,6 @@
 namespace rad {
 namespace gen {
 
-/* ================================================================== the ticket */
-void VideoTicket::push(VideoEvent&& e) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        q_.push_back(std::move(e));
-    }
-    cv_.notify_all();
-}
-
-void VideoTicket::finish(int status, const std::string& why) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (done_) return;
-        done_ = true;
-        status_ = status;
-        why_ = why;
-    }
-    cv_.notify_all();
-}
-
-bool VideoTicket::next(VideoEvent* out, int ms, bool* timed_out) {
-    std::unique_lock<std::mutex> lk(mu_);
-    if (timed_out) *timed_out = false;
-    if (q_.empty() && !done_)
-        cv_.wait_for(lk, std::chrono::milliseconds(ms), [this] { return !q_.empty() || done_; });
-    if (!q_.empty()) {
-        *out = std::move(q_.front());
-        q_.pop_front();
-        return true;
-    }
-    if (!done_ && timed_out) *timed_out = true;
-    return false;
-}
-
-bool VideoTicket::finished() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return done_ && q_.empty();
-}
-
-int VideoTicket::status() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return status_;
-}
-
-std::string VideoTicket::why() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return why_;
-}
-
 /* ================================================================== shape and schedule */
 VideoShape video_shape(const RadVideoGenDecl& d, int32_t width, int32_t height, int32_t chunks) {
     VideoShape s;
@@ -191,8 +142,6 @@ VideoSchedule video_schedule(const RadVideoGenDecl& d, int32_t steps, int64_t vi
 /* ================================================================== sizing */
 namespace {
 
-constexpr int64_t kAlign = 256;
-
 /* The segment boundaries a step with references may have: text, keyframes, a segment or two a
  * reference at nine pictures, three videos and three soundtracks, the two latents, the end. */
 constexpr int64_t kSegCap = 64;
@@ -202,8 +151,8 @@ constexpr int64_t kEncGeomCap = 32;
 /* Region offsets and sizes, in the enum's order (video_driver.h), and the total; shared by the
  * allocation and the VRAM budget. `ep` and `pd` are the vision tower's patches a pass and patch
  * width, 0 without one. */
-int64_t carve(const RadVideoGenDecl& d, int64_t max_tok, int64_t ep, int64_t pd,
-              int64_t (*bytes)[2], int n) {
+int64_t carve_video(const RadVideoGenDecl& d, int64_t max_tok, int64_t ep, int64_t pd,
+                    int64_t (*bytes)[2], int n) {
     /* A guided model's VCOND carries the negative prompt after the positive. */
     const int64_t prompts = d.guidance ? 2 : 1;
     /* A schedule's steps: a request's, at most max_steps, plus the refinement rungs an upscaling
@@ -235,13 +184,7 @@ int64_t carve(const RadVideoGenDecl& d, int64_t max_tok, int64_t ep, int64_t pd,
         d.image_cond ? d.max_area * 3 * 2 : 0,   /* R_IMG: a first frame, bf16 */
         8 * 4,                   /* R_GUIDE */
     };
-    int64_t off = 0;
-    for (int r = 0; r < n; ++r) {
-        bytes[r][0] = off;
-        bytes[r][1] = want[r];
-        off = align_up(off + want[r], kAlign);
-    }
-    return off;
+    return carve_regions(want, bytes, n);
 }
 
 int64_t frames_bytes_of(const RadVideoGenDecl& d) {
@@ -268,7 +211,7 @@ int64_t VideoDriver::device_bytes(const Program& prog) {
     int64_t ep = 0, pd = 0;
     encoder_bounds(prog, &ep, &pd);
     int64_t b[R_N][2];
-    return carve(prog.video_gen, prog.ctx.max_tok, ep, pd, b, R_N);
+    return carve_video(prog.video_gen, prog.ctx.max_tok, ep, pd, b, R_N);
 }
 
 int VideoDriver::init(const Program& prog, PositionsFn positions,
@@ -279,7 +222,6 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
     rungs_ = prog.vgen_str.rungs;
     decl_.rungs = rungs_.empty() ? nullptr : rungs_.data();
     name_  = prog.vgen_str.name;
-    ranks_ = ranks;
     positions_ = positions;
     pack_ = pack;
     enc_geom_ = enc_geom;
@@ -304,57 +246,31 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
         return RAD_E_UNSUPPORTED;
     }
     int64_t b[R_N][2];
-    bytes_ = carve(decl_, max_tok_, max_enc_, patch_dim_, b, R_N);
-    for (int r = 0; r < R_N; ++r) { reg_[r].off = b[r][0]; reg_[r].bytes = b[r][1]; reg_[r].used = 0; }
-
+    const int64_t total = carve_video(decl_, max_tok_, max_enc_, patch_dim_, b, R_N);
+    RAD_TRY(init_staging(b, total, ranks, "video generator"));
     frames_bytes_ = frames_bytes_of(decl_);
     audio_bytes_ = samples_of(decl_, (int32_t)(decl_.frames_per_chunk * decl_.max_chunks +
                                                decl_.frames_tail)) *
                    decl_.audio_channels * 4;
-    host_ = static_cast<char*>(rad_dev_alloc(bytes_, RAD_MEM_HOST_PINNED));
     frames_host_ = static_cast<uint8_t*>(rad_dev_alloc(frames_bytes_, RAD_MEM_HOST_PINNED));
     if (audio_bytes_ > 0)
         audio_host_ = static_cast<float*>(rad_dev_alloc(audio_bytes_, RAD_MEM_HOST_PINNED));
     duration_host_ = static_cast<float*>(rad_dev_alloc(64, RAD_MEM_HOST_PINNED));
-    if (!host_ || !frames_host_ || (audio_bytes_ > 0 && !audio_host_) || !duration_host_) {
-        RAD_ERR("video generator: no pinned host memory for the pass staging and outputs (%lld + "
-                "%lld + %lld bytes)", (long long)bytes_, (long long)frames_bytes_,
-                (long long)audio_bytes_);
+    if (!frames_host_ || (audio_bytes_ > 0 && !audio_host_) || !duration_host_) {
+        RAD_ERR("video generator: no pinned host memory for the outputs (%lld + %lld bytes)",
+                (long long)frames_bytes_, (long long)audio_bytes_);
         return RAD_E_NOMEM;
     }
-    std::memset(host_, 0, (size_t)bytes_);
-    dev_.assign(ranks_.size(), nullptr);
-    for (size_t r = 0; r < ranks_.size(); ++r) {
-        RAD_TRY(rad_dev_set(ranks_[r].device));
-        dev_[r] = rad_dev_alloc(bytes_, RAD_MEM_DEVICE);
-        if (!dev_[r]) {
-            RAD_ERR("video generator: rank %zu has no room for the pass staging (%lld bytes)", r,
-                    (long long)bytes_);
-            return RAD_E_NOMEM;
-        }
-    }
-    if (!ranks_.empty()) RAD_TRY(rad_dev_set(ranks_[0].device));
-    out_.assign(ranks_.size(), RadBatch{});
     vout_.assign(ranks_.size(), RadVideoGenBatch{});
-    free_lanes_.clear();
-    for (int64_t i = decl_.max_lanes - 1; i >= 0; --i) free_lanes_.push_back((int32_t)i);
+    init_lanes(decl_.max_lanes);
     return RAD_OK;
 }
 
-void VideoDriver::fini() {
-    for (size_t r = 0; r < dev_.size(); ++r)
-        if (dev_[r]) {
-            if (r < ranks_.size()) rad_dev_set(ranks_[r].device);
-            rad_dev_free(dev_[r], RAD_MEM_DEVICE);
-        }
-    dev_.clear();
-    if (!ranks_.empty()) rad_dev_set(ranks_[0].device);
-    if (host_) rad_dev_free(host_, RAD_MEM_HOST_PINNED);
+void VideoDriver::fini_extra() {
     if (frames_host_) rad_dev_free(frames_host_, RAD_MEM_HOST_PINNED);
     if (audio_host_) rad_dev_free(audio_host_, RAD_MEM_HOST_PINNED);
     if (duration_host_) rad_dev_free(duration_host_, RAD_MEM_HOST_PINNED);
     duration_host_ = nullptr;
-    host_ = nullptr;
     frames_host_ = nullptr;
     audio_host_ = nullptr;
 }
@@ -791,80 +707,10 @@ int VideoDriver::submit(std::unique_ptr<VideoRequest> r, std::string* why) {
     t.fps = (double)d.fps_num / (double)d.fps_den;
     t.in_tokens = T;
     t.t_submit_ns = (int64_t)rad_mono_ns();
-    std::lock_guard<std::mutex> lk(mu_);
-    if (closed_) {
-        if (why) *why = closed_why_;
-        return closed_status_;
-    }
-    j->id = next_id_++;
-    j->req = std::move(r);
-    jobs_.push_back(std::move(j));
-    return RAD_OK;
-}
-
-void VideoDriver::shutdown(const char* why, int status) {
-    std::lock_guard<std::mutex> lk(mu_);
-    closed_ = true;
-    closed_why_ = why ? why : "the engine stopped";
-    closed_status_ = status;
-    for (auto& j : jobs_) j->req->ticket->finish(status, closed_why_);
-}
-
-int64_t VideoDriver::queued() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    int64_t n = 0;
-    for (const auto& j : jobs_) if (!j->admitted) ++n;
-    return n;
-}
-
-int64_t VideoDriver::running() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    int64_t n = 0;
-    for (const auto& j : jobs_) if (j->admitted) ++n;
-    return n;
-}
-
-VideoDriver::Job* VideoDriver::job_locked(uint64_t id) {
-    for (auto& j : jobs_) if (j->id == id) return j.get();
-    return nullptr;
-}
-
-void VideoDriver::release_locked(Job& j) {
-    if (j.lane >= 0) {
-        free_lanes_.push_back(j.lane);
-        j.lane = -1;
-    }
-}
-
-void VideoDriver::fail_locked(Job& j, int status, const std::string& why) {
-    j.failed = true;
-    j.req->ticket->finish(status, why);
-}
-
-/* In arrival order: a request needs only a lane. */
-void VideoDriver::admit_locked() {
-    for (auto& jp : jobs_) {
-        Job& j = *jp;
-        if (j.admitted || j.failed) continue;
-        if (free_lanes_.empty()) break;
-        j.lane = free_lanes_.back();
-        free_lanes_.pop_back();
-        j.admitted = true;
-    }
+    return enqueue(std::move(j), std::move(r), why);
 }
 
 /* ================================================================== staging */
-int VideoDriver::upload() {
-    for (size_t r = 0; r < ranks_.size(); ++r)
-        for (int g = 0; g < R_N; ++g) {
-            if (reg_[g].used <= 0) continue;
-            const int st = rad_memcpy_async((char*)dev_[r] + reg_[g].off, host_ + reg_[g].off,
-                                            reg_[g].used, ranks_[r].stream);
-            if (st < 0) { fatal_ = st; return st; }
-        }
-    return RAD_OK;
-}
-
 /* The geometry a pass's ops read off the device (RAD_VGEOM_*) for a pass at geometry `g` of
  * `rows` step rows, with chunk `chunk`'s span when it is a decode's and both grids when the job
  * upscales. */
@@ -979,24 +825,7 @@ void VideoDriver::base_batches(const Job& j, const RadVideoGeom& g, int64_t n_to
 }
 
 /* ================================================================== the passes */
-const RadBatch* VideoDriver::next(int step) {
-    std::lock_guard<std::mutex> lk(mu_);
-    pass_ = Pass{};
-    rb_.clear();
-    if (closed_) return nullptr;
-    /* Retire finished, failed and cancelled jobs, returning their lanes before admitting. Safe
-     * because next() runs between passes, with nothing in flight. */
-    for (auto it = jobs_.begin(); it != jobs_.end();) {
-        Job& j = **it;
-        const bool cancelled = j.req->ticket->cancel.load(std::memory_order_acquire);
-        if (!(j.failed || cancelled || j.finished)) { ++it; continue; }
-        if (cancelled && !j.failed && !j.finished)
-            j.req->ticket->finish(RAD_E_CANCELLED, "the request was cancelled");
-        release_locked(j);
-        it = jobs_.erase(it);
-    }
-    admit_locked();
-
+const RadBatch* VideoDriver::pick_pass_locked(int step) {
     /* 1. The decodes of a denoised lane: the soundtrack, then the chunks in order. */
     for (auto& jp : jobs_) {
         Job& j = *jp;
@@ -1025,11 +854,6 @@ const RadBatch* VideoDriver::next(int step) {
         return build_step(j, step);
     }
     return nullptr;
-}
-
-const RadBatch* VideoDriver::batch_for(int rank) const {
-    if (rank < 0 || (size_t)rank >= out_.size() || pass_.kind == 0) return nullptr;
-    return &out_[(size_t)rank];
 }
 
 const RadBatch* VideoDriver::build_cond(Job& j, int step) {
@@ -1353,9 +1177,7 @@ const RadBatch* VideoDriver::build_encode(Job& j, int step) {
     return &out_[0];
 }
 
-int VideoDriver::done() {
-    std::lock_guard<std::mutex> lk(mu_);
-    const int64_t now = (int64_t)rad_mono_ns();
+void VideoDriver::finish_pass_locked(int64_t now) {
     Job* j = job_locked(pass_.job);
     switch (j ? pass_.kind : 0) {
     case RAD_GEN_PASS_VCOND:
@@ -1427,9 +1249,6 @@ int VideoDriver::done() {
     default:
         break;
     }
-    pass_ = Pass{};
-    rb_.clear();
-    return RAD_OK;
 }
 
 }  /* namespace gen */

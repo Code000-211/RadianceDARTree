@@ -224,48 +224,43 @@ AVX_KERNEL(act_mul) {
 /* ------------------------------------------------------------------ relu / clamp */
 /* y = max(x, 0), and y = min(max(x, lo), hi) with lo and hi one-element weights (a clipped
  * linear's range). Row-wise at each operand's own pitch, as in libref. */
-AVX_KERNEL(relu) {
-    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
-    const RadTensor *X = &a->t[0], *Y = &a->t[1];
-    const int64_t n = p_int(a, "n", numel(Y));
+template <typename RowFn>
+static int row_unary(const RadTensor* X, const RadTensor* Y, int64_t n, RowFn&& fn) {
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(Y, n);
     if (rows <= 0 || numel(X) < rows * n) return RAD_E_SHAPE;
-
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* sx = scratch_f32((size_t)n);
         float* sy = scratch_f32_b((size_t)n);
         const float* v = in_row(X, rowoff(X, r, n), n, sx);
-        int64_t i = 0;
-        for (; i + VF_N <= n; i += VF_N) vf_storeu(sy + i, vf_max(vf_loadu(v + i), vf_zero()));
-        for (; i < n; ++i) sy[i] = v[i] > 0.0f ? v[i] : 0.0f;
+        fn(v, sy, n);
         out_row(Y, rowoff(Y, r, n), n, sy);
     }
     return RAD_OK;
 }
 
+AVX_KERNEL(relu) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *Y = &a->t[1];
+    return row_unary(X, Y, p_int(a, "n", numel(Y)), [](const float* v, float* sy, int64_t n) {
+        int64_t i = 0;
+        for (; i + VF_N <= n; i += VF_N) vf_storeu(sy + i, vf_max(vf_loadu(v + i), vf_zero()));
+        for (; i < n; ++i) sy[i] = v[i] > 0.0f ? v[i] : 0.0f;
+    });
+}
+
 AVX_KERNEL(clamp) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const RadTensor *X = &a->t[0], *L = &a->t[1], *H = &a->t[2], *Y = &a->t[3];
-    const int64_t n = p_int(a, "n", numel(Y));
-    if (n <= 0 || numel(L) < 1 || numel(H) < 1) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(Y, n);
-    if (rows <= 0 || numel(X) < rows * n) return RAD_E_SHAPE;
+    if (numel(L) < 1 || numel(H) < 1) return RAD_E_SHAPE;
     const float lo = ldt(L, 0), hi = ldt(H, 0);
-
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < rows; ++r) {
-        float* sx = scratch_f32((size_t)n);
-        float* sy = scratch_f32_b((size_t)n);
-        const float* v = in_row(X, rowoff(X, r, n), n, sx);
+    return row_unary(X, Y, p_int(a, "n", numel(Y)), [lo, hi](const float* v, float* sy, int64_t n) {
         for (int64_t i = 0; i < n; ++i) {
             float t = v[i] < lo ? lo : v[i];
             sy[i] = t > hi ? hi : t;
         }
-        out_row(Y, rowoff(Y, r, n), n, sy);
-    }
-    return RAD_OK;
+    });
 }
 
 /* ------------------------------------------------------------------ conv2d */
@@ -479,7 +474,16 @@ AVX_KERNEL(conv1d_dw) {
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ rel_sinusoid */
+/* ------------------------------------------------------------------ rel_sinusoid / seg_sinusoid */
+static inline void fill_sinusoid_row(float* sy, int64_t h, int64_t pos, float inc) {
+    for (int64_t i = 0; i < h; ++i) {
+        const float inv = sc_exp((float)i * -inc);
+        const float ang = (float)pos * inv;
+        sy[i] = sc_sin(ang);
+        sy[h + i] = sc_cos(ang);
+    }
+}
+
 /* libref's table, with the same f32 steps and libm calls. */
 AVX_KERNEL(rel_sinusoid) {
     if (!rad_args_have(a, 1)) return RAD_E_INVAL;
@@ -495,18 +499,12 @@ AVX_KERNEL(rel_sinusoid) {
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t d = 0; d < rows; ++d) {
         float* sy = scratch_f32((size_t)n);
-        for (int64_t i = 0; i < h; ++i) {
-            const float inv = sc_exp((float)i * -inc);
-            const float ang = (float)d * inv;
-            sy[i] = sc_sin(ang);
-            sy[h + i] = sc_cos(ang);
-        }
+        fill_sinusoid_row(sy, h, d, inc);
         out_row(Y, rowoff(Y, d, n), n, sy);
     }
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ seg_sinusoid */
 /* libref's per-segment table, to the operation: position (r - start) mod period. */
 AVX_KERNEL(seg_sinusoid) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
@@ -528,13 +526,7 @@ AVX_KERNEL(seg_sinusoid) {
         AVX_PARALLEL_FOR_IF((r1 - r0) * n >= AVX_PAR_MIN)
         for (int64_t r = r0; r < r1; ++r) {
             float* sy = scratch_f32((size_t)n);
-            const int64_t p = (r - r0) % period;
-            for (int64_t i = 0; i < h; ++i) {
-                const float inv = sc_exp((float)i * -inc);
-                const float ang = (float)p * inv;
-                sy[i] = sc_sin(ang);
-                sy[h + i] = sc_cos(ang);
-            }
+            fill_sinusoid_row(sy, h, (r - r0) % period, inc);
             out_row(Y, rowoff(Y, r, n), n, sy);
         }
     }
@@ -782,15 +774,11 @@ AVX_KERNEL(scale_rows) {
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ silu_mul */
-/* y[.., i] = silu(gate_up[.., i]) * gate_up[.., n + i]. The gate is the first half, the order in
- * which rad-convert fuses gate and up into one weight.
- *
- * A bf16 output uses vf_silu_fast (avx_vec.h): the exact path's ~0.6 ulp is wasted on a store that
- * rounds at 3e-3. f32 outputs keep the exact path. Only for ops whose product is consumed once;
- * vf_sigmoid feeds gate chains whose errors accumulate. */
-
-AVX_KERNEL(silu_mul) {
+/* ------------------------------------------------------------------ silu_mul / gelu_mul */
+/* y[.., i] = act(gate_up[.., i]) * gate_up[.., n + i], gate first as rad-convert fuses gate and up.
+ * A bf16 silu_mul output uses vf_silu_fast (avx_vec.h); f32 keeps the exact path. */
+template <typename RowFn>
+static int gated_mul_rows(const RadArgs* a, RowFn&& fn) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *gu = &a->t[0], *y = &a->t[1];
     const int64_t n = p_int(a, "n", numel(y));
@@ -805,95 +793,57 @@ AVX_KERNEL(silu_mul) {
         float* s = scratch_f32((size_t)(2 * n));
         float* sy = scratch_f32_b((size_t)n);
         const float* g = in_row(gu, rowoff(gu, r, 2 * n), 2 * n, s);
-        const float* u = g + n;
-#if AVX_LEVEL >= 2
-        /* Keyed on the output dtype (see above). */
-        if (y->dtype == RAD_BF16) {
-            int64_t i = 0;
-            for (; i + VF_N <= n; i += VF_N)
-                vf_storeu(sy + i, vf_mul(vf_silu_fast(vf_loadu(g + i)), vf_loadu(u + i)));
-            for (; i < n; ++i) {
-                const float gi = g[i];
-                sy[i] = (gi / (1.0f + sc_exp(-gi))) * u[i];
-            }
-            out_row(y, rowoff(y, r, n), n, sy);
-            continue;
-        }
-#endif
-        int64_t i = 0;
-        for (; i + VF_N <= n; i += VF_N)
-            vf_storeu(sy + i, vf_mul(vf_silu(vf_loadu(g + i)), vf_loadu(u + i)));
-        for (; i < n; ++i) {
-            const float gi = g[i];
-            sy[i] = (gi / (1.0f + sc_exp(-gi))) * u[i];
-        }
+        fn(g, g + n, sy, n, y->dtype);
         out_row(y, rowoff(y, r, n), n, sy);
     }
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ gelu_mul
- *
- * y[i] = gelu_tanh(gate_up[i]) * gate_up[n + i], gate first as in silu_mul. Uses libref's scalar
- * gelu_tanh formula (act_gelu_tanh, std::tanh) rather than a second, vectorised definition. */
-AVX_KERNEL(gelu_mul) {
-    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
-    const RadTensor *gu = &a->t[0], *y = &a->t[1];
-    const int64_t n = p_int(a, "n", numel(y));
-    if (n <= 0) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(y, n);
-    if (rows <= 0 || numel(gu) < rows * 2 * n) return RAD_E_SHAPE;
+AVX_KERNEL(silu_mul) {
+    return gated_mul_rows(a, [](const float* g, const float* u, float* sy, int64_t n, uint32_t dt) {
+        int64_t i = 0;
+#if AVX_LEVEL >= 2
+        if (dt == RAD_BF16) {
+            for (; i + VF_N <= n; i += VF_N)
+                vf_storeu(sy + i, vf_mul(vf_silu_fast(vf_loadu(g + i)), vf_loadu(u + i)));
+        } else
+#else
+        (void)dt;
+#endif
+        {
+            for (; i + VF_N <= n; i += VF_N)
+                vf_storeu(sy + i, vf_mul(vf_silu(vf_loadu(g + i)), vf_loadu(u + i)));
+        }
+        for (; i < n; ++i) {
+            const float gi = g[i];
+            sy[i] = (gi / (1.0f + sc_exp(-gi))) * u[i];
+        }
+    });
+}
 
-    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
-    for (int64_t r = 0; r < rows; ++r) {
-        /* One in_row over the whole 2n row, as in silu_mul. */
-        float* s = scratch_f32((size_t)(2 * n));
-        float* sy = scratch_f32_b((size_t)n);
-        const float* g = in_row(gu, rowoff(gu, r, 2 * n), 2 * n, s);
-        const float* u = g + n;
+AVX_KERNEL(gelu_mul) {
+    return gated_mul_rows(a, [](const float* g, const float* u, float* sy, int64_t n, uint32_t) {
         for (int64_t i = 0; i < n; ++i) {
             const float x = g[i];
             const float t = sc_tanh(0.7978845608028654f * (x + 0.044715f * x * x * x));
             sy[i] = 0.5f * x * (1.0f + t) * u[i];
         }
-        out_row(y, rowoff(y, r, n), n, sy);
-    }
-    return RAD_OK;
+    });
 }
 
 /* ------------------------------------------------------------------ gelu / silu / sigmoid
  *
- * These run over the whole tensor, as libref's `unary` does, in fixed L1-sized tiles (the op has
- * no row length).
- *
- * gelu stays scalar on purpose: libref uses libm's erff, and a minimax erf polynomial would be a
- * second definition of gelu. The dtype switch is still hoisted. If gelu lands on a hot path, a
- * polynomial is the next step (--bench gelu); Qwen and Gemma use silu. */
-enum { UN_GELU = 0, UN_SILU = 1, UN_SIGMOID = 2 };
-
-template <int WHICH>
-static int unary(const RadArgs* a) {
-    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
-    const RadTensor *x = &a->t[0], *y = &a->t[1];
-    const int64_t nel = numel(y);
-    if (nel <= 0 || numel(x) < nel) return RAD_E_SHAPE;
-
-    /* Strided: element at a time through `offlin`, as libref does. */
+ * Whole-tensor elementwise ops run in fixed L1-sized tiles when contiguous, or elementwise through
+ * `offlin` when strided. */
+template <int64_t TILE, typename ScalarFn, typename TileFn>
+static void run_tiled(const RadTensor* x, const RadTensor* y, int64_t nel,
+                      ScalarFn&& scalar_fn, TileFn&& tile_fn) {
     if (!dense_row(x) || !dense_row(y) || !rad_tensor_is_contiguous(x) ||
         !rad_tensor_is_contiguous(y)) {
         AVX_PARALLEL_FOR_IF(nel >= AVX_PAR_MIN)
-        for (int64_t i = 0; i < nel; ++i) {
-            const float v = ldt(x, offlin(x, i));
-            float o;
-            if (WHICH == UN_GELU)         o = 0.5f * v * (1.0f + sc_erf(v * 0.70710678118654752f));
-            else if (WHICH == UN_SILU)    o = v / (1.0f + sc_exp(-v));
-            else                          o = 1.0f / (1.0f + sc_exp(-v));
-            stt(y, offlin(y, i), o);
-        }
-        return RAD_OK;
+        for (int64_t i = 0; i < nel; ++i) stt(y, offlin(y, i), scalar_fn(ldt(x, offlin(x, i))));
+        return;
     }
-
-    const int64_t TILE = 4096;
     const int64_t ntile = (nel + TILE - 1) / TILE;
     AVX_PARALLEL_FOR_IF(nel >= AVX_PAR_MIN)
     for (int64_t t = 0; t < ntile; ++t) {
@@ -902,6 +852,25 @@ static int unary(const RadArgs* a) {
         float* s  = scratch_f32((size_t)TILE);
         float* so = scratch_f32_b((size_t)TILE);
         const float* v = in_row(x, off, m, s);
+        tile_fn(v, so, m);
+        out_row(y, off, m, so);
+    }
+}
+
+enum { UN_GELU = 0, UN_SILU = 1, UN_SIGMOID = 2 };
+
+template <int WHICH>
+static int unary(const RadArgs* a) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t nel = numel(y);
+    if (nel <= 0 || numel(x) < nel) return RAD_E_SHAPE;
+    auto scalar = [](float u) {
+        if (WHICH == UN_GELU) return 0.5f * u * (1.0f + sc_erf(u * 0.70710678118654752f));
+        if (WHICH == UN_SILU) return u / (1.0f + sc_exp(-u));
+        return 1.0f / (1.0f + sc_exp(-u));
+    };
+    run_tiled<4096>(x, y, nel, scalar, [&](const float* v, float* so, int64_t m) {
         int64_t i = 0;
         if (WHICH != UN_GELU) {
             for (; i + VF_N <= m; i += VF_N) {
@@ -909,14 +878,8 @@ static int unary(const RadArgs* a) {
                 vf_storeu(so + i, WHICH == UN_SILU ? vf_silu(u) : vf_sigmoid(u));
             }
         }
-        for (; i < m; ++i) {
-            const float u = v[i];
-            if (WHICH == UN_GELU)      so[i] = 0.5f * u * (1.0f + sc_erf(u * 0.70710678118654752f));
-            else if (WHICH == UN_SILU) so[i] = u / (1.0f + sc_exp(-u));
-            else                       so[i] = 1.0f / (1.0f + sc_exp(-u));
-        }
-        out_row(y, off, m, so);
-    }
+        for (; i < m; ++i) so[i] = scalar(v[i]);
+    });
     return RAD_OK;
 }
 
@@ -943,9 +906,8 @@ AVX_KERNEL(fill) {
 }
 
 /* ------------------------------------------------------------------ logit_softcap */
-/* y = cap * tanh(x / cap). Not a unary<WHICH> because `cap` is a runtime parameter. The vector
- * path uses tanh(z) = 2*sigmoid(2z) - 1 on vf_sigmoid; the scalar tail uses libm's tanhf, as
- * libref does. */
+/* y = cap * tanh(x / cap). The vector path uses tanh(z) = 2*sigmoid(2z) - 1 on vf_sigmoid; the
+ * scalar tail uses libm's tanhf, as libref does. */
 AVX_KERNEL(logit_softcap) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *y = &a->t[1];
@@ -954,41 +916,22 @@ AVX_KERNEL(logit_softcap) {
     const float cap = p_f32(a, "cap", 30.0f);
     if (!(cap > 0.0f)) return RAD_E_INVAL;
 
-    if (!dense_row(x) || !dense_row(y) || !rad_tensor_is_contiguous(x) ||
-        !rad_tensor_is_contiguous(y)) {
-        AVX_PARALLEL_FOR_IF(nel >= AVX_PAR_MIN)
-        for (int64_t i = 0; i < nel; ++i) {
-            const float v = ldt(x, offlin(x, i));
-            stt(y, offlin(y, i), cap * sc_tanh(v / cap));
-        }
-        return RAD_OK;
-    }
-
-    const int64_t TILE = 4096;
-    const int64_t ntile = (nel + TILE - 1) / TILE;
-    AVX_PARALLEL_FOR_IF(nel >= AVX_PAR_MIN)
-    for (int64_t t = 0; t < ntile; ++t) {
-        const int64_t off = t * TILE;
-        const int64_t m = (nel - off) < TILE ? (nel - off) : TILE;
-        float* s  = scratch_f32((size_t)TILE);
-        float* so = scratch_f32_b((size_t)TILE);
-        const float* v = in_row(x, off, m, s);
-        const vf z = vf_set1(2.0f / cap);   /* sigmoid argument: 2x / cap */
-        const vf c2 = vf_set1(2.0f * cap);  /* 2*cap * sigmoid(...)      */
-        const vf c1 = vf_set1(-cap);        /* ... - cap                 */
-        int64_t i = 0;
-        for (; i + VF_N <= m; i += VF_N)
-            vf_storeu(so + i, vf_fma(c2, vf_sigmoid(vf_mul(vf_loadu(v + i), z)), c1));
-        for (; i < m; ++i)
-            so[i] = cap * sc_tanh(v[i] / cap);
-        out_row(y, off, m, so);
-    }
+    run_tiled<4096>(x, y, nel,
+        [cap](float v) { return cap * sc_tanh(v / cap); },
+        [cap](const float* v, float* so, int64_t m) {
+            const vf z = vf_set1(2.0f / cap);   /* sigmoid argument: 2x / cap */
+            const vf c2 = vf_set1(2.0f * cap);  /* 2*cap * sigmoid(...)      */
+            const vf c1 = vf_set1(-cap);        /* ... - cap                 */
+            int64_t i = 0;
+            for (; i + VF_N <= m; i += VF_N)
+                vf_storeu(so + i, vf_fma(c2, vf_sigmoid(vf_mul(vf_loadu(v + i), z)), c1));
+            for (; i < m; ++i) so[i] = cap * sc_tanh(v[i] / cap);
+        });
     return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ scale */
-/* y = x * s, with s a [1] weight broadcast over every element. A separate op rather than `mul`
- * with a [1] operand, for the reason `mul` refuses a scalar broadcast (see the file header). */
+/* y = x * s, with s a [1] weight broadcast over every element. */
 AVX_KERNEL(scale) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *s = &a->t[1], *y = &a->t[2];
@@ -996,113 +939,63 @@ AVX_KERNEL(scale) {
     if (nel <= 0 || numel(x) < nel || numel(s) < 1) return RAD_E_SHAPE;
     const float sv = ldt(s, 0);
 
-    if (!dense_row(x) || !dense_row(y) || !rad_tensor_is_contiguous(x) ||
-        !rad_tensor_is_contiguous(y)) {
-        AVX_PARALLEL_FOR_IF(nel >= AVX_PAR_MIN)
-        for (int64_t i = 0; i < nel; ++i)
-            stt(y, offlin(y, i), ldt(x, offlin(x, i)) * sv);
-        return RAD_OK;
-    }
-
-    const int64_t TILE = 4096;
-    const int64_t ntile = (nel + TILE - 1) / TILE;
-    AVX_PARALLEL_FOR_IF(nel >= AVX_PAR_MIN)
-    for (int64_t t = 0; t < ntile; ++t) {
-        const int64_t off = t * TILE;
-        const int64_t m = (nel - off) < TILE ? (nel - off) : TILE;
-        float* sbuf  = scratch_f32((size_t)TILE);
-        float* so = scratch_f32_b((size_t)TILE);
-        const float* v = in_row(x, off, m, sbuf);
-        const vf sc = vf_set1(sv);
-        int64_t i = 0;
-        for (; i + VF_N <= m; i += VF_N)
-            vf_storeu(so + i, vf_mul(vf_loadu(v + i), sc));
-        for (; i < m; ++i)
-            so[i] = v[i] * sv;
-        out_row(y, off, m, so);
-    }
+    run_tiled<4096>(x, y, nel,
+        [sv](float v) { return v * sv; },
+        [sv](const float* v, float* so, int64_t m) {
+            const vf sc = vf_set1(sv);
+            int64_t i = 0;
+            for (; i + VF_N <= m; i += VF_N) vf_storeu(so + i, vf_mul(vf_loadu(v + i), sc));
+            for (; i < m; ++i) so[i] = v[i] * sv;
+        });
     return RAD_OK;
 }
 
-/* ------------------------------------------------------------------ gather_rows */
-/* y[i, :] = x[idx[i], :]. A negative index writes a zero row (embed_lookup's padding rule, used
- * when a step has fewer rows than the buffer). An index >= x's row count is RAD_E_INVAL, checked
- * before the loop because an OpenMP body cannot return. */
-AVX_KERNEL(gather_rows) {
+/* ------------------------------------------------------------------ gather_rows / scatter_rows */
+/* gather: y[i, :] = x[idx[i], :] (negative index writes zeros).
+ * scatter: x[idx[i], :] = v[i, :] (negative index skips; distinct indices by contract). */
+static int gather_scatter_rows(const RadArgs* a, bool scatter) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *x = &a->t[0], *idx = &a->t[1], *y = &a->t[2];
-    const int64_t n = p_int(a, "n", y->rank >= 1 ? y->shape[y->rank - 1] : 0);
+    const RadTensor *src = &a->t[0], *idx = &a->t[1], *dst = &a->t[2];
+    const RadTensor *ref = scatter ? src : dst, *tab = scatter ? dst : src;
+    const int64_t n = p_int(a, "n", ref->rank >= 1 ? ref->shape[ref->rank - 1] : 0);
     if (n <= 0) return RAD_E_SHAPE;
-    const int64_t M = rows_of(y, n);
-    const int64_t src_rows = rows_of(x, n);
-    if (M <= 0 || src_rows <= 0 || numel(idx) < M) return RAD_E_SHAPE;
+    const int64_t M = rows_of(ref, n), tab_rows = rows_of(tab, n);
+    if (M <= 0 || tab_rows <= 0 || numel(idx) < M) return RAD_E_SHAPE;
 
     for (int64_t m = 0; m < M; ++m)
-        if (ldi(idx, offlin(idx, m)) >= src_rows) return RAD_E_INVAL;
+        if (ldi(idx, offlin(idx, m)) >= tab_rows) return RAD_E_INVAL;
 
-    /* Matching whole-byte dtypes (the normal case) copy rows bytewise, which is faster than a
-     * widen/narrow round trip and cannot change the bits. A sub-byte row can start mid-byte. */
-    const bool same = x->dtype == y->dtype && dense_row(x) && dense_row(y) &&
-                      rad_dtype_bits(x->dtype) % 8 == 0;
-    const size_t rowb = same ? (size_t)((rad_dtype_bits(x->dtype) * n) / 8) : 0;
-
-    AVX_PARALLEL_FOR_IF(M * n >= AVX_PAR_MIN)
-    for (int64_t m = 0; m < M; ++m) {
-        const int64_t r  = ldi(idx, offlin(idx, m));
-        const int64_t yb = rowoff(y, m, n), ys = laststride(y);
-        if (r < 0) {
-            if (same) std::memset((void*)byte_at(y->data, y->dtype, yb), 0, rowb);
-            else for (int64_t i = 0; i < n; ++i) stt(y, yb + i * ys, 0.0f);
-            continue;
-        }
-        const int64_t xb = rowoff(x, r, n);
-        if (same) {
-            std::memcpy((void*)byte_at(y->data, y->dtype, yb),
-                        byte_at(x->data, x->dtype, xb), rowb);
-        } else {
-            float* s = scratch_f32((size_t)n);
-            out_row(y, yb, n, in_row(x, xb, n, s));
-        }
-    }
-    return RAD_OK;
-}
-
-/* ------------------------------------------------------------------ scatter_rows */
-/* x[idx[i], :] = v[i, :], the mirror of gather_rows. `x` is INOUT and partially written: rows no
- * index names keep their contents, and a negative index writes nothing. Indices are distinct by
- * contract (RAD_OPD_F_IDX_UNIQUE), so rows can be written by threads in any order. */
-AVX_KERNEL(scatter_rows) {
-    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
-    const RadTensor *v = &a->t[0], *idx = &a->t[1], *x = &a->t[2];
-    const int64_t n = p_int(a, "n", v->rank >= 1 ? v->shape[v->rank - 1] : 0);
-    if (n <= 0) return RAD_E_SHAPE;
-    const int64_t M = rows_of(v, n);
-    const int64_t dst_rows = rows_of(x, n);
-    if (M <= 0 || dst_rows <= 0 || numel(idx) < M) return RAD_E_SHAPE;
-
-    for (int64_t m = 0; m < M; ++m)
-        if (ldi(idx, offlin(idx, m)) >= dst_rows) return RAD_E_INVAL;
-
-    /* Bytewise row copy when the dtypes match, as in gather_rows. */
-    const bool same = v->dtype == x->dtype && dense_row(v) && dense_row(x) &&
-                      rad_dtype_bits(x->dtype) % 8 == 0;
-    const size_t rowb = same ? (size_t)((rad_dtype_bits(x->dtype) * n) / 8) : 0;
+    /* Matching whole-byte dtypes copy rows bytewise; a sub-byte row can start mid-byte. */
+    const bool same = src->dtype == dst->dtype && dense_row(src) && dense_row(dst) &&
+                      rad_dtype_bits(src->dtype) % 8 == 0;
+    const size_t rowb = same ? (size_t)((rad_dtype_bits(src->dtype) * n) / 8) : 0;
 
     AVX_PARALLEL_FOR_IF(M * n >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         const int64_t r = ldi(idx, offlin(idx, m));
-        if (r < 0) continue;
-        const int64_t vb = rowoff(v, m, n), xb = rowoff(x, r, n);
+        if (r < 0) {
+            if (!scatter) {
+                const int64_t yb = rowoff(dst, m, n), ys = laststride(dst);
+                if (same) std::memset((void*)byte_at(dst->data, dst->dtype, yb), 0, rowb);
+                else for (int64_t i = 0; i < n; ++i) stt(dst, yb + i * ys, 0.0f);
+            }
+            continue;
+        }
+        const int64_t sb = rowoff(src, scatter ? m : r, n);
+        const int64_t db = rowoff(dst, scatter ? r : m, n);
         if (same) {
-            std::memcpy((void*)byte_at(x->data, x->dtype, xb), byte_at(v->data, v->dtype, vb),
-                        rowb);
+            std::memcpy((void*)byte_at(dst->data, dst->dtype, db),
+                        byte_at(src->data, src->dtype, sb), rowb);
         } else {
             float* s = scratch_f32((size_t)n);
-            out_row(x, xb, n, in_row(v, vb, n, s));
+            out_row(dst, db, n, in_row(src, sb, n, s));
         }
     }
     return RAD_OK;
 }
+
+AVX_KERNEL(gather_rows)  { return gather_scatter_rows(a, false); }
+AVX_KERNEL(scatter_rows) { return gather_scatter_rows(a, true); }
 
 /* ------------------------------------------------------------------ cast */
 /* Reads the tensors' own dtypes. `from`/`to` exist in the schema for the selector; a mismatch with

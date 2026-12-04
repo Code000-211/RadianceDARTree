@@ -1,4 +1,4 @@
-/* Drives libr4d's MLA matrix row (r4d_mla.hip, attend_matrix) through the SIMT emulator and checks
+/* Drives the MLA matrix row (r4d_mla.hip / halo_mla.hip, attend_matrix) through the SIMT emulator and checks
  * every output element against an f64 softmax over each row's own table. The cases put the paired
  * tile (eight heads of two neighbouring rows) on the tables it meets in serving: a prefill chunk
  * whose rows share one table, and rows past the DSA budget, where each row selects its own top
@@ -10,11 +10,14 @@
  * TP step runs both ways, split by heads over the matrix row and by rows over the rows row. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include "r4d_plugin.h"
+#include "emu_backend.h"
+#include "emu_test_util.h"
 
 #include <algorithm>
 #include <cmath>
+#if !defined(RAD_EMU_BACKEND_HALO)
 #include <cstdint>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,9 +25,9 @@
 #include <string>
 #include <vector>
 
-extern "C" void r4d_mla_matrix_pin_form(int form);
-extern "C" void r4d_mla_matrix_stats(unsigned long long* out);
-extern "C" void r4d_mla_rows_pin_form(int form);
+extern "C" void EMU_SYM(mla_matrix_pin_form)(int form);
+extern "C" void EMU_SYM(mla_matrix_stats)(unsigned long long* out);
+extern "C" void EMU_SYM(mla_rows_pin_form)(int form);
 
 namespace {
 
@@ -39,7 +42,7 @@ struct Case {
     int swaps = 0;            /* topk: blocks exchanged between neighbouring rows */
     int context = 0;          /* topk: tokens of the sequence the rows end */
     bool scratch = false;     /* lets the launcher split the history */
-    int form = 0;             /* r4d_mla_matrix_pin_form */
+    int form = 0;             /* EMU_SYM(mla_matrix_pin_form) */
     int expect_second = -1;   /* positional pairing: 0 no second pass, 1 some, -1 either */
     /* Unsplit only: with scratch the widened table gives the positional run more splits. */
     bool bitwise_a = true; /* the union's request r equals the positional pairing's bit for bit */
@@ -151,19 +154,7 @@ int fill_tables(const Case& c, std::mt19937& rng, std::vector<int>& bt, std::vec
     return pages;
 }
 
-RadTensor tens(void* p, uint32_t dt, std::vector<int64_t> shape) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = dt;
-    t.rank = (uint32_t)shape.size();
-    int64_t st = 1;
-    for (int i = (int)shape.size() - 1; i >= 0; --i) {
-        t.shape[i] = shape[i];
-        t.stride[i] = st;
-        st *= shape[i];
-    }
-    return t;
-}
+using emu_test::tens;
 
 /* An f64 softmax over each row's own table. */
 std::vector<double> reference(int M, int H, int B, int pages, const std::vector<int>& bt,
@@ -248,7 +239,7 @@ int run(const Case& c, std::mt19937& rng) {
     a.n_p = (int)p.size();
     std::vector<char> scratch;
     if (c.scratch) {
-        const int64_t need = r4d_rad_mla_attn_matrix_scratch(&a);
+        const int64_t need = EMU_RAD(mla_attn_matrix_scratch)(&a);
         scratch.assign((size_t)need + 16, 0);
         a.scratch = scratch.data() + ((16 - ((uintptr_t)scratch.data() & 15)) & 15);
         a.scratch_bytes = need;
@@ -276,11 +267,11 @@ int run(const Case& c, std::mt19937& rng) {
         p[3].ival = widened ? wide : B;
         std::fill(out.begin(), out.end(), 0xffff);
         unsigned long long stats[3];
-        r4d_mla_matrix_stats(stats);
-        r4d_mla_matrix_pin_form(c.form);
-        const int rc = r4d_rad_mla_attn_matrix(&a, nullptr);
-        r4d_mla_matrix_pin_form(0);
-        r4d_mla_matrix_stats(stats);
+        EMU_SYM(mla_matrix_stats)(stats);
+        EMU_SYM(mla_matrix_pin_form)(c.form);
+        const int rc = EMU_RAD(mla_attn_matrix)(&a, nullptr);
+        EMU_SYM(mla_matrix_pin_form)(0);
+        EMU_SYM(mla_matrix_stats)(stats);
         if (rc != RAD_OK) {
             std::printf("%-40s %-5s launch returned %d\n", c.name.c_str(), pairing, rc);
             ++fails;
@@ -385,15 +376,15 @@ int run_rows(const Case& c, std::mt19937& rng) {
         a.p = p;
         a.n_p = 6;
         if (c.scratch) {
-            const int64_t need = r4d_rad_mla_attn_matrix_scratch(&a);
+            const int64_t need = EMU_RAD(mla_attn_matrix_scratch)(&a);
             scratch.assign((size_t)need + 16, 0);
             a.scratch = scratch.data() + ((16 - ((uintptr_t)scratch.data() & 15)) & 15);
             a.scratch_bytes = need;
         }
-        if (form < 0) return r4d_rad_mla_attn_matrix(&a, nullptr);
-        r4d_mla_rows_pin_form(form);
-        const int rc = r4d_rad_mla_attn_rows(&a, nullptr);
-        r4d_mla_rows_pin_form(0);
+        if (form < 0) return EMU_RAD(mla_attn_matrix)(&a, nullptr);
+        EMU_SYM(mla_rows_pin_form)(form);
+        const int rc = EMU_RAD(mla_attn_rows)(&a, nullptr);
+        EMU_SYM(mla_rows_pin_form)(0);
         return rc;
     };
     int fails = 0;
@@ -532,11 +523,11 @@ int run_split(const char* name, int world, int fresh_rows, std::mt19937& rng) {
         a.n_t = 5;
         a.p = p;
         a.n_p = 6;
-        if (!by_rows) return r4d_rad_mla_attn_matrix(&a, nullptr);
+        if (!by_rows) return EMU_RAD(mla_attn_matrix)(&a, nullptr);
         /* Runs this short take the matrix kernel by rule; the rows kernel is what is under test. */
-        r4d_mla_rows_pin_form(3);
-        const int rc = r4d_rad_mla_attn_rows(&a, nullptr);
-        r4d_mla_rows_pin_form(0);
+        EMU_SYM(mla_rows_pin_form)(3);
+        const int rc = EMU_RAD(mla_attn_rows)(&a, nullptr);
+        EMU_SYM(mla_rows_pin_form)(0);
         return rc;
     };
     std::vector<uint16_t> heads_out((size_t)T * H * D, 0xffff), rows_out((size_t)T * H * D, 0xffff);
@@ -584,7 +575,7 @@ int run_split(const char* name, int world, int fresh_rows, std::mt19937& rng) {
 
 /* The head form against the row form, row by row and bit by bit, on a TP8 prefill chunk past the
  * DSA budget: the head form is the paired union tile (eight heads of rows 2i and 2i+1), the row
- * form's two kernels are the 16-head matrix tile (r4d_mla_rows_pin_form(4)) and the rows kernel.
+ * form's two kernels are the 16-head matrix tile (EMU_SYM(mla_rows_pin_form)(4)) and the rows kernel.
  * The union's first row of a pair walks its own table in its own order, as the 16-head tile does,
  * so it must agree to the bit; the second row and the rows kernel sum in other orders, within
  * rounding. Printed: rows bit-identical, elements differing, and the largest step in bf16 units. */
@@ -619,10 +610,10 @@ int run_rowwise(std::mt19937& rng) {
         a.n_t = 5;
         a.p = p;
         a.n_p = 6;
-        if (kernel < 2) return r4d_rad_mla_attn_matrix(&a, nullptr);
-        r4d_mla_rows_pin_form(3);
-        const int rc = r4d_rad_mla_attn_rows(&a, nullptr);
-        r4d_mla_rows_pin_form(0);
+        if (kernel < 2) return EMU_RAD(mla_attn_matrix)(&a, nullptr);
+        EMU_SYM(mla_rows_pin_form)(3);
+        const int rc = EMU_RAD(mla_attn_rows)(&a, nullptr);
+        EMU_SYM(mla_rows_pin_form)(0);
         return rc;
     };
     std::vector<uint16_t> head((size_t)M * H * D), m16((size_t)M * H * D), rows((size_t)M * H * D);
@@ -702,19 +693,20 @@ int periodic_report() {
     a.p = p;
     a.n_p = 6;
     unsigned long long stats[3];
-    r4d_mla_matrix_stats(stats);
+    EMU_SYM(mla_matrix_stats)(stats);
     for (int i = 0; i < 1024; ++i)
-        if (r4d_rad_mla_attn_matrix(&a, nullptr) != RAD_OK) {
+        if (EMU_RAD(mla_attn_matrix)(&a, nullptr) != RAD_OK) {
             std::printf("periodic report: launch failed\n");
             return 1;
         }
-    r4d_mla_matrix_stats(stats);
+    EMU_SYM(mla_matrix_stats)(stats);
     const bool ok = stats[0] == 1024 && stats[2] == 1024 && stats[1] == 0;
     std::printf("periodic report: %llu passes over %llu raster chunks after 1024 launches  %s\n",
                 stats[0], stats[2], ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
+#if !defined(RAD_EMU_BACKEND_HALO)
 /* The paged op's prefill row (r4d_rad_mla_attn_paged_tile, attend_paged_tile): sixteen query rows
  * and one head a workgroup, one key load serving the tile. Against an f64 softmax over each row's
  * live span, with the store's gate roundings, and on the same operands against the decode row;
@@ -1073,6 +1065,7 @@ int run_fp8kv(const Case& c, std::mt19937& rng) {
     return fails;
 }
 
+#endif
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -1125,6 +1118,7 @@ int main(int argc, char** argv) {
         std::mt19937 rng(20261020u + (unsigned)i);
         fails += run_rows(rows_cases[i], rng);
     }
+#if !defined(RAD_EMU_BACKEND_HALO)
     /* The E4M3-cache twins against their bf16 instances. */
     std::vector<Case> fp8_cases = {
         { "fp8kv: ragged, holes and bad pages", 7, 8, 17, Fill::ragged },
@@ -1138,6 +1132,7 @@ int main(int argc, char** argv) {
         std::mt19937 rng(20261028u + (unsigned)i);
         fails += run_fp8kv(fp8_cases[i], rng);
     }
+#endif
     if (!filter || std::strstr("rowwise", filter)) {
         std::mt19937 rng(20261022u);
         fails += run_rowwise(rng);
@@ -1155,6 +1150,7 @@ int main(int argc, char** argv) {
         std::mt19937 rng(20261021u + (unsigned)i);
         fails += run_split(splits[i].name, splits[i].world, splits[i].fresh, rng);
     }
+#if !defined(RAD_EMU_BACKEND_HALO)
     /* Eight heads is a TP4 rank of Ling-3.0, 32 one card; a context of 40 is under the old
      * clamp by table length, 700 past it. */
     if (!filter || std::strstr("paged verify", filter)) {
@@ -1183,6 +1179,7 @@ int main(int argc, char** argv) {
                                     cases[i].used, cases[i].gated, cases[i].gap, rng);
         }
     }
+#endif
     if (!filter) fails += periodic_report();
     std::printf("%d failure(s)\n", fails);
     return fails ? 1 : 0;

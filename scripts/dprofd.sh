@@ -13,9 +13,10 @@ C="${C:-8}"
 EVERY="${EVERY:-20}"
 MT="${MT:-400}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/serve-common.sh"
 BUILD="${BUILD:-$ROOT/build}"
 cd "$BUILD" || exit 1
-pkill -f "bin/radianc[e]"; while pgrep -f "bin/radianc[e]" >/dev/null; do sleep 1; done; sleep 3
+rad_stop_server 3
 : > "$HOME/dprofd.log"
 GPU_MAX_ALLOC_PERCENT=100 GPU_MAX_HEAP_SIZE=100 RADIANCE_PROFILE_EVERY="$EVERY" \
 "$ROOT/scripts/radiance-flags" ./bin/radiance --model "${M:-$HOME/models/rad/qwen3.8-27b-iq8r-dflash.rad}" \
@@ -24,11 +25,7 @@ GPU_MAX_ALLOC_PERCENT=100 GPU_MAX_HEAP_SIZE=100 RADIANCE_PROFILE_EVERY="$EVERY" 
     --tp 2 --tp-wire wht6 --tp-wire-min-kb 128 \
     --max-num-batched-tokens 4096 --num-speculative-tokens ${DEPTH:-auto} \
     --profile-ops --port $P >> "$HOME/dprofd.log" 2>&1 &
-for i in $(seq 1 150); do
-  [ "$(curl -s -m 3 -o /dev/null -w %{http_code} http://localhost:$P/health 2>/dev/null)" = 200 ] && break
-  pgrep -f "bin/radianc[e]" >/dev/null || { echo "DIED"; grep -iE "^E " "$HOME/dprofd.log" | tail -5; exit 1; }
-  sleep 5
-done
+rad_wait_health "$P" "$HOME/dprofd.log" 150 5 localhost "^E " 5
 PROMPT="${PROMPT:-$HOME/lpcode16k.txt}"
 [ -s "$PROMPT" ] || { echo "no prompt file at $PROMPT"; exit 1; }
 jq -Rs "{model:\"m\",prompt:.,max_tokens:$MT,temperature:0}" < "$PROMPT" > "$WORK/dpd.json"
@@ -40,6 +37,6 @@ done
 wait $PIDS
 echo "C=$C completion_tokens $(jq -r '.usage.completion_tokens' "$WORK/dpd_0.out")"
 sleep 2
-pkill -f "bin/radianc[e]"; while pgrep -f "bin/radianc[e]" >/dev/null; do sleep 1; done
+rad_stop_server 0
 grep -c "per-op device timing, rank 0" "$HOME/dprofd.log" | sed 's/^/dumps: /'
 echo DPROFDDONE

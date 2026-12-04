@@ -7,14 +7,14 @@
  * the kernel reads. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include <hip/hip_runtime.h>
+#include "device_test_util.h"
+#include "plugin_loader.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <vector>
 
 using Fn = int (*)(const RadArgs*, RadStream);
@@ -23,34 +23,14 @@ namespace {
 
 int failures = 0;
 
-void hipcheck(hipError_t e) {
-    if (e != hipSuccess) { std::fprintf(stderr, "HIP: %s\n", hipGetErrorString(e)); std::exit(1); }
-}
-
-template <class T>
-struct Device {
-    T* p = nullptr;
-    size_t n = 0;
-    explicit Device(const std::vector<T>& v) : n(v.size()) {
-        hipcheck(hipMalloc(&p, n * sizeof(T) + 16));
-        hipcheck(hipMemcpy(p, v.data(), n * sizeof(T), hipMemcpyHostToDevice));
-    }
-    ~Device() { (void)hipFree(p); }
-    std::vector<T> get() const {
-        std::vector<T> v(n);
-        hipcheck(hipMemcpy(v.data(), p, n * sizeof(T), hipMemcpyDeviceToHost));
-        return v;
-    }
-};
-
-RadTensor tensor(void* p, uint32_t dt, std::vector<int64_t> shape, std::vector<int64_t> stride) {
-    RadTensor t{};
-    t.data = p;
-    t.dtype = dt;
-    t.rank = (uint32_t)shape.size();
-    for (size_t i = 0; i < shape.size(); ++i) { t.shape[i] = shape[i]; t.stride[i] = stride[i]; }
-    return t;
-}
+using rad_devtest::Device;
+using rad_devtest::hipcheck;
+using rad_devtest::launch;
+using rad_devtest::pf64;
+using rad_devtest::pint;
+using rad_devtest::pstr;
+using rad_devtest::require_hip_device;
+using rad_devtest::tens;
 
 uint16_t bf16(float f) { return rad_f32_to_bf16(f); }
 float fbf16(uint16_t b) { return rad_bf16_to_f32(b); }
@@ -88,23 +68,13 @@ void run_case(Fn fn, const char* what, int64_t M, int64_t n, int64_t g, int64_t 
 
     Device<uint16_t> dx(xh), dw(wh), dy(std::vector<uint16_t>((size_t)(M * P), 0));
     Device<int32_t> dp(ph);
-    RadTensor xt = tensor(dx.p, RAD_BF16, { M, n }, { P, 1 });
-    RadTensor wt = tensor(dw.p, RAD_BF16, { n }, { 1 });
-    RadTensor pt = tensor(dp.p, RAD_I32, { M }, { 1 });
-    RadTensor yt = inplace ? xt : tensor(dy.p, RAD_BF16, { M, n }, { P, 1 });
-    RadTensor ts[4] = { xt, has_w ? wt : RadTensor{}, has_pos ? pt : RadTensor{}, yt };
-
-    RadParam p[7]{};
-    p[0].key = "M";         p[0].kind = RAD_P_INT; p[0].ival = M;
-    p[1].key = "n";         p[1].kind = RAD_P_INT; p[1].ival = n;
-    p[2].key = "group";     p[2].kind = RAD_P_INT; p[2].ival = g;
-    p[3].key = "threshold"; p[3].kind = RAD_P_F64; p[3].dval = thr;
-    p[4].key = "dtype";     p[4].kind = RAD_P_STR; p[4].sval = "bf16";
-    p[5].key = "floor";     p[5].kind = RAD_P_F64; p[5].dval = flr;
-    p[6].key = "alpha";     p[6].kind = RAD_P_F64; p[6].dval = alpha;
-    RadArgs a{};
-    a.t = ts; a.n_t = 4; a.p = p; a.n_p = 7;
-    const int rc = fn(&a, nullptr);
+    RadTensor xt = tens(dx.p, RAD_BF16, { M, n }, { P, 1 });
+    RadTensor wt = tens(dw.p, RAD_BF16, { n }, { 1 });
+    RadTensor pt = tens(dp.p, RAD_I32, { M }, { 1 });
+    RadTensor yt = inplace ? xt : tens(dy.p, RAD_BF16, { M, n }, { P, 1 });
+    const int rc = launch(fn, { xt, has_w ? wt : RadTensor{}, has_pos ? pt : RadTensor{}, yt },
+                          { pint("M", M), pint("n", n), pint("group", g), pf64("threshold", thr),
+                            pstr("dtype", "bf16"), pf64("floor", flr), pf64("alpha", alpha) });
     hipcheck(hipDeviceSynchronize());
     if (rc != RAD_OK) { std::printf("  %-44s launch %d\n", what, rc); ++failures; return; }
 
@@ -127,22 +97,12 @@ void run_case(Fn fn, const char* what, int64_t M, int64_t n, int64_t g, int64_t 
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s libr4d.so [entry]\n", argv[0]); return 77; }
-    int ndev = 0;
-    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev < 1) { std::printf("no card visible: skipped\n"); return 77; }
-    hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
-        if (std::strstr(argv[1], "libhalo") && !std::strstr(prop.gcnArchName, "gfx1151")) {
-            std::printf("card %s is not gfx1151: skipped\n", prop.gcnArchName); return 77;
-        }
-        if (std::strstr(argv[1], "libr4d") && std::strncmp(prop.gcnArchName, "gfx12", 5) != 0) {
-            std::printf("card %s is not gfx12: skipped\n", prop.gcnArchName); return 77;
-        }
-    }
+    if (int skip = require_hip_device(argv[1])) return skip;
     /* The entry defaults to libr4d's; libhalo's (halo_rad_l2_clip) is the same contract. */
     const char* entry = argc > 2 ? argv[2] : "r4d_rad_l2_clip";
-    void* h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!h) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
-    auto fn = reinterpret_cast<Fn>(dlsym(h, entry));
+    KernelPlugin plug;
+    if (!plug.open_raw(argv[1])) { std::fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+    auto fn = plug.sym<Fn>(entry);
     if (!fn) { std::fprintf(stderr, "dlsym %s: %s\n", entry, dlerror()); return 1; }
 
     std::printf("l2_clip on the card:\n");

@@ -105,6 +105,18 @@ VisionConfig qwen_cfg() {
     return c;
 }
 
+std::vector<int32_t> no_tok(const std::string&) { return {}; }
+std::vector<int32_t> one_tok(const std::string&) { return { 1 }; }
+
+template <size_t N>
+RadModelMeta meta_kv(const char* (&keys)[N], const char* (&vals)[N], int n = (int)N) {
+    RadModelMeta m{};
+    m.n_kv = n;
+    m.kv_key = keys;
+    m.kv_val = vals;
+    return m;
+}
+
 }  /* namespace */
 
 TEST(smart_resize_is_the_references_for_pictures) {
@@ -153,7 +165,7 @@ TEST(the_frames_a_video_keeps_are_the_references) {
 
 TEST(a_picture_patchifies_as_the_reference_does) {
     Processor p;
-    REQUIRE(p.init(qwen_cfg(), [](const std::string&) { return std::vector<int32_t>{ 1 }; }) >= 0);
+    REQUIRE(p.init(qwen_cfg(), one_tok) >= 0);
     std::shared_ptr<Item> it;
     std::string why;
     CHECK_OK(p.image_from(frame(0, 256, 320), &it, &why));
@@ -495,8 +507,7 @@ TEST(lfm2_sizes_and_tiles_are_the_references) {
  * order and the reference row-major, so they are reordered (Item::coords) before hashing. */
 TEST(lfm2_pictures_are_the_references) {
     Processor p;
-    REQUIRE_EQ(p.init(lfm2_cfg(), [](const std::string&) { return std::vector<int32_t>{}; },
-                      lfm2_marker), RAD_OK);
+    REQUIRE_EQ(p.init(lfm2_cfg(), no_tok, lfm2_marker), RAD_OK);
     for (const GoldLfm2Pic& g : kGoldLfm2Pics) {
         Frame f = frame(g.f, g.h, g.w);
         if (g.cap > 0) {
@@ -670,9 +681,7 @@ TEST(gemma4_sizes_are_the_references) {
 TEST(gemma4_pictures_patchify_as_the_reference_does) {
     for (const GoldGemma4Pic& g : kGoldGemma4Pics) {
         Processor p;
-        REQUIRE_EQ(p.init(gemma4_cfg(g.budget, 70), [](const std::string&) {
-                              return std::vector<int32_t>{};
-                          }), RAD_OK);
+        REQUIRE_EQ(p.init(gemma4_cfg(g.budget, 70), no_tok), RAD_OK);
         std::shared_ptr<Item> it;
         std::string why;
         CHECK_OK(p.image_from(frame(g.f, g.h, g.w), &it, &why));
@@ -703,9 +712,7 @@ TEST(gemma4_pictures_patchify_as_the_reference_does) {
 TEST(gemma4_resized_pictures_are_the_references_to_a_resampling_tolerance) {
     for (const GoldGemma4Resized& g : kGoldGemma4Resized) {
         Processor p;
-        REQUIRE_EQ(p.init(gemma4_cfg(g.budget, 70), [](const std::string&) {
-                              return std::vector<int32_t>{};
-                          }), RAD_OK);
+        REQUIRE_EQ(p.init(gemma4_cfg(g.budget, 70), no_tok), RAD_OK);
         std::shared_ptr<Item> it;
         std::string why;
         CHECK_OK(p.image_from(frame(g.f, g.h, g.w), &it, &why));
@@ -737,9 +744,7 @@ TEST(gemma4_resized_pictures_are_the_references_to_a_resampling_tolerance) {
  * image processor rescales in float, which differ for byte 127; the clip holds that byte. */
 TEST(a_gemma4_clip_patchifies_as_the_reference_does) {
     Processor p;
-    REQUIRE_EQ(p.init(gemma4_cfg(280, 70), [](const std::string&) {
-                          return std::vector<int32_t>{};
-                      }), RAD_OK);
+    REQUIRE_EQ(p.init(gemma4_cfg(280, 70), no_tok), RAD_OK);
     Video v;
     v.info.n_frames = 8;
     v.info.fps = 1.0;
@@ -831,9 +836,7 @@ TEST(gemma4_unified_sizes_are_the_references) {
 TEST(gemma4_unified_pictures_patchify_as_the_reference_does) {
     for (const GoldGemma4uPic& g : kGoldGemma4uPics) {
         Processor p;
-        REQUIRE_EQ(p.init(gemma4u_cfg(g.budget, 70), [](const std::string&) {
-                              return std::vector<int32_t>{};
-                          }), RAD_OK);
+        REQUIRE_EQ(p.init(gemma4u_cfg(g.budget, 70), no_tok), RAD_OK);
         std::shared_ptr<Item> it;
         std::string why;
         CHECK_OK(p.image_from(frame(g.f, g.h, g.w), &it, &why));
@@ -859,9 +862,7 @@ TEST(gemma4_unified_pictures_patchify_as_the_reference_does) {
 
 TEST(a_gemma4_unified_clip_patchifies_as_the_reference_does) {
     Processor p;
-    REQUIRE_EQ(p.init(gemma4u_cfg(280, 70), [](const std::string&) {
-                          return std::vector<int32_t>{};
-                      }), RAD_OK);
+    REQUIRE_EQ(p.init(gemma4u_cfg(280, 70), no_tok), RAD_OK);
     Video v;
     v.info.n_frames = 8;
     v.info.fps = 1.0;
@@ -894,10 +895,7 @@ TEST(a_gemma4_unified_clip_of_audio_is_its_samples_in_frames) {
                            "eoa_token_index" };
     const char* vals[] = { "gemma4_unified_audio", "640", "16000", "640", "750", "258881", "256000",
                            "258883" };
-    RadModelMeta m{};
-    m.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
-    m.kv_key = keys;
-    m.kv_val = vals;
+    RadModelMeta m = meta_kv(keys, vals);
     mm::AudioConfig c;
     std::string why;
     REQUIRE_EQ(c.from_meta(m, &why), RAD_OK);
@@ -947,10 +945,7 @@ TEST(gemma4_unified_vision_config_from_the_container) {
                            "processor.video_processor.max_soft_tokens" };
     const char* vals[] = { "gemma4_unified_vision", "16", "3", "48", "258880", "258884", "255999",
                            "258882", "280", "70" };
-    RadModelMeta m{};
-    m.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
-    m.kv_key = keys;
-    m.kv_val = vals;
+    RadModelMeta m = meta_kv(keys, vals);
     VisionConfig c;
     std::string why;
     CHECK_OK(c.from_meta(m, &why));
@@ -1028,9 +1023,7 @@ TEST(glm5_canvases_are_the_references) {
 TEST(glm5_pictures_are_the_references) {
     for (const GoldGlm5Pic& g : kGoldGlm5Pics) {
         Processor p;
-        REQUIRE_EQ(p.init(glm5_cfg(g.budget, 32768), [](const std::string&) {
-                              return std::vector<int32_t>{};
-                          }), RAD_OK);
+        REQUIRE_EQ(p.init(glm5_cfg(g.budget, 32768), no_tok), RAD_OK);
         std::shared_ptr<Item> it;
         std::string why;
         CHECK_OK(p.image_from(frame(g.f, g.h, g.w), &it, &why));
@@ -1064,9 +1057,7 @@ TEST(glm5_pictures_are_the_references) {
  * budget are refused by name. */
 TEST(glm5_budget_is_one_pass_and_pictures_only) {
     Processor p;
-    REQUIRE_EQ(p.init(glm5_cfg(kGlm5MaxTok, 16384), [](const std::string&) {
-                          return std::vector<int32_t>{};
-                      }), RAD_OK);
+    REQUIRE_EQ(p.init(glm5_cfg(kGlm5MaxTok, 16384), no_tok), RAD_OK);
     CHECK_EQ(p.config().max_image_tokens, 4096);
     std::shared_ptr<Item> it;
     std::string why;
@@ -1076,9 +1067,7 @@ TEST(glm5_budget_is_one_pass_and_pictures_only) {
     CHECK_EQ(it->grid_w, 128);
     CHECK_EQ(it->n_rows(), (int64_t)4096);
     Processor q;
-    CHECK_EQ(q.init(glm5_cfg(kGlm5MaxTok, 60), [](const std::string&) {
-                 return std::vector<int32_t>{};
-             }), RAD_E_INVAL);
+    CHECK_EQ(q.init(glm5_cfg(kGlm5MaxTok, 60), no_tok), RAD_E_INVAL);
     Video v;
     v.frames.push_back(frame(0, 64, 64));
     v.frames.push_back(frame(1, 64, 64));
@@ -1104,10 +1093,7 @@ TEST(glm5_reads_its_processor_from_the_container) {
         "0.48145465999999998 0.4578275 0.40821073000000002",
         "0.26862954 0.26130258000000001 0.27577710999999999", "1",
     };
-    RadModelMeta m{};
-    m.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
-    m.kv_key = keys;
-    m.kv_val = vals;
+    RadModelMeta m = meta_kv(keys, vals);
     VisionConfig c;
     std::string why;
     CHECK_OK(c.from_meta(m, &why));
@@ -1181,7 +1167,7 @@ TEST(muse_sizes_are_the_references) {
 
 TEST(muse_pictures_patchify_as_the_reference_does) {
     Processor p;
-    int rc = p.init(muse_cfg(), [](const std::string&) { return std::vector<int32_t>{ 1 }; });
+    int rc = p.init(muse_cfg(), one_tok);
     REQUIRE(rc >= 0);
     for (const GoldMuseImage& g : kGoldMuseImage) {
         std::shared_ptr<Item> it;
@@ -1217,25 +1203,26 @@ TEST(muse_pictures_patchify_as_the_reference_does) {
  * run by mkinkling2procgolden.py), and <|content_image|> then one placeholder a cell. */
 namespace {
 
+int32_t ink2_marker(const std::string& t) {
+    return t == "<|unused_200054|>" ? 200054 : t == "<|content_image|>" ? 200005 : -1;
+}
+
+RadModelMeta ink2_meta() {
+    static const char* keys[] = { "vision_config.model_type", "vision_config.native_patch_size",
+                                  "vision_config.adapter_merge_size", "processor.image_token",
+                                  "processor.image_processor.image_mean",
+                                  "processor.image_processor.image_std" };
+    static const char* vals[] = { "inkling2_vision", "20", "2", "<|unused_200054|>", "0.5 0.5 0.5",
+                                  "0.5 0.5 0.5" };
+    return meta_kv(keys, vals);
+}
+
 Processor ink2_processor() {
-    const char* keys[] = { "vision_config.model_type", "vision_config.native_patch_size",
-                           "vision_config.adapter_merge_size", "processor.image_token",
-                           "processor.image_processor.image_mean",
-                           "processor.image_processor.image_std" };
-    const char* vals[] = { "inkling2_vision", "20", "2", "<|unused_200054|>", "0.5 0.5 0.5",
-                           "0.5 0.5 0.5" };
-    RadModelMeta m{};
-    m.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
-    m.kv_key = keys;
-    m.kv_val = vals;
     VisionConfig c;
     Processor p;
-    if (c.from_meta(m, nullptr) < 0) return p;
+    if (c.from_meta(ink2_meta(), nullptr) < 0) return p;
     c.max_patches = 16384;
-    p.init(c, [](const std::string&) { return std::vector<int32_t>{ 1 }; },
-           [](const std::string& t) {
-               return t == "<|unused_200054|>" ? 200054 : t == "<|content_image|>" ? 200005 : -1;
-           });
+    p.init(c, one_tok, ink2_marker);
     return p;
 }
 
@@ -1320,29 +1307,16 @@ TEST(inkling2_a_files_alpha_is_composited_before_the_patches) {
 }
 
 TEST(inkling2_pictures_patchify_as_the_reference_does) {
-    const char* keys[] = { "vision_config.model_type", "vision_config.native_patch_size",
-                           "vision_config.adapter_merge_size", "processor.image_token",
-                           "processor.image_processor.image_mean",
-                           "processor.image_processor.image_std" };
-    const char* vals[] = { "inkling2_vision", "20", "2", "<|unused_200054|>", "0.5 0.5 0.5",
-                           "0.5 0.5 0.5" };
-    RadModelMeta m{};
-    m.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
-    m.kv_key = keys;
-    m.kv_val = vals;
     VisionConfig c;
     std::string why;
-    CHECK_OK(c.from_meta(m, &why));
+    CHECK_OK(c.from_meta(ink2_meta(), &why));
     CHECK(c.family == Family::Inkling2);
     CHECK_EQ(c.patch_dim(), (int64_t)1200);
     CHECK_EQ(c.factor(), 40);
     CHECK_EQ(c.max_image_tokens, 4096);
     c.max_patches = 16384;
     Processor p;
-    REQUIRE(p.init(c, [](const std::string&) { return std::vector<int32_t>{ 1 }; },
-                   [](const std::string& t) {
-                       return t == "<|unused_200054|>" ? 200054 : t == "<|content_image|>" ? 200005 : -1;
-                   }) >= 0);
+    REQUIRE(p.init(c, one_tok, ink2_marker) >= 0);
     /* 50 x 90: 2 x 3 cells, 4 x 6 patches; every pixel (37, 128, 255). */
     Frame f;
     f.h = 50;
@@ -1408,10 +1382,7 @@ TEST(muse_reads_its_processor_from_the_container) {
                            "processor.image_mean", "processor.image_std" };
     const char* vals[] = { "muse_glimmer_vision", "14", "2", "2", "200092", "200091",
                            "4096", "144", "96", "2", "", "" };
-    RadModelMeta m{};
-    m.n_kv = (int)(sizeof(keys) / sizeof(keys[0]));
-    m.kv_key = keys;
-    m.kv_val = vals;
+    RadModelMeta m = meta_kv(keys, vals);
     VisionConfig c;
     std::string why;
     CHECK_OK(c.from_meta(m, &why));
@@ -1454,14 +1425,14 @@ TEST(muse_reads_its_processor_from_the_container) {
     VisionConfig unnumbered = muse_cfg();
     unnumbered.tok_start = -1;
     Processor p;
-    CHECK_EQ(p.init(unnumbered, [](const std::string&) { return std::vector<int32_t>{ 1 }; },
+    CHECK_EQ(p.init(unnumbered, one_tok,
                     [](const std::string&) { return -1; }),
              RAD_E_NOTFOUND);
     /* A frame budget above one pass: refused. */
     VisionConfig big = muse_cfg();
     big.max_patches = 100;
     Processor q;
-    CHECK_EQ(q.init(big, [](const std::string&) { return std::vector<int32_t>{ 1 }; }),
+    CHECK_EQ(q.init(big, one_tok),
              RAD_E_INVAL);
 }
 
@@ -2135,10 +2106,7 @@ TEST(gemma4_audio_settings_come_from_either_processor_file) {
                            "processor.feature_extractor.dither", "preprocessor.hop_length" };
     const char* vals[] = { "gemma4_audio", "258881", "256000", "258883", "16000", "320", "160",
                            "128", "1024", "0.002", "0", "200" };
-    RadModelMeta m{};
-    m.n_kv = (int)(sizeof keys / sizeof keys[0]) - 1;   /* without preprocessor.hop_length */
-    m.kv_key = keys;
-    m.kv_val = vals;
+    RadModelMeta m = meta_kv(keys, vals, (int)(sizeof(keys) / sizeof(keys[0])) - 1);   /* without preprocessor.hop_length */
     mm::AudioConfig c;
     std::string why;
     REQUIRE_EQ(c.from_meta(m, &why), RAD_OK);
@@ -2281,10 +2249,7 @@ TEST(unlimitedocr_configures_itself_from_the_container) {
                            "processor.image_token", "processor.patch_size" };
     const char* vals[] = { "unlimited_ocr", "true", "32", "2", "3", "1024", "1024", "640", "4",
                            "<image>", "16" };
-    RadModelMeta m{};
-    m.n_kv = (int)(sizeof keys / sizeof keys[0]);
-    m.kv_key = keys;
-    m.kv_val = vals;
+    RadModelMeta m = meta_kv(keys, vals);
     VisionConfig c;
     std::string why;
     REQUIRE_EQ(c.from_meta(m, &why), RAD_OK);
@@ -2308,10 +2273,7 @@ TEST(unlimitedocr_configures_itself_from_the_container) {
     /* Only model_type: every processor key takes the reference's default. */
     const char* one_key[] = { "model_type" };
     const char* one_val[] = { "unlimited_ocr" };
-    RadModelMeta mt{};
-    mt.n_kv = 1;
-    mt.kv_key = one_key;
-    mt.kv_val = one_val;
+    RadModelMeta mt = meta_kv(one_key, one_val);
     VisionConfig d;
     REQUIRE_EQ(d.from_meta(mt, &why), RAD_OK);
     CHECK_EQ(d.patch, 16);
@@ -2327,10 +2289,7 @@ TEST(unlimitedocr_configures_itself_from_the_container) {
     /* PIL's bicubic is the only filter this processor stages. */
     const char* bad_key[] = { "model_type", "preprocessor.resample" };
     const char* bad_val[] = { "unlimited_ocr", "2" };
-    RadModelMeta mb{};
-    mb.n_kv = 2;
-    mb.kv_key = bad_key;
-    mb.kv_val = bad_val;
+    RadModelMeta mb = meta_kv(bad_key, bad_val);
     VisionConfig b;
     CHECK_EQ(b.from_meta(mb, &why), RAD_E_UNSUPPORTED);
 }
@@ -2360,8 +2319,7 @@ TEST(unlimitedocr_tie_order_is_the_references) {
  * carries the newline column, and only the real 4x4 view separator is flagged as one. */
 TEST(unlimitedocr_wide_lines_are_chunked_whole_tiles) {
     Processor p;
-    REQUIRE_EQ(p.init(uocr_cfg(), [](const std::string&) { return std::vector<int32_t>{}; },
-                      uocr_marker), RAD_OK);
+    REQUIRE_EQ(p.init(uocr_cfg(), no_tok, uocr_marker), RAD_OK);
     const int32_t q = kUocrTile / kUocrPatch;              /* 40 */
     const int32_t w = 16000, h = 1024;                     /* 15.6:1: a 16-tile line */
     int32_t cols = 1, rows = 1;
@@ -2425,8 +2383,7 @@ TEST(unlimitedocr_tile_grids_are_the_references) {
  * has, and the patches of the global view and of the tile mosaic. */
 TEST(unlimitedocr_pictures_are_the_references) {
     Processor p;
-    REQUIRE_EQ(p.init(uocr_cfg(), [](const std::string&) { return std::vector<int32_t>{}; },
-                      uocr_marker), RAD_OK);
+    REQUIRE_EQ(p.init(uocr_cfg(), no_tok, uocr_marker), RAD_OK);
     const int32_t q = kUocrTile / kUocrPatch;
     for (const GoldUocrPic& g : kUocrPictures) {
         ImageMode mode;
@@ -2527,7 +2484,7 @@ TEST(pillow_bicubic_resizes_in_the_references_pass_order) {
 TEST(several_pictures_pick_a_mode_only_where_the_processor_has_two) {
     std::string why;
     Processor q;
-    REQUIRE(q.init(qwen_cfg(), [](const std::string&) { return std::vector<int32_t>{ 1 }; }) >= 0);
+    REQUIRE(q.init(qwen_cfg(), one_tok) >= 0);
     ImageMode several;
     several.several = true;
     std::shared_ptr<Item> a, b;
@@ -2541,8 +2498,7 @@ TEST(several_pictures_pick_a_mode_only_where_the_processor_has_two) {
     CHECK_EQ(q.image_from(frame(0, 256, 320), &a, &why, named), RAD_E_UNSUPPORTED);
 
     Processor u;
-    REQUIRE_EQ(u.init(uocr_cfg(), [](const std::string&) { return std::vector<int32_t>{}; },
-                      uocr_marker), RAD_OK);
+    REQUIRE_EQ(u.init(uocr_cfg(), no_tok, uocr_marker), RAD_OK);
     ImageMode base;
     base.kind = ImageMode::Base;
     std::shared_ptr<Item> x, y;
@@ -2564,8 +2520,7 @@ TEST(several_pictures_pick_a_mode_only_where_the_processor_has_two) {
  * local lines, the global view's lines, then the view separator. */
 TEST(unlimitedocr_runs_follow_the_reference_layout) {
     Processor p;
-    REQUIRE_EQ(p.init(uocr_cfg(), [](const std::string&) { return std::vector<int32_t>{}; },
-                      uocr_marker), RAD_OK);
+    REQUIRE_EQ(p.init(uocr_cfg(), no_tok, uocr_marker), RAD_OK);
     ImageMode gundam;
     gundam.kind = ImageMode::Gundam;
     std::shared_ptr<Item> it;
@@ -2773,8 +2728,7 @@ TEST(avx2_preprocessing_is_bit_identical_to_scalar) {
     /* Patch/LUT staging (the Unlimited-OCR append path), through the whole processor so the
      * segment order and both views are covered. */
     Processor p;
-    REQUIRE_EQ(p.init(uocr_cfg(), [](const std::string&) { return std::vector<int32_t>{}; },
-                      uocr_marker), RAD_OK);
+    REQUIRE_EQ(p.init(uocr_cfg(), no_tok, uocr_marker), RAD_OK);
     const struct { int32_t seed, h, w; } imgs[] = { { 3, 640, 640 }, { 4, 900, 1400 } };
     for (const auto& g : imgs) {
         Frame in = frame(g.seed, g.h, g.w);
@@ -2813,7 +2767,6 @@ TEST(smart_resize_rejects_nonpositive_dimensions_and_extreme_ratios) {
 }
 
 TEST(image_only_families_refuse_video_and_uocr_base_mode_checks_image_size) {
-    auto empty_enc = [](const std::string&) { return std::vector<int32_t>{}; };
     Video v;
     v.frames.push_back(frame(1, 64, 64));
     v.frames.push_back(frame(2, 64, 64));
@@ -2823,7 +2776,7 @@ TEST(image_only_families_refuse_video_and_uocr_base_mode_checks_image_size) {
 
     {
         Processor p;
-        REQUIRE_EQ(p.init(lfm2_cfg(), empty_enc, lfm2_marker), RAD_OK);
+        REQUIRE_EQ(p.init(lfm2_cfg(), no_tok, lfm2_marker), RAD_OK);
         std::shared_ptr<Item> it;
         std::string why;
         CHECK_EQ(p.video_from(v, &it, &why), RAD_E_UNSUPPORTED);
@@ -2832,7 +2785,7 @@ TEST(image_only_families_refuse_video_and_uocr_base_mode_checks_image_size) {
     }
     {
         Processor p;
-        REQUIRE_EQ(p.init(uocr_cfg(), empty_enc, uocr_marker), RAD_OK);
+        REQUIRE_EQ(p.init(uocr_cfg(), no_tok, uocr_marker), RAD_OK);
         std::shared_ptr<Item> it;
         std::string why;
         CHECK_EQ(p.video_from(v, &it, &why), RAD_E_UNSUPPORTED);
@@ -2896,6 +2849,56 @@ TEST(encode_image_and_mp4_writer_handle_unaligned_tight_widths) {
             CHECK_EQ(dec.frames[0].w, 66);
             CHECK_EQ(dec.frames[0].h, 34);
         }
+    }
+}
+
+/* DeepSeek-V4.1's typed span carries rows_h*rows_w image rows plus rows_h newline markers and
+ * two boundary vectors (start, end), all staged from Item::embd as one flat run. Item::n_rows()
+ * must match the typed span length so PromptMedia::layout() and stage_mm_rows() agree on the
+ * row count for every picture size (issue #735). */
+TEST(deepseek41_typed_span_n_rows_matches_layout_run) {
+    VisionConfig c;
+    c.family = Family::DeepSeek41;
+    c.patch = 14;
+    c.temporal = 1;
+    c.merge = 3;
+    c.max_image_tokens = 1024;
+    c.image_token = "<image>";
+    c.tok_image = 100;
+    c.image_min_pixels = c.video_min_pixels = 295936;
+    const int64_t cap = (int64_t)c.max_image_tokens * c.merge * c.merge * c.patch * c.patch;
+    c.image_max_pixels = c.video_max_pixels = cap;
+    c.max_patches = (int64_t)c.max_image_tokens * c.merge * c.merge;
+    c.min_frames = 1;
+    c.max_frames = 1;
+    c.fps = 1.0;
+
+    Processor p;
+    REQUIRE_EQ(p.init(c, one_tok), RAD_OK);
+
+    for (const auto& sz : { std::pair{ 200, 120 }, std::pair{ 64, 64 } }) {
+        std::shared_ptr<Item> it;
+        std::string why;
+        REQUIRE_EQ(p.image_from(frame(0, sz.second, sz.first), &it, &why), RAD_OK);
+        REQUIRE(it != nullptr);
+        const int64_t span = (int64_t)it->rows_h * it->rows_w + it->rows_h + 2;
+        CHECK_EQ((int64_t)it->types.size(), span);
+        CHECK_EQ((int64_t)it->row_tokens.size(), span);
+        CHECK_EQ((int64_t)it->expand.size(), span);
+        CHECK_EQ(it->n_rows(), span);
+        /* Encoder rows are still rows_h * rows_w; n_rows() is the assembled span length. */
+        CHECK_EQ(it->row_at(it->n_seg), (int64_t)it->rows_h * it->rows_w);
+
+        PromptMedia pm;
+        pm.items.push_back({ it, 5 });
+        pm.layout();
+        REQUIRE_EQ(pm.rope.runs.size(), 1u);
+        const RopeLayout::Run& r = pm.rope.runs[0];
+        CHECK(r.flat);
+        CHECK_EQ(r.tok, 5);
+        CHECK_EQ(r.row0, 0);
+        CHECK_EQ(r.n, (int32_t)span);
+        CHECK(r.row0 + r.n <= it->n_rows());
     }
 }
 

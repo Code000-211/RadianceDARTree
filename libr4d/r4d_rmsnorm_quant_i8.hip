@@ -181,43 +181,8 @@ __device__ __forceinline__ uint32_t scales_a_row(uint32_t n) {
     return GRP ? n / kGroupI8g : 1u;
 }
 
-template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, bool GRP = false>
-__global__ __launch_bounds__(THR) void rmsnorm_quant_i8_kernel(
-    const uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
-    const void* __restrict__ wp, const void* __restrict__ sc, uint32_t sc_f32,
-    signed char* __restrict__ q, float* __restrict__ S, uint16_t* __restrict__ yo,
-    uint32_t n, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld) {
-    extern __shared__ uint16_t ybuf[];
-    __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
-    const uint32_t row = blockIdx.x;
-    const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
-
-    // ---- the post-norm's sum of squares, over the branch output
-    float s1 = 0.0f;
-    if (POST) {
-        float ss = 0.0f;
-        if constexpr (THR == kR4dSumLanes)
-            for (uint32_t i = threadIdx.x; i < n; i += THR) { const float v = bf2f(xr[i]); ss += v * v; }
-        else
-            ss = lanes_sumsq(xr, n);   // the branch output, read-only here
-        ss = block_sum<THR / kWave>(ss, l1);
-        s1 = rsqrtf(ss / (float)n + eps);
-    }
-    junction_row<WF32, RES, POST, SCL, THR, GRP>(
-        xr, RES ? res + (size_t)row * r_ld : nullptr, w, wp, SCL ? scalar_of(sc, sc_f32) : 1.0f,
-        q + (size_t)row * n, S + (size_t)row * scales_a_row<GRP>(n),
-        yo ? yo + (size_t)row * y_ld : nullptr, n, eps, wadd, s1, ybuf, l2, lm);
-}
-
-// The same kernel at decode heights (THR 1024, n <= 1024 * EPT), with every operand of the row
-// loaded in one go before the first reduction. The kernel above reads the row again in each pass,
-// each read behind a barrier, so a row costs three dependent memory round trips; on gfx1201 at
-// 1 to 16 rows of 5376 that is 11 us a launch against 8.2 us for this form. Every elementwise pass
-// partitions the row the same way (thread t takes columns t, t+THR, ...), so each thread keeps its
-// own columns in registers; the sums and the fragment-order store cross threads through `ybuf`,
-// which holds the row each sum folds in the standalone norm's partition. The sums, their order and
-// every element's arithmetic are junction_row's, so the output bytes are the same. One row of it, for this kernel and for the all-reduce's tail
-// (ar_rmsnorm_quant_i8_tail_kernel). GRP as in junction_row.
+// The register-resident row body for ar_rmsnorm_quant_i8_tail_kernel (decode heights, THR 1024,
+// n <= 1024 * EPT). Non-AR rmsnorm_quant_i8{,g} live in libgeneric/gen_rmsnorm_quant_i8.hip.
 template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, uint32_t EPT, bool GRP = false>
 __device__ __forceinline__ void junction_reg_row(
     const uint16_t* __restrict__ xr, uint16_t* __restrict__ rr, const void* __restrict__ w,
@@ -309,21 +274,6 @@ __device__ __forceinline__ void junction_reg_row(
         const int t = __float2int_rn(bf2f(ybuf[src]) * inv);
         qr[i] = (signed char)(t < -128 ? -128 : (t > 127 ? 127 : t));
     }
-}
-
-template <bool WF32, bool RES, bool POST, bool SCL, uint32_t THR, uint32_t EPT, bool GRP = false>
-__global__ __launch_bounds__(THR) void rmsnorm_quant_i8_reg_kernel(
-    const uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
-    const void* __restrict__ wp, const void* __restrict__ sc, uint32_t sc_f32,
-    signed char* __restrict__ q, float* __restrict__ S, uint16_t* __restrict__ yo,
-    uint32_t n, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld) {
-    extern __shared__ uint16_t ybuf[];
-    __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
-    const uint32_t row = blockIdx.x;
-    junction_reg_row<WF32, RES, POST, SCL, THR, EPT, GRP>(
-        x + (size_t)row * x_ld, RES ? res + (size_t)row * r_ld : nullptr, w, wp, sc, sc_f32,
-        q + (size_t)row * n, S + (size_t)row * scales_a_row<GRP>(n),
-        yo ? yo + (size_t)row * y_ld : nullptr, n, eps, wadd, ybuf, l1, l2, lm);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -897,118 +847,6 @@ __global__ __launch_bounds__(THR) void r4dchain_ar_rmsnorm_quant_i8_sp(R4D_ARQ8S
 // ============================================================== the plugin ABI entry point
 //
 // Operands, in the schema's order (r4d_rows.cpp, oRmsNormQuantI8):
-//   0 x         [M][n] bf16           the norm's input, or the branch output with a residual
-//   1 residual  [M][n] bf16, optional READ AND WRITTEN
-//   2 w         [n]    bf16 or f32    the norm's gain
-//   3 q         [M][n] int8           fragment order, unpitched
-//   4 scale     [M][1] f32            one per row
-//   5 out_bf16  [M][n] bf16, optional the norm output the unfused norm would have stored
-//   6 w_post    [n]    optional       a post-norm on x before the add; needs the residual
-//   7 scalar    [1]    optional       multiplies the sum; needs the residual
-// rmsnorm_quant_i8g (`grp`) takes the same operands with quant_act_i8g's grid: q row-major, scale
-// [M][n / 128], n a multiple of 128.
-enum { RQ_X = 0, RQ_RES, RQ_W, RQ_Q, RQ_S, RQ_Y, RQ_WP, RQ_SC };
-
-static int rad_rmsnorm_quant_i8(const RadArgs* a, RadStream stream, bool grp) {
-    int emit_rc = RAD_OK;
-    const RadTensor* x  = r4d_opt(a, RQ_X);
-    const RadTensor* rs = r4d_opt(a, RQ_RES);
-    const RadTensor* w  = r4d_opt(a, RQ_W);
-    const RadTensor* q  = r4d_opt(a, RQ_Q);
-    const RadTensor* s  = r4d_opt(a, RQ_S);
-    const RadTensor* y  = r4d_opt(a, RQ_Y);
-    const RadTensor* wp = r4d_opt(a, RQ_WP);
-    const RadTensor* sc = r4d_opt(a, RQ_SC);
-    if (!x || !w || !q || !s) return R4D_NO(RAD_E_INVAL);
-    if ((wp || sc) && !rs) return R4D_NO(RAD_E_INVAL);   // a junction without a stream to add into
-    if (x->dtype != RAD_BF16 || q->dtype != RAD_I8 || s->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
-    long long M = 0, n = 0;
-    if (r4d_rows_of(x, &M, &n) != RAD_OK) return R4D_NO(RAD_E_SHAPE);
-    if (n % 16) return R4D_NO(RAD_E_SHAPE);                  // a k step is sixteen bytes of one row
-    if (r4d_numel(w) != n) return R4D_NO(RAD_E_SHAPE);
-    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
-    if (wp && (r4d_numel(wp) != n || wp->dtype != w->dtype)) return R4D_NO(RAD_E_SHAPE);
-    if (sc && (r4d_numel(sc) != 1 || (sc->dtype != RAD_F32 && sc->dtype != RAD_BF16)))
-        return R4D_NO(RAD_E_SHAPE);
-    if (grp && n % kGroupI8g) return R4D_NO(RAD_E_SHAPE);   // whole scale groups
-    if (r4d_numel(q) != M * n || !r4d_contig(q)) return R4D_NO(RAD_E_SHAPE);
-    if (r4d_numel(s) != M * (grp ? n / kGroupI8g : 1) || !r4d_contig(s)) return R4D_NO(RAD_E_SHAPE);
-    if (y && r4d_numel(y) != M * n) return R4D_NO(RAD_E_SHAPE);
-    if (rs && r4d_numel(rs) != M * n) return R4D_NO(RAD_E_SHAPE);
-    const long long xp = r4d_row_pitch(x), rp = rs ? r4d_row_pitch(rs) : n, yp = y ? r4d_row_pitch(y) : n;
-    if (xp < 0 || rp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
-    // The row's norm output is staged in LDS for the cross-thread code store.
-    const size_t lds = (size_t)n * sizeof(uint16_t);
-    if (lds > 60 * 1024) return R4D_NO(RAD_E_SHAPE);
-
-    // The same width rmsnorm_bf16 and quant_act_i8 pick, from the same function. The sums fold in
-    // kR4dSumLanes' partition at any width, so the width changes speed, not bytes.
-    const int thr = r4d_act_threads((int)M, (int)n);
-    const float eps  = (float)r4d_getf(a, "eps", 1e-6);
-    const float wadd = (float)r4d_getf(a, "wadd", 0.0);
-    const uint32_t scf = sc ? (sc->dtype == RAD_F32) : 0u;
-
-    // The decode form keeps a thread's columns in registers, EPT of them: at 1024 threads (to 32
-    // rows) and at 512 (33 to 72-120 rows, r4d_act_threads), the same partition and arithmetic as
-    // the re-read form at that width, so the same bytes. At 512 it serves the multi-user verify
-    // (five to fifteen users of a DFlash2 verify, 8 rows a user), where the re-read form took ~14 us
-    // a junction under --profile-ops at 64 rows of 5376.
-    const int ept = !r4d_cfg_rmsq8_reg(a) ? 0
-                  : thr == 1024 ? (n <= 4096 ? 4 : n <= 6144 ? 6 : n <= 8192 ? 8 : 0)
-                  : thr == 512  ? (n <= 4096 ? 8 : n <= 6144 ? 12 : n <= 8192 ? 16 : 0)
-                  : 0;
-
-#define R4D_RQI8_T(WF, RS, PO, SC, T, G) emit_rc = R4D_EMIT(stream,                              \
-    (rmsnorm_quant_i8_kernel<WF, RS, PO, SC, T, G>), dim3((uint32_t)M), dim3(T), lds,            \
-    (const uint16_t*)r4d_p(x), (uint16_t*)r4d_wp(rs), r4d_p(w), r4d_p(wp), r4d_p(sc), scf,       \
-    (signed char*)r4d_wp(q), (float*)r4d_wp(s), (uint16_t*)r4d_wp(y), (uint32_t)n, eps, wadd,    \
-    (uint32_t)xp, (uint32_t)rp, (uint32_t)yp)
-#define R4D_RQI8_R(WF, RS, PO, SC, T, E, G) emit_rc = R4D_EMIT(stream,                           \
-    (rmsnorm_quant_i8_reg_kernel<WF, RS, PO, SC, T, E, G>), dim3((uint32_t)M), dim3(T), lds,     \
-    (const uint16_t*)r4d_p(x), (uint16_t*)r4d_wp(rs), r4d_p(w), r4d_p(wp), r4d_p(sc), scf,       \
-    (signed char*)r4d_wp(q), (float*)r4d_wp(s), (uint16_t*)r4d_wp(y), (uint32_t)n, eps, wadd,    \
-    (uint32_t)xp, (uint32_t)rp, (uint32_t)yp)
-#define R4D_RQI8(WF, RS, PO, SC, G)                                                               \
-    do { if (thr == 1024 && ept == 4)      R4D_RQI8_R(WF, RS, PO, SC, 1024, 4, G);                \
-         else if (thr == 1024 && ept == 6) R4D_RQI8_R(WF, RS, PO, SC, 1024, 6, G);                \
-         else if (thr == 1024 && ept == 8) R4D_RQI8_R(WF, RS, PO, SC, 1024, 8, G);                \
-         else if (thr == 512 && ept == 8)  R4D_RQI8_R(WF, RS, PO, SC, 512, 8, G);                 \
-         else if (thr == 512 && ept == 12) R4D_RQI8_R(WF, RS, PO, SC, 512, 12, G);                \
-         else if (thr == 512 && ept == 16) R4D_RQI8_R(WF, RS, PO, SC, 512, 16, G);                \
-         else if (thr == 1024) R4D_RQI8_T(WF, RS, PO, SC, 1024, G);                               \
-         else if (thr == 512) R4D_RQI8_T(WF, RS, PO, SC, 512, G);                                 \
-         else if (thr == 256) R4D_RQI8_T(WF, RS, PO, SC, 256, G);                                 \
-         else return R4D_NO(RAD_E_INVAL); } while (0)
-#define R4D_RQI8_W(WF, G)                                                                         \
-    do { if (!rs)            R4D_RQI8(WF, false, false, false, G);                                \
-         else if (!wp && !sc) R4D_RQI8(WF, true, false, false, G);                                \
-         else if (wp && !sc)  R4D_RQI8(WF, true, true, false, G);                                 \
-         else if (wp && sc)   R4D_RQI8(WF, true, true, true, G);                                  \
-         else                 R4D_RQI8(WF, true, false, true, G); } while (0)
-    if (grp) {
-        if (w->dtype == RAD_F32) R4D_RQI8_W(true, true);
-        else                     R4D_RQI8_W(false, true);
-    } else {
-        if (w->dtype == RAD_F32) R4D_RQI8_W(true, false);
-        else                     R4D_RQI8_W(false, false);
-    }
-#undef R4D_RQI8_W
-#undef R4D_RQI8
-#undef R4D_RQI8_R
-#undef R4D_RQI8_T
-    return emit_rc;
-}
-
-extern "C" int r4d_rad_rmsnorm_quant_i8(const RadArgs* a, RadStream stream) {
-    return rad_rmsnorm_quant_i8(a, stream, false);
-}
-
-/* quant_act_i8g's grid: a separate op, not a parameter, since its scale plane has another shape and
- * its codes another order (as quant_act_i8 and quant_act_i8g are two ops). */
-extern "C" int r4d_rad_rmsnorm_quant_i8g(const RadArgs* a, RadStream stream) {
-    return rad_rmsnorm_quant_i8(a, stream, true);
-}
-
 // The fused all-reduce form's launch. The IPC arguments are r4d_ar_oneshot_2rank_exact's -- the
 // double-buffered scratch, the per-block flags and the device-resident sequence counters -- and the
 // rest is the junction's. `x` is the message and takes no pitch; `nblocks` is clamped to M (a block

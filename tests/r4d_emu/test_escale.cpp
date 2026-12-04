@@ -4,8 +4,9 @@
  * correct result. Ids outside the table (a negative pad, one past the end) read a zero scale;
  * rows past M and the pitch's padding stay untouched. */
 #include "rad_abi.h"
+#include "gen_plugin.h"
 #include "rad_plugin.h"
-#include "r4d_plugin.h"
+#include "emu_backend.h"
 #include "ref_host.h"
 #include <cmath>
 #include <cstdio>
@@ -36,7 +37,7 @@ int main() {
         p[3].key = "dtype"; p[3].kind = RAD_P_STR; p[3].sval = "bf16";
         RadArgs a{}; a.t = t; a.n_t = 3; a.p = p; a.n_p = 4;
         t[2].data = dev.data();
-        const int rd = r4d_rad_expert_scale_bf16(&a, nullptr);
+        const int rd = gen_rad_expert_scale_bf16(&a, nullptr);
         t[2].data = hst.data();
         const int rh = host_expert_scale(&a);
         bool ok = rd == RAD_OK && rh == RAD_OK;

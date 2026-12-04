@@ -25,8 +25,6 @@ add_library(rad_vendor_llama STATIC
   llama/common/chat-diff-analyzer.cpp
   llama/common/peg-parser.cpp
   llama/common/json-schema-to-grammar.cpp
-  llama/common/json-partial.cpp
-  llama/common/regex-partial.cpp
   shim/llama_shim.cpp)
 target_compile_options(rad_vendor_llama PRIVATE -w)
 # The chat lift's JSON DOM is ours (core/util/json.h) since the DOM swap; its

@@ -51,355 +51,68 @@ int rad_operand_shapes_hook(const RadKernelInfo* k, const Geometry& g, int n_opd
 
 int rad_operand_shapes(const std::string& op, const Geometry& g, int n_opd, int64_t M,
                        std::vector<OpdShape>* out, const ShapeCtx* ctx) {
+    (void)ctx;
+    if (op != "gemm_nt_q") return RAD_E_UNSUPPORTED;
+
     auto gi = [&](const char* k, int64_t dflt) {
         long long v = 0;
         return g.get_i(k, &v) ? (int64_t)v : dflt;
     };
-    /* Activation dtype: `dtype`, else attention's `q_dtype` / `kv_dtype`, else bf16 (the
-     * project's activation type). Some ops, e.g. `rope` and `qk_norm_rope`, carry no dtype; an
-     * f32 fallback would make a bf16 kernel refuse the case. */
-    const char* dts = g.get_s("dtype");
-    if (!dts) dts = g.get_s("q_dtype");
-    if (!dts) dts = g.get_s("kv_dtype");
-    const uint32_t dt = dts ? rad_dtype_parse(dts) : (uint32_t)RAD_BF16;
-    const uint32_t D  = dt == RAD_DT_INVALID ? (uint32_t)RAD_BF16 : dt;
-
-    const int64_t n     = gi("n", 0);
     const int64_t N     = gi("N", 0);
     const int64_t K     = gi("K", 0);
     const int64_t group = gi("group", 128);
+    const char* q = g.get_s("dtype");
 
     out->clear();
-    auto add = [&](uint32_t d, std::vector<int64_t> s, bool idx = false) {
+    auto add = [&](uint32_t d, std::vector<int64_t> s) {
         OpdShape o;
-        o.dtype = d; o.shape = std::move(s); o.is_index = idx;
+        o.dtype = d; o.shape = std::move(s);
         out->push_back(std::move(o));
     };
-    auto add_fill = [&](uint32_t d, std::vector<int64_t> s, int f, int64_t chunk = 0) {
-        OpdShape o;
-        o.dtype = d; o.shape = std::move(s); o.fill = f; o.fill_chunk = chunk;
-        out->push_back(std::move(o));
-    };
-    auto add_idx = [&](std::vector<int64_t> s, int64_t max, int64_t konst = -1,
-                       bool uniq = false) {
-        OpdShape o;
-        o.dtype = (uint32_t)RAD_I32; o.shape = std::move(s); o.is_index = true;
-        o.idx_max = max; o.idx_const = konst; o.idx_unique = uniq;
-        out->push_back(std::move(o));
-    };
-    /* Cumulative sequence lengths for S sequences (OpdShape::idx_cu). */
-    auto add_cu = [&](int64_t S) { add_idx({S + 1}, 0, -1); out->back().idx_cu = true; };
-    /* One optional operand this case does not pass. See OpdShape::absent. */
     auto skip_opd = [&]() { OpdShape o; o.absent = true; out->push_back(std::move(o)); };
 
-    const int64_t head_dim  = gi("head_dim", 0);
-    const int64_t n_head    = gi("n_head", 0);
-    const int64_t n_head_kv = gi("n_head_kv", n_head);
-
-    if (op == "rmsnorm")           { add(D, {M, n}); add(D, {n}); add(D, {M, n}); }
-    else if (op == "rope") {
-        /* One inout operand plus positions. qkv is the fused row: n_head queries and n_head_kv
-         * each of k and v, all head_dim wide. */
-        if (head_dim <= 0 || n_head <= 0) return RAD_E_UNSUPPORTED;
-        add(D, {M, (n_head + 2 * n_head_kv) * head_dim});
-        add((uint32_t)RAD_I32, {M}, true);
+    /* Packed-weight gemm_nt_q grids sized from each kernel's stored layout. All other ops and
+     * gemm_nt_q grids are described by libref's RadKernelInfo::opd_shape hook (ref_shapes.cpp). */
+    if (q && std::strcmp(q, "mxfp4a8") == 0) {
+        if (N <= 0 || K <= 0 || group != 32) return RAD_E_UNSUPPORTED;
+        add((uint32_t)RAD_F8E4M3, {M, K});
+        add((uint32_t)RAD_F32,    {M, (K + 127) / 128});
+        add((uint32_t)RAD_U8,     {N, K / 2});     /* b       -- e2m1 codes, fragment order */
+        add((uint32_t)RAD_U8,     {K / 32, N});    /* b_scale -- E8M0, [K/32][N] */
+        add((uint32_t)RAD_BF16,   {M, N});         /* y */
+        skip_opd();                                /* a_sum */
+        add((uint32_t)RAD_U8,     {N});            /* b_ref   -- the per-row reference */
+    } else if (q && std::strcmp(q, "w2a8") == 0) {
+        if (N <= 0 || K <= 0 || group != 128 || (K % 128) || (N % 16))
+            return RAD_E_UNSUPPORTED;
+        add((uint32_t)RAD_I8,   {M, K});                /* a       -- int8 codes */
+        add((uint32_t)RAD_F32,  {M, 1});                /* a_scale -- one f32 per row */
+        add((uint32_t)RAD_U8,   {N, K / 4});            /* b       -- u2 codes, fragments */
+        add((uint32_t)RAD_U32,  {N, K / group});        /* b_scale -- scale+zero dwords */
+        add((uint32_t)RAD_BF16, {M, N});                /* y */
+        add((uint32_t)RAD_F32,  {K / group, (M + 15) / 16 * 16});  /* a_sum, group-major */
+        skip_opd();                                     /* b_ref */
+    } else if (q && (std::strcmp(q, "w5a8i8") == 0 || std::strcmp(q, "w4a8i8_asym") == 0)) {
+        if (N <= 0 || K <= 0 || group != 128 || (K % 128) || (N % 16))
+            return RAD_E_UNSUPPORTED;
+        const int64_t pb1 = gi("pb1", 0), pb2 = gi("pb2", 0);
+        const int64_t e1 = pb1 > 0 && pb1 < N ? pb1 : N;
+        int64_t e2 = pb2 > 0 && pb2 < N ? pb2 : N;
+        if (e2 < e1) e2 = e1;
+        const int64_t parts = e2 < N ? 3 : (e1 < N ? 2 : 1);
+        const bool five = std::strcmp(q, "w5a8i8") == 0;
+        add((uint32_t)RAD_I8,   {M, parts * K});                         /* a       */
+        add((uint32_t)RAD_F32,  {M, parts * (K / 128)});                 /* a_scale */
+        add((uint32_t)RAD_U8,   {N, five ? K * 5 / 8 : K / 2});          /* b       */
+        add((uint32_t)RAD_U32,  {N, K / group});                         /* b_scale */
+        add((uint32_t)RAD_BF16, {M, N});                                 /* y       */
+        skip_opd();                                                      /* a_sum   */
+        skip_opd();                                                      /* b_ref   */
+    } else {
+        return RAD_E_UNSUPPORTED;
     }
-    else if (op == "rmsnorm_add")  { add(D, {M, n}); add(D, {M, n}); add(D, {n});
-                                     add(D, {M, n}); add(D, {M, n}); }
-    else if (op == "layernorm")    { add(D, {M, n}); add(D, {n}); add(D, {n}); add(D, {M, n}); }
-    else if (op == "add" || op == "mul") { add(D, {M, n}); add(D, {M, n}); add(D, {M, n}); }
-    else if (op == "silu_mul")     { add(D, {M, 2 * n}); add(D, {M, n}); }
-    else if (op == "gelu" || op == "silu" || op == "sigmoid") { add(D, {M, n}); add(D, {M, n}); }
-    else if (op == "softmax")      { add(D, {M, n}); add(D, {M, n}); }
-    else if (op == "gather_rows") {
-        /* idx picks M of 4M rows, so the gather is not the identity (which passes while broken). */
-        add(D, {4 * M, n}); add((uint32_t)RAD_I32, {M}, true); add(D, {M, n});
-    }
-    else if (op == "cast") {
-        const uint32_t from = rad_dtype_parse(g.get_s("from") ? g.get_s("from") : "f32");
-        const uint32_t to   = rad_dtype_parse(g.get_s("to")   ? g.get_s("to")   : "f32");
-        add(from ? from : (uint32_t)RAD_F32, {M, n});
-        add(to   ? to   : (uint32_t)RAD_F32, {M, n});
-    }
-    else if (op == "gemm_nt")      { add(D, {M, K}); add(D, {N, K}); add(D, {M, N}); }
-    else if (op == "gemm_nt_bias") {
-        /* The optional residual is passed, to cover the epilogue, as libref's description does. */
-        add(D, {M, K}); add(D, {N, K}); add(D, {N}); add(D, {M, N}); add(D, {M, N});
-    }
-    else if (op == "embed_lookup") {
-        add((uint32_t)RAD_I32, {M}, true);
-        add(D, {gi("n_vocab", 0), gi("n_embd", 0)});
-        add(D, {M, gi("n_embd", 0)});
-    }
-    else if (op == "logits_gemm") {
-        add(D, {M, gi("n_embd", 0)});
-        add(D, {gi("n_vocab", 0), gi("n_embd", 0)});
-        add((uint32_t)RAD_F32, {M, gi("n_vocab", 0)});
-    }
-    else if (op == "quant_act_i8" || op == "had_quant_act_i8") {
-        /* One scale per row. quant_act_i8's optional `asum` (group-major per-group code sums, rows
-         * padded to 16) is passed when `group` divides n, as libref describes it. */
-        add(D, {M, n}); add((uint32_t)RAD_I8, {M, n}); add((uint32_t)RAD_F32, {M, 1});
-        const int64_t g = gi("group", 0);
-        if (op == "quant_act_i8") {
-            if (g > 0 && n % g == 0) add((uint32_t)RAD_F32, {n / g, (M + 15) / 16 * 16});
-            else skip_opd();
-        }
-    }
-    else if (op == "quant_act_fp8") {
-        /* quant_act_i8's operands at fp8 width. `dtype` names the (bf16) input. */
-        if (n <= 0 || group <= 0) return RAD_E_UNSUPPORTED;
-        add(D, {M, n});
-        add((uint32_t)RAD_F8E4M3, {M, n});
-        add((uint32_t)RAD_F32, {M, (n + group - 1) / group});
-    }
-    else if (op == "gemm_nt_q") {
-        /* Block-scaled fp8, mxfp4 and the 2-bit asymmetric grid, sized from each kernel's stored
-         * layout. `gemm_nt_q`'s scale grids belong to the reading kernel, not the schema. The fp8
-         * grid is the checkpoint's: E4M3 [N][K] with a bf16 [ceil(N/128)][ceil(K/128)] scale
-         * plane, `group` 128.
-         * libref describes the symmetric integer grids, so a tool takes those from its hook; a grid
-         * with a zero point is declined there (ref_planes.h joins scale and zero into one
-         * operand). Anything else is skipped and counted. `a_sum` and `b_ref` belong to the
-         * asymmetric-integer and mxfp4 grids. */
-        const char* q = g.get_s("dtype");
-        /* OCP-MXFP4: e2m1 codes with one E8M0 exponent per 32 of K (`group` 32), against the fp8
-         * activation pair (E4M3 plus an f32 scale per row and 128 of K, as LinearQ feeds it).
-         * Weights are in libr4d's stored layout and sized in bytes: codes K/2 per row in fragment
-         * order, exponents [K/32][N], per-row reference [N]. Random bytes suffice for timing. */
-        if (q && std::strcmp(q, "mxfp4a8") == 0) {
-            if (N <= 0 || K <= 0 || group != 32) return RAD_E_UNSUPPORTED;
-            add((uint32_t)RAD_F8E4M3, {M, K});
-            add((uint32_t)RAD_F32,    {M, (K + 127) / 128});
-            add((uint32_t)RAD_U8,     {N, K / 2});     /* b       -- e2m1 codes, fragment order */
-            add((uint32_t)RAD_U8,     {K / 32, N});    /* b_scale -- E8M0, [K/32][N] */
-            add((uint32_t)RAD_BF16,   {M, N});         /* y */
-            skip_opd();                                /* a_sum */
-            add((uint32_t)RAD_U8,     {N});            /* b_ref   -- the per-row reference */
-        } else if (q && std::strcmp(q, "w2a8") == 0) {
-            /* The DFlash2 draft head's grid (libr4d/r4d_gemm_w2a8_nt.hip): unsigned 2-bit codes in
-             * the kernel's fragment order, N*K/4 bytes (`r4d.w2a8.frag.g128`), and one dword per
-             * row and `group` of K holding that group's f16 scale and integer zero, tile-major,
-             * N*K/group of them (`r4d.w2a8.sz.g128`) -- both extents owned by
-             * libr4d/r4d_layout.cpp's r4d_rad_layout_w2a8, which is what sizes the real weight.
-             * The activation pair and the group sums are quant_act_i8's own outputs above, and the
-             * grid is asymmetric, so the kernel refuses the case without `a_sum`. `b_ref` is
-             * mxfp4's. Sizes are the stored bytes; random bytes suffice for timing. */
-            if (N <= 0 || K <= 0 || group != 128 || (K % 128) || (N % 16))
-                return RAD_E_UNSUPPORTED;
-            add((uint32_t)RAD_I8,   {M, K});                /* a       -- int8 codes */
-            add((uint32_t)RAD_F32,  {M, 1});                /* a_scale -- one f32 per row */
-            add((uint32_t)RAD_U8,   {N, K / 4});            /* b       -- u2 codes, fragments */
-            add((uint32_t)RAD_U32,  {N, K / group});        /* b_scale -- scale+zero dwords */
-            add((uint32_t)RAD_BF16, {M, N});                /* y */
-            add((uint32_t)RAD_F32,  {K / group, (M + 15) / 16 * 16});  /* a_sum, group-major */
-            skip_opd();                                      /* b_ref */
-        } else if (q && (std::strcmp(q, "w5a8i8") == 0 || std::strcmp(q, "w4a8i8_asym") == 0)) {
-            /* The same grids against an int8 activation (libr4d/r4d_gemm_wpa8i8_tiled.hip):
-             * givens_dense_quant's int8 codes, parts side by side, with an f32 scale per (row,
-             * part, 128 of K). The weight is libr4d/r4d_layout.cpp's int4 / int5 form: a nibble
-             * plane of N*K/2 bytes, then (int5 only) a fifth-bit plane of N*K/8, and one dword per
-             * row and 128 of K holding the f16 scale and zero. Random bytes suffice for timing. */
-            if (N <= 0 || K <= 0 || group != 128 || (K % 128) || (N % 16))
-                return RAD_E_UNSUPPORTED;
-            const int64_t pb1 = gi("pb1", 0), pb2 = gi("pb2", 0);
-            const int64_t e1 = pb1 > 0 && pb1 < N ? pb1 : N;
-            int64_t e2 = pb2 > 0 && pb2 < N ? pb2 : N;
-            if (e2 < e1) e2 = e1;
-            const int64_t parts = e2 < N ? 3 : (e1 < N ? 2 : 1);
-            const bool five = std::strcmp(q, "w5a8i8") == 0;
-            add((uint32_t)RAD_I8,   {M, parts * K});                         /* a       */
-            add((uint32_t)RAD_F32,  {M, parts * (K / 128)});                 /* a_scale */
-            add((uint32_t)RAD_U8,   {N, five ? K * 5 / 8 : K / 2});          /* b       */
-            add((uint32_t)RAD_U32,  {N, K / group});                         /* b_scale */
-            add((uint32_t)RAD_BF16, {M, N});                                 /* y       */
-            skip_opd();                                                      /* a_sum   */
-            skip_opd();                                                      /* b_ref   */
-        } else {
-            const bool a8  = q && std::strcmp(q, "fp8a8")  == 0;
-            const bool a16 = q && std::strcmp(q, "fp8a16") == 0;
-            if ((!a8 && !a16) || N <= 0 || K <= 0 || group <= 0) return RAD_E_UNSUPPORTED;
-            const int64_t kb = (K + group - 1) / group;
-            const int64_t nb = (N + group - 1) / group;
-            /* a, a_scale */
-            if (a8) { add((uint32_t)RAD_F8E4M3, {M, K}); add((uint32_t)RAD_F32, {M, kb}); }
-            else    { add((uint32_t)RAD_BF16,   {M, K}); skip_opd(); }
-            add((uint32_t)RAD_F8E4M3, {N, K});    /* b       -- the checkpoint's own bytes */
-            add((uint32_t)RAD_BF16,   {nb, kb});  /* b_scale -- weight_scale_inv, one per 128x128 */
-            add((uint32_t)RAD_BF16,   {M, N});    /* y */
-            skip_opd();                           /* a_sum */
-            skip_opd();                           /* b_ref */
-        }
-    }
-    else if (op == "dequant") {
-        add((uint32_t)RAD_I8, {M, n}); add((uint32_t)RAD_F32, {M, group ? n / group : 1});
-        add(D, {M, n});
-    }
-    else if (op == "all_reduce" || op == "all_gather") {
-        /* all_gather's second operand is [world_size * numel]. all_reduce's is the optional second
-         * destination (absent means in place, the usual form); it is passed to exercise the
-         * out-of-place form. */
-        const int64_t numel = gi("numel", n ? n : M);
-        add(D, {numel});
-        add(D, {op == "all_gather" ? numel * gi("world_size", 1) : numel});
-    }
-    /* ---- the paged pair, sharing the layout stated in libref/ref_ops.h:
-     *
-     *     kv_cache[num_blocks, kv_heads, block_size, 2 * head_dim]   K first, V second in a slot
-     *     (2 * head_dim + 4 at the int8 cache: rad_kv_row_elems)
-     *
-     * The block count and context length are this tool's choice; any cache large enough for the
-     * case works as long as the indices land inside it. */
-    else if (op == "kv_store") {
-        const int64_t bs = gi("block_size", 0);
-        const int64_t kvh = gi("n_head_kv", 0);
-        if (bs <= 0 || kvh <= 0 || head_dim <= 0) return RAD_E_UNSUPPORTED;
-        /* Two blocks of slack so the slot mapping is not a dense prefix, which would not test the
-         * block index. */
-        const int64_t nb = (M + bs - 1) / bs + 2;
-        /* Only the cache takes `kv_dtype`; k and v are always bf16 (D would fall back to
-         * kv_dtype). */
-        const char*    kvs = g.get_s("kv_dtype");
-        const uint32_t kvd = kvs ? rad_dtype_parse(kvs) : (uint32_t)RAD_DT_INVALID;
-        add((uint32_t)RAD_BF16, {M, kvh, head_dim});
-        add((uint32_t)RAD_BF16, {M, kvh, head_dim});
-        add_idx({M}, nb * bs, -1, /*uniq*/ true);
-        const uint32_t cd = kvd == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_BF16 : kvd;
-        add(cd, {nb, kvh, bs, rad_kv_row_elems(cd, head_dim)});
-    }
-    else if (op == "attn_paged") {
-        /* `M` is q_len (decode and prefill are different kernels, docs/OPS.md). One sequence whose
-         * context is exactly this query: causal attention over its own prefix, as a prefill chunk
-         * runs. */
-        const int64_t bs  = gi("block_size", 16);
-        const int64_t gqa = gi("gqa", 1);
-        const int64_t nh  = gi("n_head", gqa);
-        if (bs <= 0 || gqa <= 0 || nh <= 0 || head_dim <= 0 || nh % gqa) return RAD_E_UNSUPPORTED;
-        const int64_t kvh = nh / gqa;
-        const int64_t n_seq = 1, ctx = M;
-        const int64_t max_blocks = (ctx + bs - 1) / bs;
-        add(D, {n_seq * M, nh, head_dim});
-        add(D, {max_blocks, kvh, bs, 2 * head_dim});
-        add_idx({n_seq, max_blocks}, max_blocks);
-        /* seqused is fixed, not drawn (see OpdShape::idx_const). */
-        add_idx({n_seq}, 0, ctx);
-        skip_opd();                           /* k_descale -- this cache is not quantised */
-        skip_opd();                           /* v_descale */
-        skip_opd();                           /* cu_seqlens -- one sequence, read rectangular */
-        add(D, {n_seq * M, nh, head_dim});
-    }
-    /* ---- gated delta net. The layouts are libref/ref_gdn.cpp's, stated there once:
-     *
-     *     q, k     [T, Hk, head_k]         v, o  [T, Hv, head_v]
-     *     g, beta  [T, Hv]  fp32           A     [T, Hv, chunk]
-     *     h0, ht   [N, Hv, head_v, head_k] fp32  cu    [N+1]
-     *     conv w   [conv_dim, conv_width]        conv_state [n_slots, conv_dim, state_len]
-     *
-     * with conv_dim = 2 * Hk * head_k + Hv * head_v.
-     *
-     * Head counts are not op parameters; they come from container metadata via `ctx`. Without
-     * them the op is skipped, not guessed. */
-    else if (op.starts_with("gdn_") && op != "gdn_gated_rmsnorm") {
-        if (!ctx || ctx->n_head_k <= 0 || ctx->n_head_v <= 0) return RAD_E_UNSUPPORTED;
-        const int64_t Hk = ctx->n_head_k, Hv = ctx->n_head_v;
-        const int64_t hk = gi("head_k", 0), hv = gi("head_v", hk);
-        const int64_t chunk = gi("chunk", 64);
-        const int64_t width = gi("conv_width", 4);
-        if (hk <= 0 || hv <= 0 || chunk <= 0 || width <= 1) return RAD_E_UNSUPPORTED;
-        const int64_t conv_dim = 2 * Hk * hk + Hv * hv;
-        const int64_t S = ctx->n_seq > 0 ? ctx->n_seq : 1;
-
-        if (op == "gdn_conv_prep") {
-            /* T tokens over S sequences, one conv-state slot each. The state length is
-             * conv_width - 1 + n_spec, i.e. conv_width - 1 without speculation. */
-            add(D, {M, conv_dim});                     /* x -- the fused projection row */
-            add(D, {conv_dim, width});                 /* w */
-            skip_opd();                                /* b -- this checkpoint has no conv bias */
-            add((uint32_t)RAD_F32, {Hv});              /* A_log */
-            add((uint32_t)RAD_F32, {Hv});              /* dt_bias */
-            add(D, {S, conv_dim, width - 1});          /* conv_state, INOUT */
-            add_cu(S);                                 /* cu */
-            add(D, {M, Hv});                           /* a */
-            add(D, {M, Hv});                           /* b_gate */
-            add_idx({S}, S, -1, /*uniq*/ true);        /* cache_idx -- one slot a sequence */
-            add_idx({S}, 0, 0);                        /* has_init -- cold prefill, passed
-                                                        * explicitly: ref reads a null as warm,
-                                                        * libr4d as cold. */
-            add(D, {M, Hk, hk});                       /* q */
-            add(D, {M, Hk, hk});                       /* k */
-            add(D, {M, Hv, hv});                       /* v */
-            add_fill((uint32_t)RAD_F32, {M, Hv}, OpdShape::FillGateCumsum, chunk);   /* g */
-            add_fill((uint32_t)RAD_F32, {M, Hv}, OpdShape::FillSigmoid);             /* beta */
-        }
-        else if (op == "gdn_kkt_solve") {
-            add(D, {M, Hk, hk});                       /* k */
-            add_fill((uint32_t)RAD_F32, {M, Hv}, OpdShape::FillSigmoid);             /* beta */
-            add_fill((uint32_t)RAD_F32, {M, Hv}, OpdShape::FillGateCumsum, chunk);   /* g */
-            add_cu(S);                                 /* cu */
-            add_fill(D, {M, Hv, chunk}, OpdShape::FillTriLower, chunk);              /* A */
-        }
-        else if (op == "gdn_chunk_scan") {
-            add(D, {M, Hk, hk});                       /* q */
-            add(D, {M, Hk, hk});                       /* k */
-            add(D, {M, Hv, hv});                       /* v */
-            add_fill(D, {M, Hv, chunk}, OpdShape::FillTriLower, chunk);              /* A */
-            add_fill((uint32_t)RAD_F32, {M, Hv}, OpdShape::FillGateCumsum, chunk);   /* g */
-            add_fill((uint32_t)RAD_F32, {M, Hv}, OpdShape::FillSigmoid);             /* beta */
-            add((uint32_t)RAD_F32, {S, Hv, hv, hk});   /* h0 */
-            add_cu(S);                                 /* cu */
-            add(D, {M, Hv, hv});                       /* o */
-            add((uint32_t)RAD_F32, {S, Hv, hv, hk});   /* ht */
-            add_idx({S}, S, -1, /*uniq*/ true);        /* state_idx */
-        }
-        else if (op == "gdn_conv_update") {
-            /* Decode. `M` is q_len, one row per candidate token; the window is
-             * conv_width - 2 + q_len deep so a rejection only moves the read offset (ref_ops.h's
-             * rollback contract). num_accepted is 1-based; all ones is non-speculative decode. */
-            const int64_t sl = width - 2 + M;
-            add(D, {S * M, conv_dim});                 /* x */
-            add(D, {conv_dim, width});                 /* w */
-            skip_opd();                                /* b */
-            add(D, {S, conv_dim, sl});                 /* conv_state, INOUT */
-            add_idx({S, M}, S, -1);                    /* state_idx */
-            add_idx({S}, 0, 1);                        /* num_accepted -- none rejected */
-            add_cu(S);                                 /* cu */
-            add(D, {S * M, Hk, hk});                   /* q */
-            add(D, {S * M, Hk, hk});                   /* k */
-            add(D, {S * M, Hv, hv});                   /* v */
-        }
-        else if (op == "gdn_recurrent_update") {
-            add(D, {S * M, Hk, hk});                   /* q */
-            add(D, {S * M, Hk, hk});                   /* k */
-            add(D, {S * M, Hv, hv});                   /* v */
-            add(D, {S * M, Hv});                       /* a */
-            add(D, {S * M, Hv});                       /* b */
-            add((uint32_t)RAD_F32, {Hv});              /* A_log */
-            add((uint32_t)RAD_F32, {Hv});              /* dt_bias */
-            add((uint32_t)RAD_F32, {S * M, Hv, hv, hk});  /* state, one per candidate token */
-            add_idx({S, M}, S * M, -1, /*uniq*/ true); /* state_idx */
-            add_idx({S}, 0, 1);                        /* num_accepted */
-            add_cu(S);                                 /* cu */
-            add(D, {S * M, Hv, hv});                   /* z */
-            add((uint32_t)RAD_F32, {hv});              /* norm_w */
-            add(D, {S * M, Hv, hv});                   /* o */
-            skip_opd();                                /* o_q -- the folded fp8 quantiser */
-            skip_opd();                                /* o_scale */
-        }
-        else return RAD_E_UNSUPPORTED;
-    }
-    else if (op == "gdn_gated_rmsnorm") {
-        /* One row per (token, head): `M` is already tokens x heads and `channels` is head_v. */
-        const int64_t ch = gi("channels", 0);
-        if (ch <= 0) return RAD_E_UNSUPPORTED;
-        add(D, {M, ch}); add(D, {M, ch}); add((uint32_t)RAD_F32, {ch}); add(D, {M, ch});
-    }
-    /* Deliberately absent: ssm_conv and qk_norm_rope_gate take extents from the KV group's state
-     * geometry and from interleaved strided views (attn_q is [n_embd, 2*head_dim*n_head] with query
-     * and gate alternating per head). Only the kernel's hook can describe them. */
-    else return RAD_E_UNSUPPORTED;
 
     if ((int)out->size() != n_opd) {
-        /* Recipe and schema disagree: a bug in one of them. Do not pad with a guess. */
         RAD_DEBUG("%s: shape recipe produces %zu operands, the schema declares %d",
                   op.c_str(), out->size(), n_opd);
         return RAD_E_UNSUPPORTED;

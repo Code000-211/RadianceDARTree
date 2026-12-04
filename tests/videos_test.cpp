@@ -135,6 +135,13 @@ struct Videos {
         return b;
     }
     HttpResponse create(const json& b) { return f->post("/v1/videos", b.dump()); }
+    HttpResponse post_form(const std::vector<FormPart>& parts) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/videos";
+        q.form = parts;
+        return f->srv->router().dispatch(q);
+    }
     std::string refused(const json& b, int status = 400) {
         HttpResponse r = create(b);
         CHECK_EQ(r.status, status);
@@ -154,47 +161,82 @@ struct Videos {
     }
 };
 
+/* A generator paired with FakeMultimodal (vision tower + VAE encoders). */
+struct MmVideos {
+    FakeMultimodal mm;
+    FakeVideoGen gen;
+    std::unique_ptr<Fixture> f;
+    explicit MmVideos(int32_t max_side = 512, int32_t enc_ratio = 16, bool with_mm = true) {
+        mm.expand = { 900, 901 };
+        mm.enc_frames = 5;
+        mm.enc_side = 16;
+        mm.enc_n = 850;
+        gen.inf.enc_ratio = enc_ratio;
+        gen.inf.max_enc_side = max_side;
+        gen.inf.max_enc_frames = 289;
+        gen.inf.max_enc_samples = 500000;
+        f.reset(new Fixture(Fixture::Tweak{ [this, with_mm](ServerOptions& o, Deps& d) {
+            d.videos = &gen;
+            if (with_mm) d.mm = &mm;
+            o.video_model = true;
+        } }));
+    }
+    HttpResponse post(const std::vector<FormPart>& extra,
+                      const char* prompt = "fox", const char* size = "256x256") {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/videos";
+        q.form = { FormPart{ "prompt", "", "", prompt }, FormPart{ "size", "", "", size } };
+        q.form.insert(q.form.end(), extra.begin(), extra.end());
+        return f->srv->router().dispatch(q);
+    }
+    std::string refused(const std::vector<FormPart>& extra) {
+        HttpResponse r = post(extra);
+        CHECK_EQ(r.status, 400);
+        return str_at(json::parse(r.body, nullptr, false)["error"], "param");
+    }
+};
+
+void append_chars(std::vector<int32_t>& dst, const std::string& s) {
+    for (unsigned char c : s) dst.push_back((int32_t)c);
+}
+
+const FormPart kSong{ "guide_audio", "song.wav", "audio/wav", "RIFF" };
+
 }  /* namespace */
 
 /* A request that cannot be served is a 400 naming its field before anything is queued. */
 TEST(a_video_request_that_cannot_be_served_names_its_field) {
     Videos v;
-    CHECK_EQ(v.refused(Videos::body({ { "temperature", 1 } })), std::string("temperature"));
-    CHECK_EQ(v.refused({ { "size", "256x256" } }), std::string("prompt"));
-    CHECK_EQ(v.refused(Videos::body({ { "prompt", " \n" } })), std::string("prompt"));
-    CHECK_EQ(v.refused(Videos::body({ { "size", "250x256" } })), std::string("size"));
-    CHECK_EQ(v.refused(Videos::body({ { "size", "1344" } })), std::string("size"));
-    CHECK_EQ(v.refused(Videos::body({ { "size", "4096x4096" } })), std::string("size"));
-    CHECK_EQ(v.refused(Videos::body({ { "seconds", "16" } })), std::string("seconds"));
-    CHECK_EQ(v.refused(Videos::body({ { "seconds", "-1" } })), std::string("seconds"));
-    CHECK_EQ(v.refused(Videos::body({ { "num_inference_steps", 1 } })),
-             std::string("num_inference_steps"));
-    CHECK_EQ(v.refused(Videos::body({ { "num_inference_steps", 66 } })),
-             std::string("num_inference_steps"));
-    CHECK_EQ(v.refused(Videos::body({ { "input_reference", "file-1" } })),
-             std::string("input_reference"));
-    /* The output is always an MP4: `format` is not a field, so it is refused as an unknown one,
-     * by name. */
-    CHECK_EQ(v.refused(Videos::body({ { "format", "avi" } })), std::string("format"));
-    /* The keyframe tasks belong to a model with a video encoder; this one has none, so the name
-     * is refused as a task. A model with the encoder takes the task and refuses a missing frame by
-     * its field instead (a_keyframe_task_refuses_a_missing_frame). */
-    CHECK_EQ(v.refused(Videos::body({ { "task", "fl2va" } })), std::string("task"));
-    CHECK_EQ(v.refused(Videos::body({ { "conditions", json::array({ json::object() }) } })),
-             std::string("conditions"));
-    /* The shift: (0, 100], a number; 0 / negative / over the cap / non-numeric are refused. */
-    CHECK_EQ(v.refused(Videos::body({ { "shift", 0 } })), std::string("shift"));
-    CHECK_EQ(v.refused(Videos::body({ { "shift", -1 } })), std::string("shift"));
-    CHECK_EQ(v.refused(Videos::body({ { "shift", 200 } })), std::string("shift"));
-    CHECK_EQ(v.refused(Videos::body({ { "shift", "hot" } })), std::string("shift"));
-    CHECK_EQ(v.refused(Videos::body({ { "audio_shift", 0 } })), std::string("audio_shift"));
-    CHECK_EQ(v.refused({ { "prompt", "p" }, { "target", { { "aspect_ratio", "wide" } } } }),
-             std::string("target"));
-    CHECK_EQ(v.refused(Videos::body({ { "target", { { "aspect_ratio", "16:9" } } } })),
-             std::string("size"));
-    CHECK_EQ(v.refused(Videos::body({ { "seconds", "5" },
-                                      { "target", { { "duration_seconds", 5 } } } })),
-             std::string("seconds"));
+    const std::pair<json, const char*> bad[] = {
+        { Videos::body({ { "temperature", 1 } }), "temperature" },
+        { { { "size", "256x256" } }, "prompt" },
+        { Videos::body({ { "prompt", " \n" } }), "prompt" },
+        { Videos::body({ { "size", "250x256" } }), "size" },
+        { Videos::body({ { "size", "1344" } }), "size" },
+        { Videos::body({ { "size", "4096x4096" } }), "size" },
+        { Videos::body({ { "seconds", "16" } }), "seconds" },
+        { Videos::body({ { "seconds", "-1" } }), "seconds" },
+        { Videos::body({ { "num_inference_steps", 1 } }), "num_inference_steps" },
+        { Videos::body({ { "num_inference_steps", 66 } }), "num_inference_steps" },
+        { Videos::body({ { "input_reference", "file-1" } }), "input_reference" },
+        /* The output is always an MP4: `format` is not a field, so it is refused as an unknown one. */
+        { Videos::body({ { "format", "avi" } }), "format" },
+        /* Keyframe tasks belong to a model with a video encoder; this one has none. */
+        { Videos::body({ { "task", "fl2va" } }), "task" },
+        { Videos::body({ { "conditions", json::array({ json::object() }) } }), "conditions" },
+        /* The shift: (0, 100], a number; 0 / negative / over the cap / non-numeric are refused. */
+        { Videos::body({ { "shift", 0 } }), "shift" },
+        { Videos::body({ { "shift", -1 } }), "shift" },
+        { Videos::body({ { "shift", 200 } }), "shift" },
+        { Videos::body({ { "shift", "hot" } }), "shift" },
+        { Videos::body({ { "audio_shift", 0 } }), "audio_shift" },
+        { { { "prompt", "p" }, { "target", { { "aspect_ratio", "wide" } } } }, "target" },
+        { Videos::body({ { "target", { { "aspect_ratio", "16:9" } } } }), "size" },
+        { Videos::body({ { "seconds", "5" }, { "target", { { "duration_seconds", 5 } } } }),
+          "seconds" },
+    };
+    for (const auto& [body, param] : bad) CHECK_EQ(v.refused(body), std::string(param));
     CHECK_EQ(v.gen.got.size(), (size_t)0);
 }
 
@@ -380,19 +422,17 @@ TEST(latent_upscale_reaches_the_generator_where_the_model_has_an_upscaler) {
 /* A form is read as JSON's fields are (OpenAI's clients send the create call as one). */
 TEST(a_form_creates_a_video_too) {
     Videos v;
-    HttpRequest q;
-    q.method = "POST";
-    q.path = "/v1/videos";
-    q.form = { FormPart{ "prompt", "", "", "a boat" }, FormPart{ "size", "", "", "512x256" },
-               FormPart{ "seconds", "", "", "6" } };
-    HttpResponse r = v.f->srv->router().dispatch(q);
+    std::vector<FormPart> form = { FormPart{ "prompt", "", "", "a boat" },
+                                   FormPart{ "size", "", "", "512x256" },
+                                   FormPart{ "seconds", "", "", "6" } };
+    HttpResponse r = v.post_form(form);
     REQUIRE_EQ(r.status, 200);
     CHECK_EQ(v.gen.last().width, 512);
     CHECK_EQ(v.gen.last().height, 256);
     CHECK_EQ(v.gen.last().chunks, 9);      /* 144 frames: 17 * 9 + 5 = 158 */
     v.wait(str_at(json::parse(r.body, nullptr, false), "id"));
-    q.form.push_back(FormPart{ "input_reference", "cat.png", "image/png", "..." });
-    CHECK_EQ(v.f->srv->router().dispatch(q).status, 400);
+    form.push_back(FormPart{ "input_reference", "cat.png", "image/png", "..." });
+    CHECK_EQ(v.post_form(form).status, 400);
 }
 
 /* A form field that carries JSON is parsed under a value budget and a depth cap, like every
@@ -401,26 +441,18 @@ TEST(a_form_creates_a_video_too) {
 TEST(a_form_field_of_brackets_is_refused_rather_than_parsed) {
     Videos v;
     const std::string deep = std::string(4096, '[');
-    for (const char* field : { "target", "conditions", "loras" }) {
-        HttpRequest q;
-        q.method = "POST";
-        q.path = "/v1/videos";
-        q.form = { FormPart{ "prompt", "", "", "a boat" }, FormPart{ field, "", "", deep } };
-        CHECK_EQ(v.f->srv->router().dispatch(q).status, 400);
-    }
+    for (const char* field : { "target", "conditions", "loras" })
+        CHECK_EQ(v.post_form({ FormPart{ "prompt", "", "", "a boat" },
+                               FormPart{ field, "", "", deep } }).status, 400);
     /* Over the value budget but shallow, on the same gate. */
     std::string wide = "[";
     for (int i = 0; i < (1 << 20) + 2; ++i) wide += (i ? "," : "") + std::string("1");
     wide += "]";
-    HttpRequest q;
-    q.method = "POST";
-    q.path = "/v1/videos";
-    q.form = { FormPart{ "prompt", "", "", "a boat" }, FormPart{ "target", "", "", wide } };
-    CHECK_EQ(v.f->srv->router().dispatch(q).status, 400);
+    CHECK_EQ(v.post_form({ FormPart{ "prompt", "", "", "a boat" },
+                           FormPart{ "target", "", "", wide } }).status, 400);
     /* And a well-formed one still parses: it reaches the schema, not the parse refusal. */
-    q.form = { FormPart{ "prompt", "", "", "a boat" },
-               FormPart{ "target", "", "", "{\"short_edge\":256}" } };
-    CHECK_EQ(v.f->srv->router().dispatch(q).status, 200);
+    CHECK_EQ(v.post_form({ FormPart{ "prompt", "", "", "a boat" },
+                           FormPart{ "target", "", "", "{\"short_edge\":256}" } }).status, 200);
 }
 
 /* The job's life: queued at once, completed with progress 100 and an expiry, the MP4 and its
@@ -550,46 +582,28 @@ TEST(ref2va_reference_media_reach_the_generator) {
  * string) followed by the picture's token run, in part order; the placed media go with the
  * request to the generator. */
 TEST(ref2va_pictures_are_presented_before_the_prompt) {
-    FakeMultimodal mm;
-    mm.expand = { 900, 901, 902 };
-    FakeVideoGen gen;
-    std::unique_ptr<Fixture> f(new Fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
-        d.videos = &gen;
-        d.mm = &mm;
-        o.video_model = true;
-    } }));
-    HttpRequest q;
-    q.method = "POST";
-    q.path = "/v1/videos";
-    q.form = { FormPart{ "prompt", "", "", "a fox" },
-               FormPart{ "size", "", "", "256x256" },
-               FormPart{ "task", "", "", "ref2va" },
-               FormPart{ "ref_image_2", "b.png", "image/png", "PB" },
-               FormPart{ "ref_image_1", "a.png", "image/png", "PA" } };
-    HttpResponse r = f->srv->router().dispatch(q);
+    MmVideos s(0, 0);
+    s.mm.expand = { 900, 901, 902 };
+    HttpResponse r = s.post({ FormPart{ "task", "", "", "ref2va" },
+                              FormPart{ "ref_image_2", "b.png", "image/png", "PB" },
+                              FormPart{ "ref_image_1", "a.png", "image/png", "PA" } }, "a fox");
     REQUIRE_EQ(r.status, 200);
     /* Both parts were decoded as images, in presentation order. */
-    REQUIRE_EQ(mm.got.size(), (size_t)2);
-    CHECK(mm.got[0].first == MediaKind::Image);
-    CHECK(mm.got[0].second == std::vector<uint8_t>({ 'P', 'A' }));
-    CHECK(mm.got[1].second == std::vector<uint8_t>({ 'P', 'B' }));
-    const gen::VideoRequest& g = gen.last();
+    REQUIRE_EQ(s.mm.got.size(), (size_t)2);
+    CHECK(s.mm.got[0].first == MediaKind::Image);
+    CHECK(s.mm.got[0].second == std::vector<uint8_t>({ 'P', 'A' }));
+    CHECK(s.mm.got[1].second == std::vector<uint8_t>({ 'P', 'B' }));
+    const gen::VideoRequest& g = s.gen.last();
     REQUIRE(g.media != nullptr);
     REQUIRE_EQ(g.media->items.size(), (size_t)2);
     CHECK_EQ(g.media->items[0].tok, 16);    /* "<v>" + "<Picture 1>: " */
     CHECK_EQ(g.media->items[1].tok, 32);    /* + the first run + "<Picture 2>: " */
-    /* The token stream exactly: head, label and run per picture in part order, the prompt last.
-     * The fake tokenizer turns a character into its code and leaves other ids as sent. */
     std::vector<int32_t> want;
-    auto chars = [&](const std::string& s) {
-        for (unsigned char c : s) want.push_back((int32_t)c);
-    };
-    chars("<v>");
-    chars("<Picture 1>: ");
-    want.insert(want.end(), mm.expand.begin(), mm.expand.end());
-    chars("<Picture 2>: ");
-    want.insert(want.end(), mm.expand.begin(), mm.expand.end());
-    chars("a fox");
+    append_chars(want, "<v><Picture 1>: ");
+    want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
+    append_chars(want, "<Picture 2>: ");
+    want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
+    append_chars(want, "a fox");
     CHECK(g.tokens == want);
 }
 
@@ -599,53 +613,31 @@ TEST(ref2va_pictures_are_presented_before_the_prompt) {
  * `<Audio j>` right before its video's `<Video k>`, then the standalone `<Audio j>`. This is the
  * server half; the driver half (padding, slots, the pack table) is tests/video_gen_test.cpp. */
 TEST(ref2va_videos_and_audios_are_encoded_and_spoken) {
-    FakeMultimodal mm;
-    mm.expand = { 900, 901 };
-    mm.enc_frames = 5; mm.enc_side = 16; mm.enc_n = 850;
-    FakeVideoGen gen;
-    std::unique_ptr<Fixture> f(new Fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
-        d.videos = &gen;
-        d.mm = &mm;
-        o.video_model = true;
-        gen.inf.enc_ratio = 16;
-        gen.inf.max_enc_side = 256;
-        gen.inf.max_enc_frames = 289;
-        gen.inf.max_enc_samples = 500000;
-    } }));
-    HttpRequest q;
-    q.method = "POST";
-    q.path = "/v1/videos";
-    q.form = { FormPart{ "prompt", "", "", "fox" },
-               FormPart{ "size", "", "", "256x256" },
-               FormPart{ "task", "", "", "ref2va" },
-               FormPart{ "ref_image_1", "a.png", "image/png", "PA" },
-               FormPart{ "ref_video_1", "v.mp4", "video/mp4", "ftyp" },
-               FormPart{ "ref_video_audio_1", "s.wav", "audio/wav", "RIFF" },
-               FormPart{ "ref_audio_1", "b.mp3", "audio/mpeg", "ID3" } };
-    HttpResponse r = f->srv->router().dispatch(q);
+    MmVideos s(256);
+    HttpResponse r = s.post({ FormPart{ "task", "", "", "ref2va" },
+                              FormPart{ "ref_image_1", "a.png", "image/png", "PA" },
+                              FormPart{ "ref_video_1", "v.mp4", "video/mp4", "ftyp" },
+                              FormPart{ "ref_video_audio_1", "s.wav", "audio/wav", "RIFF" },
+                              FormPart{ "ref_audio_1", "b.mp3", "audio/mpeg", "ID3" } });
     REQUIRE_EQ(r.status, 200);
 
     /* One image, one video and two audios (the video's soundtrack plus the standalone) reached the
      * encoder each belongs to. */
-    CHECK_EQ(mm.n_ienc, 1);
-    CHECK_EQ(mm.n_venc, 1);
-    CHECK_EQ(mm.n_aenc, 2);
-    CHECK_EQ(mm.aenc_channels, 1);   /* reference soundtracks stay mono */
+    CHECK_EQ(s.mm.n_ienc, 1);
+    CHECK_EQ(s.mm.n_venc, 1);
+    CHECK_EQ(s.mm.n_aenc, 2);
+    CHECK_EQ(s.mm.aenc_channels, 1);   /* reference soundtracks stay mono */
 
-    const gen::VideoRequest& g = gen.last();
+    const gen::VideoRequest& g = s.gen.last();
     REQUIRE_EQ(g.refs.size(), (size_t)4);   /* sorted (kind, index): image, video, video_audio, audio */
-    /* The picture: one frame at the encoder grid, its pixels filled for the video VAE. */
     CHECK_EQ((int)g.refs[0].kind, (int)gen::VideoRefMedia::IMAGE);
     CHECK_EQ(g.refs[0].enc_frames, 1);
     CHECK_EQ(g.refs[0].enc_h, 16);
     CHECK_EQ(g.refs[0].enc_w, 16);
     CHECK_EQ(g.refs[0].enc_pixels.size(), (size_t)16 * 16 * 3);
-    /* The video: the trimmed natural frame count, concatenated over the grid (the driver pads). */
     CHECK_EQ((int)g.refs[1].kind, (int)gen::VideoRefMedia::VIDEO);
     CHECK_EQ(g.refs[1].enc_frames, 5);
     CHECK_EQ(g.refs[1].enc_pixels.size(), (size_t)5 * 16 * 16 * 3);
-    /* The soundtrack and the standalone audio: the mono tone spread across the generator's two
-     * channels, enc_n the natural (unpadded) count. */
     CHECK_EQ((int)g.refs[2].kind, (int)gen::VideoRefMedia::VIDEO_AUDIO);
     CHECK_EQ(g.refs[2].enc_channels, 2);
     CHECK_EQ(g.refs[2].enc_n, (int64_t)850);
@@ -656,14 +648,9 @@ TEST(ref2va_videos_and_audios_are_encoded_and_spoken) {
 
     /* The prompt speaks every reference before the words, in the reference's order. */
     std::vector<int32_t> want;
-    auto chars = [&](const std::string& s) { for (unsigned char c : s) want.push_back((int32_t)c); };
-    chars("<v>");
-    chars("<Picture 1>: ");
-    want.insert(want.end(), mm.expand.begin(), mm.expand.end());
-    chars("<Audio 1>: ");
-    chars("<Video 1>: ");
-    chars("<Audio 2>: ");
-    chars("fox");
+    append_chars(want, "<v><Picture 1>: ");
+    want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
+    append_chars(want, "<Audio 1>: <Video 1>: <Audio 2>: fox");
     CHECK(g.tokens == want);
 }
 
@@ -674,101 +661,64 @@ TEST(ref2va_videos_and_audios_are_encoded_and_spoken) {
  * as the VAE's latents and, when the container has a vision tower, as a <Picture k> block in the
  * prompt. This is the server half; the keyframe rows are tests/video_gen_test.cpp's. */
 TEST(fl2va_keyframes_feed_the_tower_and_pin_the_output_ends) {
-    FakeMultimodal mm;
-    mm.expand = { 900, 901 };
-    mm.enc_frames = 5; mm.enc_side = 16; mm.enc_n = 850;
-    FakeVideoGen gen;
-    std::unique_ptr<Fixture> f(new Fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
-        d.videos = &gen;
-        d.mm = &mm;
-        o.video_model = true;
-        gen.inf.enc_ratio = 16;
-        gen.inf.max_enc_side = 512;
-    } }));
-    HttpRequest q;
-    q.method = "POST";
-    q.path = "/v1/videos";
-    q.form = { FormPart{ "prompt", "", "", "fox" },
-               FormPart{ "size", "", "", "256x256" },
-               FormPart{ "task", "", "", "fl2va" },
-               FormPart{ "first_frame", "f.png", "image/png", "PF" },
-               FormPart{ "last_frame", "l.png", "image/png", "PL" } };
-    HttpResponse r = f->srv->router().dispatch(q);
+    MmVideos s;
+    HttpResponse r = s.post({ FormPart{ "task", "", "", "fl2va" },
+                              FormPart{ "first_frame", "f.png", "image/png", "PF" },
+                              FormPart{ "last_frame", "l.png", "image/png", "PL" } });
     REQUIRE_EQ(r.status, 200);
-    /* Both keyframes reach the vision tower as their canvas frames, the pixels the VAE is handed,
-     * not as the files: one canvas resize a frame serves both. */
-    CHECK(mm.got.empty());
-    REQUIRE_EQ(mm.n_pframe, 2);
-    REQUIRE_EQ(mm.pframe_wh.size(), (size_t)2);
-    CHECK(mm.pframe_wh[0] == std::make_pair((int32_t)256, (int32_t)256));
-    CHECK(mm.pframe_wh[1] == std::make_pair((int32_t)256, (int32_t)256));
-    CHECK_EQ(mm.n_cenc, 2);
-    CHECK_EQ(mm.n_ienc, 0);                 /* a keyframe is never snapped like a reference */
-    CHECK_EQ(mm.cenc_w, 256);
-    CHECK_EQ(mm.cenc_h, 256);
-    CHECK(mm.cenc_cover);                    /* the last call was the last frame's centre crop */
-    REQUIRE_EQ(mm.cenc_covers.size(), (size_t)2);
-    CHECK(!mm.cenc_covers[0]);               /* default first frame: the reference's stretch */
-    CHECK(mm.cenc_covers[1]);                /* the last frame: always the centre crop */
-    const gen::VideoRequest& g = gen.last();
+    CHECK(s.mm.got.empty());
+    REQUIRE_EQ(s.mm.n_pframe, 2);
+    REQUIRE_EQ(s.mm.pframe_wh.size(), (size_t)2);
+    CHECK(s.mm.pframe_wh[0] == std::make_pair((int32_t)256, (int32_t)256));
+    CHECK(s.mm.pframe_wh[1] == std::make_pair((int32_t)256, (int32_t)256));
+    CHECK_EQ(s.mm.n_cenc, 2);
+    CHECK_EQ(s.mm.n_ienc, 0);                 /* a keyframe is never snapped like a reference */
+    CHECK_EQ(s.mm.cenc_w, 256);
+    CHECK_EQ(s.mm.cenc_h, 256);
+    CHECK(s.mm.cenc_cover);                   /* the last call was the last frame's centre crop */
+    REQUIRE_EQ(s.mm.cenc_covers.size(), (size_t)2);
+    CHECK(!s.mm.cenc_covers[0]);              /* default first frame: the reference's stretch */
+    CHECK(s.mm.cenc_covers[1]);               /* the last frame: always the centre crop */
+    const gen::VideoRequest& g = s.gen.last();
     REQUIRE_EQ(g.refs.size(), (size_t)2);
     CHECK_EQ((int)g.refs[0].kind, (int)gen::VideoRefMedia::FIRST_FRAME);
-    CHECK_EQ(g.refs[0].index, 1);            /* <Picture 1> = first */
+    CHECK_EQ(g.refs[0].index, 1);             /* <Picture 1> = first */
     CHECK_EQ((int)g.refs[1].kind, (int)gen::VideoRefMedia::LAST_FRAME);
-    CHECK_EQ(g.refs[1].index, 2);            /* <Picture 2> = last */
+    CHECK_EQ(g.refs[1].index, 2);             /* <Picture 2> = last */
     CHECK_EQ(g.refs[0].enc_frames, 1);
-    CHECK_EQ(g.refs[0].enc_h, 256);          /* the target canvas, exactly */
+    CHECK_EQ(g.refs[0].enc_h, 256);           /* the target canvas, exactly */
     CHECK_EQ(g.refs[0].enc_w, 256);
     CHECK_EQ(g.refs[0].enc_pixels.size(), (size_t)256 * 256 * 3);
-    /* The keyframes reach the text encoder too: a <Picture 1> and a <Picture 2> block before the
-     * prompt. */
     REQUIRE(g.media != nullptr);
     REQUIRE_EQ(g.media->items.size(), (size_t)2);
     CHECK(g.media->items[0].tok < g.media->items[1].tok);
     std::vector<int32_t> want;
-    auto chars = [&](const std::string& s) { for (unsigned char c : s) want.push_back((int32_t)c); };
-    chars("<v>");
-    chars("<Picture 1>: ");
-    want.insert(want.end(), mm.expand.begin(), mm.expand.end());
-    chars("<Picture 2>: ");
-    want.insert(want.end(), mm.expand.begin(), mm.expand.end());
-    chars("fox");
+    append_chars(want, "<v><Picture 1>: ");
+    want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
+    append_chars(want, "<Picture 2>: ");
+    want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
+    append_chars(want, "fox");
     CHECK(g.tokens == want);
 }
 
 /* With a latent upscale each keyframe is prepared twice, the same way: at the canvas and at the
  * small size the first steps pin it at. The tower still sees the canvas frame only. */
 TEST(fl2va_keyframes_are_prepared_at_an_upscales_small_size_too) {
-    FakeMultimodal mm;
-    mm.expand = { 900, 901 };
-    mm.enc_frames = 5; mm.enc_side = 16; mm.enc_n = 850;
-    FakeVideoGen gen;
-    std::unique_ptr<Fixture> f(new Fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
-        d.videos = &gen;
-        d.mm = &mm;
-        o.video_model = true;
-        gen.inf.enc_ratio = 16;
-        gen.inf.max_enc_side = 512;
-        gen.inf.upscale_max = 4.0;
-    } }));
-    HttpRequest q;
-    q.method = "POST";
-    q.path = "/v1/videos";
-    q.form = { FormPart{ "prompt", "", "", "fox" },
-               FormPart{ "size", "", "", "512x256" },
-               FormPart{ "task", "", "", "fl2va" },
-               FormPart{ "latent_upscale", "", "", "2" },
-               FormPart{ "first_frame", "f.png", "image/png", "PF" },
-               FormPart{ "last_frame", "l.png", "image/png", "PL" } };
-    HttpResponse r = f->srv->router().dispatch(q);
+    MmVideos s;
+    s.gen.inf.upscale_max = 4.0;
+    HttpResponse r = s.post({ FormPart{ "task", "", "", "fl2va" },
+                              FormPart{ "latent_upscale", "", "", "2" },
+                              FormPart{ "first_frame", "f.png", "image/png", "PF" },
+                              FormPart{ "last_frame", "l.png", "image/png", "PL" } },
+                            "fox", "512x256");
     REQUIRE_EQ(r.status, 200);
-    CHECK_EQ(mm.n_pframe, 2);
-    REQUIRE_EQ(mm.cenc_covers.size(), (size_t)4);
-    CHECK(!mm.cenc_covers[0]);               /* first frame: stretched at both sizes */
-    CHECK(!mm.cenc_covers[1]);
-    CHECK(mm.cenc_covers[2]);                /* last frame: centre-cropped at both sizes */
-    CHECK(mm.cenc_covers[3]);
-    const gen::VideoRequest& g = gen.last();
+    CHECK_EQ(s.mm.n_pframe, 2);
+    REQUIRE_EQ(s.mm.cenc_covers.size(), (size_t)4);
+    CHECK(!s.mm.cenc_covers[0]);              /* first frame: stretched at both sizes */
+    CHECK(!s.mm.cenc_covers[1]);
+    CHECK(s.mm.cenc_covers[2]);               /* last frame: centre-cropped at both sizes */
+    CHECK(s.mm.cenc_covers[3]);
+    const gen::VideoRequest& g = s.gen.last();
     REQUIRE_EQ(g.refs.size(), (size_t)2);
     for (const gen::VideoRefMedia& m : g.refs) {
         CHECK_EQ(m.enc_w, 512);
@@ -782,167 +732,88 @@ TEST(fl2va_keyframes_are_prepared_at_an_upscales_small_size_too) {
 /* A last frame alone is <Picture 1>: the number counts the pictures present, as ComfyUI's does.
  * fl2va (both ends) keeps first = 1, last = 2. */
 TEST(l2va_presents_its_sole_frame_as_picture_1) {
-    FakeMultimodal mm;
-    mm.expand = { 900, 901 };
-    mm.enc_frames = 5; mm.enc_side = 16; mm.enc_n = 850;
-    FakeVideoGen gen;
-    std::unique_ptr<Fixture> f(new Fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
-        d.videos = &gen;
-        d.mm = &mm;
-        o.video_model = true;
-        gen.inf.enc_ratio = 16;
-        gen.inf.max_enc_side = 512;
-    } }));
-    HttpRequest q;
-    q.method = "POST";
-    q.path = "/v1/videos";
-    q.form = { FormPart{ "prompt", "", "", "fox" },
-               FormPart{ "size", "", "", "256x256" },
-               FormPart{ "task", "", "", "l2va" },
-               FormPart{ "last_frame", "l.png", "image/png", "PL" } };
-    HttpResponse r = f->srv->router().dispatch(q);
+    MmVideos s;
+    HttpResponse r = s.post({ FormPart{ "task", "", "", "l2va" },
+                              FormPart{ "last_frame", "l.png", "image/png", "PL" } });
     REQUIRE_EQ(r.status, 200);
-    REQUIRE_EQ(gen.last().refs.size(), (size_t)1);
-    CHECK_EQ((int)gen.last().refs[0].kind, (int)gen::VideoRefMedia::LAST_FRAME);
-    CHECK_EQ(gen.last().refs[0].index, 1);   /* the sole picture: <Picture 1>, not the role's 2 */
-    CHECK(mm.cenc_cover);                    /* it still takes the last frame's centre crop */
-    CHECK(mm.got.empty());                   /* the tower reads the canvas frame, not the file */
-    CHECK_EQ(mm.n_pframe, 1);
-    REQUIRE(gen.last().media != nullptr);
-    REQUIRE_EQ(gen.last().media->items.size(), (size_t)1);
+    REQUIRE_EQ(s.gen.last().refs.size(), (size_t)1);
+    CHECK_EQ((int)s.gen.last().refs[0].kind, (int)gen::VideoRefMedia::LAST_FRAME);
+    CHECK_EQ(s.gen.last().refs[0].index, 1);  /* the sole picture: <Picture 1>, not the role's 2 */
+    CHECK(s.mm.cenc_cover);                   /* it still takes the last frame's centre crop */
+    CHECK(s.mm.got.empty());                  /* the tower reads the canvas frame, not the file */
+    CHECK_EQ(s.mm.n_pframe, 1);
+    REQUIRE(s.gen.last().media != nullptr);
+    REQUIRE_EQ(s.gen.last().media->items.size(), (size_t)1);
     std::vector<int32_t> want;
-    auto chars = [&](const std::string& s) { for (unsigned char c : s) want.push_back((int32_t)c); };
-    chars("<v>");
-    chars("<Picture 1>: ");
-    want.insert(want.end(), mm.expand.begin(), mm.expand.end());
-    chars("fox");
-    CHECK(gen.last().tokens == want);
+    append_chars(want, "<v><Picture 1>: ");
+    want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
+    append_chars(want, "fox");
+    CHECK(s.gen.last().tokens == want);
 }
 
 /* first_frame_mode=center: the first keyframe is scaled to cover the canvas and centre-cropped
  * instead of stretched, so a portrait photo pinned into a landscape output is not distorted. The
  * flag reaches encoder_image_canvas on the first call; the last frame is centre-cropped either way. */
 TEST(first_frame_mode_center_cover_crops_the_first_anchor) {
-    FakeMultimodal mm;
-    mm.enc_frames = 5; mm.enc_side = 16; mm.enc_n = 850;
-    FakeVideoGen gen;
-    std::unique_ptr<Fixture> f(new Fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
-        d.videos = &gen;
-        d.mm = &mm;
-        o.video_model = true;
-        gen.inf.enc_ratio = 16;
-        gen.inf.max_enc_side = 512;
-    } }));
-    HttpRequest q;
-    q.method = "POST";
-    q.path = "/v1/videos";
-    q.form = { FormPart{ "prompt", "", "", "fox" },
-               FormPart{ "size", "", "", "256x256" },
-               FormPart{ "task", "", "", "fl2va" },
-               FormPart{ "first_frame", "f.png", "image/png", "PF" },
-               FormPart{ "last_frame", "l.png", "image/png", "PL" },
-               FormPart{ "first_frame_mode", "", "", "center" } };
-    HttpResponse r = f->srv->router().dispatch(q);
+    MmVideos s;
+    HttpResponse r = s.post({ FormPart{ "task", "", "", "fl2va" },
+                              FormPart{ "first_frame", "f.png", "image/png", "PF" },
+                              FormPart{ "last_frame", "l.png", "image/png", "PL" },
+                              FormPart{ "first_frame_mode", "", "", "center" } });
     REQUIRE_EQ(r.status, 200);
-    REQUIRE_EQ(mm.cenc_covers.size(), (size_t)2);
-    CHECK(mm.cenc_covers[0]);                /* the first keyframe: centre crop, not stretch */
-    CHECK(mm.cenc_covers[1]);                /* the last: unchanged */
-    CHECK_EQ(mm.cenc_w, 256);
-    CHECK_EQ(mm.cenc_h, 256);                /* still the canvas exactly: a pin needs its grid */
+    REQUIRE_EQ(s.mm.cenc_covers.size(), (size_t)2);
+    CHECK(s.mm.cenc_covers[0]);               /* the first keyframe: centre crop, not stretch */
+    CHECK(s.mm.cenc_covers[1]);               /* the last: unchanged */
+    CHECK_EQ(s.mm.cenc_w, 256);
+    CHECK_EQ(s.mm.cenc_h, 256);               /* still the canvas exactly: a pin needs its grid */
 }
 
 /* first_frame_mode takes two values; anything else is refused naming the field, and an explicit
  * "stretch" (or empty form field) keeps the reference's default. */
 TEST(first_frame_mode_refuses_a_mode_it_does_not_know) {
-    FakeMultimodal mm;
-    mm.enc_frames = 5; mm.enc_side = 16; mm.enc_n = 850;
-    FakeVideoGen gen;
-    std::unique_ptr<Fixture> f(new Fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
-        d.videos = &gen;
-        d.mm = &mm;
-        o.video_model = true;
-        gen.inf.enc_ratio = 16;
-        gen.inf.max_enc_side = 512;
-    } }));
+    MmVideos s;
     auto post = [&](const char* mode) {
-        HttpRequest q;
-        q.method = "POST";
-        q.path = "/v1/videos";
-        q.form = { FormPart{ "prompt", "", "", "fox" }, FormPart{ "size", "", "", "256x256" },
-                   FormPart{ "first_frame", "f.png", "image/png", "PF" } };
-        if (mode) q.form.push_back(FormPart{ "first_frame_mode", "", "", mode });
-        return f->srv->router().dispatch(q);
+        std::vector<FormPart> extra = { FormPart{ "first_frame", "f.png", "image/png", "PF" } };
+        if (mode) extra.push_back(FormPart{ "first_frame_mode", "", "", mode });
+        return s.post(extra);
     };
     {
         HttpResponse r = post("warp");
         CHECK(r.status >= 400);
         CHECK(r.body.find("first_frame_mode") != std::string::npos);
     }
-    mm.cenc_covers.clear();
-    {
-        HttpResponse r = post("stretch");
+    for (const char* ok_mode : { "stretch", "" }) {
+        s.mm.cenc_covers.clear();
+        HttpResponse r = post(ok_mode);
         REQUIRE_EQ(r.status, 200);
-        REQUIRE_EQ(mm.cenc_covers.size(), (size_t)1);
-        CHECK(!mm.cenc_covers[0]);
-    }
-    mm.cenc_covers.clear();
-    {
-        HttpResponse r = post("");           /* an empty form field is "not set" */
-        REQUIRE_EQ(r.status, 200);
-        REQUIRE_EQ(mm.cenc_covers.size(), (size_t)1);
-        CHECK(!mm.cenc_covers[0]);
+        REQUIRE_EQ(s.mm.cenc_covers.size(), (size_t)1);
+        CHECK(!s.mm.cenc_covers[0]);
     }
 }
 
 /* Without a vision tower a keyframe request still renders: the keyframes keep their VAE latents and
  * add no prompt media. */
 TEST(fl2va_without_a_tower_pins_only) {
-    FakeMultimodal mm;
-    mm.accept_image = false;                 /* a container converted without its vision tower */
-    mm.enc_frames = 5; mm.enc_side = 16; mm.enc_n = 850;
-    FakeVideoGen gen;
-    std::unique_ptr<Fixture> f(new Fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
-        d.videos = &gen;
-        d.mm = &mm;
-        o.video_model = true;
-        gen.inf.enc_ratio = 16;
-        gen.inf.max_enc_side = 512;
-    } }));
-    HttpRequest q;
-    q.method = "POST";
-    q.path = "/v1/videos";
-    q.form = { FormPart{ "prompt", "", "", "fox" },
-               FormPart{ "size", "", "", "256x256" },
-               FormPart{ "task", "", "", "fl2va" },
-               FormPart{ "first_frame", "f.png", "image/png", "PF" },
-               FormPart{ "last_frame", "l.png", "image/png", "PL" } };
-    HttpResponse r = f->srv->router().dispatch(q);
+    MmVideos s;
+    s.mm.accept_image = false;                /* a container converted without its vision tower */
+    HttpResponse r = s.post({ FormPart{ "task", "", "", "fl2va" },
+                              FormPart{ "first_frame", "f.png", "image/png", "PF" },
+                              FormPart{ "last_frame", "l.png", "image/png", "PL" } });
     REQUIRE_EQ(r.status, 200);
-    CHECK_EQ(mm.got.size(), (size_t)0);      /* nothing reached the absent tower */
-    CHECK_EQ(mm.n_cenc, 2);                  /* both keyframes still resized for the VAE */
-    const gen::VideoRequest& g = gen.last();
-    CHECK(g.media == nullptr);               /* no prompt media */
+    CHECK_EQ(s.mm.got.size(), (size_t)0);     /* nothing reached the absent tower */
+    CHECK_EQ(s.mm.n_cenc, 2);                 /* both keyframes still resized for the VAE */
+    const gen::VideoRequest& g = s.gen.last();
+    CHECK(g.media == nullptr);                /* no prompt media */
     CHECK_EQ(g.refs[0].enc_pixels.size(), (size_t)256 * 256 * 3);
     CHECK_EQ(g.refs[1].enc_pixels.size(), (size_t)256 * 256 * 3);
 }
 
 /* A named keyframe task must carry its frame: fl2va wants both ends. */
 TEST(a_keyframe_task_refuses_a_missing_frame) {
-    FakeVideoGen gen;
-    std::unique_ptr<Fixture> f(new Fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
-        d.videos = &gen;
-        o.video_model = true;
-        gen.inf.enc_ratio = 16;
-        gen.inf.max_enc_side = 256;
-    } }));
+    MmVideos s(256, 16, false);
     /* fl2va with a first but no last -> names last_frame. */
-    HttpRequest q;
-    q.method = "POST";
-    q.path = "/v1/videos";
-    q.form = { FormPart{ "prompt", "", "", "fox" }, FormPart{ "size", "", "", "256x256" },
-               FormPart{ "task", "", "", "fl2va" },
-               FormPart{ "first_frame", "f.png", "image/png", "PF" } };
-    HttpResponse r = f->srv->router().dispatch(q);
+    HttpResponse r = s.post({ FormPart{ "task", "", "", "fl2va" },
+                              FormPart{ "first_frame", "f.png", "image/png", "PF" } });
     CHECK(r.status >= 400);
     CHECK(r.body.find("last_frame") != std::string::npos);
 }
@@ -1032,50 +903,11 @@ TEST(ref2va_requests_are_refused_naming_the_part) {
     CHECK_EQ(c["video_max_text"], 64);
 }
 
-namespace {
-
-/* A generator with both VAE encoders, behind a fake processor: 256x256 at the default 7 chunks
- * is 124 frames. */
-struct GuideServer {
-    FakeMultimodal mm;
-    FakeVideoGen gen;
-    std::unique_ptr<Fixture> f;
-    GuideServer() {
-        mm.expand = { 900, 901 };
-        gen.inf.enc_ratio = 16;
-        gen.inf.max_enc_side = 256;
-        gen.inf.max_enc_frames = 289;
-        gen.inf.max_enc_samples = 500000;
-        f.reset(new Fixture(Fixture::Tweak{ [this](ServerOptions& o, Deps& d) {
-            d.videos = &gen;
-            d.mm = &mm;
-            o.video_model = true;
-        } }));
-    }
-    HttpResponse post(const std::vector<FormPart>& extra) {
-        HttpRequest q;
-        q.method = "POST";
-        q.path = "/v1/videos";
-        q.form = { FormPart{ "prompt", "", "", "fox" }, FormPart{ "size", "", "", "256x256" } };
-        q.form.insert(q.form.end(), extra.begin(), extra.end());
-        return f->srv->router().dispatch(q);
-    }
-    std::string refused(const std::vector<FormPart>& extra) {
-        HttpResponse r = post(extra);
-        CHECK_EQ(r.status, 400);
-        return str_at(json::parse(r.body, nullptr, false)["error"], "param");
-    }
-};
-
-const FormPart kSong{ "guide_audio", "song.wav", "audio/wav", "RIFF" };
-
-}  /* namespace */
-
 /* A song guide (ComfyUI's MiniMaxH3AddGuide) rides a ref2va request: the song is decoded in
  * stereo, channel-major, at most the encoder's samples, and reaches the generator last, at its
  * frame counted from the end (124 - 24). It is not named in the prompt. */
 TEST(a_song_guide_rides_reference_media) {
-    GuideServer s;
+    MmVideos s(256);
     HttpResponse r = s.post({ FormPart{ "task", "", "", "ref2va" },
                               FormPart{ "ref_image_1", "a.png", "image/png", "PA" }, kSong,
                               FormPart{ "guide_frame", "", "", "-24" } });
@@ -1095,11 +927,9 @@ TEST(a_song_guide_rides_reference_media) {
     CHECK_EQ(g.refs[1].enc_samples[0], 0.5f);     /* the left channel */
     CHECK_EQ(g.refs[1].enc_samples[850], 1.5f);   /* the right, its own samples */
     std::vector<int32_t> want;
-    auto chars = [&](const std::string& t) { for (unsigned char c : t) want.push_back((int32_t)c); };
-    chars("<v>");
-    chars("<Picture 1>: ");
+    append_chars(want, "<v><Picture 1>: ");
     want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
-    chars("fox");
+    append_chars(want, "fox");
     CHECK(g.tokens == want);
     json o = json::parse(r.body, nullptr, false);
     CHECK_EQ(str_at(o, "task"), std::string("ref2va"));
@@ -1110,7 +940,7 @@ TEST(a_song_guide_rides_reference_media) {
 /* A song guide goes with keyframes too, after them, and alone with a text prompt; guide_frame is
  * 0 by default. */
 TEST(a_song_guide_rides_keyframes_and_text) {
-    GuideServer s;
+    MmVideos s(256);
     HttpResponse r = s.post({ FormPart{ "task", "", "", "fl2va" },
                               FormPart{ "first_frame", "f.png", "image/png", "PF" },
                               FormPart{ "last_frame", "l.png", "image/png", "PL" }, kSong });
@@ -1133,7 +963,7 @@ TEST(a_song_guide_rides_keyframes_and_text) {
     CHECK_EQ(g.refs[0].frame, 123);
     CHECK(g.media == nullptr);
     std::vector<int32_t> want;
-    for (unsigned char c : std::string("<v>fox")) want.push_back((int32_t)c);
+    append_chars(want, "<v>fox");
     CHECK(g.tokens == want);
     CHECK_EQ(str_at(json::parse(r.body, nullptr, false), "task"), std::string("t2va"));
 }
@@ -1142,7 +972,7 @@ TEST(a_song_guide_rides_keyframes_and_text) {
  * is queued; keyframes and reference media still exclude each other, guide or not. The capability
  * says whether the model takes one. */
 TEST(a_song_guide_is_refused_naming_its_field) {
-    GuideServer s;
+    MmVideos s(256);
     CHECK_EQ(s.refused({ kSong, FormPart{ "guide_frame", "", "", "124" } }), std::string("guide_frame"));
     CHECK_EQ(s.refused({ kSong, FormPart{ "guide_frame", "", "", "-125" } }), std::string("guide_frame"));
     CHECK_EQ(s.refused({ kSong, FormPart{ "guide_frame", "", "", "1.5" } }), std::string("guide_frame"));

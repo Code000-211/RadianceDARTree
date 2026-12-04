@@ -30,6 +30,7 @@
 #define LFM2_SIGLIP2_H
 
 #include <arch/rad_arch.h>
+#include <arch/rad_block_vit.h>
 
 #include <cmath>
 #include <cstdio>
@@ -46,13 +47,7 @@ struct Siglip2 {
     float   eps = 1e-6f;
     bool    proj_norm = false, on = false;
 
-    struct Layer {
-        rad_weight n1w = 0, n1b = 0, n2w = 0, n2b = 0;
-        rad_weight qkv_w = 0, qkv_b = 0, out_w = 0, out_b = 0;
-        rad_weight up_w = 0, up_b = 0, down_w = 0, down_b = 0;
-        rad_op ln1 = 0, qkv = 0, attn = 0, proj = 0, ln2 = 0, up = 0, down = 0;
-    };
-    std::vector<Layer> L;
+    VitStack stack{};
     rad_weight w_patch = 0, b_patch = 0, w_pos = 0, pn_w = 0, pn_b = 0;
     rad_weight mn_w = 0, mn_b = 0, m1_w = 0, m1_b = 0, m2_w = 0, m2_b = 0;
     rad_op op_patch = 0, op_pos = 0, op_post = 0, op_mln = 0, op_m1 = 0, op_m2 = 0;
@@ -151,38 +146,16 @@ inline int Siglip2::declare(RadBuilder* b, const RadModelMeta* m, const RadBuild
                  { width }, grp_model());
     w_pos   = bw(nm.f("v.pos.weight"), nm.ckpt("%sembeddings.position_embedding.weight", tw),
                  { npos, width }, grp_model());
-    L.assign((size_t)depth, Layer{});
-    for (int64_t i = 0; i < depth; ++i) {
-        Layer& l = L[(size_t)i];
-        const RadWeightGroup g = grp_layer(first_group + (int)i);
-        const int li = (int)i;
-        const char* e = "%sencoder.layers.%d.%s";
-        l.n1w = bw(nm.f("v.blk.%d.norm1.weight", li), nm.ckpt(e, tw, li, "layer_norm1.weight"), { width }, g);
-        l.n1b = bw(nm.f("v.blk.%d.norm1.bias", li),   nm.ckpt(e, tw, li, "layer_norm1.bias"),   { width }, g);
-        l.n2w = bw(nm.f("v.blk.%d.norm2.weight", li), nm.ckpt(e, tw, li, "layer_norm2.weight"), { width }, g);
-        l.n2b = bw(nm.f("v.blk.%d.norm2.bias", li),   nm.ckpt(e, tw, li, "layer_norm2.bias"),   { width }, g);
-        /* q, k, v fused at convert: one GEMM per layer. */
-        const char* qw = nm.f("v.blk.%d.qkv.weight", li);
-        const char* qb = nm.f("v.blk.%d.qkv.bias", li);
-        if (map_concat(b, qw, { nm.ckpt(e, tw, li, "self_attn.q_proj.weight"),
-                                nm.ckpt(e, tw, li, "self_attn.k_proj.weight"),
-                                nm.ckpt(e, tw, li, "self_attn.v_proj.weight") }) < 0 ||
-            map_concat(b, qb, { nm.ckpt(e, tw, li, "self_attn.q_proj.bias"),
-                                nm.ckpt(e, tw, li, "self_attn.k_proj.bias"),
-                                nm.ckpt(e, tw, li, "self_attn.v_proj.bias") }) < 0)
-            return RAD_E_INVAL;
-        l.qkv_w = decl_w(b, qw, RAD_BF16, { 3 * width, width }, ACC, RAD_SHARD_NONE, g);
-        l.qkv_b = decl_w(b, qb, RAD_BF16, { 3 * width }, ACC, RAD_SHARD_NONE, g);
-        l.out_w = bw(nm.f("v.blk.%d.proj.weight", li), nm.ckpt(e, tw, li, "self_attn.out_proj.weight"), { width, width }, g);
-        l.out_b = bw(nm.f("v.blk.%d.proj.bias", li),   nm.ckpt(e, tw, li, "self_attn.out_proj.bias"),   { width }, g);
-        l.up_w  = bw(nm.f("v.blk.%d.fc1.weight", li),  nm.ckpt(e, tw, li, "mlp.fc1.weight"), { ff, width }, g);
-        l.up_b  = bw(nm.f("v.blk.%d.fc1.bias", li),    nm.ckpt(e, tw, li, "mlp.fc1.bias"),   { ff }, g);
-        l.down_w = bw(nm.f("v.blk.%d.fc2.weight", li), nm.ckpt(e, tw, li, "mlp.fc2.weight"), { width, ff }, g);
-        l.down_b = bw(nm.f("v.blk.%d.fc2.bias", li),   nm.ckpt(e, tw, li, "mlp.fc2.bias"),   { width }, g);
-        if (!l.n1w || !l.n1b || !l.n2w || !l.n2b || !l.qkv_w || !l.qkv_b || !l.out_w ||
-            !l.out_b || !l.up_w || !l.up_b || !l.down_w || !l.down_b)
-            return RAD_E_INVAL;
-    }
+    VitStack::Layout slay{};
+    slay.blk_fmt = "model.vision_tower.vision_model.encoder.layers.%d.%s";
+    slay.n1      = "layer_norm1";
+    slay.n2      = "layer_norm2";
+    slay.qkv     = nullptr;
+    slay.q       = "self_attn.q_proj";
+    slay.k       = "self_attn.k_proj";
+    slay.v       = "self_attn.v_proj";
+    slay.out     = "self_attn.out_proj";
+    RAD_ARCH_TRY(stack.declare_weights(b, nm, depth, width, ff, first_group, slay));
     pn_w = bw(nm.f("v.post_norm.weight"), nm.ckpt("%spost_layernorm.weight", tw), { width }, grp_model());
     pn_b = bw(nm.f("v.post_norm.bias"),   nm.ckpt("%spost_layernorm.bias", tw),   { width }, grp_model());
     const char* pj = "model.multi_modal_projector.";
@@ -234,22 +207,8 @@ inline int Siglip2::declare(RadBuilder* b, const RadModelMeta* m, const RadBuild
                                      RAD_INT("side", side), RAD_STR("dtype", "bf16")),
                           RAD_WEIGHTS(w_pos)),
                 { b_x }, { b_x });
-    for (Layer& l : L) {
-        l.ln1  = rw(b, lnorm(P, width, l.n1w, l.n1b), { b_x }, { b_h });
-        l.qkv  = rw(b, gemm(P, 3 * width, width, "none", l.qkv_w, l.qkv_b), { b_h }, { b_qkv });
-        l.attn = rw(b, RAD_OP(b, "attn_dense",
-                              RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("head_dim", head_dim),
-                                         RAD_INT("gqa", 1), RAD_INT("causal", 0),
-                                         RAD_STR("dtype", "bf16"),
-                                         RAD_F64("scale", 1.0 / std::sqrt((double)head_dim)),
-                                         RAD_INT("max_seqlen", max_seg)),
-                              RAD_NOWEIGHTS),
-                    { b_qkv }, { b_att });
-        l.proj = rw(b, gemm(P, width, width, "none", l.out_w, l.out_b), { b_att, b_x }, { b_x });
-        l.ln2  = rw(b, lnorm(P, width, l.n2w, l.n2b), { b_x }, { b_h });
-        l.up   = rw(b, gemm(P, ff, width, "gelu_tanh", l.up_w, l.up_b), { b_h }, { b_ff });
-        l.down = rw(b, gemm(P, width, ff, "none", l.down_w, l.down_b), { b_ff, b_x }, { b_x });
-    }
+    stack.declare_ops(b, P, width, head_dim, ff, eps, max_seg, "gelu_tanh", b_x, b_h, b_qkv,
+                      b_att, b_ff);
     op_post = rw(b, lnorm(P, width, pn_w, pn_b), { b_x }, { b_mh });
     if (proj_norm) op_mln = rw(b, lnorm(R, mw, mn_w, mn_b), { b_mh }, { b_mn });
     op_m1 = rw(b, gemm(R, proj_hidden, mw, "gelu", m1_w, m1_b), { proj_norm ? b_mn : b_mh }, { b_mf });
@@ -294,21 +253,7 @@ inline void Siglip2::step(RadCtx* c, const RadBatch* batch) const {
 
     RAD_ISSUE_N(c, op_patch, Pn, pix, RAD_W(w_patch), RAD_W(b_patch), RAD_NONE, brows(b_x, Pn));
     RAD_ISSUE_N(c, op_pos, Pn, brows(b_x, Pn), RAD_W(w_pos), crd);
-    for (const Layer& l : L) {
-        RAD_ISSUE_N(c, l.ln1, Pn, brows(b_x, Pn), RAD_W(l.n1w), RAD_W(l.n1b), brows(b_h, Pn));
-        RAD_ISSUE_N(c, l.qkv, Pn, brows(b_h, Pn), RAD_W(l.qkv_w), RAD_W(l.qkv_b), RAD_NONE,
-                    brows(b_qkv, Pn));
-        RAD_ISSUE_N(c, l.attn, Pn,
-                    bcol(b_qkv, 0, width, Pn), bcol(b_qkv, width, width, Pn),
-                    bcol(b_qkv, 2 * width, width, Pn), cu, brows(b_att, Pn));
-        RAD_ISSUE_N(c, l.proj, Pn, brows(b_att, Pn), RAD_W(l.out_w), RAD_W(l.out_b),
-                    brows(b_x, Pn), brows(b_x, Pn));
-        RAD_ISSUE_N(c, l.ln2, Pn, brows(b_x, Pn), RAD_W(l.n2w), RAD_W(l.n2b), brows(b_h, Pn));
-        RAD_ISSUE_N(c, l.up, Pn, brows(b_h, Pn), RAD_W(l.up_w), RAD_W(l.up_b), RAD_NONE,
-                    brows(b_ff, Pn));
-        RAD_ISSUE_N(c, l.down, Pn, brows(b_ff, Pn), RAD_W(l.down_w), RAD_W(l.down_b),
-                    brows(b_x, Pn), brows(b_x, Pn));
-    }
+    stack.step(c, Pn, width, b_x, b_h, b_qkv, b_att, b_ff, cu);
     /* The post-norm writes Pn rows of `width` into the merged-width buffer, which the projector
      * reads as Pn/mm rows: the pixel unshuffle. */
     RAD_ISSUE_N(c, op_post, Pn, brows(b_x, Pn), RAD_W(pn_w), RAD_W(pn_b), brows(b_mh, Rn));
