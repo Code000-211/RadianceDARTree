@@ -23,8 +23,9 @@
  *     reads its predecessor's arguments. Slots are 1 KiB so no argument fetch shares a cache line
  *     with the next slot. No fence makes a write through the BAR arrive: the card's host data
  *     path is flushed in front of every doorbell (host_writes_out);
- *   - host-written memory: the first dispatch after the host waits on any queue takes a
- *     system-scope acquire, since host writes for the next step follow such a wait;
+ *   - host-written memory: each device carries its own host_epoch, bumped by rad_dev_host_wrote
+ *     after a host op writes data that card will read directly; the next dispatch on that card's
+ *     queues takes a system-scope acquire. Pure host waits (stream/event sync) do not bump it;
  *   - copies touching host or peer memory carry the scope themselves, as do the barrier packets
  *     that implement events and synchronisation.
  *
@@ -233,6 +234,10 @@ struct Dev {
     /* The card's host data path flush register (HSA_AMD_AGENT_INFO_HDP_FLUSH), where the host
      * writes arguments into VRAM; see host_writes_out. */
     volatile uint32_t* hdp_flush = nullptr;
+    /* Bumped by rad_dev_host_wrote() on this card: the next dispatch on this card's queues takes a
+     * system-scope acquire so the L2 sees host writes to host-mapped memory. Starts at 1 so a
+     * freshly created stream (epoch == 0) takes an initial system-scope acquire. */
+    std::atomic<uint64_t> host_epoch{1};
 };
 
 struct Global {
@@ -241,11 +246,8 @@ struct Global {
     hsa_agent_t cpu{};
     hsa_amd_memory_pool_t host_fine{};
     bool has_host_fine = false;
-    std::vector<Dev> dev;                     /* by HIP ordinal */
+    std::deque<Dev> dev;                      /* by HIP ordinal */
     uint64_t ts_freq = 1;
-    /* Bumped whenever the host has waited on a queue: the next dispatch on every queue takes a
-     * system-scope acquire, because what the host writes for the next step follows such a wait. */
-    std::atomic<uint64_t> host_epoch{1};
     std::mutex streams_mu;
     std::vector<struct Stream*> streams;
     /* Host waits; see "host waits". */
@@ -632,6 +634,7 @@ struct Stream {
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
     bool            high = false;             /* created or last reused at high priority */
+    bool            profiler = false;         /* HSA CP profiling enabled on `q` */
     std::atomic<int> gates{0};                /* closed gates (rad_stream_gate) on this queue */
     std::atomic<int> fault{0};
     char*           bounce = nullptr;         /* pinned, for pageable copies */
@@ -1255,7 +1258,7 @@ inline uint16_t header(hsa_packet_type_t type, int acq, int rel, bool barrier = 
  * `*asked` says the acquire is one the argument ring's half lap, a host write or the caller asks
  * for, at whichever scope it comes back, and not the agent scope every dispatch takes besides. */
 inline int acquire_scope(Stream* s, uint64_t idx, bool forced, bool* asked) {
-    const uint64_t ep = G().host_epoch.load(std::memory_order_acquire);
+    const uint64_t ep = G().dev[(size_t)s->ord].host_epoch.load(std::memory_order_acquire);
     const bool lap = (int64_t)idx - s->last_sys_acq >= (int64_t)(kQueuePackets / 2);
     *asked = forced || lap || s->epoch != ep;
     if (*asked) {
@@ -1375,7 +1378,7 @@ int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
     p->completion_signal = done;
     if (acq == HSA_FENCE_SCOPE_SYSTEM) {
         s->last_sys_acq = (int64_t)idx;
-        s->epoch = G().host_epoch.load(std::memory_order_acquire);
+        s->epoch = G().dev[(size_t)s->ord].host_epoch.load(std::memory_order_acquire);
     }
     publish(s, idx, header(HSA_PACKET_TYPE_BARRIER_AND, acq, rel), 0);
     s->unlock();
@@ -1691,7 +1694,6 @@ int host_wait(hsa_signal_t sig) {
             if (w.wait_result == KFD_IOC_WAIT_RESULT_TIMEOUT) st.check();
         } while (hsa_signal_load_scacquire(sig) != 0);
     }
-    G().host_epoch.fetch_add(1, std::memory_order_acq_rel);
     return RAD_OK;
 }
 
@@ -1832,6 +1834,37 @@ Loc locate(const void* p, const Stream* s, const void** gpu) {
 
 }  // namespace
 
+/* CP profiling is off by default on AQL queues so normal inference pays zero timestamp overhead.
+ * Enabled when --profile (set_profiling_enabled), RADIANCE_AQL_STAMP, or RADIANCE_AQL_PROFILE is set. */
+static std::atomic<bool> g_cp_profiler{false};
+
+static bool env_cp_profiler() {
+    static const bool on = [] {
+        const char* s = std::getenv("RADIANCE_AQL_STAMP");
+        if (s && std::atoi(s) > 0) return true;
+        const char* p = std::getenv("RADIANCE_AQL_PROFILE");
+        if (p && *p && std::strcmp(p, "0") != 0) return true;
+        return false;
+    }();
+    return on;
+}
+
+static bool want_cp_profiler() {
+    return g_cp_profiler.load(std::memory_order_acquire) || env_cp_profiler();
+}
+
+void set_profiling_enabled(bool on) {
+    g_cp_profiler.store(on, std::memory_order_release);
+    const bool en = want_cp_profiler();
+    std::lock_guard<std::mutex> lk(G().streams_mu);
+    for (Stream* s : G().streams) {
+        if (s && s->q && s->profiler != en) {
+            hsa_amd_profiling_set_profiler_enabled(s->q, en ? 1 : 0);
+            s->profiler = en;
+        }
+    }
+}
+
 static void set_next_fence(uint8_t f) { t_next_fence = f; }
 
 }  // namespace aql
@@ -1899,6 +1932,11 @@ int a_stream_create(RadStream* out, int high_priority) {
                 g_queue_id_at[slot].store(r->id, std::memory_order_release);
                 g_queue_by_id[slot].store(r->q, std::memory_order_release);
             }
+            const bool prof = want_cp_profiler();
+            if (r->profiler != prof) {
+                hsa_amd_profiling_set_profiler_enabled(r->q, prof ? 1 : 0);
+                r->profiler = prof;
+            }
             *out = (RadStream)r;
             return RAD_OK;
         }
@@ -1913,7 +1951,10 @@ int a_stream_create(RadStream* out, int high_priority) {
         return RAD_E_DEVICE;
     }
     s->mask = s->q->size - 1;
-    hsa_amd_profiling_set_profiler_enabled(s->q, 1);
+    if (want_cp_profiler()) {
+        hsa_amd_profiling_set_profiler_enabled(s->q, 1);
+        s->profiler = true;
+    }
     if (high_priority) hsa_amd_queue_set_priority(s->q, HSA_AMD_QUEUE_PRIORITY_HIGH);
     void* ka = nullptr;
     hsa_amd_memory_pool_t kpool = d.host_kargs ? G().host_fine : d.vram;
@@ -2322,8 +2363,15 @@ int a_event_sync(RadEvent re) {
     return host_wait(sig);
 }
 
-/* The next dispatch on every queue acquires at system scope, as after a host wait. */
-void a_host_wrote(void) { G().host_epoch.fetch_add(1, std::memory_order_acq_rel); }
+/* The next dispatch on this device's queues acquires at system scope. */
+void a_host_wrote(void) {
+    int ord = -1;
+    if (hipGetDevice(&ord) == hipSuccess && ord >= 0 && (size_t)ord < G().dev.size()) {
+        G().dev[(size_t)ord].host_epoch.fetch_add(1, std::memory_order_acq_rel);
+    } else {
+        for (Dev& d : G().dev) d.host_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
 
 /* ---- recorded passes: the calls. See "recorded passes" above. */
 
@@ -5217,6 +5265,7 @@ hipError_t hipPeekAtLastError(void) {
 namespace rad {
 namespace aql {
 /* A build without the AQL backend hands out no ride and launches no chain. */
+void set_profiling_enabled(bool) {}
 bool ride_reusable(void*) { return false; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }

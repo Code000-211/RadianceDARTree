@@ -629,6 +629,7 @@ private:
         LinkTraffic traffic;      /* what the recording added to the kernel library's count */
         bool     touch_pending[2] = {};
         bool     scratch_open[2] = {};
+        bool     lane1_used = false;
         int64_t  plays = 0;
         uint64_t used = 0;
         int32_t  dispatches = 0, unordered = 0;   /* its kernels, and those haz_mark left unordered */
@@ -828,6 +829,7 @@ private:
     /* An op was issued on lane 1 since lane 1 was last joined into lane 0; lane 0 joins it before
      * an op outside the second lane's window (Ctx::issue_body). */
     bool      lane1_pending_ = false;
+    bool      lane1_used_    = false;   /* any op issued on lane 1 since the last lane_join(1, 0) */
     /* The last device op on each lane that touched host-domain memory. A host op runs at issue on
      * this thread and must be ordered behind every earlier device op that touched the host arena;
      * on each lane those complete no later than the last one. So a device op with a host-domain

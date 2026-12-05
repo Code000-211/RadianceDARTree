@@ -748,7 +748,10 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                 return abort_step_msg(h, js, "joining the second lane outside its window failed");
         }
     }
-    if (lane_ == 1 && names_buf) lane1_pending_ = true;
+    if (lane_ == 1) {
+        lane1_used_ = true;
+        if (names_buf) lane1_pending_ = true;
+    }
 
     /* The row's DIV on the ranged parameter held at the band's upper bound, maybe not here. */
     if (ip.ranged_div > 1 && n % ip.ranged_div != 0)

@@ -68,6 +68,11 @@ enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2 };
 
 /* ------------------------------------------------------------------ test hooks */
 
+/* Enable or disable HSA command-processor queue profiling on all AQL streams (off by default
+ * so normal inference pays zero CP-profiler overhead; enabled by --profile, RADIANCE_AQL_STAMP,
+ * or RADIANCE_AQL_PROFILE=1). */
+void set_profiling_enabled(bool on);
+
 /* Whether the signal behind a rad_ride token could be handed out again now (tests/device_test.cpp). */
 bool ride_reusable(void* token);
 

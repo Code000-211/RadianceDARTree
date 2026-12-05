@@ -7,6 +7,7 @@
 #include "kvstream/stage.h"
 #include "xp_state.h"
 #include "../device/device.h"
+#include "../device/aql.h"
 
 #include <algorithm>
 #include <cstring>
@@ -865,6 +866,7 @@ int Ctx::bind_profiling() {
     prof_join_ms_.assign(program_->ops.size(), 0.0);
     prof_wait_ms_.assign(program_->ops.size(), 0.0);
     if (!profiling_) return RAD_OK;
+    aql::set_profiling_enabled(true);
 
     RAD_WARN("per-op timing is on; it adds synchronisations that change the mover's slot supply, "
              "so this run is not comparable with an unprofiled one (spec §16)");
@@ -1018,7 +1020,10 @@ int Ctx::lane_join(int from, int to) {
     RAD_TRY(rad_event_record(lane_ev_[from], fs));
     RAD_TRY(rad_event_wait(ts, lane_ev_[from]));
     scratch_open_[from] = false;        /* `to` is now behind every scratch user `from` issued */
-    if (from == 1 && to == 0) lane1_pending_ = false;
+    if (from == 1 && to == 0) {
+        lane1_pending_ = false;
+        lane1_used_ = false;
+    }
     return RAD_OK;
 }
 
@@ -1205,6 +1210,7 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     out->touch_pending[1] = host_touch_pending_[1];
     out->scratch_open[0] = scratch_open_[0];
     out->scratch_open[1] = scratch_open_[1];
+    out->lane1_used = lane1_used_ || lane1_pending_;
     const int hm = haz_mark(*out);
     if (hm < 0) {
         tape_destroy(t);
@@ -1365,24 +1371,53 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
 
 int Ctx::play_pass(PassTape& t) {
     const int l0 = lane_;
+    /* Coalesce consecutive kTapePlay ranges across no-op kTapeTable, host-only kTapeRoute, and
+     * inactive kTapeXp* records so PlayRun stays open across the pass instead of ringing an
+     * uncached HDP-flush + doorbell pair at every layer's table/route record. */
+    int play_from = -1, play_to = -1;
+    auto flush_play = [&]() -> int {
+        if (play_from >= play_to) {
+            play_from = play_to = -1;
+            return RAD_OK;
+        }
+        const int prc = tape_play(t.dev, play_from, play_to);
+        play_from = play_to = -1;
+        if (prc < 0) step_fail_ = fmt("a recorded pass could not be submitted: %s",
+                                      rad_dev_last_error());
+        return prc;
+    };
     for (const TapeStep& st : t.steps) {
         int rc = RAD_OK;
         switch (st.kind) {
         case kTapePlay:
-            rc = tape_play(t.dev, st.a, st.b);
-            if (rc < 0) step_fail_ = fmt("a recorded pass could not be submitted: %s",
-                                         rad_dev_last_error());
+            if (play_from < 0) {
+                play_from = st.a;
+                play_to = st.b;
+            } else if (play_to == st.a) {
+                play_to = st.b;
+            } else {
+                rc = flush_play();
+                if (rc >= 0) {
+                    play_from = st.a;
+                    play_to = st.b;
+                }
+            }
             break;
         case kTapeTable: {
             WeightTable& wt = wtabs_[(size_t)st.a];
             if (wt.full || !wt.pend.empty()) {
-                lane_ = st.lane;
-                rc = table_refresh((rad_op)st.b, st.opd, wt);
-                lane_ = l0;
+                rc = flush_play();
+                if (rc >= 0) {
+                    lane_ = st.lane;
+                    rc = table_refresh((rad_op)st.b, st.opd, wt);
+                    lane_ = l0;
+                }
             }
             break;
         }
         case kTapeHost: {
+            rc = flush_play();
+            if (rc < 0) break;
             TapeHost& th = t.host[(size_t)st.a];
             lane_ = st.lane;
             /* The join as the recording made it. The stretches played so far submitted the
@@ -1406,38 +1441,66 @@ int Ctx::play_pass(PassTape& t) {
                                          (unsigned)th.h, rad_strerror(rc));
             break;
         }
-        case kTapeRoute:
-            rc = route_report_impl(t.route[(size_t)st.a].first, &t.route[(size_t)st.a].second,
-                                   false);
+        case kTapeRoute: {
+            const int step = batch_ ? batch_->step : 0;
+            const int bank = ((step % kRouteBanks) + kRouteBanks) % kRouteBanks;
+            if (route_lo_ <= route_hi_ && route_bank_ != bank) rc = flush_play();
+            if (rc >= 0)
+                rc = route_report_impl(t.route[(size_t)st.a].first, &t.route[(size_t)st.a].second,
+                                       false);
             break;
+        }
         case kTapeXp: {
-            const TapeXp& p = t.xp[(size_t)st.a];
-            lane_ = st.lane;
-            rc = xp_ ? xp_predict_run(p.next, p.h, p.r0, p.rows, p.n_embd) : RAD_OK;
-            lane_ = l0;
+            if (xp_) {
+                rc = flush_play();
+                if (rc >= 0) {
+                    const TapeXp& p = t.xp[(size_t)st.a];
+                    lane_ = st.lane;
+                    rc = xp_predict_run(p.next, p.h, p.r0, p.rows, p.n_embd);
+                    lane_ = l0;
+                }
+            }
             break;
         }
         case kTapeXpMark:
-            lane_ = st.lane;
-            rc = xp_ ? xp_mark_run() : RAD_OK;
-            lane_ = l0;
+            if (xp_) {
+                rc = flush_play();
+                if (rc >= 0) {
+                    lane_ = st.lane;
+                    rc = xp_mark_run();
+                    lane_ = l0;
+                }
+            }
             break;
         case kTapeXpStep:
-            lane_ = st.lane;
-            rc = xp_ ? xp_step_run(st.a) : RAD_OK;
-            lane_ = l0;
+            if (xp_) {
+                rc = flush_play();
+                if (rc >= 0) {
+                    lane_ = st.lane;
+                    rc = xp_step_run(st.a);
+                    lane_ = l0;
+                }
+            }
             break;
         case kTapeKvStage:
         case kTapeKvStageAfter:
-            lane_ = st.lane;
-            rc = kvstage_run(this, st.a, st.b, st.kind == kTapeKvStageAfter);
-            lane_ = l0;
+            rc = flush_play();
+            if (rc >= 0) {
+                lane_ = st.lane;
+                rc = kvstage_run(this, st.a, st.b, st.kind == kTapeKvStageAfter);
+                lane_ = l0;
+            }
             break;
         }
         if (rc < 0) {
             if (step_status_ >= 0) step_status_ = rc;
             return rc;
         }
+    }
+    const int frc = flush_play();
+    if (frc < 0) {
+        if (step_status_ >= 0) step_status_ = frc;
+        return frc;
     }
     n_issues_ += t.issues;
     ar_calls_.fetch_add(t.ar_calls, std::memory_order_relaxed);
@@ -1454,6 +1517,7 @@ int Ctx::play_pass(PassTape& t) {
     host_touch_pending_[1] = t.touch_pending[1];
     scratch_open_[0] = t.scratch_open[0];
     scratch_open_[1] = t.scratch_open[1];
+    if (t.lane1_used) lane1_used_ = true;
     ++t.plays;
     t.used = ++tape_clock_;
     return RAD_OK;
@@ -1554,11 +1618,10 @@ int Ctx::run_step(const RadBatch* b) {
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
     }
 
-    /* Always join lane 1 back into lane 0 before the step ends: the engine syncs only the
-     * compute stream, so work left on lane 1 could be read by the sampler or freed while in
-     * flight. */
+    /* Join lane 1 back into lane 0 before the step ends only when lane 1 has unjoined work:
+     * skips 2 cross-queue barriers on every single-lane pass (e.g. prefill). */
     lane_ = 0;
-    {
+    if (lane1_pending_ || lane1_used_) {
         const int lj = lane_join(1, 0);   /* no-op when lane 1 is unbuilt */
         if (lj < 0 && step_status_ >= 0) step_status_ = lj;
     }
