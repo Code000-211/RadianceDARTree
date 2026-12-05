@@ -301,7 +301,7 @@ struct Dflash2 {
      * serves every layer; ops with weights are per layer because a weight's prefetch interval
      * comes from the op that declares it. */
     rad_op op_qsrc = 0, op_qc = 0;                  /* context pass */
-    rad_op op_qh2 = 0, op_qat = 0, op_qff = 0;      /* query pass */
+    rad_op op_qh2 = 0, op_qat = 0, op_qff = 0, op_act_q = 0; /* query pass */
 
     /* query-pass ops. Weightless ones are declared once and issued per layer; their read and write
      * sets are the same every layer. */
@@ -677,6 +677,14 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     op_qh2 = dflash_decl_quant(b, qop, qrows, g.n_embd, qgr, g.dtype, w.h2,   w.h2q, w.h2s);
     op_qat = dflash_decl_quant(b, qop, qrows, qd,       qgr, g.dtype, w.attn, w.atq, w.ats);
     op_qff = dflash_decl_quant(b, qop, qrows, g.n_ff,   qgr, g.dtype, w.ffn,  w.ffq, w.ffs);
+    if (cfg.act_i8 && rad_op_declared(b, "gated_had_quant_i8g")) {
+        op_act_q = rw(b, RAD_OP(b, "gated_had_quant_i8g",
+                           RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
+                                      RAD_INT("group", qgr), RAD_STR("dtype", g.dtype),
+                                      RAD_STR("act", "silu")),
+                           RAD_NOWEIGHTS),
+                      {w.gate_up}, {w.ffq, w.ffs});
+    }
 
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
@@ -770,7 +778,8 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
          * issued, so the block asks within libr4d's span for the fold (head_dim 256 to 512 in
          * steps of 256, bf16 rows, either cache). Qwen3.8's DFlash2 drafter (head_dim 128) keeps
          * the chain. */
-        const bool fold_shape = g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0 &&
+        const bool fold_shape = (g.head_dim == 128 ||
+                                 (g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0)) &&
                                 !std::strcmp(g.dtype, "bf16");
         if (fold_shape && g.yarn.factor == 0.0f &&
             rad_op_declared(b, "qkv_norm_rope_kv_store")) {
@@ -1155,6 +1164,10 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
             RAD_ISSUE_N(c, op_gug[i], T, brows(w.h2q, T), brows(w.h2s, T),
                         RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.ffq, T), brows(w.ffs, T),
                         RAD_NONE);
+        } else if (op_act_q) {
+            RAD_ISSUE_N(c, op_gu[i], T, brows(w.h2q, T), brows(w.h2s, T),
+                        RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.gate_up, T), RAD_NONE, w_gu[i].bref());
+            RAD_ISSUE_N(c, op_act_q, T, brows(w.gate_up, T), brows(w.ffq, T), brows(w.ffs, T), RAD_NONE);
         } else {
             RAD_ISSUE_N(c, op_gu[i], T, brows(w.h2q, T), brows(w.h2s, T),
                         RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.gate_up, T), RAD_NONE, w_gu[i].bref());
