@@ -401,39 +401,42 @@ bool TierExec::blocks_backed(const std::vector<int32_t>& blocks, const char* wha
 }
 
 int TierExec::copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out) {
-    int64_t k = 0;
-    while (k < n) {
+    /* Route bulk host <-> staging transfers through SDMA (rad_memcpy_list_async with
+     * RAD_COPY_YIELD) instead of 2048-block compute blits (rad_memcpy_2d_async), avoiding
+     * compute CU starvation during X-01 host KV tiering while yielding to TP2 collectives. */
+    copy_segs_.clear();
+    auto push_seg = [&](const void* src, void* dst, int64_t bytes) {
+        if (bytes <= 0) return;
+        if (!copy_segs_.empty()) {
+            RadCopySeg& prev = copy_segs_.back();
+            if (static_cast<const char*>(prev.src) + prev.bytes == static_cast<const char*>(src) &&
+                static_cast<char*>(prev.dst) + prev.bytes == static_cast<char*>(dst)) {
+                prev.bytes += bytes;
+                return;
+            }
+        }
+        copy_segs_.push_back(RadCopySeg{ src, dst, bytes });
+    };
+
+    for (int64_t k = 0; k < n; ++k) {
         const int32_t s0 = order[first + (size_t)k]->host_slot;
-        int64_t run = 1;
-        while (k + run < n && order[first + (size_t)(k + run)]->host_slot == s0 + run) ++run;
         char* host = (char*)tiers_->arena().at(s0);
         if (!host) return RAD_E_STATE;
         char* dev = (char*)stage_ + k * entry_bytes_;
-        int st = RAD_OK;
         if (out) {
             /* The replicated window is the leader's to write; a verifying follower keeps its own
              * gather beside the copy, indexed by the job's place in the pass. */
-            if (rep_bytes_ > 0 && leader_)
-                st = rad_memcpy_2d_async(host, slot_bytes_, dev, entry_bytes_, rep_bytes_, run,
-                                         stream_);
-            if (st == RAD_OK && verify_rep_ && vrep_)
-                st = rad_memcpy_2d_async(vrep_ + (int64_t)(first + (size_t)k) * rep_bytes_,
-                                         rep_bytes_, dev, entry_bytes_, rep_bytes_, run, stream_);
-            if (st == RAD_OK && own_bytes_ > 0)
-                st = rad_memcpy_2d_async(host + slot_off_, slot_bytes_, dev + rep_bytes_,
-                                         entry_bytes_, own_bytes_, run, stream_);
+            if (rep_bytes_ > 0 && leader_) push_seg(dev, host, rep_bytes_);
+            if (verify_rep_ && vrep_)
+                push_seg(dev, vrep_ + (int64_t)(first + (size_t)k) * rep_bytes_, rep_bytes_);
+            if (own_bytes_ > 0) push_seg(dev + rep_bytes_, host + slot_off_, own_bytes_);
         } else {
-            if (rep_bytes_ > 0)
-                st = rad_memcpy_2d_async(dev, entry_bytes_, host, slot_bytes_, rep_bytes_, run,
-                                         stream_);
-            if (st == RAD_OK && own_bytes_ > 0)
-                st = rad_memcpy_2d_async(dev + rep_bytes_, entry_bytes_, host + slot_off_,
-                                         slot_bytes_, own_bytes_, run, stream_);
+            if (rep_bytes_ > 0) push_seg(host, dev, rep_bytes_);
+            if (own_bytes_ > 0) push_seg(host + slot_off_, dev + rep_bytes_, own_bytes_);
         }
-        if (st != RAD_OK) return st;
-        k += run;
     }
-    return RAD_OK;
+    if (copy_segs_.empty()) return RAD_OK;
+    return rad_memcpy_list_async(copy_segs_.data(), (int)copy_segs_.size(), RAD_COPY_YIELD, stream_);
 }
 
 /* ------------------------------------------------------------------ copy on idle */

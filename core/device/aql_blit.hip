@@ -42,7 +42,7 @@ __global__ __launch_bounds__(kThreads) void aql_copy16(const u32x4* __restrict__
  * barrier on either side. */
 __global__ __launch_bounds__(kThreads) void r4dchain_copy16(const u32x4* __restrict__ src,
                                                             u32x4* __restrict__ dst, uint64_t n) {
-    rad_chain_wait();
+    rad_chain_wait_vec();
     const uint64_t stride = (uint64_t)gridDim.x * kThreads;
     uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x;
     for (; i + 3 * stride < n; i += 4 * stride) {
@@ -177,6 +177,15 @@ __global__ __launch_bounds__(kThreads) void aql_fill16(u32x4* __restrict__ dst, 
     const uint64_t stride = (uint64_t)gridDim.x * kThreads;
     const u32x4 w = { v, v, v, v };
     for (uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x; i < n; i += stride) dst[i] = w;
+}
+
+__global__ __launch_bounds__(kThreads) void r4dchain_fill16(u32x4* __restrict__ dst, unsigned v,
+                                                            uint64_t n) {
+    rad_chain_wait_vec();
+    const uint64_t stride = (uint64_t)gridDim.x * kThreads;
+    const u32x4 w = { v, v, v, v };
+    for (uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x; i < n; i += stride) dst[i] = w;
+    rad_chain_done();
 }
 
 __global__ __launch_bounds__(kThreads) void aql_fill1(unsigned char* __restrict__ dst,
@@ -326,8 +335,12 @@ extern "C" int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* str
     if (aligned16((uint64_t)(uintptr_t)dst | bytes)) {
         const unsigned v = 0x01010101u * b;
         const uint64_t n = bytes / 16;
-        hipLaunchKernelGGL(aql_fill16, dim3(blocks_for(n, 4 * kThreads)), dim3(kThreads), 0, s,
-                           (u32x4*)dst, v, n);
+        if (rad_dev_chain_enabled())
+            hipLaunchKernelGGL(r4dchain_fill16, dim3(blocks_for(n, 4 * kThreads)), dim3(kThreads), 0, s,
+                               (u32x4*)dst, v, n);
+        else
+            hipLaunchKernelGGL(aql_fill16, dim3(blocks_for(n, 4 * kThreads)), dim3(kThreads), 0, s,
+                               (u32x4*)dst, v, n);
     } else {
         hipLaunchKernelGGL(aql_fill1, dim3(blocks_for(bytes, 4 * kThreads)), dim3(kThreads), 0, s,
                            (unsigned char*)dst, b, bytes);

@@ -31,6 +31,7 @@
  * one window per rank. slot_layout() is the one place the arithmetic lives.
  */
 #pragma once
+#include "device/device.h"
 #include "mem/kv.h"
 #include "mem/kvtier.h"
 #include "plugin/registry.h"
@@ -236,6 +237,7 @@ private:
     RadStream shared_ = nullptr;
     bool      own_stream_ = false;
     std::vector<TierJob*> order_;
+    std::vector<RadCopySeg> copy_segs_;
     /* ---- RADIANCE_DEBUG_TIER_VERIFY ----
      *
      * Round-trip check: hashes each entry going out and coming back and names the entry when they
