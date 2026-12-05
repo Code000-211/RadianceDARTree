@@ -101,7 +101,7 @@ using std::max;
 /* The prefill form of the sparse launch (r4d_attn_usel.h): Qwen3.8-Flash-Next's QSA layers at two
  * ranks (4-token pages at head_dim 256, twelve queries a KV head), over the bf16 cache. The
  * four-rank unit (gqa 6) keeps the decode kernel: nothing here has run the form at that ratio. */
-#if G8_BLOCK_SIZE == 4 && R4D_ATTN_H256 && R4D_ATTN_GQA == 12 && !defined(G8_NO_USEL)
+#if G8_BLOCK_SIZE == 4 && R4D_ATTN_H256 && (R4D_ATTN_GQA == 12 || R4D_ATTN_GQA == 8) && !defined(G8_NO_USEL)
 #define G8_USEL 1
 #include "r4d_attn_usel.h"
 #else
@@ -166,8 +166,19 @@ constexpr int kG8UselLim     = kUselCap;
  * it to rounding and not bit for bit, and on Qwen3.8-Flash-Next at two ranks it measured no faster
  * (cold prefill of 2000- and 6000-word prompts within 0.5%). It stays reachable through the pin
  * for r4d_selftest's checks and timings (docs/QSA.md, "The sparse launch at a prefill chunk"). */
-static int g_usel_form = 1;
+static int g_usel_form = -1;
 static int g_usel_lim  = kG8UselLim;
+static inline bool g8_usel_env_on() {
+    static const bool on = []() {
+        const char* u = std::getenv("RAD_USEL");
+        if (u && *u) return std::atoi(u) != 0;
+        return false; /* G8_USEL measured -839 tok/s slower on Qwen4 GQA=8 PF16K; opt-in via RAD_USEL=1 */
+    }();
+    return on;
+}
+static inline int g8_usel_active_form() {
+    return g_usel_form >= 0 ? g_usel_form : (g8_usel_env_on() ? 0 : 1);
+}
 /* `g_usel_skip` (timing only, r4d_selftest --perfusel): launches left out of the tiled form, a
  * bit each -- 1 the builder (the tables of the launch before stay in the scratch), 2 the tiled
  * attention, 4 the hand-back, 8 the merge. */
@@ -194,17 +205,28 @@ static const G8UselGeom kG8UselGeoms[] = {
 };
 /* The geometry in force: the first (the launcher's); r4d_selftest sets another through the hook
  * below to time it. */
-static int g_usel_geom = 0;
+static int g_usel_geom = -1;
+static inline int g8_usel_active_geom() {
+    if (g_usel_geom >= 0) return g_usel_geom;
+    static const int eg = []() {
+        const char* e = std::getenv("RAD_USEL_GEOM");
+        int v = (e && *e) ? std::atoi(e) : 0;
+        const int n = (int)(sizeof(kG8UselGeoms) / sizeof(kG8UselGeoms[0]));
+        return (v >= 0 && v < n) ? v : 0;
+    }();
+    return eg;
+}
 static int g8_usel_g() {
-    const G8UselGeom& gm = kG8UselGeoms[g_usel_geom];
+    const G8UselGeom& gm = kG8UselGeoms[g8_usel_active_geom()];
     return gm.nw - gm.ns;
 }
 extern "C" int GQ_SYM(r4d_attn_usel_gqa, _geom)(int idx, int* desc) {
     if (idx >= (int)(sizeof(kG8UselGeoms) / sizeof(kG8UselGeoms[0]))) return -1;
     if (idx >= 0) g_usel_geom = idx;
     if (desc) {
-        desc[0] = kG8UselGeoms[g_usel_geom].nw;
-        desc[1] = kG8UselGeoms[g_usel_geom].ns;
+        const int gi = g8_usel_active_geom();
+        desc[0] = kG8UselGeoms[gi].nw;
+        desc[1] = kG8UselGeoms[gi].ns;
     }
     return g8_usel_g();
 }
@@ -214,13 +236,14 @@ extern "C" int GQ_SYM(r4d_attn_usel_gqa, _geom)(int idx, int* desc) {
  * the builder's, and enough rows that the split law gives one segment a row anyway. At declare
  * (max_blocks 0) the list's width is not known and the widest is assumed. */
 static bool g8_usel_shape(const R4DArgs* a) {
-    if (g_usel_form == 1) return false;
+    const int form = g8_usel_active_form();
+    if (form == 1) return false;
     if (a->q_len != 1 || a->cu_q || a->chain || a->q_ld || a->kv_rep > 1 || a->spec_parent ||
         a->window > 0 || a->causal_seq || a->splits > 0)
         return false;
     if (a->head_dim != 256 || a->block_size != G8_BLOCK_SIZE || a->max_blocks > kUselMaxW)
         return false;
-    return g_usel_form == 2 || a->num_seqs >= kG8UselMinRows;
+    return form == 2 || a->num_seqs >= kG8UselMinRows;
 }
 /* The launch's scratch with the form's behind the partials (`partials` bytes of them). */
 static int64_t g8_usel_need(const R4DArgs* a, int64_t partials) {
@@ -294,7 +317,7 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
         if (g8_usel_shape(a)) {
             usel = true;
             splits = 1;
-            switch (g_usel_geom) {
+            switch (g8_usel_active_geom()) {
 #define G8_X(i, nw, ns) case i: emit_rc = g8_usel_emit<nw, ns>(a, stream); break;
                 G8_USEL_GEOMS(G8_X)
 #undef G8_X

@@ -68,13 +68,14 @@ __device__ __forceinline__ void wht6_block_rows(int c0, int c1, int ce, int n_gr
   nrow = e1 > e0 ? (int)((e1 - 1) / n) - row_lo + 1 : 0;
 }
 
-template <bool GATHER, int CG>
+template <bool GATHER, bool BY_INV, int CG>
 __global__ void r4d_ar_hc_write_wht6_kernel(
     unsigned short* __restrict__ y, char* peer_scratch, const char* my_scratch, char* loc_pack,
     unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
     const unsigned short* __restrict__ inj, unsigned short* __restrict__ h, int n, int hc,
     long irow, long hrow, int n_groups, int n_chunks, long slot_stride_bytes,
-    long scale_off_bytes, int drain, int acq, unsigned int nbw, R4dArGather G, int rows_max,
+    long scale_off_bytes, int drain, int acq, unsigned int nbw, R4dArGather G,
+    const int* __restrict__ inv, int rows_max,
     long long* gate, unsigned int* gate_ctr, long stage) {
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   const int lane = tid & (WAVE - 1), wid = tid / WAVE, nwarp = nt / WAVE;
@@ -97,7 +98,7 @@ __global__ void r4d_ar_hc_write_wht6_kernel(
   float* s_w = reinterpret_cast<float*>(s_tab + rows_max * G.top_k);
   float* s_g = s_w + rows_max * G.top_k;
   int row_lo = 0, nrow = 0;
-  if (GATHER) {
+  if constexpr (GATHER && !BY_INV) {
     wht6_block_rows(c0, c1, Wht6Chunk<CG>::ELEMS, n_groups, n, row_lo, nrow);
     const int K = G.top_k;
     for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
@@ -121,9 +122,9 @@ __global__ void r4d_ar_hc_write_wht6_kernel(
 
   const auto ld = [&](long off, float* v) {
     int4 q;
-    if (GATHER) {
+    if constexpr (GATHER) {
       const int row = (int)(off / n), i0 = (int)(off - (long)row * n);
-      q = r4d_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, row, row - row_lo, i0);
+      q = r4d_ar_gather_word<BY_INV>(G, inv, s_i, s_w, s_g, row, row - row_lo, i0);
     } else {
       q = *reinterpret_cast<const int4*>(y + off);
     }
@@ -158,13 +159,163 @@ __global__ void r4d_ar_hc_write_wht6_kernel(
     wht6_reduce_chunk<CG>(st, c, n_groups, lane, lig, gw, w.m_pay, w.m_sc, w.l_pay, w.l_sc);
 }
 
+// Staged 2-rank WHT6 fused AllReduce + HC write (bit-identical to single-phase wht6):
+// partitions each block's chunks [c0, c1) into S stages so PCIe push(j) overlaps VRAM reduce+HC-write(j-1).
+static constexpr int kWht6StagesMax = 16;
+template <bool GATHER, bool BY_INV, int CG>
+__global__ void r4d_ar_hc_write_wht6_staged_kernel(
+    unsigned short* __restrict__ y, char* peer_scratch, const char* my_scratch, char* loc_pack,
+    unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
+    const unsigned short* __restrict__ inj, unsigned short* __restrict__ h, int n, int hc,
+    long irow, long hrow, int n_groups, int n_chunks, long slot_stride_bytes,
+    long scale_off_bytes, int drain, int acq, unsigned int nbw, R4dArGather G,
+    const int* __restrict__ inv, int rows_max,
+    long long* gate, unsigned int* gate_ctr, int S) {
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  const int lane = tid & (WAVE - 1), wid = tid / WAVE, nwarp = nt / WAVE;
+  const int lig = lane & (LPG - 1), gw = lane / LPG;
+  __shared__ unsigned int s_seqv[kWht6StagesMax], s_slot;
+  extern __shared__ int s_tab[];
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
+  {
+    unsigned int* const par = seq_ctrs + nbw;
+    const unsigned int pt = nt > 32 ? 32u : 0u;
+    if (tid < S) s_seqv[tid] = atomicAdd(&seq_ctrs[b * S + tid], 1u) + 1u;
+    if ((unsigned)tid == pt) s_slot = (atomicAdd(&par[b], 1u) + 1u) & 1u;
+    for (unsigned int j = b + (tid + 1u) * nb; j < nbw; j += nt * nb) atomicAdd(&par[j], 1u);
+    r4d_lds_barrier();
+  }
+  Wht6Slot w = wht6_slot(peer_scratch, my_scratch, loc_pack, (int)s_slot,
+                         slot_stride_bytes, scale_off_bytes);
+
+  const int cpb = (n_chunks + nb - 1) / nb;
+  const int c0 = b * cpb; int c1 = c0 + cpb; if (c1 > n_chunks) c1 = n_chunks;
+  const int cs = (cpb + S - 1) / S;
+  auto clo = [&](int j) { const int x = c0 + j * cs; return x < c1 ? x : c1; };
+
+  int* s_i = s_tab;
+  float* s_w = reinterpret_cast<float*>(s_tab + rows_max * G.top_k);
+  float* s_g = s_w + rows_max * G.top_k;
+  int row_lo = 0, nrow = 0;
+  if constexpr (GATHER && !BY_INV) {
+    wht6_block_rows(c0, c1, Wht6Chunk<CG>::ELEMS, n_groups, n, row_lo, nrow);
+    const int K = G.top_k;
+    for (int x = tid; x < nrow * K; x += nt) s_i[x] = -1;
+    __syncthreads();
+    {
+      const int lo = row_lo * K, hi = (row_lo + nrow) * K;
+      for (int i = tid; i < G.T; i += nt) {
+        const int f = G.sorted[i];
+        if (f >= lo && f < hi) s_i[f - lo] = i;
+      }
+    }
+    for (int x = tid; x < nrow * K; x += nt)
+      s_w[x] = bf2f(G.ew[(long)(row_lo + x / K) * G.ew_ld + x % K]);
+    if (G.sh)
+      for (int r = tid; r < nrow; r += nt) {
+        const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
+        s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
+      }
+    __syncthreads();
+  }
+
+  const auto ld = [&](long off, float* v) {
+    int4 q;
+    if constexpr (GATHER) {
+      const int row = (int)(off / n), i0 = (int)(off - (long)row * n);
+      q = r4d_ar_gather_word<BY_INV>(G, inv, s_i, s_w, s_g, row, row - row_lo, i0);
+    } else {
+      q = *reinterpret_cast<const int4*>(y + off);
+    }
+    const unsigned short* e = reinterpret_cast<const unsigned short*>(&q);
+#pragma unroll
+    for (int i = 0; i < EPL; ++i) v[i] = bf2f(e[i]);
+  };
+  const auto st = [&](long off, const float* v) {
+    int4 q;
+    __hip_bfloat16* e = reinterpret_cast<__hip_bfloat16*>(&q);
+#pragma unroll
+    for (int i = 0; i < EPL; ++i) rd_from_f(v[i], e[i]);
+    *reinterpret_cast<int4*>(y + off) = q;
+    const int row = (int)(off / n), i0 = (int)(off - (long)row * n);
+    r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                         reinterpret_cast<const unsigned short*>(&q));
+  };
+
+  auto push = [&](int j) -> unsigned int {
+    unsigned int hck = 0u;
+    const int e = clo(j + 1);
+    for (int c = clo(j) + wid; c < e; c += nwarp)
+      wht6_push_chunk<CG>(ld, c, n_groups, lane, lig, gw, w.p_pay, w.p_sc, w.l_pay, w.l_sc, hck);
+    return hck;
+  };
+  auto publish = [&](int j, unsigned int hck) {
+    const unsigned int v = (unsigned)(b * S + j);
+    r4d_archk_put(hck, peer_flags, nbw, s_slot, v, s_seqv[j]);
+    do_drain(drain);
+    __syncthreads();
+    if (tid == 0) {
+      if (drain == 2) __threadfence_system();
+      store_sys_rel(&peer_flags[v], s_seqv[j]);
+    }
+  };
+  auto fold = [&](int j) {
+    const unsigned int v = (unsigned)(b * S + j);
+    const unsigned int sq = s_seqv[j];
+    if (tid == 0) {
+      unsigned long long z = 0;
+      while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[v], __ATOMIC_RELAXED,
+                                                 __HIP_MEMORY_SCOPE_SYSTEM), sq)) {
+        if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
+        __builtin_amdgcn_s_sleep(1);
+      }
+    }
+    __syncthreads();
+    if (acq) __threadfence_system();
+    const int e = clo(j + 1);
+    r4d_archk_wait(my_flags, nbw, s_slot, v, sq, [&](unsigned int& h) {
+      for (int c = clo(j) + wid; c < e; c += nwarp)
+        wht6_rehash_chunk<CG>(h, c, n_groups, lane, lig, gw, w.m_pay, w.m_sc, 0L);
+    });
+    if (j == S - 1)
+      r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+    for (int c = clo(j) + wid; c < e; c += nwarp)
+      wht6_reduce_chunk<CG>(st, c, n_groups, lane, lig, gw, w.m_pay, w.m_sc, w.l_pay, w.l_sc);
+  };
+
+  publish(0, push(0));
+  for (int j = 1; j < S; ++j) {
+    const unsigned int hck = push(j);
+    fold(j - 1);
+    publish(j, hck);
+  }
+  fold(S - 1);
+}
+
+static inline int wht6_stages_for(long elems, int nb, int n_chunks, long stage) {
+  if (stage != 0) return 0;
+  static const int env_s = []() -> int {
+    const char* e = std::getenv("RAD_WHT6_STAGES");
+    return (e && *e) ? std::atoi(e) : -1;
+  }();
+  int s = 0;
+  if (env_s >= 0) {
+    s = env_s > kWht6StagesMax ? kWht6StagesMax : env_s;
+  } else {
+    s = 0; /* unstaged wht6 measured fastest on dual-R9700 PCIe 5.0; opt-in via RAD_WHT6_STAGES */
+  }
+  const int cpb = (n_chunks + nb - 1) / nb;
+  while (s > 1 && ((long)nb * s > (long)R4D_AR_MAX_BLOCKS || cpb < s * 2)) --s;
+  return s >= 2 ? s : 0;
+}
+
 int r4d_ar_hc_write_wht6(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                          long seq_ctrs, long loc_pack, long slot_stride_bytes,
                          long scale_off_bytes, long y, long inj, long h, long M, long n, long hc,
                          long irow, long hrow, long ye, long ew, long sorted, long sh, long sg,
                          long ye_ld, long ew_ld, long sh_ld, long sg_ld, long top_k, long sig,
                          long stream_i, long nblocks, long nthreads, long drain, long acq,
-                         long gate, long gate_ctr, long stage) {
+                         long gate, long gate_ctr, long stage, long inv, long pre_inv) {
   hipStream_t st = (hipStream_t)stream_i;
   if (n <= 0 || M <= 0 || n % 8 || hc < 1 || hrow % 8) return -1;
   if ((M * n) % GROUP) return -1;
@@ -182,7 +333,8 @@ int r4d_ar_hc_write_wht6(long peer_scratch, long my_scratch, long peer_flags, lo
    * per-block handshake requires. */
   int rows_max = 0;
   size_t lds = 0;
-  if (gather) {
+  const bool by_inv = gather && pre_inv != 0 && inv != 0;
+  if (gather && !by_inv) {
     for (;;) {
       const long cpb = (n_chunks + nb - 1) / nb;
       rows_max = (int)((cpb * ce - 1) / n + 2);
@@ -205,14 +357,31 @@ int r4d_ar_hc_write_wht6(long peer_scratch, long my_scratch, long peer_flags, lo
     G.ye_ld = ye_ld; G.ew_ld = ew_ld; G.sh_ld = sh_ld; G.sg_ld = sg_ld;
     G.top_k = (int)top_k; G.T = (int)(M * top_k); G.sig = (int)sig;
   }
-#define LF(GA, CG) r4d_ar_hc_write_wht6_kernel<GA, CG><<<nb, nt, lds, st>>>( \
-    (unsigned short*)y, (char*)peer_scratch, (const char*)my_scratch, (char*)loc_pack, \
-    (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, \
-    (unsigned short*)h, (int)n, (int)hc, irow, hrow, n_groups, n_chunks, slot_stride_bytes, \
-    scale_off_bytes, (int)drain, (int)acq, (unsigned)R4D_AR_MAX_BLOCKS, G, rows_max, \
-    (long long*)gate, (unsigned int*)gate_ctr, stage)
-  if (gather) LF(true, kWht6FusedCG);
-  else LF(false, kWht6FusedCG);
+  const int stg = wht6_stages_for(M * n, nb, n_chunks, stage);
+  if (stg > 0) {
+#define LFS(GA, INV_, CG) r4d_ar_hc_write_wht6_staged_kernel<GA, INV_, CG><<<nb, nt, lds, st>>>( \
+      (unsigned short*)y, (char*)peer_scratch, (const char*)my_scratch, (char*)loc_pack, \
+      (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, \
+      (unsigned short*)h, (int)n, (int)hc, irow, hrow, n_groups, n_chunks, slot_stride_bytes, \
+      scale_off_bytes, (int)drain, (int)acq, (unsigned)R4D_AR_MAX_BLOCKS, G, \
+      INV_ ? (const int*)inv : nullptr, rows_max, \
+      (long long*)gate, (unsigned int*)gate_ctr, stg)
+    if (by_inv) LFS(true, true, kWht6FusedCG);
+    else if (gather) LFS(true, false, kWht6FusedCG);
+    else LFS(false, false, kWht6FusedCG);
+#undef LFS
+  } else {
+#define LF(GA, INV_, CG) r4d_ar_hc_write_wht6_kernel<GA, INV_, CG><<<nb, nt, lds, st>>>( \
+      (unsigned short*)y, (char*)peer_scratch, (const char*)my_scratch, (char*)loc_pack, \
+      (unsigned*)peer_flags, (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, \
+      (unsigned short*)h, (int)n, (int)hc, irow, hrow, n_groups, n_chunks, slot_stride_bytes, \
+      scale_off_bytes, (int)drain, (int)acq, (unsigned)R4D_AR_MAX_BLOCKS, G, \
+      INV_ ? (const int*)inv : nullptr, rows_max, \
+      (long long*)gate, (unsigned int*)gate_ctr, stage)
+    if (by_inv) LF(true, true, kWht6FusedCG);
+    else if (gather) LF(true, false, kWht6FusedCG);
+    else LF(false, false, kWht6FusedCG);
 #undef LF
+  }
   return (int)hipGetLastError();
 }

@@ -226,6 +226,42 @@ __device__ __forceinline__ void r4d_lds_barrier() {
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
+// LDS-barrier variant of r4d_archk_wait for fine-grained P2P slots: avoids invalidating L1 vector
+// caches of concurrent FlashOverlap kernels on every stage while keeping the exact same protocol
+// and acquire-fence retry on checksum mismatch.
+template <typename F>
+__device__ __forceinline__ void r4d_archk_wait_lds(unsigned int* my_flags, unsigned int nbw,
+                                                   unsigned int slot, unsigned int b,
+                                                   unsigned int seq, const F& rehash) {
+  __shared__ unsigned int s_ckw[32];
+  __shared__ unsigned int s_ckok;
+  const unsigned int tid = threadIdx.x, nt = blockDim.x;
+  const unsigned long long t0 = tid == 0 ? wall_clock64() : 0ull;
+  for (;;) {
+    const unsigned int want = tid == 0 ? __hip_atomic_load(r4d_archk_word(my_flags, nbw, slot, b),
+                                                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM)
+                                       : 0u;
+    unsigned int h = 0u;
+    rehash(h);
+    h = r4d_archk_wave_sum(h);
+    if ((tid & 31u) == 0u) s_ckw[tid >> 5] = h;
+    r4d_lds_barrier();
+    if (tid == 0) {
+      unsigned int t = 0u;
+      for (unsigned int w = 0; w < (nt + 31u) / 32u; ++w) t += s_ckw[w];
+      const bool ok = t + seq * R4D_ARCHK_SALT == want;
+      if (!ok && wall_clock64() - t0 > R4D_ARCHK_DEADLINE) __builtin_trap();
+      s_ckok = ok ? 1u : 0u;
+    }
+    r4d_lds_barrier();
+    if (s_ckok) return;
+    r4d_lds_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+    __builtin_amdgcn_s_sleep(2);
+  }
+}
+
+
 // The wake word of a 2-rank instance: the word behind the flags and the two slots' check words
 // (r4d_ar_entry.hip sizes the allocation). Nothing reads it.
 //

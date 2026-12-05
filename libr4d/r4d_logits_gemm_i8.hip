@@ -391,7 +391,7 @@ __device__ __forceinline__ lm_s8v codes8_to_bf16(uint32_t lo, uint32_t hi) {
 // block per round, MT = 3 targets seven and MT = 4 six. Without the target the scheduler trades
 // the activation loads' overlap for occupancy, which cost 40% at MT = 4.
 constexpr uint32_t lm_waves(uint32_t mt, uint32_t fkb) {
-    return fkb == 2u ? 6u : mt >= 4u ? 6u : mt == 3u ? 7u : mt == 2u ? 9u : 12u;
+    return fkb == 2u ? 6u : mt >= 4u ? 6u : mt == 3u ? 7u : mt == 2u ? 9u : 10u;
 }
 
 // The body; lm_wmma_kernel and its chained form (RadKernelChainFn) wrap it.
@@ -475,7 +475,8 @@ __device__ __forceinline__ void lm_wmma_body(
 #pragma unroll
                 for (uint32_t t = 0; t < MT; ++t) part[t] = (f8v)(0.0f);
 /* Four K steps in flight below MT = 4; at MT = 4 the registers (249 VGPRs) favour two. */
-#pragma unroll MT >= 4 ? 2 : 4
+constexpr int kKsUnroll = (MT >= 4 || (MT == 3 && TB != 0)) ? 2 : 4;
+#pragma unroll kKsUnroll
                 for (uint32_t ks = 0; ks < kBlock; ks += 16u) {
                     const uint32_t kf = sb * kBlock + ks;          /* K inside the staged tile */
                     [[maybe_unused]] lm_s8v ac[kPre ? MT : 1];

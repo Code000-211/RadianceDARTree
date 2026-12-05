@@ -1302,6 +1302,24 @@ enum { RAD_AR_SYM(AR_CODED_MIN_BYTES) = 512 * 1024 };
  * 3% slower at 384 to 512 rows, nothing else). Part of the table's 0.75 and 0.71 is that grid: the
  * plain gather at 192 rows takes 59 us at 24 blocks and 49 at 48, where coding alone gives 0.87. */
 enum { RAD_AR_SYM(AR_CODED_NB_CAP) = 48, RAD_AR_SYM(AR_CODED_THREADS) = 1024 };
+static int ar_coded_nb_cap(long long M) {
+    static const int env_v = []() {
+        const char* e = std::getenv("RAD_AR_CODED_NB_CAP");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    if (env_v >= 4 && env_v <= 128) return env_v;
+    if (M >= 1024 && M <= 2560) return 24;
+    return (int)RAD_AR_SYM(AR_CODED_NB_CAP);
+}
+static int ar_coded_threads(long long M) {
+    static const int env_v = []() {
+        const char* e = std::getenv("RAD_AR_CODED_THREADS");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    if (env_v >= 64 && env_v <= 1024) return env_v;
+    if (M >= 1024 && M <= 2560) return 512;
+    return (int)RAD_AR_SYM(AR_CODED_THREADS);
+}
 
 static long long ar_coded_min_bytes() { return (long long)RAD_AR_SYM(AR_CODED_MIN_BYTES); }
 
@@ -1310,6 +1328,11 @@ static long long ar_coded_min_bytes() { return (long long)RAD_AR_SYM(AR_CODED_MI
  * table's bound). Both ranks decide from the same M and n. */
 static long ar_coded(const RadArgs* a, const ArInst* in, long words16) {
     if (in->host || !RAD_AR_FN(ar_coded2_ok)(words16, in->slot16, in->my_stage)) return 0;
+    static const int env_off = []() {
+        const char* e = std::getenv("RAD_AR_CODED_OFF");
+        return (e && *e && *e != '0') ? 1 : 0;
+    }();
+    if (env_off) return 0;
     const long long pin = RAD_AR_FN(geti_or)(a, "coded", -1);
     if (pin >= 0) return pin != 0;
     return (long long)words16 * 16 >= ar_coded_min_bytes();
@@ -2532,7 +2555,13 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
     const long words16 = (long)(M * n * 2 / 16);
     if (wire == 6) {
         if (!in->locpack) return RAD_E_STATE;
+#if RAD_AR_EXTENDED
+        const long pre_inv = RAD_AR_FN(geti_or)(a, "pre_inv", 0);
+        int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks
+                                       : nb_for(words16, pre_inv ? ar_coded_nb_cap(M) : RAD_AR_SYM(AR_WHT6_NB_CAP));
+#else
         int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, RAD_AR_SYM(AR_WHT6_NB_CAP));
+#endif
         if (nblocks > in->max_blocks) nblocks = in->max_blocks;
         const long gate = link_gate(a), early = in->host ? 0L : gate;
         const int rc = RAD_AR_FN(ar_hc_write_wht6)(
@@ -2543,7 +2572,8 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
             (long)ye_ld, (long)ew_ld, (long)sh_ld, (long)sg_ld, (long)top_k, (long)sig,
             (long)(uintptr_t)s, nblocks, RAD_AR_SYM(AR_WHT6_FUSED_THREADS), cfgv.drain, cfgv.acq,
 #if RAD_AR_EXTENDED
-            early, early ? in->gate_ctr : 0L, in->my_stage);
+            early, early ? in->gate_ctr : 0L, in->my_stage,
+            pre_inv ? RAD_AR_FN(addr)(so) : 0L, pre_inv);
 #else
             early, early ? in->gate_ctr : 0L);
 #endif
@@ -2552,8 +2582,9 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
     }
 #if RAD_AR_EXTENDED
     const long coded = ar_coded(a, in, words16);
+    const long pre_inv = RAD_AR_FN(geti_or)(a, "pre_inv", 0);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks
-                                   : nb_for(words16, coded ? RAD_AR_SYM(AR_CODED_NB_CAP) : in->nb_cap);
+                                   : nb_for(words16, coded ? ar_coded_nb_cap(M) : in->nb_cap);
 #else
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
 #endif
@@ -2567,13 +2598,13 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
         sh ? RAD_AR_FN(addr)(sh) : 0L, sh ? RAD_AR_FN(addr)(sg) : 0L, (long)ye_ld, (long)ew_ld, (long)sh_ld,
 #if RAD_AR_EXTENDED
         (long)sg_ld, (long)top_k, (long)sig, (long)(uintptr_t)s, nblocks,
-        coded ? RAD_AR_SYM(AR_CODED_THREADS) : cfgv.nthreads,
+        coded ? ar_coded_threads(M) : cfgv.nthreads,
 #else
         (long)sg_ld, (long)top_k, (long)sig, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
 #endif
         cfgv.drain, cfgv.acq, has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
 #if RAD_AR_EXTENDED
-        early ? in->gate_ctr : 0L, in->my_stage, (long)RAD_AR_FN(geti_or)(a, "chain", 0), coded);
+        early ? in->gate_ctr : 0L, in->my_stage, (long)RAD_AR_FN(geti_or)(a, "chain", 0), coded, pre_inv);
 #else
         early ? in->gate_ctr : 0L);
 #endif
@@ -2687,7 +2718,17 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write)(const RadArgs* a, RadStream s) {
     const long words16 = (long)(M * n * 2 / 16);
     if (wire == 6) {
         if (!in->locpack) return RAD_E_STATE;
+#if RAD_AR_EXTENDED
+        static const int wht6_hc_ov_cap = []() {
+            const char* e = std::getenv("RAD_WHT6_HC_NB_CAP");
+            return (e && *e) ? std::atoi(e) : 24;
+        }();
+        const int cap = (wht6_hc_ov_cap >= 4 && M >= 1024 && M <= 2560)
+                            ? wht6_hc_ov_cap : (int)RAD_AR_SYM(AR_WHT6_NB_CAP);
+        int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, cap);
+#else
         int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, RAD_AR_SYM(AR_WHT6_NB_CAP));
+#endif
         if (nblocks > in->max_blocks) nblocks = in->max_blocks;
         const long gate = link_gate(a), early = in->host ? 0L : gate;
         const int rc = RAD_AR_FN(ar_hc_write_wht6)(
@@ -2706,7 +2747,7 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write)(const RadArgs* a, RadStream s) {
 #if RAD_AR_EXTENDED
     const long coded = ar_coded(a, in, words16);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks
-                                   : nb_for(words16, coded ? RAD_AR_SYM(AR_CODED_NB_CAP) : in->nb_cap);
+                                   : nb_for(words16, coded ? ar_coded_nb_cap(M) : in->nb_cap);
 #else
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
 #endif
@@ -2721,7 +2762,7 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write)(const RadArgs* a, RadStream s) {
                         in->my_seq, in->slot16, RAD_AR_FN(addr)(y), RAD_AR_FN(addr)(inj), RAD_AR_FN(addr)(h),
                         (long)M, (long)n, (long)hc, (long)irow, (long)hrow, (long)(uintptr_t)s,
 #if RAD_AR_EXTENDED
-                        nblocks, coded ? RAD_AR_SYM(AR_CODED_THREADS) : cfgv.nthreads, cfgv.drain,
+                        nblocks, coded ? ar_coded_threads(M) : cfgv.nthreads, cfgv.drain,
                         cfgv.acq, early, early ? in->gate_ctr : 0L, in->my_stage,
                         (long)RAD_AR_FN(geti_or)(a, "chain", 0), coded);
 #else

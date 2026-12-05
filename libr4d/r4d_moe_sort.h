@@ -35,10 +35,14 @@ struct Protect {
 
 /* Local expert `e`'s place in the sort: the protected ones last, the rest closed up in order. */
 __device__ __forceinline__ int32_t sort_place(int32_t e, uint32_t n_local, const Protect& p) {
+    if (__builtin_expect(p.n == 0u, 1)) return e;
     int32_t below = 0;
-    for (uint32_t j = 0; j < p.n; ++j) {
-        if ((int32_t)p.e[j] == e) return (int32_t)(n_local - p.n + j);
-        below += (int32_t)p.e[j] < e;
+#pragma unroll
+    for (uint32_t j = 0; j < kMaxProtect; ++j) {
+        if (j < p.n) {
+            if ((int32_t)p.e[j] == e) return (int32_t)(n_local - p.n + j);
+            below += (int32_t)p.e[j] < e;
+        }
     }
     return e - below;
 }

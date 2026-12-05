@@ -234,85 +234,40 @@ __global__ __launch_bounds__(NTHR) void r4d_gdn_chunk_scan_kernel(
       s.gv[tid] = ok ? __expf(gl - ggr) : 0.f;                           // gs
     }
     lds_barrier();                                           // (1)
-    PREFETCH(min(ci + 1, nchunk - 1));       // issue only; consumed next iteration
 
     // ---- U = K@S, O^T = S@Q^T and P^T = K@Q^T share the q and k fragments.
     // Tiles above the diagonal (A is unit lower triangular, sA is masked) are computed anyway:
     // skipping them is 2.4% slower, since some wave still carries two tiles, so the barrier
     // arrival does not move, and the guards stop fragment loads batching ahead of the WMMAs.
-    v8f O[NTV], u[NTV], p[NTV];
-#pragma unroll
-    for (int i = 0; i < NTV; ++i) { O[i] = (v8f){}; u[i] = (v8f){}; p[i] = (v8f){}; }
+    // Pass 1: P^T = K @ Q^T -> s.A (computed first so p[NTV] & okn[NTV] die before U/O,
+    // eliminating all VGPR spills at 8 waves while keeping every WMMA/exp bit-identical).
     {
+      v8f p[NTV];
+#pragma unroll
+      for (int i = 0; i < NTV; ++i) p[i] = (v8f){};
       const char* sb = sbase;
-      unsigned oSn[NTV], okn[NTV];
-      unsigned okm = ROWO(s.k, KP, mt * 16);
-      LDSOPAQUE(okm);
+      unsigned okn[NTV];
 #pragma unroll
       for (int i = 0; i < NTV; ++i) {
-        oSn[i] = ROWO(s.S, KP, (ntb + i) * 16);
         okn[i] = ROWO(s.k, KP, (ntb + i) * 16);
-        LDSOPAQUE(oSn[i]); LDSOPAQUE(okn[i]);
+        LDSOPAQUE(okn[i]);
       }
-#define pSnf(i, ko) fragO(sb, oSn[i] + (ko) * 2u)
-#define pkmf(ko)    fragO(sb, okm + (ko) * 2u)
 #define pknf(i, ko) fragO(sb, okn[i] + (ko) * 2u)
       const unsigned qo = rowGo((unsigned)qrs, mt * 16, lim, lane);
 #define pqf(ko) fragGo(qg, qo + (ko))
 #pragma unroll
       for (int sk = 0; sk < KD / 16; ++sk) {
         const int ko = sk * 16;
-        v8bf ak = pkmf(ko), aq = pqf(ko);
+        v8bf aq = pqf(ko);
 #pragma unroll
-        for (int i = 0; i < NTV; ++i) {
-          v8bf b = pSnf(i, ko);
-          u[i] = mma(ak, b, u[i]);
-          O[i] = mma(b, aq, O[i]);                     // O^T: m = v-tile, n = token-tile
-          p[i] = mma(pknf(i, ko), aq, p[i]);           // P^T: m = j
-        }
-      }
-      // Issue one k step's LDS reads against the previous step's WMMAs (per step: 5 LDS
-      // fragments, 1 global q fragment = 2 loads, 6 WMMA). Otherwise the scheduler sinks each
-      // read onto its consumer and every WMMA waits on a full s_wait_dscnt 0x0 drain.
-      // GRAN k steps per group. Coarser is better: the group barrier pins the order at every
-      // boundary, and a per-step pattern over-constrains a loop the scheduler can interleave.
-#define GRAN 2
-#pragma unroll
-      for (int i = 0; i < KD / (16 * GRAN); ++i) {
-        __builtin_amdgcn_sched_group_barrier(0x020, 2 * GRAN, 0);
-        __builtin_amdgcn_sched_group_barrier(0x100, MLDS * GRAN, 0);
-        __builtin_amdgcn_sched_group_barrier(0x008, MWMA * GRAN, 0);
-      }
-    }
-    {
-      float g = scale * s.ge[mt * 16 + lo];             // token index is constant per lane
-#pragma unroll
-      for (int i = 0; i < NTV; ++i)
-#pragma unroll
-        for (int e = 0; e < 8; ++e) O[i][e] *= g;
-    }
-    // W = beta * (V - ge*U)   (beta folded here: (A*beta_col)@W == A@(beta_row*W))
-    {
-      float wa[NTV][8];
-#pragma unroll
-      for (int e = 0; e < 8; ++e) {           // beta / ge read once for both tiles
-        const int tok = mt * 16 + 8 * hi + e;
-        const float f = s.bt[tok], g = s.ge[tok];
-#pragma unroll
-        for (int i = 0; i < NTV; ++i)
-          wa[i][e] = f * (bf2f(s.D[tok][(ntb + i) * 16 + lo]) - g * u[i][e]);
+        for (int i = 0; i < NTV; ++i) p[i] = mma(pknf(i, ko), aq, p[i]);
       }
 #pragma unroll
-      for (int i = 0; i < NTV; ++i) {
-        unsigned short* wp = &s.W[(ntb + i) * 16 + lo][mt * 16 + 8 * hi];
-        *(uint2*)wp       = f2bf4(wa[i][0], wa[i][1], wa[i][2], wa[i][3]);
-        *(uint2*)(wp + 4) = f2bf4(wa[i][4], wa[i][5], wa[i][6], wa[i][7]);
+      for (int i = 0; i < KD / (16 * 2); ++i) {
+        __builtin_amdgcn_sched_group_barrier(0x020, 2 * 2, 0);
+        __builtin_amdgcn_sched_group_barrier(0x100, NTV * 2, 0);
+        __builtin_amdgcn_sched_group_barrier(0x008, NTV * 2, 0);
       }
-    }
-    // sA = scale * e^{g_i-g_j} * tril(P). Row ii is constant per lane and the eight g_j are
-    // uniform per 16 lanes: eight broadcast LDS reads, v_sub and v_exp per tile (log(scale) is
-    // in the exponent). Where kept, g_i - g_j <= 0, so the exp cannot overflow.
-    {
       const int ii = mt * 16 + lo;
       const float gis = s.gg[ii] + lgs;
 #pragma unroll
@@ -325,6 +280,78 @@ __global__ __launch_bounds__(NTHR) void r4d_gdn_chunk_scan_kernel(
         *(uint2*)&s.A[ii][j0]     = f2bf4(a[0], a[1], a[2], a[3]);
         *(uint2*)&s.A[ii][j0 + 4] = f2bf4(a[4], a[5], a[6], a[7]);
       }
+    }
+    // Pass 2: U = K @ S -> W = beta * (V - ge*U) -> s.W (u[NTV] dies before O[NTV] begins).
+    {
+      v8f u[NTV];
+#pragma unroll
+      for (int i = 0; i < NTV; ++i) u[i] = (v8f){};
+      const char* sb = sbase;
+      unsigned oSn[NTV];
+      unsigned okm = ROWO(s.k, KP, mt * 16);
+      LDSOPAQUE(okm);
+#pragma unroll
+      for (int i = 0; i < NTV; ++i) {
+        oSn[i] = ROWO(s.S, KP, (ntb + i) * 16);
+        LDSOPAQUE(oSn[i]);
+      }
+#define pSnf(i, ko) fragO(sb, oSn[i] + (ko) * 2u)
+#define pkmf(ko)    fragO(sb, okm + (ko) * 2u)
+#pragma unroll 2
+      for (int sk = 0; sk < KD / 16; ++sk) {
+        const int ko = sk * 16;
+        v8bf ak = pkmf(ko);
+#pragma unroll
+        for (int i = 0; i < NTV; ++i) u[i] = mma(ak, pSnf(i, ko), u[i]);
+      }
+      float fb[8], fg[8];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int tok = mt * 16 + 8 * hi + e;
+        fb[e] = s.bt[tok];
+        fg[e] = s.ge[tok];
+      }
+#pragma unroll
+      for (int i = 0; i < NTV; ++i) {
+        const int col = (ntb + i) * 16 + lo;
+        float w0 = fb[0] * (bf2f(s.D[mt * 16 + 8 * hi + 0][col]) - fg[0] * u[i][0]);
+        float w1 = fb[1] * (bf2f(s.D[mt * 16 + 8 * hi + 1][col]) - fg[1] * u[i][1]);
+        float w2 = fb[2] * (bf2f(s.D[mt * 16 + 8 * hi + 2][col]) - fg[2] * u[i][2]);
+        float w3 = fb[3] * (bf2f(s.D[mt * 16 + 8 * hi + 3][col]) - fg[3] * u[i][3]);
+        float w4 = fb[4] * (bf2f(s.D[mt * 16 + 8 * hi + 4][col]) - fg[4] * u[i][4]);
+        float w5 = fb[5] * (bf2f(s.D[mt * 16 + 8 * hi + 5][col]) - fg[5] * u[i][5]);
+        float w6 = fb[6] * (bf2f(s.D[mt * 16 + 8 * hi + 6][col]) - fg[6] * u[i][6]);
+        float w7 = fb[7] * (bf2f(s.D[mt * 16 + 8 * hi + 7][col]) - fg[7] * u[i][7]);
+        unsigned short* wp = &s.W[col][mt * 16 + 8 * hi];
+        *(uint2*)wp       = f2bf4(w0, w1, w2, w3);
+        *(uint2*)(wp + 4) = f2bf4(w4, w5, w6, w7);
+      }
+    }
+    // Pass 3: O^T = S @ Q^T (only O[NTV] live, Q hits L1 -> zero VGPR spills).
+    v8f O[NTV];
+#pragma unroll
+    for (int i = 0; i < NTV; ++i) O[i] = (v8f){};
+    {
+      const char* sb = sbase;
+      unsigned oSn[NTV];
+#pragma unroll
+      for (int i = 0; i < NTV; ++i) {
+        oSn[i] = ROWO(s.S, KP, (ntb + i) * 16);
+        LDSOPAQUE(oSn[i]);
+      }
+      const unsigned qo = rowGo((unsigned)qrs, mt * 16, lim, lane);
+#pragma unroll 2
+      for (int sk = 0; sk < KD / 16; ++sk) {
+        const int ko = sk * 16;
+        v8bf aq = pqf(ko);
+#pragma unroll
+        for (int i = 0; i < NTV; ++i) O[i] = mma(pSnf(i, ko), aq, O[i]);
+      }
+      float g = scale * s.ge[mt * 16 + lo];
+#pragma unroll
+      for (int i = 0; i < NTV; ++i)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) O[i][e] *= g;
     }
     lds_barrier();                                           // (2)
 
@@ -410,6 +437,7 @@ __global__ __launch_bounds__(NTHR) void r4d_gdn_chunk_scan_kernel(
       }
     }
 
+    PREFETCH(min(ci + 1, nchunk - 1));       // defer past O/u/p to halve spills
     // ---- S = e^{gl} * S + V'^T @ (gs*K)   (B needs K as [dim][token] -> strided fragT)
     {
       const float ec = __expf(gl);            // gl <= 0: no lam, the decay is already on K

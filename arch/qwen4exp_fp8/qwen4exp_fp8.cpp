@@ -2139,6 +2139,22 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
     if (m.op_rope_cs && T <= qk_fuse_rows(g) && !rope_mixed(batch))
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));
 
+    static const int flash_ov = []() {
+        const char* e = std::getenv("RAD_FLASH_OVERLAP");
+        if (!e || !*e) return 4;
+        if (*e == '0') return 0;
+        int v = std::atoi(e);
+        return (v == 16) ? 16 : (v == 8) ? 8 : (v == 4) ? 4 : 2;
+    }();
+    static const int64_t flash_ov_min_t = []() {
+        const char* e = std::getenv("RAD_FLASH_OVERLAP_MIN_T");
+        return (e && *e) ? (int64_t)std::atoll(e) : 2048LL;
+    }();
+    static const int64_t flash_ov_ns4_min_t = []() {
+        const char* e = std::getenv("RAD_FLASH_OVERLAP_NS4_MIN_T");
+        return (e && *e) ? (int64_t)std::atoll(e) : 3072LL;
+    }();
+
     /* The pass's first full-attention layer with an indexer makes what every such layer shares of
      * its step (QsaIndexer::step, `first`). */
     bool qsa_first = true;
@@ -2181,9 +2197,35 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
             prefetch_beside(c, l.op_pf_router_v && T >= kVerifyRows ? l.op_pf_router_v
                                                                     : l.op_pf_router,
                             l.mlp.w_router, T);
-        l.hc_mix.write(c, T, 0, T);
-        dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
-        l.hc_ffn.read_pieces(c, T, batch->ckpt_cut);
+        if (flash_ov && m.span_on && g.world == 2 && !m.pipe_on &&
+            T >= flash_ov_min_t && batch->ckpt_cut <= 0) {
+            const int ns = (T < flash_ov_ns4_min_t) ? 2
+                         : ((flash_ov == 16 && T >= 12288) ? 16
+                         : (((flash_ov >= 8 && T >= 6144) || T >= 12288) ? 8
+                         : (flash_ov >= 4 ? 4 : 2)));
+            int64_t off[17] = {};
+            off[0] = 0;
+            for (int si = 1; si < ns; ++si) off[si] = ((T * si) / ns) & ~127LL;
+            off[ns] = T;
+            rad_lane(c, 1);
+            rad_lane_join(c, 0, 1);
+            l.hc_mix.write(c, T, off[0], off[1] - off[0]);
+            for (int si = 1; si < ns; ++si) {
+                rad_lane(c, 0);
+                rad_lane_join(c, 1, 0);
+                rad_lane(c, 1);
+                l.hc_mix.write(c, T, off[si], off[si + 1] - off[si]);
+                rad_lane(c, 0);
+                l.hc_ffn.read(c, T, off[si - 1], off[si] - off[si - 1]);
+            }
+            rad_lane(c, 0);
+            rad_lane_join(c, 1, 0);
+            l.hc_ffn.read(c, T, off[ns - 1], off[ns] - off[ns - 1]);
+        } else {
+            l.hc_mix.write(c, T, 0, T);
+            dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
+            l.hc_ffn.read_pieces(c, T, batch->ckpt_cut);
+        }
         l.mlp.step(c, batch);
         l.hc_ffn.write(c, T, 0, T);
         /* The request's control vector, on the stream the write just finished. */

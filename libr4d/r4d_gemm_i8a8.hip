@@ -583,7 +583,8 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
         f8v raw[NT];   /* int32 sums */
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j) raw[j] = acc_zero();
-#pragma unroll
+        constexpr int kHUnroll = (SB == 256u && NT == 4u) ? 1 : (int)kUG;
+#pragma unroll kHUnroll
         for (uint32_t h = 0; h < kUG; ++h) {
             const uint32_t u = g * kUG + h;
             const uint32_t un = h + 1u < kUG ? u + 1u : (g + KW) * kUG;
@@ -592,13 +593,12 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
                 bload(0u, un, bn);
             }
 #pragma unroll
-            for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bc[ks];
-#pragma unroll
             for (uint32_t j = 0; j < NT; ++j) {
                 if (j + 1u < NT) bload(j + 1u, u, bq[(j + 1u) & 1u]);
 #pragma unroll
                 for (uint32_t ks = 0; ks < kBlock / kK; ++ks)
-                    raw[j] = mma_i8(frag_of(ac[ks / 4u], ks % 4u), bq[j & 1u][ks], raw[j]);
+                    raw[j] = mma_i8(frag_of(ac[ks / 4u], ks % 4u),
+                                    j == 0u ? bc[ks] : bq[j & 1u][ks], raw[j]);
             }
 #pragma unroll
             for (uint32_t p = 0; p < 2; ++p) ac[p] = an[p];
@@ -718,15 +718,27 @@ void gemm_8a8_prefill_kernel(const uint8_t* __restrict__ A, const float* __restr
                                                        sw_ld, PrefillPlain{});
 }
 
+/* 16-wave (PTW=1, PWW=8, PWA=2) zero-spill prefill tile for RB==0: breaks the 240-VGPR wall down
+ * to <=160 VGPRs (priv=0), raising occupancy from 24 to 32 waves/WGP (+33%) with identical 2x W reuse. */
+template <uint32_t SB = kBlock>
+__global__ __launch_bounds__(16u * kWave) R4D_WAVES(8)
+void gemm_8a8_prefill_ptw1_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
+                                  const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
+                                  uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
+                                  uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld) {
+    gemm_8a8_prefill_body<0, PrefillPlain, false, SB, false, 1u>(A, Sa, W, Sw, C, M, K, N, a_ld,
+                                                                 sa_ld, sw_ld, PrefillPlain{});
+}
+
 /* The same int8 prefill tile over a row-major weight and row-major per-row scales: the container's
  * bytes, so a vision tower on the mapped tier needs no relayout. `w_ld` is the weight's row pitch
  * in bytes (one byte a code). */
-__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
+__global__ __launch_bounds__(16u * kWave) R4D_WAVES(8)
 void gemm_8a8_prefill_row_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
                                  const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
                                  uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
                                  uint32_t a_ld, uint32_t sa_ld, uint32_t w_ld, uint32_t sw_ld) {
-    gemm_8a8_prefill_body<0, PrefillPlain, false, kBlock, true>(
+    gemm_8a8_prefill_body<0, PrefillPlain, false, kBlock, true, 1u>(
         A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, PrefillPlain{}, nullptr, nullptr, w_ld);
 }
 
@@ -1074,11 +1086,32 @@ static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
     if (!sw_ld) sw_ld = nkb;
 
     const dim3 grid(((uint32_t)M + kPBM - 1) / kPBM, (uint32_t)N / kPBN, 1);
-    const int rc = R4D_EMIT((RadStream)(uintptr_t)stream, (gemm_8a8_prefill_kernel<RB, SB>), grid,
-                            dim3(kPWaves * kWave), 0, (const uint8_t*)a, (const float*)ascale,
-                            (const uint8_t*)wq, (const uint16_t*)ws, (uint16_t*)c, (uint32_t)M,
-                            (uint32_t)K, (uint32_t)N, (uint32_t)a_ld, (uint32_t)sa_ld,
-                            (uint32_t)sw_ld);
+    static const int pf_ptw = []() {
+        const char* e = std::getenv("RAD_I8_PF_PTW");
+        return (e && *e) ? std::atoi(e) : 1;
+    }();
+    int rc;
+    if constexpr (RB == 0) {
+        if (pf_ptw == 1) {
+            rc = R4D_EMIT((RadStream)(uintptr_t)stream, (gemm_8a8_prefill_ptw1_kernel<SB>), grid,
+                          dim3(16u * kWave), 0, (const uint8_t*)a, (const float*)ascale,
+                          (const uint8_t*)wq, (const uint16_t*)ws, (uint16_t*)c, (uint32_t)M,
+                          (uint32_t)K, (uint32_t)N, (uint32_t)a_ld, (uint32_t)sa_ld,
+                          (uint32_t)sw_ld);
+        } else {
+            rc = R4D_EMIT((RadStream)(uintptr_t)stream, (gemm_8a8_prefill_kernel<RB, SB>), grid,
+                          dim3(kPWaves * kWave), 0, (const uint8_t*)a, (const float*)ascale,
+                          (const uint8_t*)wq, (const uint16_t*)ws, (uint16_t*)c, (uint32_t)M,
+                          (uint32_t)K, (uint32_t)N, (uint32_t)a_ld, (uint32_t)sa_ld,
+                          (uint32_t)sw_ld);
+        }
+    } else {
+        rc = R4D_EMIT((RadStream)(uintptr_t)stream, (gemm_8a8_prefill_kernel<RB, SB>), grid,
+                      dim3(kPWaves * kWave), 0, (const uint8_t*)a, (const float*)ascale,
+                      (const uint8_t*)wq, (const uint16_t*)ws, (uint16_t*)c, (uint32_t)M,
+                      (uint32_t)K, (uint32_t)N, (uint32_t)a_ld, (uint32_t)sa_ld,
+                      (uint32_t)sw_ld);
+    }
     return rc == RAD_OK && hipGetLastError() == hipSuccess ? 0 : -6;
 }
 
@@ -1210,7 +1243,7 @@ extern "C" int r4d_rad_gemm_i8a8_row(const RadArgs* a, RadStream s) {
     if (((uintptr_t)g.y->data) & 15u) return R4D_NO(RAD_E_ALIGN);
     const int e = R4D_EMIT(s, gemm_8a8_prefill_row_kernel,
                            dim3(((uint32_t)g.M + kPBM - 1) / kPBM, (uint32_t)g.N / kPBN, 1),
-                           dim3(kPWaves * kWave), 0, (const uint8_t*)r4d_addr(g.a),
+                           dim3(16u * kWave), 0, (const uint8_t*)r4d_addr(g.a),
                            (const float*)r4d_addr(g.ascale), (const uint8_t*)r4d_addr(g.b),
                            (const uint16_t*)r4d_addr(g.bscale), (uint16_t*)r4d_addr(g.y),
                            (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,

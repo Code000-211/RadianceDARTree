@@ -592,6 +592,39 @@ __device__ __forceinline__ int4 r4d_arc2_get(const R4dArc2& s, int k0) {
   return r4d_arc_dec(w, base);
 }
 
+// Single-pass checksum + decode over fine-grained peer slot [k0, k0 + 32): reads bases, packed,
+// and spill exactly ONCE, computing the bit-identical push check and decoded int4 simultaneously.
+__device__ __forceinline__ int4 r4d_arc2_sum_get(const R4dArc2& s, int k0, unsigned& h) {
+  const int lane = (int)(threadIdx.x & 31u);
+  const unsigned bw = s.bases[k0 >> 5];
+  if (lane == 0) h += r4d_archk_mix(bw, R4D_ARC2_BASES + (unsigned)(k0 >> 5));
+  unsigned ld[3];
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const unsigned at = 3u * (unsigned)k0 + (unsigned)(32 * j + lane);
+    const unsigned v = s.packed[at];
+    ld[j] = v;
+    h += r4d_archk_mix(v, at);
+  }
+  const unsigned base = (bw >> ((lane >> 3) * 8)) & 0xffu;
+  unsigned sp = 0u;
+  if (base == 0xFFu) {
+    sp = s.spill[k0 + lane];
+    h += r4d_archk_mix(sp, R4D_ARC2_SPILL + (unsigned)(k0 + lane));
+  }
+  unsigned w[3];
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    const int q = 3 * lane + i, sl = q & 31, j = q >> 5;
+    const unsigned a0 = r4d_arc_shfl(ld[0], sl), a1 = r4d_arc_shfl(ld[1], sl);
+    const unsigned a2 = r4d_arc_shfl(ld[2], sl);
+    w[i] = j == 0 ? a0 : j == 1 ? a1 : a2;
+  }
+  if (base == 0xFFu)
+    return make_int4((int)w[0], (int)w[1], (int)w[2], (int)sp);
+  return r4d_arc_dec(w, base);
+}
+
 // r4d_ar_hc_write_kernel and r4d_ar_gather_hc_write_kernel with the coded push. MODE 0: `y` is the
 // message (the plain write); 1: the gather in front, its slot table in LDS; 2: the gather in front
 // by the inverse table. Blocks own whole waves' chunks (the launcher: n16 and the block size are
@@ -603,7 +636,7 @@ __global__ void r4d_ar_hc_write_coded_kernel(
     unsigned int* my_flags, unsigned int* seq_ctrs, const unsigned short* __restrict__ inj,
     unsigned short* __restrict__ h, int n16, int n, int hc, long irow, long hrow,
     int slot_stride16, int drain, int acq, unsigned int nbw, R4dArGather G,
-    const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr) {
+    const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr, int s_dec_cap) {
   if (CH::on) r4d_chain_wait();
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
@@ -655,10 +688,9 @@ __global__ void r4d_ar_hc_write_coded_kernel(
     const unsigned long long t0 = wall_clock64();
     while (wall_clock64() - t0 < 2000ull) __builtin_amdgcn_s_sleep(8);   // 100 MHz: 20 us
   }
-  /* Code and push; the gather forms produce the word first and keep it as this rank's message. */
   for (int k = start + tid; k < end; k += nt) {
     int4 v;
-    if (MODE == 0) {
+    if constexpr (MODE == 0) {
       v = y4[k];
     } else {
       const int row = k / wpr, i0 = (k - row * wpr) * 8;
@@ -670,7 +702,7 @@ __global__ void r4d_ar_hc_write_coded_kernel(
   r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s, drain == 4);
   if (drain == 1) __threadfence_system();
   else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
-  __syncthreads();
+  r4d_lds_barrier();
   if (tid == 0) {
     if (drain == 2) __threadfence_system();
     if (drain != 4) store_sys_rel(&peer_flags[b], s);
@@ -679,19 +711,35 @@ __global__ void r4d_ar_hc_write_coded_kernel(
       if (++z > R4D_AR_SPIN_MAX) __builtin_trap();
     }
   }
-  __syncthreads();
+  r4d_lds_barrier();
   if (acq) __threadfence_system();
-  r4d_archk_wait(my_flags, nbw, (unsigned)slot, (unsigned)b, s, [&](unsigned int& hh) {
-    for (int k = start + tid; k < end; k += nt) hh += r4d_arc2_sum(ms, k - lane);
-  });
-  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
-
-  for (int k = start + tid; k < end; k += nt) {
-    const int4 r = vadd<__hip_bfloat16, 8>(y4[k], r4d_arc2_get(ms, k - lane));
-    y4[k] = r;
-    const int row = k / wpr, i0 = (k - row * wpr) * 8;
-    r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
-                         reinterpret_cast<const unsigned short*>(&r));
+  extern __shared__ int4 s_dec[];
+  const bool use_lds = (s_dec_cap > 0) && ((end - start) <= s_dec_cap);
+  if (use_lds) {
+    r4d_archk_wait_lds(my_flags, nbw, (unsigned)slot, (unsigned)b, s, [&](unsigned int& hh) {
+      for (int k = start + tid; k < end; k += nt)
+        s_dec[k - start] = r4d_arc2_sum_get(ms, k - lane, hh);
+    });
+    r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+    for (int k = start + tid; k < end; k += nt) {
+      const int4 r = vadd<__hip_bfloat16, 8>(y4[k], s_dec[k - start]);
+      y4[k] = r;
+      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                           reinterpret_cast<const unsigned short*>(&r));
+    }
+  } else {
+    r4d_archk_wait_lds(my_flags, nbw, (unsigned)slot, (unsigned)b, s, [&](unsigned int& hh) {
+      for (int k = start + tid; k < end; k += nt) hh += r4d_arc2_sum(ms, k - lane);
+    });
+    r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+    for (int k = start + tid; k < end; k += nt) {
+      const int4 r = vadd<__hip_bfloat16, 8>(y4[k], r4d_arc2_get(ms, k - lane));
+      y4[k] = r;
+      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                           reinterpret_cast<const unsigned short*>(&r));
+    }
   }
   if (CH::on) r4d_chain_done();
 }
@@ -718,7 +766,7 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
     unsigned int* my_flags, unsigned int* seq_ctrs, const unsigned short* __restrict__ inj,
     unsigned short* __restrict__ h, int n16, int n, int hc, long irow, long hrow,
     int slot_stride16, int drain, int acq, unsigned int nbw, R4dArGather G,
-    const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr, int S) {
+    const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr, int S, int s_dec_cap) {
   if (CH::on) r4d_chain_wait();
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seqv[R4D_ARC_STAGES_MAX], s_slot;
@@ -770,14 +818,15 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
   }
   auto lo_of = [&](int j) { const int x = start + j * ws; return x < end ? x : end; };
 
-  /* Code and push part j, then its check word and, once the stores are out, its flag. The fold of
-   * the part before runs between the stores and the flag (below), beside the transfer. */
+  extern __shared__ int4 s_dec[];
+  const bool use_lds = (s_dec_cap > 0) && (ws <= s_dec_cap);
+
   auto push = [&](int j) -> unsigned int {
     unsigned int hck = 0u;
     const int e = lo_of(j + 1);
     for (int k = lo_of(j) + tid; k < e; k += nt) {
       int4 v;
-      if (MODE == 0) {
+      if constexpr (MODE == 0) {
         v = y4[k];
       } else {
         const int row = k / wpr, i0 = (k - row * wpr) * 8;
@@ -793,7 +842,7 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
     r4d_archk_put(hck, peer_flags, nbw, (unsigned)slot, v, s_seqv[j]);
     if (drain == 1) __threadfence_system();
     else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
-    __syncthreads();
+    r4d_lds_barrier();
     if (tid == 0) {
       if (drain == 2) __threadfence_system();
       store_sys_rel(&peer_flags[v], s_seqv[j]);
@@ -803,11 +852,6 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
     const unsigned int v = (unsigned)(b * S + j);
     const unsigned int sq = s_seqv[j];
     const int s0 = lo_of(j), e = lo_of(j + 1);
-    /* A relaxed poll, as the register form's (r4d_ar_seq.h): an acquire load is followed by a
-     * system-scope cache invalidate on every poll, which also drops what kernels running beside
-     * this one have cached. The slot is fine-grained memory read
-     * past the caches, and the push check re-reads behind an acquire whenever the bytes do not
-     * agree. */
     if (tid == 0) {
       unsigned long long z = 0;
       while (r4d_ar_seq_behind(__hip_atomic_load(&my_flags[v], __ATOMIC_RELAXED,
@@ -816,19 +860,35 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
         __builtin_amdgcn_s_sleep(1);
       }
     }
-    __syncthreads();
+    r4d_lds_barrier();
     if (acq) __threadfence_system();
-    r4d_archk_wait(my_flags, nbw, (unsigned)slot, v, sq, [&](unsigned int& hh) {
-      for (int k = s0 + tid; k < e; k += nt) hh += r4d_arc2_sum(ms, k - lane);
-    });
-    if (j == S - 1)
-      r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
-    for (int k = s0 + tid; k < e; k += nt) {
-      const int4 r = vadd<__hip_bfloat16, 8>(y4[k], r4d_arc2_get(ms, k - lane));
-      y4[k] = r;
-      const int row = k / wpr, i0 = (k - row * wpr) * 8;
-      r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
-                           reinterpret_cast<const unsigned short*>(&r));
+    if (use_lds) {
+      r4d_archk_wait_lds(my_flags, nbw, (unsigned)slot, v, sq, [&](unsigned int& hh) {
+        for (int k = s0 + tid; k < e; k += nt)
+          s_dec[k - s0] = r4d_arc2_sum_get(ms, k - lane, hh);
+      });
+      if (j == S - 1)
+        r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+      for (int k = s0 + tid; k < e; k += nt) {
+        const int4 r = vadd<__hip_bfloat16, 8>(y4[k], s_dec[k - s0]);
+        y4[k] = r;
+        const int row = k / wpr, i0 = (k - row * wpr) * 8;
+        r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                             reinterpret_cast<const unsigned short*>(&r));
+      }
+    } else {
+      r4d_archk_wait_lds(my_flags, nbw, (unsigned)slot, v, sq, [&](unsigned int& hh) {
+        for (int k = s0 + tid; k < e; k += nt) hh += r4d_arc2_sum(ms, k - lane);
+      });
+      if (j == S - 1)
+        r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+      for (int k = s0 + tid; k < e; k += nt) {
+        const int4 r = vadd<__hip_bfloat16, 8>(y4[k], r4d_arc2_get(ms, k - lane));
+        y4[k] = r;
+        const int row = k / wpr, i0 = (k - row * wpr) * 8;
+        r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
+                             reinterpret_cast<const unsigned short*>(&r));
+      }
     }
   };
 
@@ -852,10 +912,26 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
 static int g_ar_stages_pin = -1;
 extern "C" void r4d_ar_coded_stages_pin(int stages) { g_ar_stages_pin = stages; }
 static int ar_coded_stages(int n16, int nb, unsigned nbw, bool gather = false) {
-  constexpr int  kStages = 8, kStagesG = 6;
-  constexpr long kMin16 = 4096L * 1024L / 16L, kMin16G = 6144L * 1024L / 16L;
-  static_assert(kStages <= R4D_ARC_STAGES_MAX && kStagesG <= R4D_ARC_STAGES_MAX,
-                "the staged form's parts fit its flag layout");
+  static const int kStages = []() {
+    const char* e = std::getenv("RAD_AR_STAGES");
+    int v = (e && *e) ? std::atoi(e) : 8;
+    return v > R4D_ARC_STAGES_MAX ? R4D_ARC_STAGES_MAX : v;
+  }();
+  static const int kStagesG = []() {
+    const char* e = std::getenv("RAD_AR_STAGES_G");
+    int v = (e && *e) ? std::atoi(e) : 8;
+    return v > R4D_ARC_STAGES_MAX ? R4D_ARC_STAGES_MAX : v;
+  }();
+  static const long kMin16 = []() {
+    const char* e = std::getenv("RAD_AR_CODED_MIN_KB");
+    long kb = (e && *e) ? std::atol(e) : 2048L;
+    return kb * 1024L / 16L;
+  }();
+  static const long kMin16G = []() {
+    const char* e = std::getenv("RAD_AR_CODED_G_MIN_KB");
+    long kb = (e && *e) ? std::atol(e) : 2560L;
+    return kb * 1024L / 16L;
+  }();
   int s;
   if (g_ar_stages_pin >= 0) s = g_ar_stages_pin > R4D_ARC_STAGES_MAX ? R4D_ARC_STAGES_MAX
                                                                            : g_ar_stages_pin;
@@ -985,6 +1061,18 @@ int r4d_p2p_copy2d(long dst, long src, long dpitch, long spitch, long width, lon
   return e == hipSuccess ? 0 : -100 - (int)e;
 }
 
+
+static int ar_lds_dec_cap(int ws, bool mode1) {
+  static const int on = []() {
+    const char* e = std::getenv("RAD_AR_LDS_PASS");
+    return (e && *e) ? std::atoi(e) : 1;
+  }();
+  if (!on || ws <= 0) return 0;
+  /* Keep dynamic LDS <= 28 KiB (mode1 <= 24 KiB) so 2 WGs/CU or co-resident hc_read (20 KiB) fit! */
+  const int max_w = mode1 ? 2560 : 2816;
+  return (ws <= max_w) ? ws : 0;
+}
+
 void r4d_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                      long seq_ctrs, long slot_stride16, long y, long inj, long h, long M, long n,
                      long hc, long irow, long hrow, long stream_i, long nblocks, long nthreads,
@@ -1010,23 +1098,27 @@ void r4d_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long m
     if (g_ar_late_push) drain = 4;      /* tests only: every push lands after its flag */
     R4dArGather G;
     std::memset(&G, 0, sizeof G);
+    const int w_blk = ((n16 + nb - 1) / nb + 31) & ~31;
     if (const int S = drain == 4 ? 0 : ar_coded_stages(n16, nb, nbw)) {
+      const int ws = ((w_blk + S - 1) / S + 31) & ~31;
+      const int dcap = ar_lds_dec_cap(ws, false);
 #define R4D_ARHWS(CH_)                                                                          \
-  r4d_ar_hc_write_coded_staged_kernel<0, CH_><<<nb, nt, 0, st>>>(                               \
+  r4d_ar_hc_write_coded_staged_kernel<0, CH_><<<nb, nt, (size_t)dcap * sizeof(int4), st>>>(     \
       (int4*)y, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned*)peer_flags,           \
       (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, \
       n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,      \
-      nullptr, (long long*)gate, (unsigned int*)gate_ctr, S)
+      nullptr, (long long*)gate, (unsigned int*)gate_ctr, S, dcap)
       if (chain) R4D_ARHWS(r4dchain); else R4D_ARHWS(R4dUnchained);
 #undef R4D_ARHWS
       return;
     }
+    const int dcap = ar_lds_dec_cap(w_blk, false);
 #define R4D_ARHWC(CH_)                                                                          \
-  r4d_ar_hc_write_coded_kernel<0, CH_><<<nb, nt, 0, st>>>(                                      \
+  r4d_ar_hc_write_coded_kernel<0, CH_><<<nb, nt, (size_t)dcap * sizeof(int4), st>>>(            \
       (int4*)y, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned*)peer_flags,           \
       (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, \
       n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,      \
-      nullptr, (long long*)gate, (unsigned int*)gate_ctr)
+      nullptr, (long long*)gate, (unsigned int*)gate_ctr, dcap)
     if (chain) R4D_ARHWC(r4dchain); else R4D_ARHWC(R4dUnchained);
 #undef R4D_ARHWC
     return;
@@ -1060,7 +1152,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
                            long sh, long sg, long ye_ld, long ew_ld, long sh_ld, long sg_ld,
                            long top_k, long sig, long stream_i, long nblocks, long nthreads,
                            long drain, long acq, long inv, long gate, long gate_ctr, long stage,
-                           long chain, long coded) {
+                           long chain, long coded, long pre_inv) {
   hipStream_t st = (hipStream_t)stream_i;
   if (n <= 0 || M <= 0 || n % 8 || hc < 1 || hrow % 8) return -1;
   if (top_k < 1 || top_k > R4D_ARG_SLOTS) return -2;
@@ -1088,7 +1180,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
   /* Use the inverse table when the LDS table would need more blocks than requested (a prefill
    * chunk, never a decode step); both ranks decide from the same M and n. The block count stays
    * the requested one: at a 2048-row chunk, 48, 96 and 192 blocks are no faster than 24. */
-  const bool by_inv = inv != 0 && nb_min > nb;
+  const bool by_inv = inv != 0 && (pre_inv || nb_min > nb);
   if (!by_inv && nb < nb_min) nb = nb_min;
   if (nb > n16) nb = n16;
   if (cod && nb > n16 / 32) nb = n16 / 32;
@@ -1115,16 +1207,19 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
         (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, \
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
         inv_, (long long*)gate, (unsigned int*)gate_ctr, stage)
+  const int w_blk = ((n16 + nb - 1) / nb + 31) & ~31;
   const int stg = cod && !g_ar_late_push ? ar_coded_stages(n16, nb, nbw, true) : 0;
   if (stg) {
+    const int ws = ((w_blk + stg - 1) / stg + 31) & ~31;
+    const int dcap = ar_lds_dec_cap(ws, !by_inv);
 #define R4D_ARGHWS(MODE_, CH_, inv_)                                                            \
-    r4d_ar_hc_write_coded_staged_kernel<MODE_, CH_><<<nb, nt, 0, st>>>(                         \
+    r4d_ar_hc_write_coded_staged_kernel<MODE_, CH_><<<nb, nt, (size_t)dcap * sizeof(int4), st>>>( \
         (int4*)y, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned*)peer_flags,         \
         (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, \
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
-        inv_, (long long*)gate, (unsigned int*)gate_ctr, stg)
+        inv_, (long long*)gate, (unsigned int*)gate_ctr, stg, dcap)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      if (!pre_inv) r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
       R4D_ARGHWS(2, R4dUnchained, (const int*)inv);
     } else if (chain) {
       R4D_ARGHWS(1, r4dchain, nullptr);
@@ -1134,14 +1229,15 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
 #undef R4D_ARGHWS
   } else if (cod) {
     if (g_ar_late_push) drain = 4;      /* tests only: every push lands after its flag */
+    const int dcap = ar_lds_dec_cap(w_blk, !by_inv);
 #define R4D_ARGHWC(MODE_, CH_, inv_)                                                            \
-    r4d_ar_hc_write_coded_kernel<MODE_, CH_><<<nb, nt, 0, st>>>(                                \
+    r4d_ar_hc_write_coded_kernel<MODE_, CH_><<<nb, nt, (size_t)dcap * sizeof(int4), st>>>(      \
         (int4*)y, (int4*)peer_scratch, (const int4*)my_scratch, (unsigned*)peer_flags,         \
         (unsigned*)my_flags, (unsigned*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, \
         n16, (int)n, (int)hc, irow, hrow, (int)slot_stride16, (int)drain, (int)acq, nbw, G,    \
-        inv_, (long long*)gate, (unsigned int*)gate_ctr)
+        inv_, (long long*)gate, (unsigned int*)gate_ctr, dcap)
     if (by_inv) {
-      r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+      if (!pre_inv) r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
       R4D_ARGHWC(2, R4dUnchained, (const int*)inv);
     } else if (chain) {
       R4D_ARGHWC(1, r4dchain, nullptr);
@@ -1161,7 +1257,7 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
     if (chain) R4D_ARGHWR(r4dchain); else R4D_ARGHWR(R4dUnchained);
 #undef R4D_ARGHWR
   } else if (by_inv) {
-    r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
+    if (!pre_inv) r4d_ar_gather_inv_kernel<<<1, 1024, 0, st>>>((int*)inv, (const int*)sorted, G.T);
     R4D_ARGHW(true, R4dUnchained, (const int*)inv);
   } else if (chain) {
     R4D_ARGHW(false, r4dchain, nullptr);

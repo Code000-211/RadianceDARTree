@@ -420,12 +420,12 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   // Nothing else may write this cache: advancing one copy alone leaves the others stale. Every step
   // shape, including non-speculative decode (`kind == "decode1"` in radiance_gdn.py), goes through
   // the fused path, and any other step first folds the accepted prefix into a single state.
-  const int sa0 = ANC ? sidx[(size_t)n * sidx_stride + 0] : 0;   // anchor, page before
-  const int sa1 = ANC ? sidx[(size_t)n * sidx_stride + 1] : 0;   // anchor, written here
-  const int sa2 = ANC ? sidx[(size_t)n * sidx_stride + 2] : 0;   // anchor, page after
-  const int sf0 = ANC ? sidx[(size_t)n * sidx_stride + 3] : 0;   // factors, marker 0
-  const int sf  = ANC ? sidx[(size_t)n * sidx_stride + 4] : 0;   // factors, marker 1, read here
-  const int sf2 = ANC ? sidx[(size_t)n * sidx_stride + 5] : 0;   // factors, marker 2
+  const int sa0 = ANC ? __builtin_amdgcn_readfirstlane(sidx[(size_t)n * sidx_stride + 0]) : 0;
+  const int sa1 = ANC ? __builtin_amdgcn_readfirstlane(sidx[(size_t)n * sidx_stride + 1]) : 0;
+  const int sa2 = ANC ? __builtin_amdgcn_readfirstlane(sidx[(size_t)n * sidx_stride + 2]) : 0;
+  const int sf0 = ANC ? __builtin_amdgcn_readfirstlane(sidx[(size_t)n * sidx_stride + 3]) : 0;
+  const int sf  = ANC ? __builtin_amdgcn_readfirstlane(sidx[(size_t)n * sidx_stride + 4]) : 0;
+  const int sf2 = ANC ? __builtin_amdgcn_readfirstlane(sidx[(size_t)n * sidx_stride + 5]) : 0;
   // A negative slot is padding; 0 is a real slot (as for the per-candidate read below).
   if (ANC && (sa0 < 0 || sa1 < 0 || sa2 < 0 || sf0 < 0 || sf < 0 || sf2 < 0)) return;
   ST* const fb  = ANC ? (state + (size_t)sf  * st_slot + (size_t)hv * st_head) : nullptr;
@@ -457,62 +457,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   const int si = sidx[(size_t)n * sidx_stride + (ANC ? acol : (nacc - 1))];
   // A negative slot is padding; 0 is a real slot.
   if (si < 0) return;
-  /* Fixed 32-row group (see RU_FSTR), uniform per wave for any VS (a wave is 16 consecutive rows
-   * from a multiple of 16). readfirstlane makes the factor addresses scalar instead of 64-bit
-   * VGPR offsets live across the token loop. */
-  const int grp = __builtin_amdgcn_readfirstlane(row >> 5);
-
-  float h[RU_HK];
-  {
-    const ST* p = state + (size_t)si * st_slot + (size_t)hv * st_head
-                + (size_t)row * RU_K + k0;
-#pragma unroll
-    for (int j = 0; j < RU_HK; j += 8) ru_load8<NT, SDT>(&h[j], p + j);
-  }
-
-  if (ANC) {
-    for (int t = 0; t < nacc; ++t) {
-      const ST* f = fr + (size_t)t * RU_FSTR;
-      float kk[RU_HK];
-#pragma unroll
-      for (int j = 0; j < RU_HK; j += 8) ru_load8<0, SDT>(&kk[j], f + grp * RU_K + k0 + j);
-      const float vv = (float)f[4 * RU_K + row];
-      const float eg = __expf((float)f[4 * RU_K + RU_V + 2 * grp]);
-      const float bt = (float)f[4 * RU_K + RU_V + 2 * grp + 1];
-      float dot = 0.0f;
-#pragma unroll
-      for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
-      dot += r4d_xor_lane<1>(dot);          // DPP, no LDS round trip
-      const float u = (vv - dot) * bt;
-#pragma unroll
-      for (int j = 0; j < RU_HK; ++j) h[j] += u * kk[j];
-    }
-    // Publish the advanced anchor, then barrier: every replay read above must complete before the
-    // token loop overwrites the factor block with this step's factors.
-    const size_t rowoff = (size_t)hv * st_head + (size_t)row * RU_K + k0;
-    ST* p  = state + (size_t)(RU_ANC_MARK ? sa2 : sa1) * st_slot + rowoff;
-    ST* p0 = state + (size_t)sa0 * st_slot + rowoff;
-    ST* p2 = state + (size_t)sa2 * st_slot + rowoff;
-#pragma unroll
-    for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p + j, &h[j]);
-    if (dup_a && !RU_ANC_MARK) {
-#pragma unroll
-      for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p0 + j, &h[j]);
-#pragma unroll
-      for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p2 + j, &h[j]);
-    }
-    __syncthreads();
-    // Stamp after the barrier: every thread read fb's marker at the top, and stamping earlier
-    // could steer a late wave to a different column from the rest of the workgroup.
-    if (RU_ANC_MARK && tid == 0) {                      // the three copies say where they are
-      fb0[RU_MARK_OFF] = (ST)1.0f;
-      fb[RU_MARK_OFF]  = (ST)2.0f;
-      fb2[RU_MARK_OFF] = (ST)3.0f;
-    }
-  }
-  if (empty) return;
-
-  if constexpr (CV) {
+  if constexpr (CV) if (!empty) {
     // gdn_conv_update's token body, one channel per thread, into LDS instead of q, k and v.
     auto conv = [&](const float* wt, float bs, const unsigned short* hist,
                     const unsigned short* xs, unsigned short* dst) {
@@ -586,6 +531,62 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       arrived = __hip_atomic_fetch_add(cv.ctr + (size_t)n * Hg + hk, 1u, __ATOMIC_RELAXED,
                                        __HIP_MEMORY_SCOPE_AGENT);
   }
+  /* Fixed 32-row group (see RU_FSTR), uniform per wave for any VS (a wave is 16 consecutive rows
+   * from a multiple of 16). readfirstlane makes the factor addresses scalar instead of 64-bit
+   * VGPR offsets live across the token loop. */
+  const int grp = __builtin_amdgcn_readfirstlane(row >> 5);
+
+  float h[RU_HK];
+  {
+    const ST* p = state + (size_t)si * st_slot + (size_t)hv * st_head
+                + (size_t)row * RU_K + k0;
+#pragma unroll
+    for (int j = 0; j < RU_HK; j += 8) ru_load8<NT, SDT>(&h[j], p + j);
+  }
+
+  if (ANC) {
+    for (int t = 0; t < nacc; ++t) {
+      const ST* f = fr + (size_t)t * RU_FSTR;
+      float kk[RU_HK];
+#pragma unroll
+      for (int j = 0; j < RU_HK; j += 8) ru_load8<0, SDT>(&kk[j], f + grp * RU_K + k0 + j);
+      const float vv = (float)f[4 * RU_K + row];
+      const float eg = __expf((float)f[4 * RU_K + RU_V + 2 * grp]);
+      const float bt = (float)f[4 * RU_K + RU_V + 2 * grp + 1];
+      float dot = 0.0f;
+#pragma unroll
+      for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
+      dot += r4d_xor_lane<1>(dot);          // DPP, no LDS round trip
+      const float u = (vv - dot) * bt;
+#pragma unroll
+      for (int j = 0; j < RU_HK; ++j) h[j] += u * kk[j];
+    }
+    // Publish the advanced anchor, then barrier: every replay read above must complete before the
+    // token loop overwrites the factor block with this step's factors.
+    const size_t rowoff = (size_t)hv * st_head + (size_t)row * RU_K + k0;
+    ST* p  = state + (size_t)(RU_ANC_MARK ? sa2 : sa1) * st_slot + rowoff;
+    ST* p0 = state + (size_t)sa0 * st_slot + rowoff;
+    ST* p2 = state + (size_t)sa2 * st_slot + rowoff;
+#pragma unroll
+    for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p + j, &h[j]);
+    if (dup_a && !RU_ANC_MARK) {
+#pragma unroll
+      for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p0 + j, &h[j]);
+#pragma unroll
+      for (int j = 0; j < RU_HK; j += 8) ru_store8<NT, SDT>(p2 + j, &h[j]);
+    }
+    __syncthreads();
+    // Stamp after the barrier: every thread read fb's marker at the top, and stamping earlier
+    // could steer a late wave to a different column from the rest of the workgroup.
+    if (RU_ANC_MARK && tid == 0) {                      // the three copies say where they are
+      fb0[RU_MARK_OFF] = (ST)1.0f;
+      fb[RU_MARK_OFF]  = (ST)2.0f;
+      fb2[RU_MARK_OFF] = (ST)3.0f;
+    }
+  }
+  if (empty) return;
+
+
 
   const float alog = __expf(a_log_h);
 
@@ -839,83 +840,106 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
     const unsigned short* qp = CV ? cvq + t * RU_K + k0 : q + ((size_t)tok * Hg + hk) * RU_K + k0;
     const unsigned short* kp = CV ? cvk + t * RU_K + k0 : k + ((size_t)tok * Hg + hk) * RU_K + k0;
 
-    float qq[RU_HK], kk[RU_HK];
+    // Phase A: load/norm kk, update h, emit ANC factors. Keeping qq out of registers until kk
+    // dies cuts peak VGPRs by 64 (eliminates ANC=1 scratch spills) while staying bit-identical.
+    {
+      float kk[RU_HK];
 #pragma unroll
-    for (int j = 0; j < RU_HK; j += 8) {
-      const uint4 wq = *(const uint4*)(qp + j), wk = *(const uint4*)(kp + j);
-      const unsigned short* sq = (const unsigned short*)&wq;
-      const unsigned short* sk = (const unsigned short*)&wk;
+      for (int j = 0; j < RU_HK; j += 8) {
+        const uint4 wk = *(const uint4*)(kp + j);
+        const unsigned short* sk = (const unsigned short*)&wk;
 #pragma unroll
-      for (int e = 0; e < 8; ++e) { qq[j + e] = bf2f(sq[e]); kk[j + e] = bf2f(sk[e]); }
-    }
+        for (int e = 0; e < 8; ++e) kk[j + e] = bf2f(sk[e]);
+      }
 
-    // l2 norms: 64 in-lane terms, then one exchange with the lane holding the other half
-    float qs, ks;
-    if (STG) {
-      qs = sscl[t * 2]; ks = sscl[t * 2 + 1];
-    } else {
-      float sq = 0.0f, sk = 0.0f;
+      float ks;
+      if (STG) {
+        ks = sscl[t * 2 + 1];
+      } else {
+        float sk = 0.0f;
 #pragma unroll
-      for (int j = 0; j < RU_HK; ++j) { sq += qq[j] * qq[j]; sk += kk[j] * kk[j]; }
-      sq += r4d_xor_lane<1>(sq);
-      sk += r4d_xor_lane<1>(sk);
-      qs = __frsqrt_rn(sq + 1e-6f) * scale; ks = __frsqrt_rn(sk + 1e-6f);
-    }
+        for (int j = 0; j < RU_HK; ++j) sk += kk[j] * kk[j];
+        sk += r4d_xor_lane<1>(sk);
+        ks = __frsqrt_rn(sk + 1e-6f);
+      }
 #pragma unroll
-    for (int j = 0; j < RU_HK; ++j) { qq[j] *= qs; kk[j] *= ks; }
+      for (int j = 0; j < RU_HK; ++j) kk[j] *= ks;
 
-    const float ra  = CV ? sab[t]     : ru_ab<ABF16>(av, (size_t)tok * ab_stride + hv);
-    const float rb  = CV ? sab[T + t] : ru_ab<ABF16>(bv, (size_t)tok * ab_stride + hv);
-    const float g   = -alog * ru_softplus(ra + dtb, sp_thr);
-    const float bt  = 1.0f / (1.0f + __expf(-rb));
-    const float eg  = __expf(g);
+      const float ra  = CV ? sab[t]     : ru_ab<ABF16>(av, (size_t)tok * ab_stride + hv);
+      const float rb  = CV ? sab[T + t] : ru_ab<ABF16>(bv, (size_t)tok * ab_stride + hv);
+      const float g   = -alog * ru_softplus(ra + dtb, sp_thr);
+      const float bt  = 1.0f / (1.0f + __expf(-rb));
+      const float eg  = __expf(g);
 
-    float dot = 0.0f;
+      float dot = 0.0f;
 #pragma unroll
-    for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
-    dot += r4d_xor_lane<1>(dot);
+      for (int j = 0; j < RU_HK; ++j) { h[j] *= eg; dot += h[j] * kk[j]; }
+      dot += r4d_xor_lane<1>(dot);
 
-    const float vraw = bf2f(CV ? cvv[t * RU_V + row] : v[((size_t)tok * H + hv) * RU_V + row]);
-    const float u = (vraw - dot) * bt;
+      const float vraw = bf2f(CV ? cvv[t * RU_V + row] : v[((size_t)tok * H + hv) * RU_V + row]);
+      const float u = (vraw - dot) * bt;
 
-    if (ANC) {
-      // This step's factors for the next step's replay: one thread pair per row group writes the
-      // group's k copy and decay/beta; every row writes its own v.
-      ST* f  = fb  + (size_t)t * RU_FSTR;
-      ST* f0 = fb0 + (size_t)t * RU_FSTR;
-      ST* f2 = fb2 + (size_t)t * RU_FSTR;
-      if ((row & 31) == 0) {
+      if (ANC) {
+        ST* f  = fb  + (size_t)t * RU_FSTR;
+        ST* f0 = fb0 + (size_t)t * RU_FSTR;
+        ST* f2 = fb2 + (size_t)t * RU_FSTR;
+        if ((row & 31) == 0) {
 #pragma unroll
-        for (int j = 0; j < RU_HK; j += 8) {
-          float kn[8];
+          for (int j = 0; j < RU_HK; j += 8) {
+            float kn[8];
 #pragma unroll
-          for (int e = 0; e < 8; ++e) kn[e] = kk[j + e];
-          ru_store8<0, SDT>(f + grp * RU_K + k0 + j, kn);
-          if (dup_f) {
-            ru_store8<0, SDT>(f0 + grp * RU_K + k0 + j, kn);
-            ru_store8<0, SDT>(f2 + grp * RU_K + k0 + j, kn);
+            for (int e = 0; e < 8; ++e) kn[e] = kk[j + e];
+            ru_store8<0, SDT>(f + grp * RU_K + k0 + j, kn);
+            if (dup_f) {
+              ru_store8<0, SDT>(f0 + grp * RU_K + k0 + j, kn);
+              ru_store8<0, SDT>(f2 + grp * RU_K + k0 + j, kn);
+            }
+          }
+          if (half == 0) {
+            f[4 * RU_K + RU_V + 2 * grp]      = (ST)g;
+            f[4 * RU_K + RU_V + 2 * grp + 1]  = (ST)bt;
+            if (dup_f) {
+              f0[4 * RU_K + RU_V + 2 * grp]     = (ST)g;
+              f0[4 * RU_K + RU_V + 2 * grp + 1] = (ST)bt;
+              f2[4 * RU_K + RU_V + 2 * grp]     = (ST)g;
+              f2[4 * RU_K + RU_V + 2 * grp + 1] = (ST)bt;
+            }
           }
         }
         if (half == 0) {
-          f[4 * RU_K + RU_V + 2 * grp]      = (ST)g;
-          f[4 * RU_K + RU_V + 2 * grp + 1]  = (ST)bt;
-          if (dup_f) {
-            f0[4 * RU_K + RU_V + 2 * grp]     = (ST)g;
-            f0[4 * RU_K + RU_V + 2 * grp + 1] = (ST)bt;
-            f2[4 * RU_K + RU_V + 2 * grp]     = (ST)g;
-            f2[4 * RU_K + RU_V + 2 * grp + 1] = (ST)bt;
-          }
+          f[4 * RU_K + row] = (ST)vraw;
+          if (dup_f) { f0[4 * RU_K + row] = (ST)vraw; f2[4 * RU_K + row] = (ST)vraw; }
         }
       }
-      if (half == 0) {
-        f[4 * RU_K + row] = (ST)vraw;
-        if (dup_f) { f0[4 * RU_K + row] = (ST)vraw; f2[4 * RU_K + row] = (ST)vraw; }
-      }
+
+#pragma unroll
+      for (int j = 0; j < RU_HK; ++j) h[j] += u * kk[j];
     }
 
+    // Phase B: load/norm qq after kk dies, then contract with updated h.
     float on = 0.0f;
+    {
+      float qq[RU_HK];
 #pragma unroll
-    for (int j = 0; j < RU_HK; ++j) { h[j] += u * kk[j]; on += h[j] * qq[j]; }
+      for (int j = 0; j < RU_HK; j += 8) {
+        const uint4 wq = *(const uint4*)(qp + j);
+        const unsigned short* sq = (const unsigned short*)&wq;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) qq[j + e] = bf2f(sq[e]);
+      }
+      float qs;
+      if (STG) {
+        qs = sscl[t * 2];
+      } else {
+        float sq = 0.0f;
+#pragma unroll
+        for (int j = 0; j < RU_HK; ++j) sq += qq[j] * qq[j];
+        sq += r4d_xor_lane<1>(sq);
+        qs = __frsqrt_rn(sq + 1e-6f) * scale;
+      }
+#pragma unroll
+      for (int j = 0; j < RU_HK; ++j) on += h[j] * (qq[j] * qs);
+    }
     on += r4d_xor_lane<1>(on);
 
     if (NORM) {
@@ -1564,7 +1588,9 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
     if (r4d_geti_or(a, "conv_width", 0) != R4D_GDN_CONV_W) return R4D_NO(RAD_E_UNSUPPORTED);
     const long long mql = cst->shape[2] - (R4D_GDN_CONV_W - 2);
     const long long q_len = r4d_geti_or(a, "q_len", 0);
-    const long long limit = tree ? RU_TMAX : RU_CVT;
+    const bool fast_chain16 = !tree && mql > RU_CVT && mql <= RU_TMAX && cw->dtype == RAD_BF16 &&
+                              std::getenv("RAD_GDN_FAST16") && std::atoi(std::getenv("RAD_GDN_FAST16")) != 0;
+    const long long limit = (tree || fast_chain16) ? RU_TMAX : RU_CVT;
     if (mql < 1) return R4D_NO(RAD_E_SHAPE);
     /* q_len may be the band ceiling (e.g. 8 when mql is 4 for max_spec=3), so the step's actual
      * query length cannot exceed min(q_len, mql). */
@@ -1601,9 +1627,9 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
     cv.ctr = ru_conv_ctr(s, o->data);
     if (!cv.ctr) return R4D_NO(RAD_E_NOMEM);
 
-    if (tree) {
+    if (tree || fast_chain16) {
         if (anc != 1) return R4D_NO(RAD_E_UNSUPPORTED);
-        cv.par = (const int*)par->data;
+        cv.par = tree ? (const int*)par->data : nullptr;
         return ru_conv_recurrent_tree_launch(
             cv, ta->data, tb->data, (long)ab_stride, alog->data, dtb->data, state->data,
             (long)state->stride[0], (long)state->stride[1], o->data, oq ? oq->data : nullptr,
