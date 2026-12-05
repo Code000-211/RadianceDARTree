@@ -757,6 +757,7 @@ private:
     int64_t   ck_rank_off_ = 0;
     int64_t   checkpoint_bytes_ = 0;
     int64_t   window_ck_bytes_ = 0;   /* the window section of checkpoint_bytes_ */
+    std::vector<RadCopySeg> ck_segs_; /* C-05: reusable copy list for checkpoint_copy() */
     int64_t   stage_bytes_ = 0;       /* ckpt_stage_bytes */
     void*     stage_ = nullptr;
     int64_t   stage_off_ = 0;         /* in the pool */

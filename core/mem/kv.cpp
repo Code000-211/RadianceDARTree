@@ -1778,8 +1778,9 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
         return RAD_E_INVAL;
     }
 
-    /* One pitched copy per group: a sequence's state is one row per layer, layer_stride apart in
-     * the pool and packed in the slot. */
+    /* C-05: collect every stateful group and window page into one copy list so the backend issues
+     * a single SDMA list with one pair of fences instead of ~35 separate 2D blit kernels. */
+    ck_segs_.clear();
     int64_t off = 0;
     for (size_t g = 0; g < plans_.size(); ++g) {
         const KVGroupPlan& p = plans_[g];
@@ -1802,22 +1803,27 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
                     "a rank", (int)ck_slot, (long long)checkpoint_bytes_);
             return RAD_E_STATE;
         }
-        const int cs = save ? rad_memcpy_2d_async(ck + off, nbytes, st, p.layer_stride(), nbytes,
-                                                  p.n_layers, s)
-                            : rad_memcpy_2d_async(st, p.layer_stride(), ck + off, nbytes, nbytes,
-                                                  p.n_layers, s);
-        if (cs < 0) {
-            RAD_ERR("checkpoint %s slot %d: the device refused the copy of group %d (%lld rows of "
-                    "%lld bytes): %s", dir, (int)ck_slot, (int)g, (long long)p.n_layers,
-                    (long long)nbytes, rad_strerror(cs));
-            return cs;
+        if (nbytes > 0) {
+            const int64_t lstride = p.layer_stride();
+            if (lstride == nbytes) {
+                const int64_t total = nbytes * p.n_layers;
+                ck_segs_.push_back(save ? RadCopySeg{ st, ck + off, total }
+                                        : RadCopySeg{ ck + off, st, total });
+            } else {
+                for (int64_t l = 0; l < p.n_layers; ++l) {
+                    char* dev = (char*)st + l * lstride;
+                    char* host = ck + off + l * nbytes;
+                    ck_segs_.push_back(save ? RadCopySeg{ dev, host, nbytes }
+                                            : RadCopySeg{ host, dev, nbytes });
+                }
+            }
         }
         off += nbytes * p.n_layers;
     }
 
     /* Window section: window_blocks pages per snapshot group, page j at slot position j, each
-     * n_layers rows of one layer's block, one pitched copy per page. `win` names the pages
-     * (window_rows); -1 is a page below position zero and is skipped. */
+     * n_layers rows of one layer's block. `win` names the pages (window_rows); -1 is a page
+     * below position zero and is skipped. */
     if (window_ck_bytes_ > 0) {
         if (!win) {
             RAD_ERR("checkpoint %s slot %d: this model snapshots its window and no window rows "
@@ -1842,6 +1848,7 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
                 return RAD_E_STATE;
             }
             const int64_t lb = p.layer_bytes_per_block();
+            const int64_t lstride = p.layer_stride();
             for (int64_t j = 0; j < p.window_blocks; ++j) {
                 const int32_t b = (*win)[row0 + (size_t)j];
                 if (b < 0) continue;
@@ -1850,20 +1857,31 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
                             (int)ck_slot, (int)g, (int)b, (long long)p.n_blocks);
                     return RAD_E_STATE;
                 }
+                if (lb <= 0) continue;
                 char* dev = (char*)p.base + (int64_t)b * lb;
                 char* host = ck + off + j * p.bytes_per_block;
-                const int cs = save ? rad_memcpy_2d_async(host, lb, dev, p.layer_stride(), lb,
-                                                          p.n_layers, s)
-                                    : rad_memcpy_2d_async(dev, p.layer_stride(), host, lb, lb,
-                                                          p.n_layers, s);
-                if (cs < 0) {
-                    RAD_ERR("checkpoint %s slot %d: the device refused window page %lld of "
-                            "group %d: %s", dir, (int)ck_slot, (long long)j, (int)g,
-                            rad_strerror(cs));
-                    return cs;
+                if (lstride == lb) {
+                    const int64_t total = lb * p.n_layers;
+                    ck_segs_.push_back(save ? RadCopySeg{ dev, host, total }
+                                            : RadCopySeg{ host, dev, total });
+                } else {
+                    for (int64_t l = 0; l < p.n_layers; ++l) {
+                        char* dl = dev + l * lstride;
+                        char* hl = host + l * lb;
+                        ck_segs_.push_back(save ? RadCopySeg{ dl, hl, lb }
+                                                : RadCopySeg{ hl, dl, lb });
+                    }
                 }
             }
             off += p.window_blocks * p.bytes_per_block;
+        }
+    }
+    if (!ck_segs_.empty()) {
+        const int cs = rad_memcpy_list_async(ck_segs_.data(), (int)ck_segs_.size(), 0, s);
+        if (cs < 0) {
+            RAD_ERR("checkpoint %s slot %d: the device refused the copy list (%zu segment(s)): %s",
+                    dir, (int)ck_slot, ck_segs_.size(), rad_strerror(cs));
+            return cs;
         }
     }
     return RAD_OK;
