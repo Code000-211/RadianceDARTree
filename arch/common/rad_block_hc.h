@@ -243,12 +243,22 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
     /* The mixing matrices are bf16 or E4M3 rows with a per-group scale (lowrank 320 is 2.5 scale
      * blocks, so 128x128 tiles do not fit). Each is declared over all its planes at the codes'
      * dtype; both must share one format for the read kernel. */
-    const uint32_t mdt = weight_codes_dtype(b, dn, RAD_BF16);
+    uint32_t mdt = weight_codes_dtype(b, dn, RAD_BF16);
     if (weight_codes_dtype(b, un, RAD_BF16) != mdt || (mdt != RAD_BF16 && mdt != RAD_F8E4M3)) {
         fprintf(stderr, "radiance: %s: the mixing matrices are %s and %s; a connection reads both "
                         "as bf16 or both as E4M3 rows\n", name,
                 rad_dtype_name(mdt), rad_dtype_name(weight_codes_dtype(b, un, RAD_BF16)));
         return RAD_E_DTYPE;
+    }
+    /* Optional load-time BF16 -> E4M3 quantisation of the HC mixing matrices: halves the
+     * 640 MiB/step HC weight stream (to 320 MiB/step) and unlocks WMMA Form G + Kernel B3. */
+    static const bool hc_quant_e4m3 = [] {
+        const char* e = std::getenv("RADIANCE_HC_QUANT_E4M3");
+        return e && e[0] == '1' && !e[1];
+    }();
+    if (hc_quant_e4m3 && mdt == RAD_BF16 && c.hc >= 2 && c.hc <= 4
+        && (g.n_embd % 512) == 0 && (c.lowrank % 64) == 0 && c.lowrank <= 512) {
+        mdt = RAD_F8E4M3;
     }
     mix_e4m3 = mdt == RAD_F8E4M3;
 

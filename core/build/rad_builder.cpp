@@ -204,7 +204,12 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
                            (p0.dtype == RAD_BF16 || p0.dtype == RAD_F16);
         /* A bf16 readout head over an f32 checkpoint tensor: the loader rounds it to bf16. */
         const bool narrow = w.n_sel == 1 && d->dtype == RAD_BF16 && p0.dtype == RAD_F32;
-        if (!widen && !narrow) {
+        /* Optional load-time BF16 -> E4M3 quantisation for HC mixing matrices
+         * (RADIANCE_HC_QUANT_E4M3=1), performed by the kernel's hcrows_relayout hook. */
+        const char* hcq_env = std::getenv("RADIANCE_HC_QUANT_E4M3");
+        const bool hc_quant = w.n_sel == 1 && d->dtype == RAD_F8E4M3 && p0.dtype == RAD_BF16
+                              && hcq_env && hcq_env[0] == '1' && !hcq_env[1];
+        if (!widen && !narrow && !hc_quant) {
             char e[256];
             rad_enc_format(&w.enc, e, sizeof e);
             return err(RAD_E_DTYPE, "weight '%s' is declared %s, and '%s' holds %s as %s: only an "
