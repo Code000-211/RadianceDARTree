@@ -74,7 +74,7 @@ models:
     prefill-span-pass: step
     prefill-span-min: 0
     prefill-span-first: on
-    tp-wire: wht6
+    tp-wire: exact
     tp-wire-min-kb: 256
     prefix-cache-mib: 16384
     prefix-cache-ttl: 0
